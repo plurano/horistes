@@ -108,9 +108,25 @@ When candidates exceed that budget, the read window rotates by
 `(GITHUB_RUN_NUMBER * REARM_READS) % len(candidates)`, wrapping at the end.
 Missing, invalid or negative run numbers use zero. For a stable candidate list,
 the windows cover later candidates within `ceil(n / REARM_READS)` successive
-sweeps for candidates whose arm is not refused. Non-qualifying histories cannot
-permanently consume every slot. A refusal marker on the current head makes later
-sweeps try unmarked qualifying candidates in that window first. When no unmarked
+sweeps that reach recovery on consecutive run numbers, for candidates whose arm
+is not refused. Under those conditions, non-qualifying histories cannot
+permanently consume every slot (`rearm_window`).
+
+A clean landing returns from `serve_cycle` before recovery
+(`test_forced_rearm_clean_landing_has_priority`), and an armed served pull request
+in flight makes `re_arm_forced` skip history reads
+(`test_forced_rearm_armed_in_flight_stays_off`). Each such sweep uses its run
+number without a history read. With ten candidates, runs 2 and 4 both select
+candidates 1–5; run 3 would select 6–10
+(`test_rearm_window_repeats_on_skipped_run`). If every odd-numbered sweep skips
+recovery and candidates 1–5 never qualify, the same window repeats and candidates
+6–10 can remain unread without bound. This is an accepted delay limit: a CLEAN
+row still lands through `land_clean`, and a person can arm by hand
+(`forced_arm_failure`). Removing the limit requires persisted sweep state,
+which `rearm_window` does not keep; revisit it when the train gains that state.
+
+A refusal marker on the current head makes later sweeps try unmarked qualifying
+candidates in that window first. When no unmarked
 candidate qualifies, marked qualifying heads take turns once per window cycle.
 With a stable candidate list, each marked qualifying head in a window holding
 `m` marked qualifying heads is tried at least once every `m` cycles while no

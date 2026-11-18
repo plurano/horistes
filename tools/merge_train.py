@@ -1523,7 +1523,7 @@ def rearm_run_number(env):
 
 
 def rearm_window(env, candidates):
-    """Rotate a bounded history-read window without changing small serving lists."""
+    """Rotate by run number; skipped recovery sweeps can repeat windows; keep small lists intact."""
     if len(candidates) <= REARM_READS:
         return candidates
     start = (rearm_run_number(env) * REARM_READS) % len(candidates)

@@ -10744,6 +10744,17 @@ def test_forced_rearm_history_window_rotates(tmp_path, monkeypatch):
         assert forge.arm_history_calls == (window[:1] if number == "1" else window)
 
 
+def test_rearm_window_repeats_on_skipped_run(tmp_path, monkeypatch):
+    mod = load_train(tmp_path, monkeypatch)
+    candidates = list(range(1, 11))
+    run_2 = mod.rearm_window({"GITHUB_RUN_NUMBER": "2"}, candidates)
+    run_4 = mod.rearm_window({"GITHUB_RUN_NUMBER": "4"}, candidates)
+    assert run_2 == run_4 == [1, 2, 3, 4, 5]
+    run_3 = mod.rearm_window({"GITHUB_RUN_NUMBER": "3"}, candidates)
+    assert run_3 == [6, 7, 8, 9, 10]
+    assert run_3 != run_2
+
+
 @pytest.mark.parametrize("count", [0, 1, 5], ids=["empty", "one", "budget"])
 def test_forced_rearm_history_window_preserves_serving_order(tmp_path, monkeypatch, count):
     mod = load_train(tmp_path, monkeypatch)
