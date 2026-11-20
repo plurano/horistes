@@ -10753,7 +10753,11 @@ def test_forced_disarm_later_force_push(tmp_path, monkeypatch, events, expected)
 
 def test_forced_rearm_dependency_author_using_person_token(tmp_path):
     actor = {"login": "renovate", "__typename": "User"}
-    forge = forced_forge(author={"login": "renovate[bot]"}, headRefName="renovate/package")
+    forge = forced_forge(
+        author={"login": "renovate[bot]"},
+        headRefName="renovate/package",
+        commit_authors=["renovate[bot]"],
+    )
     forge.arm_histories[1] = arm_history(
         items=[
             arm_event("AutoMergeEnabledEvent", actor),
@@ -10764,6 +10768,44 @@ def test_forced_rearm_dependency_author_using_person_token(tmp_path):
     done, _ = train(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == [armed(1)]
+
+
+def test_forced_rearm_dependency_author_person_commit_stays_off(tmp_path):
+    actor = {"login": "renovate", "__typename": "User"}
+    forge = forced_forge(
+        author={"login": "renovate[bot]"},
+        headRefName="renovate/package",
+        commit_authors=["renovate[bot]", "a-person"],
+    )
+    forge.arm_histories[1] = arm_history(
+        items=[
+            arm_event("AutoMergeEnabledEvent", actor),
+            arm_event("HeadRefForcePushedEvent", actor),
+            arm_event("AutoMergeDisabledEvent", actor),
+        ]
+    )
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+
+
+def test_forced_rearm_dependency_author_past_commit_read_bound_stays_off(tmp_path):
+    actor = {"login": "renovate", "__typename": "User"}
+    forge = forced_forge(
+        author={"login": "renovate[bot]"},
+        headRefName="renovate/package",
+        commit_authors=["renovate[bot]"] * 51,
+    )
+    forge.arm_histories[1] = arm_history(
+        items=[
+            arm_event("AutoMergeEnabledEvent", actor),
+            arm_event("HeadRefForcePushedEvent", actor),
+            arm_event("AutoMergeDisabledEvent", actor),
+        ]
+    )
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
 
 
 def test_forced_rearm_history_read_budget(tmp_path):
