@@ -194,6 +194,11 @@
           "required": false,
           "type": "string"
         },
+        "ready_batch": {
+          "default": "4",
+          "required": false,
+          "type": "string"
+        },
         "release_off": {
           "default": "",
           "required": false,

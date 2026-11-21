@@ -135,9 +135,15 @@ and the train refuses a shorter one before any call. `check_app_key` in
 tools/merge_train.py enforces this and refuses a non-RSA key too, verified by
 the key tests in tests/test_merge_train.py. For each repository the
 job mints a token limited to that repository, with `contents: write`,
-`pull_requests: write`, `workflows: write` and `checks: read`, and revokes
+`pull_requests: write`, `workflows: write`, `actions: write` where granted
+(else `actions: read`) and `checks: read`, and revokes
 it when the repository is done; only when an issue is to be closed, a
 second token for that repository carries `issues: write` alone.
+When a hold releases drafts, `ready_batch` (default 4, whole number 1–100)
+caps the `READY` writes in a repository per sweep to `ready_batch` minus the
+repository's queued workflow runs, and the train cancels not-started workflow
+runs on held drafts
+([ADR-0106](docs/adr/0106-the-train-cancels-queued-runs-on-a-held-draft.md)).
 GITHUB_TOKEN gets `actions: write` only, to dispatch the release caller from the
 train job that already holds the app key. A run lands at most one pull request per
 repository: the oldest the forge reports CLEAN, through the merge call with

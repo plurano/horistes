@@ -214,6 +214,11 @@ on:
         type: string
         required: false
         default: "4"
+      ready_batch:
+        description: Maximum held drafts marked ready per repository per sweep, whole number from 1 to 100.
+        type: string
+        required: false
+        default: "4"
       required_status:
         description: >-
           Commit status context the head commit must report as success before
@@ -923,6 +928,7 @@ jobs:
           TRAIN_REVIEW_BOTS: ${{ inputs.review_bots }}
           TRAIN_SESSION_AUTHORS: ${{ inputs.session_authors }}
           TRAIN_SESSION_HOLD_HOURS: ${{ inputs.session_hold_hours }}
+          TRAIN_READY_BATCH: ${{ inputs.ready_batch }}
           TRAIN_REQUIRED_STATUS: ${{ inputs.required_status }}
         run: python3 "$GITHUB_WORKSPACE/merge-train-source/tools/merge_train.py"
 
