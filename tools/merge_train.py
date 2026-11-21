@@ -626,7 +626,7 @@ def settings(env):
         env.get("TRAIN_REQUIRED_STATUS", ""), InvalidSettingError
     )
     hours = check_session_hold_hours(env.get("TRAIN_SESSION_HOLD_HOURS", "4"), InvalidSettingError)
-    ready_batch = check_ready_batch(env.get("TRAIN_READY_BATCH", "4"), InvalidSettingError)
+    ready_batch = check_ready_batch(env.get("TRAIN_READY_BATCH", "1"), InvalidSettingError)
     return {
         "switch": switch,
         "method": method,
@@ -1046,7 +1046,7 @@ def cancel_run(env, run_id):
 def apply_hold_removals(env, removals, remaining, drafts, changes, conf):
     """Release holds within the repository's ready_batch budget; return the queued runs read."""
     api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
-    batch = (conf or {}).get("ready_batch", 4)
+    batch = (conf or {}).get("ready_batch", 1)
     queued_answer = None
     queued_count = 0
     budget = 0

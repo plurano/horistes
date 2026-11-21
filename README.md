@@ -139,7 +139,7 @@ job mints a token limited to that repository, with `contents: write`,
 (else `actions: read`) and `checks: read`, and revokes
 it when the repository is done; only when an issue is to be closed, a
 second token for that repository carries `issues: write` alone.
-When a hold releases drafts, `ready_batch` (default 4, whole number 1–100)
+When a hold releases drafts, `ready_batch` (default 1, whole number 1–100)
 caps the `READY` writes in a repository per sweep to `ready_batch` minus the
 repository's queued workflow runs, and the train cancels not-started workflow
 runs on held drafts

@@ -218,7 +218,7 @@ on:
         description: Maximum held drafts marked ready per repository per sweep, whole number from 1 to 100.
         type: string
         required: false
-        default: "4"
+        default: "1"
       required_status:
         description: >-
           Commit status context the head commit must report as success before

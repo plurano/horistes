@@ -195,7 +195,7 @@
           "type": "string"
         },
         "ready_batch": {
-          "default": "4",
+          "default": "1",
           "required": false,
           "type": "string"
         },

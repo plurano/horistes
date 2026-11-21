@@ -39,6 +39,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 import pytest
+import yaml
 from conftest import ROOT, measured
 
 sys.path.insert(0, str(ROOT / "tools"))
@@ -1258,7 +1259,7 @@ TRAIN_DEFAULTS = {
     "TRAIN_REQUIRED_STATUS": "",
     "TRAIN_SESSION_AUTHORS": "",
     "TRAIN_SESSION_HOLD_HOURS": "4",
-    "TRAIN_READY_BATCH": "4",
+    "TRAIN_READY_BATCH": "1",
 }
 
 
@@ -11432,6 +11433,24 @@ def test_t7_ready_batch_boundary_inputs_accepted(tmp_path, raw):
     done, _ = train(tmp_path, forge, ready_batch=raw)
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == [landed(1)]
+
+
+def test_t9_ready_batch_default_readies_one_held_draft_per_sweep(tmp_path):
+    """t9: workflow default ready_batch 1: two held drafts at 0 queued -> 1 readied, 1 waits."""
+    source = ROOT / ".github/workflows/merge-train.yml"
+    workflow = yaml.safe_load(source.read_text(encoding="utf-8"))
+    trigger = workflow.get("on", workflow.get(True))  # YAML 1.1 reads a bare "on" key as True
+    default = trigger["workflow_call"]["inputs"]["ready_batch"]["default"]
+    assert default == TRAIN_DEFAULTS["TRAIN_READY_BATCH"] == "1"
+    pulls = [
+        pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        for n in (1, 2)
+    ]
+    forge = Forge(repository(*pulls, rules=LINEAR))
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [("ready", "PR_1"), ("unlabel", 1, SESSION)], forge.writes
+    assert "| #2 | BLOCKED | release waits: ready batch full (1 of 1, 0 runs queued) |" in summary
 
 
 def test_t8_no_held_draft_reads_no_runs(tmp_path):
