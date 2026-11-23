@@ -32,7 +32,7 @@ updates in `default.json`, before the own-release rules:
 
 ```json
 {
-  "description": "Non-major updates wait for one weekly batch per manager; a major update stays its own proposal; pin updates share their manager's batch branch; a repository rule that names its own group keeps its own branch; an open batch branch changes only inside the window or on a requested rebase.",
+  "description": "Non-major updates wait for one weekly batch per manager; a major update stays its own proposal; pin updates share their manager's batch branch; a repository rule that names its own group keeps its own branch (a templated group name needs its own groupSlug); an open batch branch changes only inside the window or on a requested rebase.",
   "matchUpdateTypes": ["minor", "patch", "digest", "pin", "pinDigest"],
   "groupName": "{{manager}} non-major",
   "groupSlug": "{{{groupName}}}",
@@ -41,17 +41,21 @@ updates in `default.json`, before the own-release rules:
 }
 ```
 
-The rule sets `groupSlug` to the compiled `groupName`, matching
+Renovate applies `packageRules` twice around the update-type defaults
+(`lib/workers/repository/updates/flatten.ts`, `lib/util/package-rules/index.ts`).
+When a later matching rule sets `groupName` without `groupSlug` while config
+already carries a slug, Renovate replaces that slug with the slug of the raw
+`groupName` (slugify 1.6.9). The batch rule therefore needs an explicit
+`groupSlug`: without one, pin and pinDigest updates of every manager share the
+topic `manager-non-major`. `{{{groupName}}}` and `{{manager}}-non-major`
+measure the same branch topics. A repository rule with a literal `groupName`
+gets a branch named after it; a rule with a templated `groupName` (for example
+`{{manager}} tooling`) must set its own `groupSlug` (for example
+`{{manager}}-tooling`), or every manager shares `manager-tooling`.
 `generateBranchName` in Renovate 44.257.9
-(`lib/workers/repository/updates/branch-name.ts`): pin and pinDigest updates
-still inherit `groupSlug: "pin-dependencies"` from Renovate's update-type
-defaults
-(`lib/config/options/index.ts`, merged in
-`lib/workers/repository/updates/flatten.ts` before packageRules run again),
-so their branch topic stays `pin-dependencies` until this rule overrides both
-fields. A repository rule that sets only `groupName` compiles that name and
-keeps the preset's `{{{groupName}}}` slug, so it gets a branch named after its
-own group instead of sharing the manager's batch branch.
+(`lib/workers/repository/updates/branch-name.ts`) compiles and slugifies after
+that merge. `templated_group_slug_problems` and `consumer_group_problems` in
+`tests/test_update_bot.py` pin these topics.
 
 `updateNotScheduled` defaults to `true`
 (`lib/config/options/index.ts`). With `updateNotScheduled: false`, Renovate

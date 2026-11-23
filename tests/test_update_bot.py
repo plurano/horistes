@@ -414,6 +414,21 @@ def batch_problems(preset: dict) -> list[str]:
 
 _PIN_TYPE_DEFAULTS = {"groupName": "Pin Dependencies", "groupSlug": "pin-dependencies"}
 
+_SLUGIFY_REMOVE = re.compile(r"[^\w\s$*_+~.()\'\"!\-:@]+")
+_SLUGIFY_MAPPED = frozenset("$%&<>|")
+
+
+def _slugify(text: str) -> str:
+    """Match slugify 1.6.9 with ``lower: true`` on ASCII text it does not map.
+
+    slugify first replaces ``$ % & < > |`` and non-ASCII letters through its
+    charMap (``$`` becomes ``dollar``); such text is refused, not guessed.
+    """
+    if not text.isascii() or _SLUGIFY_MAPPED.intersection(text):
+        raise ValueError(f"slugify maps a character of {text!r}; measure it first")
+    cleaned = _SLUGIFY_REMOVE.sub("", text)
+    return re.sub(r"\s+", "-", cleaned.strip()).lower()
+
 
 def _branch_topic(manager: str, group_name: str | None, group_slug: str | None) -> str | None:
     """Lower-case branch topic from Renovate groupName / groupSlug template fields."""
@@ -424,7 +439,7 @@ def _branch_topic(manager: str, group_name: str | None, group_slug: str | None) 
         raw = group_slug.replace("{{{groupName}}}", resolved_name).replace("{{manager}}", manager)
     else:
         raw = resolved_name
-    return raw.lower().replace(" ", "-")
+    return _slugify(raw)
 
 
 def batch_branch(
@@ -442,9 +457,17 @@ def batch_branch(
             continue
         if not _batch_rule_matches(rule, manager, datasource, package, update_type):
             continue
+        # Slug replace before rule merge (Renovate 44.257.9 index.ts; flatten.ts).
+        replace_slug = (
+            bool(current.get("groupSlug"))
+            and bool(rule.get("groupName"))
+            and not rule.get("groupSlug")
+        )
         for key in ("groupName", "groupSlug", "updateNotScheduled"):
             if key in rule:
                 current[key] = rule[key]
+        if replace_slug:
+            current["groupSlug"] = _slugify(str(rule["groupName"]))
     topic = _branch_topic(manager, current.get("groupName"), current.get("groupSlug"))
     return topic, bool(current["updateNotScheduled"])
 
@@ -514,6 +537,19 @@ _OWN_GROUP_SLUG_RULE = [
     {"matchPackageNames": ["left-pad"], "groupName": "npm tooling", "groupSlug": "tooling"}
 ]
 _OWN_GROUP_NULL_RULE = [{"matchPackageNames": ["left-pad"], "groupName": None}]
+_TEMPLATED_GROUP_RULE = [
+    {
+        "matchPackageNames": ["left-pad", "golang.org/x/text"],
+        "groupName": "{{manager}} tooling",
+    }
+]
+_TEMPLATED_GROUP_SLUG_RULE = [
+    {
+        "matchPackageNames": ["left-pad", "golang.org/x/text"],
+        "groupName": "{{manager}} tooling",
+        "groupSlug": "{{manager}}-tooling",
+    }
+]
 
 CONSUMER_GROUP_CASES = (
     ("own-group-minor", _OWN_GROUP_RULE, ("npm", "npm", "left-pad", "minor"), "npm-tooling"),
@@ -531,6 +567,36 @@ CONSUMER_GROUP_CASES = (
         "tooling",
     ),
     ("own-group-null", _OWN_GROUP_NULL_RULE, ("npm", "npm", "left-pad", "minor"), None),
+    (
+        "templated-group-without-slug-npm",
+        _TEMPLATED_GROUP_RULE,
+        ("npm", "npm", "left-pad", "minor"),
+        "manager-tooling",
+    ),
+    (
+        "templated-group-without-slug-gomod",
+        _TEMPLATED_GROUP_RULE,
+        ("gomod", "go", "golang.org/x/text", "minor"),
+        "manager-tooling",
+    ),
+    (
+        "templated-group-with-slug-npm",
+        _TEMPLATED_GROUP_SLUG_RULE,
+        ("npm", "npm", "left-pad", "minor"),
+        "npm-tooling",
+    ),
+    (
+        "templated-group-with-slug-gomod-pin",
+        _TEMPLATED_GROUP_SLUG_RULE,
+        ("gomod", "go", "golang.org/x/text", "pin"),
+        "gomod-tooling",
+    ),
+    (
+        "other-package-pin-keeps-batch",
+        _OWN_GROUP_RULE,
+        ("npm", "npm", "@types/node", "pin"),
+        "npm-non-major",
+    ),
 )
 
 BRANCH_TOPIC_CASES = (
@@ -572,6 +638,16 @@ def consumer_group_problems(preset: dict) -> list[str]:
         for name, rules, dependency, expected in CONSUMER_GROUP_CASES
         if batch_branch(layered(preset, rules), *dependency)[0] != expected
     ]
+
+
+def templated_group_slug_problems(preset: dict) -> list[str]:
+    """Package rules with a templated groupName and no truthy groupSlug."""
+    problems: list[str] = []
+    for index, rule in enumerate(preset.get("packageRules", [])):
+        group_name = rule.get("groupName")
+        if isinstance(group_name, str) and "{{" in group_name and not rule.get("groupSlug"):
+            problems.append(f"packageRules[{index}]")
+    return problems
 
 
 def disabled_package_rules(
@@ -1366,6 +1442,7 @@ def test_preset_batches_non_major_updates_per_manager():
     assert batch_problems(PRESET) == []
     assert batch_branch_problems(PRESET) == []
     assert consumer_group_problems(PRESET) == []
+    assert templated_group_slug_problems(PRESET) == []
 
 
 @pytest.mark.parametrize(
@@ -1388,10 +1465,40 @@ def test_branch_topic_matches_renovate_generate_branch_name(
     assert _branch_topic(manager, group_name, slug) == expected, label
 
 
-def test_planted_manager_non_major_group_slug_defect_is_refused():
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("{{manager}} tooling", "manager-tooling"),
+        ("{{{groupName}}}", "groupname"),
+        ("  npm  Tooling ", "npm-tooling"),
+    ],
+)
+def test_slugify_matches_measured_slugify_output(text, expected):
+    assert _slugify(text) == expected
+
+
+@pytest.mark.parametrize("text", ["a$b", "a & b", "Ünï tools"])
+def test_slugify_refuses_text_slugify_maps(text):
+    with pytest.raises(ValueError, match="slugify maps"):
+        _slugify(text)
+
+
+def test_manager_non_major_group_slug_matches_the_group_name_slug():
     planted = copy.deepcopy(PRESET)
     planted["packageRules"][1]["groupSlug"] = "{{manager}}-non-major"
-    assert consumer_group_problems(planted) == ["own-group-minor", "own-group-pin"]
+    assert consumer_group_problems(planted) == []
+    assert batch_branch_problems(planted) == batch_branch_problems(PRESET)
+
+
+def test_planted_batch_rule_without_group_slug_is_refused():
+    planted = copy.deepcopy(PRESET)
+    planted["packageRules"][1].pop("groupSlug", None)
+    assert consumer_group_problems(planted) == [
+        "templated-group-without-slug-npm",
+        "templated-group-without-slug-gomod",
+        "other-package-pin-keeps-batch",
+    ]
+    assert templated_group_slug_problems(planted) == ["packageRules[1]"]
 
 
 def test_pin_managers_have_distinct_batch_branch_topics():
