@@ -213,18 +213,25 @@ the full head as last reviewed commit
 ([ADR-0093](docs/adr/0093-a-person-commit-ends-the-dependency-exemption.md)).
 
 Review settling holds a pull request while a `COMMENTED` or `CHANGES_REQUESTED`
-review on the current head is at or after the author's last push or reply
-([ADR-0067](docs/adr/0067-the-train-settles-reviews-before-landing.md)); on an
-app pull request a person's thread reply or approval is the reply
+head review that is not a response is at or after the last push or response
+([ADR-0067](docs/adr/0067-the-train-settles-reviews-before-landing.md)).
+On a person's pull request, reviews by the author are responses and reviews by
+anyone else can hold. On an app pull request, only a person's approval, or a
+person's `COMMENTED` review with an empty body whose comments are all fetched
+thread replies, is a response; any other review can hold
 ([ADR-0081](docs/adr/0081-a-person-review-answers-an-app-pull-request.md)).
 Every such review counts, including a bot follow-up that only replies inside a
 thread the author already resolved and raises nothing new. The train query
 reads no thread state, and the forge's GraphQL API gives no time at which a
 thread was resolved, so the train cannot tell such a follow-up from a new
 finding. The sweep summary then shows `review settle: review at <time> on head,
-last response at <time>`. To clear it, the author posts one closing reply in
-that thread on the same head, with no new claim, question or mention, so the bot
-has nothing to answer. The reply moves the last response past the follow-up; a
+last response at <time>`. To clear it, on a person's pull request the author
+posts one closing reply in that thread on the same head, with no new claim,
+question or mention, so the bot has nothing to answer; on an app pull request a
+person posts that reply with the same constraints, and it must arrive as a
+`COMMENTED` review with an empty body whose comments are all thread replies the
+train query fetched in full (`_thread_replies_only` in `tools/review_state.py`).
+The reply moves the last response past the follow-up; a
 further bot review on the head holds again.
 `test_planted_review_settle_holds_unaddressed_review` and
 `test_planted_review_settle_allows_after_reply` in `tests/test_merge_train.py`
