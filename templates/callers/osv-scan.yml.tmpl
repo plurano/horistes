@@ -1,0 +1,59 @@
+<%- /*
+SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+SPDX-License-Identifier: EUPL-1.2
+
+Caller of the shared OSV scan, as a consumer keeps it in
+.github/workflows/osv-scan-check.yml. Set lockfiles and ecosystems for the
+consumer's pinned dependencies. The sample paths scan Python requirements
+files whose names need an explicit parser.
+
+The result job reports the calling job's name as described in decision
+record 0030. The licence and shared-workflow pin come from the render context.
+*/ -%>
+# SPDX-<%/* */%>FileCopyrightText: <% .Licence.CopyrightText %>
+# SPDX-<%/* */%>License-Identifier: <% .Licence.Identifier %>
+---
+# OSV scan: scan pinned dependencies with the offline OSV workflow.
+# The job is the shared workflow of <% .Shared.Repository %>, named by commit.
+name: OSV scan check
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+  push:
+    branches: [main]
+  schedule:
+    - cron: "37 4 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: osv-scan-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  osv-scan:
+    name: OSV scan
+    permissions:
+      contents: read
+    uses: <% .Shared.Repository %>/.github/workflows/osv-scan.yml@<% .Shared.Commit %> # <% .Shared.Version %>
+    with:
+      lockfiles: '["requirements.txt:requirements/tools.txt", "requirements.txt:requirements/fuzz.txt"]'
+      outside_hosts: true
+      runner: <% .RunnerTag %>
+
+  result:
+    name: OSV scan
+    needs: osv-scan
+    if: always()
+    runs-on: <% .RunnerTag %>
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Fail unless the OSV scan passed
+        if: needs.osv-scan.result != 'success'
+        shell: bash
+        run: |
+          echo "The OSV scan did not pass."
+          exit 1

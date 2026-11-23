@@ -1,0 +1,144 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+---
+name: OSV scan
+
+on:
+  workflow_call:
+    inputs:
+      lockfiles:
+        description: JSON array of lock-file paths, optionally prefixed with the scanner's parse-as name.
+        type: string
+        required: true
+      config:
+        description: Path to the caller's TOML file of dated OSV exceptions.
+        type: string
+        required: false
+        default: osv-scanner.toml
+      ecosystems:
+        description: JSON array of ecosystem databases to fetch. PyPI is always included for the self-test.
+        type: string
+        required: false
+        default: '["PyPI"]'
+      outside_hosts:
+        description: Allow the download of public ecosystem databases. The scan fails if this is false.
+        type: boolean
+        required: false
+        default: false
+      runner:
+        description: Label of a Linux amd64 runner.
+        type: string
+        required: false
+        default: ubuntu-26.04
+
+permissions: {}
+
+env:
+  OSV_SCANNER_VERSION: "v2.7.1"
+  # SHA-256 of osv-scanner_linux_amd64, from the release's checksum file.
+  OSV_SCANNER_SHA256: "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8"
+
+jobs:
+  scan:
+    name: OSV scan
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 50
+    permissions:
+      contents: read
+    steps:
+      - name: Stop on a draft pull request
+        if: github.event.pull_request.draft == true
+        shell: bash
+        env:
+          TITLE: Gate not run on a draft
+          MESSAGE: >-
+            The gate did not run because the pull request is a draft.
+            It runs when the pull request is marked ready for review.
+        run: |
+          echo "::error title=$TITLE::$MESSAGE"
+          echo "$MESSAGE" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+      - name: Refuse a run with database access switched off
+        if: github.event.pull_request.draft != true && !inputs.outside_hosts
+        shell: bash
+        env:
+          TITLE: OSV database download switched off
+          MESSAGE: >-
+            The OSV scan did not run because outside_hosts is false.
+            Pass outside_hosts as true to allow downloading the public ecosystem databases.
+        run: |
+          echo "::error title=$TITLE::$MESSAGE"
+          echo "$MESSAGE" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+      - name: Check out the caller
+        if: github.event.pull_request.draft != true && inputs.outside_hosts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: osv-scan-caller
+          persist-credentials: false
+
+      - name: Check out the scan script
+        if: github.event.pull_request.draft != true && inputs.outside_hosts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: osv-scan-source
+          persist-credentials: false
+          sparse-checkout: |
+            actions/verified-download/verified-download.sh
+            tools/osv_scan.py
+            tools/mel.py
+          sparse-checkout-cone-mode: false
+
+      - name: Install the pinned OSV scanner
+        if: github.event.pull_request.draft != true && inputs.outside_hosts
+        shell: bash
+        run: |
+          scanner="$RUNNER_TEMP/osv-scanner"
+          # shellcheck source=actions/verified-download/verified-download.sh
+          . osv-scan-source/actions/verified-download/verified-download.sh
+          fetch_verified \
+            "https://github.com/google/osv-scanner/releases/download/${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64" \
+            "${OSV_SCANNER_SHA256}" 67108864 120 "$scanner"
+          chmod +x "$scanner"
+
+      - name: Fetch ecosystem databases
+        if: github.event.pull_request.draft != true && inputs.outside_hosts
+        shell: bash
+        env:
+          OSV_ECOSYSTEMS: ${{ inputs.ecosystems }}
+        run: |
+          python3 -I "$GITHUB_WORKSPACE/osv-scan-source/tools/osv_scan.py" fetch \
+            --database-url https://osv-vulnerabilities.storage.googleapis.com \
+            --ecosystems="$OSV_ECOSYSTEMS" --cache "$RUNNER_TEMP/osv-scan-db"
+
+      - name: Self-test on planted requirements
+        if: github.event.pull_request.draft != true && inputs.outside_hosts
+        shell: bash
+        run: |
+          python3 -I "$GITHUB_WORKSPACE/osv-scan-source/tools/osv_scan.py" self-test \
+            --scanner "$RUNNER_TEMP/osv-scanner" --cache "$RUNNER_TEMP/osv-scan-db"
+
+      - name: Check dated exceptions
+        if: github.event.pull_request.draft != true && inputs.outside_hosts
+        shell: bash
+        working-directory: osv-scan-caller
+        env:
+          OSV_CONFIG: ${{ inputs.config }}
+        run: |
+          python3 -I "$GITHUB_WORKSPACE/osv-scan-source/tools/osv_scan.py" check-config --config="$OSV_CONFIG"
+
+      - name: Scan lock files offline
+        if: github.event.pull_request.draft != true && inputs.outside_hosts
+        shell: bash
+        working-directory: osv-scan-caller
+        env:
+          OSV_CONFIG: ${{ inputs.config }}
+          OSV_LOCKFILES: ${{ inputs.lockfiles }}
+        run: |
+          python3 -I "$GITHUB_WORKSPACE/osv-scan-source/tools/osv_scan.py" scan \
+            --scanner "$RUNNER_TEMP/osv-scanner" --cache "$RUNNER_TEMP/osv-scan-db" \
+            --config="$OSV_CONFIG" --lockfiles="$OSV_LOCKFILES"

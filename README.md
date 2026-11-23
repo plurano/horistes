@@ -67,6 +67,7 @@ pins a full commit of the default branch
 | :--- | :--- | :--- | :--- | :--- |
 | `.github/workflows/licence.yml` | every file carries its licence information (`reuse lint`) | `runner` (Linux label, default `ubuntu-26.04`, the newest working image; the lint step is a container action and fails on a non-Linux runner); `root` (directory checked as the project root, default `.`) | `<calling job> / REUSE lint`; with another `root`, `<calling job> / REUSE lint (<root>)` ([ADR-0027](docs/adr/0027-a-narrowed-licence-run-is-named-for-its-folder.md)) | `docker.io` until 2026-12-31 ([ADR-0005](docs/adr/0005-host-exception-with-an-end.md)); the image is named by digest ([ADR-0008](docs/adr/0008-licence-tool-image-by-digest.md)) |
 | `.github/workflows/secret-scan.yml` | scan of the caller's full history with Gitleaks on fingerprint-scoped exceptions that expire (`.gitleaksignore`), self-tested on planted keys first ([ADR-0055](docs/adr/0055-a-shared-secret-scan-keeps-dated-exceptions.md)) | `runner` (label, default `ubuntu-26.04`, the newest working image) | `<calling job> / Secret scan` | none |
+| `.github/workflows/osv-scan.yml` | known vulnerabilities in every listed lock file, scanned offline after planted tests and a dated exception check ([ADR-0118](docs/adr/0118-a-shared-osv-scan-reads-lock-files-offline-with-dated-exceptions.md)) | `lockfiles` (required JSON array of paths, with optional `parse-as:` prefixes), `config` (default `osv-scanner.toml`), `ecosystems` (JSON array, default `["PyPI"]`), `outside_hosts` (boolean, default false, which fails the run), `runner` (Linux amd64 label, default `ubuntu-26.04`) | `<calling job> / OSV scan` | with `outside_hosts`, `osv-vulnerabilities.storage.googleapis.com` |
 | `.github/workflows/sign-off.yml` | each pull-request commit has a sign-off matching its author name and email, with bot and clean merge exemptions ([ADR-0095](docs/adr/0095-pull-requests-check-the-full-sign-off-ident.md)) | `runner` (label, default `ubuntu-26.04`) | `<calling job> / Sign-off` | none |
 | `.github/workflows/workflow-check.yml` | lint of the caller's workflows with actionlint and pin check of outside actions and called workflows with zizmor ([ADR-0057](docs/adr/0057-a-shared-workflow-check.md)) | `runner` (label, default `ubuntu-26.04`, the newest working image) | `<calling job> / Workflow check` | `pypi.org`, `files.pythonhosted.org` until 2027-01-20 ([ADR-0005](docs/adr/0005-host-exception-with-an-end.md), [ADR-0057](docs/adr/0057-a-shared-workflow-check.md)); the zizmor and PyYAML wheels are hash-pinned |
 | `.github/workflows/scorecard.yml` | the supply-chain checks of the OpenSSF Scorecard action, reported to code scanning and kept as the artifact `scorecard-result` | `outside_hosts` (boolean, default false: the run fails, [ADR-0026](docs/adr/0026-a-call-that-analyses-nothing-fails.md)); `publish` (boolean, default false). The repository's own caller and the consumer template enable both inputs for public repositories, publishing the result under the caller's name ([ADR-0115](docs/adr/0115-scorecard-callers-publish-by-visibility.md)) | `<calling job> / Public repository`, `<calling job> / Analysis`; with `outside_hosts` false, `Analysis` is the failed refusal and the analysis job reports as `Analysis (not started)` | with `outside_hosts`: `www.bestpractices.dev`, `api.deps.dev`, `api.osv.dev`, `oss-fuzz-build-logs.storage.googleapis.com`; with `publish`: `api.scorecard.dev`, `fulcio.sigstore.dev`, `rekor.sigstore.dev`, `tuf-repo-cdn.sigstore.dev` ([ADR-0013](docs/adr/0013-scorecard-behind-a-switch.md)) |
@@ -84,6 +85,21 @@ before the tool runs. A run with another `root` than `.` checks that folder
 only: its check carries the folder in its name, so it never satisfies a
 required `REUSE lint`, and its summary says that files outside it were not
 checked ([ADR-0027](docs/adr/0027-a-narrowed-licence-run-is-named-for-its-folder.md)).
+
+Render `templates/callers/osv-scan.yml.tmpl` and set `lockfiles` and
+`ecosystems` to match your pinned dependency files. Use
+`requirements.txt:requirements/tools.txt` when a Python requirements filename
+needs an explicit parser. The job fetches whole databases for PyPI and any
+requested ecosystems from the allow-list: PyPI, npm, Go, crates.io, Maven,
+NuGet, Packagist and RubyGems. The scan reads the lock files offline and fails
+if any listed file contributes no packages.
+
+Add a temporary exception to `osv-scanner.toml` using an
+`[[IgnoredVulns]]` table with one advisory `id`, an unquoted TOML local date in
+`ignoreUntil` and a `reason` of the form `category B: <reason>`. The date is
+inclusive and must fit the selected MEL category. An absent config is treated
+as an empty list of exceptions.
+[ADR-0118](docs/adr/0118-a-shared-osv-scan-reads-lock-files-offline-with-dated-exceptions.md)
 
 The scorecard job passes whatever it finds and takes no secret. The caller
 grants `contents: read`, `security-events: write` and `id-token: write`. Two
@@ -695,6 +711,7 @@ the gate like any other pull request.
 | tools of the gate | `requirements/tools.txt` | the compile command in the header of the file, which it reruns |
 | the licence tool's image | `.github/workflows/licence.yml` | the comment `# release X.Y.Z` on the line above `uses:` and the digest in it |
 | actionlint and gitleaks | `.github/workflows/ci.yml` and `Makefile` | the release tag in `*_VERSION`, and the checksum from the release's checksum file into `*_SHA256` |
+| OSV-Scanner | `.github/workflows/osv-scan.yml` | the release tag in `OSV_SCANNER_VERSION` and the amd64 binary's checksum in `OSV_SCANNER_SHA256` |
 
 Not read: the files the Praetor engine writes (`.devcontainer/` among them)
 and the machine of a job.

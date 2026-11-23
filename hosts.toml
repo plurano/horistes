@@ -126,6 +126,11 @@ expires = 2026-12-31
 [files.".github/workflows/image-age.yml"."hub.docker.com"]
 reason = "tag list of the licence tool's image: release names, push days and digests"
 
+# The shared OSV scan downloads whole ecosystem databases before scanning offline.
+[files.".github/workflows/osv-scan.yml"."osv-vulnerabilities.storage.googleapis.com"]
+reason = "public vulnerability database archives requested by ecosystem"
+input = "outside_hosts"
+
 # The shared scorecard workflow. The action has no switch for the hosts it
 # asks, so `outside_hosts` gates the whole job. A host that is asked with the
 # name of the calling repository is for public repositories only (decision

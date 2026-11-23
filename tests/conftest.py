@@ -34,6 +34,7 @@ CALLER_TEMPLATES: dict[str, str] = {
     "templates/callers/licence.yml.tmpl": ".github/workflows/licence-check.yml",
     "templates/callers/merge-train-release.yml.tmpl": ".github/workflows/merge-train-release.yml",
     "templates/callers/merge-train.yml.tmpl": ".github/workflows/merge-train.yml",
+    "templates/callers/osv-scan.yml.tmpl": ".github/workflows/osv-scan-check.yml",
     "templates/callers/release-please.yml.tmpl": ".github/workflows/release-please.yml",
     "templates/callers/scorecard.yml.tmpl": ".github/workflows/scorecard-check.yml",
     "templates/callers/secret-scan.yml.tmpl": ".github/workflows/secret-scan.yml",
