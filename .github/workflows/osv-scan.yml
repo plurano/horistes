@@ -42,7 +42,7 @@ jobs:
   scan:
     name: OSV scan
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 50
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:

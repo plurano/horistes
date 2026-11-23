@@ -37,6 +37,7 @@ COPIES = [
     (".github/workflows/hook-copy.yml", "check"),
     (".github/workflows/image-age.yml", "image-age"),
     (".github/workflows/licence.yml", "reuse"),
+    (".github/workflows/osv-scan.yml", "scan"),
     (".github/workflows/pins.yml", "pins"),
     (".github/workflows/secret-scan.yml", "scan"),
     (".github/workflows/sign-off.yml", "sign-off"),
