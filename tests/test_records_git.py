@@ -43,13 +43,19 @@ def test_planted_git_output_byte_budget_reaps_child(tmp_path, monkeypatch, extra
         assert all(process.returncode != 0 for process in processes)
 
 
-def test_planted_git_deadline_kills_and_reaps_child(tmp_path, monkeypatch):
+@pytest.mark.parametrize("close_stdout", [False, True], ids=["open-stdout", "closed-stdout"])
+def test_planted_git_deadline_kills_and_reaps_child(tmp_path, monkeypatch, close_stdout):
     processes = []
     popen = records_diff.subprocess.Popen
+    body = (
+        "import os,time; os.close(1); time.sleep(5)"
+        if close_stdout
+        else "import time; time.sleep(5)"
+    )
 
     def slow(command, **kwargs):
         if command[:3] == ["git", "-C", str(tmp_path)]:
-            process = popen([sys.executable, "-B", "-c", "import time; time.sleep(5)"], **kwargs)
+            process = popen([sys.executable, "-B", "-c", body], **kwargs)
             processes.append(process)
             return process
         return popen(command, **kwargs)
@@ -57,8 +63,11 @@ def test_planted_git_deadline_kills_and_reaps_child(tmp_path, monkeypatch):
     monkeypatch.setattr(records_diff.subprocess, "Popen", slow)
     monkeypatch.setattr(records_diff, "DEADLINE_SECONDS", 0.1)
     monkeypatch.setattr(records_diff, "MAX_GIT_BYTES", 128, raising=False)
-    with pytest.raises(records.ciwf.ReadError, match="git diff.*deadline.*byte budget 128"):
+    with pytest.raises(
+        records.ciwf.ReadError, match=r"^git diff: deadline 0\.1s exceeded \(byte budget 128\)$"
+    ) as raised:
         records_diff.git(tmp_path, "diff")
+    assert (raised.value.__cause__ is not None) is close_stdout
     assert processes and all(process.returncode is not None for process in processes)
 
 

@@ -28,6 +28,7 @@ import ast
 import posixpath
 import re
 import sys
+from collections.abc import Iterator
 from dataclasses import dataclass, field
 from itertools import islice
 from pathlib import Path
@@ -60,9 +61,9 @@ UNCOUNTED_SECTIONS = ("References",)
 FENCE = re.compile(r"^ {0,3}(`{3,}(?=[^`]*$)|~{3,})")
 HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?)(?:[ \t]+#+)?)?[ \t]*$")
 TOP_ITEM = re.compile(r"^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)")
-CODE_SPAN = re.compile(
-    r"(?<!`)(?P<ticks>`+)(?!`)(?P<code>(?:(?!\n[ \t]*\r?\n).)+?)(?<!`)(?P=ticks)(?!`)", re.DOTALL
-)
+CODE_SPAN = re.compile(r"(?<!`)(?P<ticks>`+)(?!`)(?P<code>.+?)(?<!`)(?P=ticks)(?!`)", re.DOTALL)
+CODE_SPAN_OPEN = re.compile(r"(?<!`)(?P<ticks>`+)(?!`)")
+PARAGRAPH_BREAK = re.compile(r"\n[ \t]*\r?\n")
 MARKDOWN_TOKEN = re.compile(r"`+|<!--")
 # A bare path, identifier, flag or call names code; it does not restate it.
 POINTER_SHAPE = re.compile(r"[\w.:/@+\[\]-]+(?:\(\))?")
@@ -257,6 +258,39 @@ def _section(line: str, section: str, content_indent: int) -> str:
     return section
 
 
+def code_span_at(text: str, pos: int) -> re.Match[str] | None:
+    """Match one inline code span at pos, bounded before the next blank-line break."""
+    paragraph_end = PARAGRAPH_BREAK.search(text, pos)
+    end = paragraph_end.start() if paragraph_end is not None else len(text)
+    return CODE_SPAN.match(text, pos, end)
+
+
+def iter_code_spans(text: str) -> Iterator[re.Match[str]]:
+    """Yield inline code spans left to right, advancing past each match or failed opener run."""
+    pos = 0
+    for _ in range(len(text)):
+        opener = CODE_SPAN_OPEN.search(text, pos)
+        if opener is None:
+            break
+        match = code_span_at(text, opener.start())
+        if match is not None:
+            yield match
+            pos = match.end()
+        else:
+            pos = opener.start() + len(opener.group("ticks"))
+
+
+def strip_code_spans(text: str) -> str:
+    """Return text with every inline code span removed."""
+    parts: list[str] = []
+    pos = 0
+    for match in iter_code_spans(text):
+        parts.append(text[pos : match.start()])
+        pos = match.end()
+    parts.append(text[pos:])
+    return "".join(parts)
+
+
 def _mask_tokens(text: str, masked: list[str], position: int, end: int) -> int:
     """Mask comments starting on this line; spans and comments may finish on later lines."""
     for _ in range(end - position + 1):
@@ -270,7 +304,7 @@ def _mask_tokens(text: str, masked: list[str], position: int, end: int) -> int:
             start = token.start()
             masked[start:position] = ["\n" if c == "\n" else " " for c in text[start:position]]
         else:
-            span = CODE_SPAN.match(text, token.start())
+            span = code_span_at(text, token.start())
             if span is not None:
                 position = span.end()
     return position
@@ -335,7 +369,7 @@ def blocks(text: str) -> list[Block]:
 def code_spans(text: str) -> list[str]:
     """Code span contents, one surrounding space stripped as CommonMark does, newlines as spaces."""
     spans = []
-    for match in CODE_SPAN.finditer(text):
+    for match in iter_code_spans(text):
         body = match.group("code").replace("\n", " ")
         if len(body) > 2 and body.startswith(" ") and body.endswith(" ") and body.strip():
             body = body[1:-1]
@@ -375,7 +409,7 @@ def points_somewhere(block: Block, record: str, tree: Tree) -> bool:
     """The block names a tracked file, a command, a test function, or links a file or page."""
     if any(_span_pointer(span, tree) for span in code_spans(block.text)):
         return True
-    for link in INLINE_LINK.finditer(CODE_SPAN.sub("", block.text)):
+    for link in INLINE_LINK.finditer(strip_code_spans(block.text)):
         destination = link.group(1) or link.group(2)
         if destination.startswith(("https://", "http://")):
             return True
@@ -392,7 +426,7 @@ def _link_label(match: re.Match[str]) -> str:
 
 def states_number(block: Block) -> bool:
     """A digit outside code spans and links, once dates, record names and list numbers are out."""
-    prose = INLINE_LINK.sub(_link_label, CODE_SPAN.sub("", block.text))
+    prose = INLINE_LINK.sub(_link_label, strip_code_spans(block.text))
     return bool(DIGIT.search(UNCOUNTED_NUMBERS.sub("", prose)))
 
 

@@ -64,6 +64,64 @@ def test_code_span_block_boundary_agrees_with_link_and_number_checks():
 
 
 @pytest.mark.parametrize(
+    ("text", "expected", "stripped"),
+    [
+        pytest.param("`span`\n\nafter", [(0, 6, "span")], "\n\nafter", id="closes-before-blank"),
+        pytest.param("`before\n\nafter`", [], "`before\n\nafter`", id="blank-line-blocks-span"),
+        pytest.param(
+            "`open``later`` tail", [(5, 14, "later")], "`open tail", id="failed-opener-closer-opens"
+        ),
+        pytest.param(
+            "```open``later``", [(7, 16, "later")], "```open", id="longer-opener-shorter-later-span"
+        ),
+        pytest.param(
+            "``unclosed `valid`!", [(11, 18, "valid")], "``unclosed !", id="unclosed-then-valid"
+        ),
+        pytest.param(
+            "`unclosed\n\n`valid`",
+            [(11, 18, "valid")],
+            "`unclosed\n\n",
+            id="blank-reset-then-valid",
+        ),
+        pytest.param(
+            "`before\r\n \r\nafter`", [], "`before\r\n \r\nafter`", id="crlf-spaced-blank-break"
+        ),
+        pytest.param("`before\r\nafter`", [(0, 15, "before\r\nafter")], "", id="single-crlf-keeps"),
+        pytest.param(
+            "pre `` a ` b `` post", [(4, 15, " a ` b ")], "pre  post", id="doubled-with-inner-tick"
+        ),
+        pytest.param("", [], "", id="empty"),
+        pytest.param("plain text", [], "plain text", id="no-backticks"),
+        pytest.param("`", [], "`", id="single-dangling-tick"),
+    ],
+)
+def test_code_span_helpers_positive_negative_and_boundaries(text, expected, stripped):
+    found = [(m.start(), m.end(), m.group("code")) for m in records.iter_code_spans(text)]
+    assert found == expected
+    assert records.strip_code_spans(text) == stripped
+
+
+@pytest.mark.parametrize(
+    ("text", "pos", "expected"),
+    [
+        pytest.param("`span`\n\nafter", 0, (0, 6, "span"), id="at-opener-before-blank"),
+        pytest.param("`` a ` b ``", 0, (0, 11, " a ` b "), id="at-doubled-opener"),
+        pytest.param("`before\n\nafter`", 0, None, id="blank-between-opener-and-closer"),
+        pytest.param("`before\r\n \r\nafter`", 0, None, id="crlf-blank-break"),
+        pytest.param("``a``", 1, None, id="inside-matched-opener-run"),
+        pytest.param("``a`", 1, None, id="inside-unmatched-opener-run"),
+        pytest.param("```a`", 2, None, id="deep-inside-opener-run"),
+        pytest.param("plain", 0, None, id="non-backtick-position"),
+        pytest.param("`a`", 3, None, id="at-end-of-string"),
+    ],
+)
+def test_code_span_at_positions(text, pos, expected):
+    match = records.code_span_at(text, pos)
+    actual = None if match is None else (match.start(), match.end(), match.group("code"))
+    assert actual == expected
+
+
+@pytest.mark.parametrize(
     "indent", ["", " ", "  ", "   "], ids=["outside", "outside-one", "nested", "nested-three"]
 )
 def test_planted_list_heading_cannot_change_outer_section(indent):

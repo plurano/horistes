@@ -70,6 +70,13 @@ def _read_git(stream: BinaryIO, output: GitOutput) -> None:
         output.error = err
 
 
+def _deadline_error(command: str) -> ciwf.ReadError:
+    """Shared Git deadline error for reader join and child exit waits."""
+    return ciwf.ReadError(
+        f"{command}: deadline {DEADLINE_SECONDS}s exceeded (byte budget {MAX_GIT_BYTES})"
+    )
+
+
 def _git_output(process: subprocess.Popen, command: str) -> bytes:
     """Join under one deadline; every exit kills a live child and reaps it with a timeout."""
     output = GitOutput()
@@ -79,7 +86,7 @@ def _git_output(process: subprocess.Popen, command: str) -> bytes:
     try:
         worker.join(timeout=DEADLINE_SECONDS)
         if worker.is_alive():
-            raise subprocess.TimeoutExpired(command, DEADLINE_SECONDS)
+            raise _deadline_error(command)
         if output.error:
             raise output.error
         if output.exceeded:
@@ -87,9 +94,7 @@ def _git_output(process: subprocess.Popen, command: str) -> bytes:
         process.wait(timeout=max(0, deadline - time.monotonic()))
         return bytes(output.data)
     except subprocess.TimeoutExpired as err:
-        raise ciwf.ReadError(
-            f"{command}: deadline {DEADLINE_SECONDS}s exceeded (byte budget {MAX_GIT_BYTES})"
-        ) from err
+        raise _deadline_error(command) from err
     finally:
         if process.poll() is None:
             process.kill()
