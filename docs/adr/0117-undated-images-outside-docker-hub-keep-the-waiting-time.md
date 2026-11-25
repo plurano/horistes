@@ -91,8 +91,10 @@ the pull request stays open and unmerged.
 
 With `internalChecksFilter: strict`, an undated update waits on the dashboard
 until a person checks its age elsewhere and requests it. The pull request opens
-with a pending `renovate/stability-days` status, the default name for the
-release-age check
+with a pending `renovate/stability-days` status
+([`branch/index.ts`](https://github.com/renovatebot/renovate/blob/44.257.9/lib/workers/repository/update/branch/index.ts#L620),
+[`status-checks.ts`](https://github.com/renovatebot/renovate/blob/44.257.9/lib/workers/repository/update/branch/status-checks.ts#L84-L130)),
+the default name for the release-age check
 ([`options/index.ts`](https://github.com/renovatebot/renovate/blob/44.257.9/lib/config/options/index.ts#L477-L482)).
 The dashboard request allows branch creation, but the status never turns green
 while the update has no timestamp
