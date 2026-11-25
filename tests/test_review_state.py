@@ -2487,7 +2487,7 @@ def _planted_shape_cases():
         pytest.param(
             _shape_body(tail="Intro\n2. item\n   ```\nActionable comments posted: 0\n```"),
             False,
-            misplaced,
+            ("fence line 17",),
             id="p1-ordered-marker-4690487397",
         ),
         pytest.param(
@@ -2496,25 +2496,25 @@ def _planted_shape_cases():
                 tail="- outer\n  - inner\n  ```\n  code\nActionable comments posted: 1",
             ),
             False,
-            ("count line count",),
+            ("fence line 19",),
             id="p2-outer-item-4690487400",
         ),
         pytest.param(
             _shape_body(tail="```\n```\u2028Actionable comments posted: 0\n```"),
             False,
-            misplaced,
+            ("fence line 16",),
             id="p3-u2028-4690487406",
         ),
         pytest.param(
             _shape_body(tail="- item\n    ```\n  Actionable comments posted: 0\n    ```"),
             False,
-            misplaced,
+            ("fence line 16",),
             id="p4-fence-indent-4690487414",
         ),
         pytest.param(
             _shape_body(tail="- ~~~\n  Actionable comments posted: 0\n  ~~~"),
             False,
-            misplaced,
+            ("fence line 15",),
             id="p5-marker-line-fence-4690487425",
         ),
         pytest.param(
@@ -2626,7 +2626,12 @@ def test_completed_head_summary_shapes(body, expected, names):
     assert actual is expected
     shape = reader._summary_shape(body)
     assert shape.unmatched == names
-    assert shape.range_end == ("" if "range block layout" in names else SHAPE_HEAD)
+    whole_shape_failed = any(
+        name == "range block layout"
+        or name.startswith(("fence line ", "unclosed fence from line "))
+        for name in names
+    )
+    assert shape.range_end == ("" if whole_shape_failed else SHAPE_HEAD)
 
 
 @pytest.mark.parametrize("size", [65536, 65537])
