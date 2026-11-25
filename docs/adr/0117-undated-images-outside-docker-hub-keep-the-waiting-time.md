@@ -77,14 +77,34 @@ The dashboard stores the request by branch name, without recording a version
 When every candidate is pending, lookup selects the highest pending release
 ([`filter-checks.ts`](https://github.com/renovatebot/renovate/blob/44.257.9/lib/workers/repository/process/lookup/filter-checks.ts#L251-L262)).
 The requested branch can therefore contain a newer release published after the
-person checked the age. Before merging, the reviewer checks the release age of
-the version in the pull request outside Renovate and merges only once that
-version is at least three days old.
+person checked the age. For a version update, the reviewer checks outside
+Renovate when the version in the pull request was released and merges only once
+that version is at least three days old.
 
-With `internalChecksFilter: strict`, undated outside images therefore get neither
-a branch nor a pull request until a person judges release age elsewhere and
-requests the update on the dashboard. The reviewer then checks the age of the
-version in the pull request before merging.
+For a digest update of a fork image, Renovate uses the release time of the
+newest matching version to check the age
+([`digest.ts`](https://github.com/renovatebot/renovate/blob/44.257.9/lib/workers/repository/process/lookup/digest.ts#L81-L88)).
+An old tag can point to a new digest. The reviewer checks the registry for when
+the tag was pushed to the digest in the pull request and merges only once that
+push is at least three days old. If the reviewer cannot establish the push time,
+the pull request stays open and unmerged.
+
+With `internalChecksFilter: strict`, an undated update waits on the dashboard
+until a person checks its age elsewhere and requests it. The pull request opens
+with a pending `renovate/stability-days` status, the default name for the
+release-age check
+([`options/index.ts`](https://github.com/renovatebot/renovate/blob/44.257.9/lib/config/options/index.ts#L477-L482)).
+The dashboard request allows branch creation, but the status never turns green
+while the update has no timestamp
+([`branch/index.ts`](https://github.com/renovatebot/renovate/blob/44.257.9/lib/workers/repository/update/branch/index.ts#L351-L372),
+[`status-checks.ts`](https://github.com/renovatebot/renovate/blob/44.257.9/lib/workers/repository/update/branch/status-checks.ts#L276-L298)).
+The reviewer's external age check leaves that status pending.
+
+Before merging, the reviewer records the checked age and its source in a pull
+request comment. If the ruleset requires `renovate/stability-days`, the pending
+status blocks the merge. Only a person allowed to bypass the ruleset can merge,
+and only after the reviewer records the check. This repository's
+[`main.json`](../../.github/rulesets/main.json) does not require that status.
 
 ### Time-based pull request creation (refuted)
 
@@ -147,11 +167,13 @@ Keep the preset at `minimumReleaseAge: "3 days"` with Renovate’s default
 `timestamp-required` behaviour. Do not add `timestamp-optional` to the shared
 preset; per-package `timestamp-optional` is out of scope for this record.
 
-The wait-keeping path for undated outside images is section **Status quo
-(works)** above: no branch and no pull request until a person checks release age
-outside Renovate and requests the update on the Dependency Dashboard, and no
-merge until the reviewer checks outside Renovate that the version in the pull
-request is at least three days old.
+Follow **Status quo (works)** for undated outside images. A person checks the age
+outside Renovate and requests the update on the Dependency Dashboard before a
+branch or pull request opens. Merge only after the reviewer records the age and
+its source in a pull request comment showing that the proposed version was
+released at least three days ago or, for a fork digest update, that the tag was
+pushed to the proposed digest at least three days ago. If the push time is
+unknown, leave the pull request open and unmerged.
 
 Per-image **overridePackageName** toward a Docker Hub twin is allowed only when
 all three proofs in **Dated twin per image** hold; when any is missing, the
