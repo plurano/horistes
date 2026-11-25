@@ -262,9 +262,14 @@ def _pause_allowance_notices(body: str) -> tuple[list, bool, bool]:
     return notices, mixed, foreign
 
 
+def _is_full_head(head: str) -> bool:
+    """A full lower-case 40-hex commit id; anything else is no head."""
+    return isinstance(head, str) and re.fullmatch(r"[0-9a-f]{40}", head) is not None
+
+
 def _paused_head_reviewed(body: str, head: str) -> bool:
     """Exempt only pause notices with unambiguous, block-local evidence for the full head."""
-    if not re.fullmatch(r"[0-9a-f]{40}", head):
+    if not _is_full_head(head):
         return False
     lines = _lines(body)
     if _notice_lines(body) != lines:
@@ -361,7 +366,7 @@ def _summary_shape(body: str) -> SummaryShape:
 
 def _allowance_head_reviewed(body: str, head: str) -> bool:
     """Require a reviewed range ending at the full head at fixed CodeRabbit positions."""
-    return bool(re.fullmatch(r"[0-9a-f]{40}", head)) and _summary_shape(body).range_end == head
+    return _is_full_head(head) and _summary_shape(body).range_end == head
 
 
 def _zero_action_evidence(body: str) -> bool:
@@ -439,7 +444,7 @@ def _head_checks_on_head(node: dict, head: str) -> tuple[object, bool]:
     if commit is None:
         return head_checks, False
     oid = str(commit.get("oid") or "").strip()
-    return head_checks, oid == head
+    return head_checks, _is_full_head(head) and oid == head
 
 
 def _suite_app_matches(suite: dict, database_id: int, slug: str) -> bool:
@@ -542,7 +547,7 @@ def _sourcery_budget_exempt(comment: dict, head: str, evidence: list, node: dict
     if login != SOURCERY_SLUG:
         return False
     body = str(comment.get("body") or "")
-    if not _budget_notice_only(body) or not re.fullmatch(r"[0-9a-f]{40}", head):
+    if not _budget_notice_only(body) or not _is_full_head(head):
         return False
     head_checks, on_head = _head_checks_on_head(node, head)
     if not on_head or head_checks is None:
@@ -563,7 +568,7 @@ def _head_evidence(
     comment: dict, head: str, formal_only: bool = False, *, paused_head: bool = False
 ) -> bool:
     """Formal head reviews prove completion. Ordinary evidence may also use a pause or range."""
-    if not re.fullmatch(r"[0-9a-f]{40}", head):
+    if not _is_full_head(head):
         return False
     commit = comment.get("commit")
     formal = comment.get("state") in COMPLETED_STATES and isinstance(commit, dict)

@@ -628,8 +628,9 @@ def _mixed_pause_allowance_zero_action_params():
 def test_mixed_pause_allowance_zero_action(summary, holds, on_head):
     head = _MIXED_PAUSE_ALLOWANCE_HEAD
     pr = _mixed_pause_allowance_pr(summary, head)
-    assert bool(adr92_reader().review_incomplete(pr)) is holds
-    evidence = review_evidence(pr)
+    reader = adr92_reader()
+    assert bool(reader.review_incomplete(pr)) is holds
+    evidence = reader.review_evidence(pr)
     if on_head:
         assert len(evidence) == 1 and evidence[0][2] is True
     else:
@@ -995,6 +996,7 @@ def adr114_head_checks(
     head=ADR92_HEAD,
     *,
     coderabbit_runs=None,
+    coderabbit_suites=None,
     sourcery_runs=None,
     sourcery_total=None,
     oid=None,
@@ -1012,6 +1014,8 @@ def adr114_head_checks(
         else list(sourcery_runs)
     )
     cr_suites = [adr114_head_suite(347564, "coderabbitai", cr_runs)] if cr_runs else []
+    if coderabbit_suites is not None:
+        cr_suites = coderabbit_suites
     sr_suites = [adr114_head_suite(48477, "sourcery-ai", sr_runs)] if sr_runs else []
     commit_oid = head if oid is None else oid
     return {
@@ -1036,8 +1040,18 @@ def adr114_head_checks(
     }
 
 
+_LEGACY_APP_IDS = {
+    "coderabbitai": 347564,
+    "sourcery-ai": 48477,
+    "copilot": 2,
+    "codacy-production": 3,
+    "unlisted": 4,
+    None: None,
+}
+
+
 def completed_head_run(slug="coderabbitai", conclusion="SUCCESS", status="COMPLETED"):
-    """Legacy check-run dict for parametrized cases; only CodeRabbit maps to headChecks."""
+    """Build a legacy check run for the headChecks fixtures."""
     return {
         "__typename": "CheckRun",
         "status": status,
@@ -1048,26 +1062,21 @@ def completed_head_run(slug="coderabbitai", conclusion="SUCCESS", status="COMPLE
 
 def _legacy_runs_to_head_checks(runs):
     """Translate PR headCommit check-run fixtures into ADR-0114 headChecks."""
-    cr_runs = []
-    for run in runs:
-        if not isinstance(run, dict):
-            continue
-        suite = run.get("checkSuite") if isinstance(run.get("checkSuite"), dict) else {}
-        app = suite.get("app") if isinstance(suite.get("app"), dict) else {}
-        slug = str(app.get("slug") or "").lower().removesuffix("[bot]")
-        if slug != "coderabbitai":
-            continue
-        conclusion = run.get("conclusion")
-        status = run.get("status") or "QUEUED"
-        summary = (
-            ADR114_CR_SUCCESS
-            if conclusion == "SUCCESS" and status == "COMPLETED"
-            else "Result: Failed\n"
-        )
-        cr_runs.append(
-            adr114_check_run("CodeRabbit", conclusion or "FAILURE", summary, status=status)
-        )
-    return adr114_head_checks(coderabbit_runs=cr_runs)
+    assert len(runs) <= 100
+    suites = []
+    for legacy in runs[:100]:
+        slug = legacy.get("checkSuite", {}).get("app", {}).get("slug")
+        if slug == "coderabbitai[bot]":
+            slug = "coderabbitai"
+        app_id = _LEGACY_APP_IDS.get(slug, _LEGACY_APP_IDS["unlisted"])
+        run = adr114_check_run("CodeRabbit", "SUCCESS", ADR114_CR_SUCCESS)
+        for field in ("status", "conclusion"):
+            if legacy.get(field) is None:
+                del run[field]
+            else:
+                run[field] = legacy[field]
+        suites.append(adr114_head_suite(app_id, slug, [run]))
+    return adr114_head_checks(coderabbit_suites=suites)
 
 
 def completed_head_pull(*runs, summary=None, notice_login="coderabbitai", head_checks=None):
@@ -1143,6 +1152,29 @@ def test_completed_head_check_oid(oid, holds):
 
 
 @pytest.mark.parametrize(
+    ("head", "expected"),
+    [
+        pytest.param("", set(), id="empty"),
+        pytest.param("z" * 40, set(), id="nonhex"),
+        pytest.param(ADR92_HEAD[:7], set(), id="short"),
+        pytest.param(ADR92_HEAD.upper(), set(), id="uppercase"),
+        pytest.param(ADR92_HEAD + "0", set(), id="long"),
+        pytest.param(ADR92_HEAD, {"coderabbitai"}, id="exact"),
+        pytest.param("", None, id="empty-pull"),
+    ],
+)
+def test_completed_check_reviewers_full_head(head, expected):
+    """Matching malformed ids cannot prove completion, including on a pull with no head."""
+    reader = adr92_reader()
+    pr = completed_head_pull(head_checks=adr114_head_checks(head=head))
+    pr["headRefOid"] = head
+    if expected is None:
+        assert reader.review_incomplete(pr)
+    else:
+        assert reader._completed_check_reviewers(pr, head) == expected
+
+
+@pytest.mark.parametrize(
     ("notice_login", "runs", "holds"),
     [
         pytest.param("coderabbitai", [completed_head_run("copilot")], True, id="other-listed"),
@@ -1175,7 +1207,10 @@ def test_completed_head_check_oid(oid, holds):
 )
 def test_completed_head_same_check_reviewer(notice_login, runs, holds):
     """App success belongs only to its own listed reviewer notice."""
-    assert bool(review_incomplete(completed_head_pull(*runs, notice_login=notice_login))) is holds
+    pr = completed_head_pull(*runs, notice_login=notice_login)
+    suites = pr["headChecks"]["nodes"][0]["commit"]["coderabbit"]["nodes"]
+    assert len(suites) == len(runs)
+    assert bool(review_incomplete(pr)) is holds
 
 
 HC_ROOT = ("headChecks",)
@@ -1454,15 +1489,47 @@ def test_completed_head_unlisted_notice_barrier():
     assert reader._notice_holds(comment, ADR92_HEAD, reader._instant(ADR92_COMMIT), evidence, {})
 
 
+@pytest.mark.parametrize(
+    ("suites", "holds"),
+    [
+        pytest.param(
+            [_cr_suite(app=(_LEGACY_APP_IDS["copilot"], "copilot"))], True, id="other-app"
+        ),
+        pytest.param([_cr_suite(app=(1, "coderabbitai"))], True, id="slug-only"),
+        pytest.param([_cr_suite(app=(347564, "copilot"))], True, id="id-only"),
+        pytest.param(
+            [
+                adr114_head_suite(
+                    347564,
+                    "coderabbitai",
+                    [adr114_check_run("CodeRabbit", "NEUTRAL", ADR114_CR_SUCCESS)],
+                ),
+                _cr_suite(app=(_LEGACY_APP_IDS["copilot"], "copilot")),
+            ],
+            True,
+            id="own-neutral-other-success",
+        ),
+        pytest.param(
+            [_cr_suite(), _cr_suite(app=(_LEGACY_APP_IDS["copilot"], "copilot"))],
+            False,
+            id="own-success-other-success",
+        ),
+    ],
+)
+def test_completed_head_competing_suite(suites, holds):
+    """Both the app id and slug must match before its CodeRabbit run can clear a notice."""
+    pr = completed_head_pull(head_checks=adr114_head_checks(coderabbit_suites=suites))
+    assert bool(review_incomplete(pr)) is holds
+
+
 def test_completed_head_unlisted_app_barrier():
     """The check evidence producer excludes an unlisted app before notice binding."""
     reader = adr92_reader()
-    assert (
-        reader._completed_check_reviewers(
-            completed_head_pull(completed_head_run("unlisted")), ADR92_HEAD
-        )
-        == set()
-    )
+    suite = _cr_suite(app=(_LEGACY_APP_IDS["unlisted"], "unlisted"))
+    pr = completed_head_pull(head_checks=adr114_head_checks(coderabbit_suites=[suite]))
+    assert reader._completed_check_reviewers(pr, ADR92_HEAD) == set()
+    own = completed_head_pull(head_checks=adr114_head_checks())
+    assert reader._completed_check_reviewers(own, ADR92_HEAD) == {"coderabbitai"}
 
 
 @pytest.mark.parametrize("form", ["check-run", "summary"])
@@ -1498,7 +1565,15 @@ def test_completed_head_query_contract():
     query = " ".join(ast.literal_eval(assignment.value).split())
     assert "headChecks: commits(last: 1)" in query
     assert "filterBy: {appId: 347564}" in query
-    assert 'checkRuns(first: 5, filterBy: {checkName: "CodeRabbit"})' in query
+    assert (
+        "headChecks: commits(last: 1) { totalCount nodes { commit { oid "
+        "coderabbit: checkSuites(first: 5, filterBy: {appId: 347564}) { totalCount nodes { "
+        'app { slug databaseId } checkRuns(first: 5, filterBy: {checkName: "CodeRabbit"}) { '
+        "totalCount nodes { name status conclusion summary } } } } "
+        "sourcery: checkSuites(first: 5, filterBy: {appId: 48477}) { totalCount nodes { "
+        'app { slug databaseId } checkRuns(first: 5, filterBy: {checkName: "Sourcery review"}) { '
+        "totalCount nodes { name status conclusion summary } } } } } } }"
+    ) in query
     assert "headCommit" not in query
     assert "statusCheckRollup" not in query
     assert "commits(first: 100) { totalCount nodes { commit { message committedDate } } }" in query
