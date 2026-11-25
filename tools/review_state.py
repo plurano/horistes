@@ -25,6 +25,10 @@ COMPLETED_STATES = frozenset({"COMMENTED", "APPROVED", "CHANGES_REQUESTED"})
 # Existing review-state fixtures and train body classifiers name these reviewers.
 REVIEWER_BOTS = frozenset({"coderabbitai", "copilot", "sourcery-ai", "codacy-production"})
 LINE_END_RE = re.compile(r"\r\n|\r|\n")
+# Measured fence lines in cr234, pr216-review-6051970050, pr257-review-6050460861,
+# and pr264-review-6049769524. The cr1976 and pr3507 fixtures have no fence lines.
+FENCE_OPENERS = ("```", "```mermaid")
+FENCE_CLOSER = "```"
 # Layouts from tests/fixtures/review-state: cr1976, cr234, and the pr216, pr257, pr264 reviews.
 CR_GENERATED = "<!-- coderabbit-ai-generated:v1 -->"
 COUNT_WORDS = "actionable comments posted"
@@ -302,7 +306,28 @@ class SummaryShape(NamedTuple):
     unmatched: tuple[str, ...]
 
 
-def _summary_count(lines: list[str], lower: str) -> tuple[int | None, str]:
+def _fence_mask(lines: list[str]) -> tuple[tuple[bool, ...], str]:
+    """Allow-list the measured CodeRabbit fence lines. Any other fence shape fails closed."""
+    mask = []
+    opened_at = None
+    for i, line in enumerate(lines[:MAX_LINES], start=1):
+        if opened_at is None and line in FENCE_OPENERS:
+            opened_at = i
+            mask.append(True)
+            continue
+        if opened_at is not None and line == FENCE_CLOSER:
+            opened_at = None
+            mask.append(True)
+            continue
+        if "```" in line or "~~~" in line:
+            return (), f"fence line {i}"
+        mask.append(opened_at is not None)
+    if opened_at is not None:
+        return (), f"unclosed fence from line {opened_at}"
+    return tuple(mask), ""
+
+
+def _summary_count(lines: list[str], lower: str, mask: tuple[bool, ...]) -> tuple[int | None, str]:
     occurrences = lower.count(COUNT_WORDS)
     if occurrences == 0:
         return None, ""
@@ -311,13 +336,16 @@ def _summary_count(lines: list[str], lower: str) -> tuple[int | None, str]:
     if (
         len(lines) >= 3
         and lines[:2] == [CR_GENERATED, ""]
+        and not mask[2]
         and (match := COUNT_LINE_RE.fullmatch(lines[2]))
     ):
         return int(match[1]), ""
     return None, "count line position"
 
 
-def _summary_status(lines: list[str], body: str, lower: str) -> tuple[bool, str]:
+def _summary_status(
+    lines: list[str], body: str, lower: str, mask: tuple[bool, ...]
+) -> tuple[bool, str]:
     markers = (body.count(STATUS_START), body.count(STATUS_END), lower.count(NO_ACTION_WORDS))
     if markers == (0, 0, 0):
         return False, ""
@@ -325,12 +353,12 @@ def _summary_status(lines: list[str], body: str, lower: str) -> tuple[bool, str]
         return False, "status block markers"
     block = [STATUS_START, "", NO_ACTION_SENTENCE, "", STATUS_END]
     for i, line in enumerate(lines[:MAX_LINES]):
-        if line == STATUS_START and lines[i : i + 5] == block:
+        if line == STATUS_START and lines[i : i + 5] == block and not any(mask[i : i + 5]):
             return True, ""
     return False, "status block layout"
 
 
-def _summary_range(lines: list[str], lower: str) -> tuple[str, str]:
+def _summary_range(lines: list[str], lower: str, mask: tuple[bool, ...]) -> tuple[str, str]:
     occurrences = lower.count(RANGE_WORDS)
     if occurrences == 0:
         return "", ""
@@ -344,6 +372,7 @@ def _summary_range(lines: list[str], lower: str) -> tuple[str, str]:
             and COMMITS_SUMMARY_RE.fullmatch(lines[i - 5])
             and lines[i - 4 : i] == ["<dl>", "<dd>", "<br>", ""]
             and lines[i + 1 : i + 5] == ["", "</dd>", "</dl>", "</details>"]
+            and not any(mask[i - 6 : i + 5])
         ):
             return match[2], ""
     return "", "range block layout"
@@ -356,10 +385,13 @@ def _summary_shape(body: str) -> SummaryShape:
     lines = _lines(body)
     if len(lines) > MAX_LINES:
         return SummaryShape(False, "", ())
+    mask, fence_name = _fence_mask(lines)
+    if fence_name:
+        return SummaryShape(False, "", (fence_name,))
     lower = body.lower()
-    count, count_name = _summary_count(lines, lower)
-    status, status_name = _summary_status(lines, body, lower)
-    range_end, range_name = _summary_range(lines, lower)
+    count, count_name = _summary_count(lines, lower, mask)
+    status, status_name = _summary_status(lines, body, lower, mask)
+    range_end, range_name = _summary_range(lines, lower, mask)
     zero = not count_name and not status_name and (count == 0 or (status and count in (None, 0)))
     return SummaryShape(zero, range_end, tuple(filter(None, (count_name, status_name, range_name))))
 

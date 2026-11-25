@@ -2222,6 +2222,96 @@ def test_completed_head_summary_fenced_code(statement):
     assert adr92_reader().review_incomplete(completed_head_pull(summary=body))
 
 
+def _summary_with_diagram(opener, closer):
+    statement = "\n".join([REVIEW_COUNT_ZERO, "", opener, "graph LR", closer])
+    return completed_head_summary(ADR92_HEAD, statement)
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        pytest.param(
+            completed_head_summary(ADR92_HEAD, f"```\n{REVIEW_STATUS}\n```"),
+            True,
+            id="fenced-status-unfenced-range",
+        ),
+        pytest.param(
+            completed_head_summary(ADR92_HEAD, REVIEW_STATUS), "", id="status-range-control"
+        ),
+        pytest.param(
+            "\n".join(
+                [
+                    REVIEW_GENERATED,
+                    "",
+                    REVIEW_COUNT_ZERO,
+                    "",
+                    "```",
+                    review_range_block(ADR92_HEAD),
+                    "```",
+                ]
+            ),
+            True,
+            id="count-zero-fenced-range",
+        ),
+        pytest.param(completed_head_summary(), "", id="count-zero-range-control"),
+        pytest.param(
+            _summary_with_diagram("```mermaid", "```"), "", id="mermaid-pair-before-range"
+        ),
+        pytest.param(_summary_with_diagram("```", "```"), "", id="plain-pair-before-range"),
+        pytest.param(_summary_with_diagram("~~~", "~~~"), True, id="tilde-pair"),
+        pytest.param(_summary_with_diagram(" ```", "```"), True, id="indented-opener"),
+        pytest.param(_summary_with_diagram("> ```", "```"), True, id="quoted-opener"),
+        pytest.param(_summary_with_diagram("````", "````"), True, id="four-backticks"),
+        pytest.param(_summary_with_diagram("```python", "```"), True, id="other-info-string"),
+        pytest.param(
+            _summary_with_diagram("```mermaid", "```mermaid"), True, id="mermaid-as-closer"
+        ),
+        pytest.param(_summary_with_diagram("```mermaid", "``` "), True, id="trailing-space-closer"),
+        pytest.param(
+            completed_head_summary(ADR92_HEAD, f"{REVIEW_COUNT_ZERO}\n\nsee ``` here"),
+            True,
+            id="inline-backticks",
+        ),
+        pytest.param(
+            _summary_with_diagram("```mermaid", "```") + "\n```", True, id="unclosed-after-range"
+        ),
+    ],
+)
+def test_completed_head_summary_fenced_evidence(body, expected):
+    reason = review_incomplete(completed_head_pull(summary=body))
+    if expected is True:
+        assert reason
+    else:
+        assert reason == expected
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected"),
+    [
+        pytest.param(
+            "~~~",
+            "review incomplete: coderabbitai limit reached at 2026-11-22T17:03:26Z"
+            "; summary shape unmatched: fence line 41",
+            id="tilde-line",
+        ),
+        pytest.param(
+            "```",
+            "review incomplete: coderabbitai limit reached at 2026-11-22T17:03:26Z"
+            "; summary shape unmatched: unclosed fence from line 284",
+            id="unclosed",
+        ),
+        pytest.param("", "", id="fixture-unchanged"),
+    ],
+)
+def test_fence_shape_named_in_reason(extra, expected):
+    lines = _MIXED_PAUSE_ALLOWANCE_FIXTURE.read_text(encoding="utf-8").splitlines(keepends=True)
+    if extra:
+        lines.insert(40 if extra == "~~~" else len(lines), extra + "\n")
+    pr = adr92_pull(adr92_comment("".join(lines), "2026-11-22T17:03:26Z"))
+    pr["headRefOid"] = _MIXED_PAUSE_ALLOWANCE_HEAD
+    assert review_incomplete(pr) == expected
+
+
 @pytest.mark.parametrize(
     ("notice", "when", "expected"),
     [
