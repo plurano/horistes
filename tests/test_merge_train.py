@@ -32,8 +32,12 @@ import subprocess
 import sys
 import threading
 import time
+import types
 import urllib.error
+import urllib.request
+import weakref
 import zipfile
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -139,14 +143,113 @@ def module() -> str:
     return "\n".join(lines[1:-1]) + "\n"
 
 
+KEY_BUILD_SAFE_MODULES = frozenset({"urllib.request", __name__})
+
+
+def key_build_safe_target(target: object) -> bool:
+    """Return whether an attribute patch target is safe for test key builds (issue 260).
+
+    Covers setattr and delattr; item and environment patches are not covered.
+    """
+    if isinstance(target, types.ModuleType):
+        return (
+            sys.modules.get(target.__name__) is not target
+            or target.__name__ in KEY_BUILD_SAFE_MODULES
+        )
+    if isinstance(target, str):
+        return target.rpartition(".")[0] in KEY_BUILD_SAFE_MODULES
+    return False
+
+
+KEY_BUILD_PATCHES: weakref.WeakSet[KeyBuildGuardPatch] = weakref.WeakSet()
+
+
+class KeyBuildGuardPatch(pytest.MonkeyPatch):
+    """Record shared-target attribute patches for the issue 260 key-build guard.
+
+    Covers setattr and delattr; item and environment patches are not covered.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.key_build_hazards: list[str] = []
+        KEY_BUILD_PATCHES.add(self)
+
+    def _record_hazard(
+        self, target: object, args: tuple[object, ...], kwargs: dict[str, object]
+    ) -> None:
+        if key_build_safe_target(target):
+            return
+        if isinstance(target, str):
+            self.key_build_hazards.append(target)
+            return
+        name = args[0] if args else kwargs["name"]
+        owner = getattr(target, "__name__", type(target).__name__)
+        self.key_build_hazards.append(f"{owner}.{name}")
+
+    def setattr(self, target: object, *args: object, **kwargs: object) -> None:
+        super().setattr(target, *args, **kwargs)
+        self._record_hazard(target, args, kwargs)
+
+    def delattr(self, target: object, *args: object, **kwargs: object) -> None:
+        super().delattr(target, *args, **kwargs)
+        self._record_hazard(target, args, kwargs)
+
+    def undo(self) -> None:
+        self.key_build_hazards.clear()
+        super().undo()
+
+
+@pytest.fixture
+def monkeypatch() -> Iterator[KeyBuildGuardPatch]:
+    """Yield a KeyBuildGuardPatch for issue 260 (setattr and delattr; not item or env)."""
+    patch = KeyBuildGuardPatch()
+    yield patch
+    patch.undo()
+
+
+class KeyBuildUnderPatchError(AssertionError):
+    """Raised when a key build runs under an active setattr or delattr patch (issue 260).
+
+    Item and environment patches are not covered.
+    """
+
+
+def refuse_key_build_under_patch() -> None:
+    """Raise KeyBuildUnderPatchError when any live patch holds hazards (issue 260).
+
+    Covers setattr and delattr; item and environment patches are not covered.
+    """
+    hazards = [hazard for patch in KEY_BUILD_PATCHES for hazard in patch.key_build_hazards]
+    if hazards:
+        raise KeyBuildUnderPatchError(f"build the test key before patching: {', '.join(hazards)}")
+
+
+def guarded_key_cache(build):
+    """Wrap functools.cache(build) and refuse active patches on every call (issue 260).
+
+    Covers setattr and delattr; item and environment patches are not covered.
+    """
+    cached = functools.cache(build)
+
+    @functools.wraps(build)
+    def wrapped(*args, **kwargs):
+        refuse_key_build_under_patch()
+        return cached(*args, **kwargs)
+
+    wrapped.cache_clear = cached.cache_clear
+    return wrapped
+
+
 def openssl(*args: str, data: bytes = b"") -> bytes:
+    refuse_key_build_under_patch()
     done = subprocess.run(
         ["openssl", *args], input=data, capture_output=True, check=True, timeout=60
     )
     return done.stdout
 
 
-@functools.cache
+@guarded_key_cache
 def app_key(bits: int = 2048, which: str = "app") -> tuple[str, bytes]:
     """A key made for this test run: the private PEM text and the public PEM."""
     del which
@@ -154,7 +257,7 @@ def app_key(bits: int = 2048, which: str = "app") -> tuple[str, bytes]:
     return private.decode(), openssl("pkey", "-pubout", data=private)
 
 
-@functools.cache
+@guarded_key_cache
 def non_rsa_app_key(kind: str) -> str:
     """A non-RSA private key PEM text generated for test refusal."""
     if kind == "DSA":
@@ -401,6 +504,10 @@ class Forge:
         self.rest_faults: dict[str, list[int | str]] = {}
         self.label_missing = False
         self.unlabel_status: int | None = None
+        self.repository_moves: dict[str, str] = {}
+        self.repository_statuses: dict[tuple[int, str], int] = {}
+        self.repository_bodies: dict[str, object] = {}
+        self.repository_calls: list[tuple[int, str]] = []
         self.install(7, "fleet", app=list(reads))
 
     def _init_pull_reads(self) -> None:
@@ -919,14 +1026,35 @@ class Forge:
         (inst,) = [i for i in self.installations if i["id"] == kind[1]]
         repos = [
             {
+                "id": inst["id"] * 1000 + index,
                 "name": name,
                 "full_name": f"{inst['account']}/{name}",
                 "archived": f"{inst['account']}/{name}" in self.archived,
                 "disabled": False,
             }
-            for name in inst["repos"]
+            for index, name in enumerate(inst["repos"])
         ]
         return {"total_count": len(repos), "repositories": repos}
+
+    def repository_read(self, header: str, path: str) -> tuple[int, object]:
+        """Metadata lookups use the live list token, including a moved repository's new path."""
+        token = header.removeprefix("Bearer ")
+        kind = self.tokens[token]
+        assert kind[0] == "list" and token not in self.revoked
+        self.repository_calls.append((kind[1], path))
+        if status := self.repository_statuses.get((kind[1], path)):
+            return status, {"message": "planted response body must stay private"}
+        if path in self.repository_moves:
+            return 301, self.repository_moves[path]
+        if path in self.repository_bodies:
+            return 200, self.repository_bodies[path]
+        for inst in self.installations:
+            for index, name in enumerate(inst["repos"]):
+                full = f"{inst['account']}/{name}"
+                repo_id = inst["id"] * 1000 + index
+                if path.casefold() in (f"/repos/{full}".casefold(), f"/repositories/{repo_id}"):
+                    return 200, {"id": repo_id, "full_name": full}
+        return 404, {"message": "Not Found"}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -1060,6 +1188,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/installation/repositories":
             self.answer(200, self.server.forge.repositories(self.headers["Authorization"]))
             return True
+        if re.fullmatch(r"/(repos/[^/]+/[^/]+|repositories/\d+)", path):
+            self._get_repository(path)
+            return True
         return False
 
     def _get_collaborator(self, path: str) -> None:
@@ -1079,6 +1210,22 @@ class Handler(BaseHTTPRequestHandler):
             self.answer(200, {"permission": permission, "role_name": permission})
         else:
             self.answer(404, {"message": "Not Found"})
+
+    def _get_repository(self, path: str) -> None:
+        code, body = self.server.forge.repository_read(self.headers["Authorization"], path)
+        if code == 301:
+            host, port = self.server.server_address[:2]
+            location = str(body).format(api=f"http://{host}:{port}", port=port)
+            self.send_response(code)
+            self.send_header("Location", location)
+            self.end_headers()
+        elif isinstance(body, bytes):
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            self.answer(code, body)
 
     def do_GET(self) -> None:
         path = urlsplit(self.path).path
@@ -2479,8 +2626,8 @@ def shrink_pipes(train_mod, monkeypatch):
 def test_key_longer_than_pipe_capacity_key_bits(tmp_path, monkeypatch):
     """key_bits reads an RSA key longer than the 4096-byte pipe buffer without hanging."""
     train_mod = load_train(tmp_path, monkeypatch)
-    shrink_pipes(train_mod, monkeypatch)
     key = ("x" * 63 + "\n") * 100 + app_key(2048)[0]
+    shrink_pipes(train_mod, monkeypatch)
     result = {}
 
     def worker():
@@ -2501,8 +2648,8 @@ def test_key_longer_than_pipe_capacity_key_bits(tmp_path, monkeypatch):
 def test_key_longer_than_pipe_capacity_app_jwt(tmp_path, monkeypatch):
     """app_jwt signs a JWT using a key longer than the 4096-byte pipe buffer without hanging."""
     train_mod = load_train(tmp_path, monkeypatch)
-    shrink_pipes(train_mod, monkeypatch)
     key = ("x" * 63 + "\n") * 100 + app_key(2048)[0]
+    shrink_pipes(train_mod, monkeypatch)
     env = {"TRAIN_APP_KEY": key}
     conf = {"client_id": "test-client-id"}
     result = {}
@@ -2531,9 +2678,10 @@ def test_key_bits_pipe_oserror_raises_invalid_setting_error(tmp_path, monkeypatc
     def mock_pipe():
         raise OSError(errno.EMFILE, "Too many open files")
 
+    key = app_key(2048)[0]
     monkeypatch.setattr(train_mod.os, "pipe", mock_pipe)
     with pytest.raises(train_mod.InvalidSettingError) as exc_info:
-        train_mod.key_bits(app_key(2048)[0])
+        train_mod.key_bits(key)
     msg = str(exc_info.value)
     assert "Too many open files" in msg or "EMFILE" in msg
     assert f"at least {train_mod.MIN_KEY_BITS} bits are required" in msg
@@ -2546,13 +2694,172 @@ def test_app_jwt_pipe_oserror_raises_refused_error(tmp_path, monkeypatch):
     def mock_pipe():
         raise OSError(errno.EMFILE, "Too many open files")
 
-    monkeypatch.setattr(train_mod.os, "pipe", mock_pipe)
     env = {"TRAIN_APP_KEY": app_key(2048)[0]}
+    monkeypatch.setattr(train_mod.os, "pipe", mock_pipe)
     conf = {"client_id": "test-client-id"}
     with pytest.raises(train_mod.RefusedError) as exc_info:
         train_mod.app_jwt(env, conf)
     msg = str(exc_info.value)
     assert "Too many open files" in msg or "EMFILE" in msg
+
+
+def test_app_jwt_pipe_oserror_on_cold_key_cache(tmp_path, monkeypatch):
+    """Exercise the pipe failure when this worker has no cached app keys."""
+    app_key.cache_clear()
+    test_app_jwt_pipe_oserror_raises_refused_error(tmp_path, monkeypatch)
+
+
+def test_key_build_guard_refused_cold(monkeypatch):
+    monkeypatch.setattr(os, "pipe", os.pipe)
+    with pytest.raises(KeyBuildUnderPatchError) as exc_info:
+        app_key(2048, "guard-cold")
+    assert str(exc_info.value) == "build the test key before patching: os.pipe"
+
+
+def test_key_build_guard_refused_warm(monkeypatch):
+    app_key(2048)
+    monkeypatch.setattr(os, "pipe", os.pipe)
+    with pytest.raises(KeyBuildUnderPatchError) as exc_info:
+        app_key(2048)
+    assert str(exc_info.value) == "build the test key before patching: os.pipe"
+
+
+def test_key_build_guard_refused_openssl(monkeypatch):
+    monkeypatch.setattr(os, "pipe", os.pipe)
+    with pytest.raises(KeyBuildUnderPatchError) as exc_info:
+        openssl("version")
+    assert str(exc_info.value) == "build the test key before patching: os.pipe"
+
+
+def test_key_build_guard_refused_non_rsa(monkeypatch):
+    monkeypatch.setattr(os, "pipe", os.pipe)
+    with pytest.raises(KeyBuildUnderPatchError) as exc_info:
+        non_rsa_app_key("EC")
+    assert str(exc_info.value) == "build the test key before patching: os.pipe"
+
+
+def test_key_build_guard_refused_string_target(monkeypatch):
+    monkeypatch.setattr("os.pipe", os.pipe)
+    with pytest.raises(KeyBuildUnderPatchError) as exc_info:
+        app_key(2048)
+    assert str(exc_info.value) == "build the test key before patching: os.pipe"
+
+
+def test_key_build_guard_refused_delattr(monkeypatch):
+    monkeypatch.delattr(errno, "EMFILE")
+    with pytest.raises(KeyBuildUnderPatchError) as exc_info:
+        app_key(2048)
+    assert str(exc_info.value) == "build the test key before patching: errno.EMFILE"
+
+
+def test_key_build_guard_refused_argument_order(monkeypatch):
+    with pytest.raises(KeyBuildUnderPatchError):
+        app_key(2048, (monkeypatch.setattr(os, "pipe", os.pipe), "guard-argument")[1])
+
+
+def test_key_build_guard_refused_loop_back_edge(monkeypatch):
+    built = []
+    with pytest.raises(KeyBuildUnderPatchError):
+        for bits in (2048, 3072):
+            built.append(app_key(bits))
+            monkeypatch.setattr(os, "pipe", os.pipe)
+    assert len(built) == 1
+
+
+def test_key_build_guard_allowed_single_iteration(monkeypatch):
+    built = []
+    for bits in (2048,):
+        built.append(app_key(bits))
+        monkeypatch.setattr(os, "pipe", os.pipe)
+    assert len(built) == 1
+
+
+def test_key_build_guard_refused_redefinition(monkeypatch):
+    def setup():
+        monkeypatch.setattr(os, "pipe", os.pipe)
+
+    setup()
+
+    def noop():
+        pass
+
+    setup = noop
+    assert setup is noop
+    with pytest.raises(KeyBuildUnderPatchError):
+        app_key(2048)
+
+
+def test_key_build_guard_allowed_call_after_redefinition(monkeypatch):
+    def setup():
+        monkeypatch.setattr(os, "pipe", os.pipe)
+
+    def noop():
+        pass
+
+    assert setup is not noop
+    setup = noop
+    setup()
+    app_key(2048)
+
+
+def test_key_build_guard_refused_parameter(monkeypatch):
+    def inner(build):
+        build()
+        return app_key(2048)
+
+    def patch():
+        monkeypatch.setattr(os, "pipe", os.pipe)
+
+    with pytest.raises(KeyBuildUnderPatchError):
+        inner(patch)
+
+
+def test_key_build_guard_allowed_parameter(monkeypatch):
+    def inner(build):
+        build()
+        return app_key(2048)
+
+    def noop():
+        pass
+
+    assert inner(noop) == app_key(2048)
+
+
+def test_key_build_guard_allowed_build_before_patch(monkeypatch):
+    app_key(2048)
+    monkeypatch.setattr(os, "pipe", os.pipe)
+
+
+def test_key_build_guard_allowed_module_copy(tmp_path, monkeypatch):
+    train_mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(train_mod, "app_jwt", train_mod.app_jwt)
+    app_key(2048)
+
+
+def test_key_build_guard_allowed_urllib_request(monkeypatch):
+    monkeypatch.setattr(urllib.request, "urlopen", urllib.request.urlopen)
+    app_key(2048)
+
+
+def test_key_build_guard_allowed_own_module(monkeypatch):
+    monkeypatch.setattr(sys.modules[__name__], "KEY_BUILD_SAFE_MODULES", KEY_BUILD_SAFE_MODULES)
+    app_key(2048)
+    monkeypatch.setattr(f"{__name__}.KEY_BUILD_SAFE_MODULES", KEY_BUILD_SAFE_MODULES)
+    app_key(2048)
+
+
+def test_key_build_guard_allowed_after_undo(monkeypatch):
+    monkeypatch.setattr(os, "pipe", os.pipe)
+    monkeypatch.undo()
+    app_key(2048)
+
+
+def test_key_build_guard_context(monkeypatch):
+    with monkeypatch.context() as inner_patch:
+        inner_patch.setattr(os, "pipe", os.pipe)
+        with pytest.raises(KeyBuildUnderPatchError):
+            app_key(2048)
+    app_key(2048)
 
 
 def test_os_failure_names_the_type_and_description_only(tmp_path, monkeypatch):
@@ -2574,10 +2881,11 @@ def test_key_bits_thread_runtime_error_raises_invalid_setting_error_and_leaks_no
         def start(self):
             raise RuntimeError("thread creation failed")
 
+    key = app_key(2048)[0]
     monkeypatch.setattr(train_mod.threading, "Thread", FailingThread)
     fds_before = len(os.listdir(FD_DIR))
     with pytest.raises(train_mod.InvalidSettingError) as exc_info:
-        train_mod.key_bits(app_key(2048)[0])
+        train_mod.key_bits(key)
     fds_after = len(os.listdir(FD_DIR))
     assert fds_after == fds_before
     msg = str(exc_info.value)
@@ -2594,8 +2902,8 @@ def test_app_jwt_thread_runtime_error_raises_refused_error_and_leaks_no_fds(tmp_
         def start(self):
             raise RuntimeError("thread creation failed")
 
-    monkeypatch.setattr(train_mod.threading, "Thread", FailingThread)
     env = {"TRAIN_APP_KEY": app_key(2048)[0]}
+    monkeypatch.setattr(train_mod.threading, "Thread", FailingThread)
     conf = {"client_id": "test-client-id"}
     fds_before = len(os.listdir(FD_DIR))
     with pytest.raises(train_mod.RefusedError) as exc_info:
@@ -2631,9 +2939,9 @@ def patch_openssl_which(tmp_path, monkeypatch, train_mod, marker):
     return str(wrapper), calls
 
 
-def run_app_jwt(train_mod):
-    """Sign a token with a fresh 2048-bit key and return it."""
-    env = {"TRAIN_APP_KEY": app_key(2048)[0]}
+def run_app_jwt(train_mod, key: str):
+    """Sign a token with the supplied key and return it."""
+    env = {"TRAIN_APP_KEY": key}
     conf = {"client_id": "test-client-id"}
     return train_mod.app_jwt(env, conf)
 
@@ -2642,8 +2950,9 @@ def test_key_bits_uses_openssl_path_from_shutil_which(tmp_path, monkeypatch):
     """key_bits runs the openssl that shutil.which found."""
     train_mod = load_train(tmp_path, monkeypatch)
     marker = tmp_path / "marker_key_bits"
+    key = app_key(2048)[0]
     patch_openssl_which(tmp_path, monkeypatch, train_mod, marker)
-    assert train_mod.key_bits(app_key(2048)[0]) == 2048
+    assert train_mod.key_bits(key) == 2048
     assert marker.is_file()
 
 
@@ -2651,24 +2960,27 @@ def test_app_jwt_uses_openssl_path_from_shutil_which(tmp_path, monkeypatch):
     """app_jwt runs the openssl that shutil.which found."""
     train_mod = load_train(tmp_path, monkeypatch)
     marker = tmp_path / "marker_app_jwt"
+    key = app_key(2048)[0]
     patch_openssl_which(tmp_path, monkeypatch, train_mod, marker)
-    assert len(run_app_jwt(train_mod).split(".")) == 3
+    assert len(run_app_jwt(train_mod, key).split(".")) == 3
     assert marker.is_file()
 
 
 def test_key_bits_passes_literal_openssl_and_executable_path(tmp_path, monkeypatch):
     """key_bits passes the literal "openssl" first and the which path as executable."""
     train_mod = load_train(tmp_path, monkeypatch)
+    key = app_key(2048)[0]
     which_path, calls = patch_openssl_which(tmp_path, monkeypatch, train_mod, tmp_path / "m")
-    assert train_mod.key_bits(app_key(2048)[0]) == 2048
+    assert train_mod.key_bits(key) == 2048
     assert [(cmd[0], executable) for cmd, executable in calls] == [("openssl", which_path)]
 
 
 def test_app_jwt_passes_literal_openssl_and_executable_path(tmp_path, monkeypatch):
     """app_jwt passes the literal "openssl" first and the which path as executable."""
     train_mod = load_train(tmp_path, monkeypatch)
+    key = app_key(2048)[0]
     which_path, calls = patch_openssl_which(tmp_path, monkeypatch, train_mod, tmp_path / "m")
-    assert len(run_app_jwt(train_mod).split(".")) == 3
+    assert len(run_app_jwt(train_mod, key).split(".")) == 3
     assert [(cmd[0], executable) for cmd, executable in calls] == [("openssl", which_path)]
 
 
@@ -2679,6 +2991,7 @@ def test_key_pipe_joins_the_writer_before_returning(tmp_path, monkeypatch):
     script.write_text("#!/bin/sh\nexit 1\n", encoding="utf-8")
     script.chmod(0o755)
 
+    key = app_key(2048)[0]
     monkeypatch.setattr(
         train_mod.shutil,
         "which",
@@ -2695,7 +3008,7 @@ def test_key_pipe_joins_the_writer_before_returning(tmp_path, monkeypatch):
         event.set()
 
     monkeypatch.setattr(train_mod, "write_key", wrapped_write_key)
-    assert train_mod.key_bits(app_key(2048)[0]) is None
+    assert train_mod.key_bits(key) is None
     assert event.is_set()
 
 
@@ -2807,11 +3120,298 @@ def test_release_off_is_case_insensitive(tmp_path):
 
 
 def test_without_the_release_off_check_a_listed_repository_is_named(tmp_path):
-    mutant = script().replace('target["full_name"].lower() in conf["release_off"]', "False")
+    mutant = script().replace('target["full_name"].casefold() in conf["release_off"]', "False")
     assert mutant != script()
     done, _ = train(tmp_path, release_forge(), mutant, release_off="other/d")
     assert done.returncode == 0, done.stdout + done.stderr
     assert {"owner": "other", "name": "d"} in releases_of(tmp_path)
+
+
+@pytest.mark.parametrize("entry", ["former/d", "other/old-name"])
+@pytest.mark.parametrize("location", ["/repositories/9002", "/repos/other/d"])
+def test_release_off_follows_a_moved_repository(tmp_path, entry, location):
+    forge = release_forge()
+    forge.repository_moves[f"/repos/{entry}"] = location
+    done, summary = train(tmp_path, forge, release_off=entry)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert releases_of(tmp_path) == [{"owner": "fleet", "name": "app"}]
+    assert "Release train off: other/d" in summary
+    assert (9, f"/repos/{entry}") in forge.repository_calls
+    assert (9, location) in forge.repository_calls
+    assert len(forge.revoked) == len(forge.minted)
+
+
+@pytest.mark.parametrize(
+    ("location", "path"),
+    [
+        ("{api}/repositories/9002", "/repositories/9002"),
+        ("{api}/repos/other/d", "/repos/other/d"),
+    ],
+)
+def test_release_off_follows_an_absolute_same_origin_redirect(tmp_path, location, path):
+    forge = release_forge()
+    forge.repository_moves["/repos/former/d"] = location
+    done, summary = train(tmp_path, forge, release_off="former/d")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert releases_of(tmp_path) == [{"owner": "fleet", "name": "app"}]
+    assert "Release train off: other/d" in summary
+    assert (9, "/repos/former/d") in forge.repository_calls
+    assert (9, path) in forge.repository_calls
+    assert len(forge.revoked) == len(forge.minted)
+
+
+def test_release_off_exact_match_needs_no_repository_lookup(tmp_path):
+    forge = Forge(repository(release=(True, True)))
+    done, summary = train(tmp_path, forge, release_off="Fleet/App")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert releases_of(tmp_path) == []
+    assert "Release train off: fleet/app" in summary
+    assert forge.repository_calls == []
+
+
+@pytest.mark.parametrize("redirect", [False, True])
+def test_release_off_missing_repository_matches_nothing(tmp_path, redirect):
+    forge = release_forge()
+    if redirect:
+        forge.repository_moves["/repos/former/d"] = "/repositories/99999"
+    done, summary = train(tmp_path, forge, release_off="former/d")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert releases_of(tmp_path) == [
+        {"owner": "fleet", "name": "app"},
+        {"owner": "other", "name": "d"},
+    ]
+    assert "Release train off:" not in summary
+    assert "::warning" not in summary
+
+
+@pytest.mark.parametrize("status", [403, 500, 502, 503, 504])
+@pytest.mark.parametrize("path", ["/repos/former/d", "/repositories/9002"])
+def test_release_off_lookup_failure_closes_only_its_installation(tmp_path, status, path):
+    forge = release_forge()
+    forge.repository_moves["/repos/former/d"] = "/repositories/9002"
+    forge.repository_statuses[(9, path)] = status
+    done, summary = train(tmp_path, forge, release_off="former/d")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert releases_of(tmp_path) == [{"owner": "fleet", "name": "app"}]
+    assert "Release train off: other/d" in summary
+    assert "::warning" in summary
+    assert f"release_off entry former/d: HTTP {status}" in summary
+    assert "installation 9" in summary
+    assert "planted response body must stay private" not in done.stdout + done.stderr + summary
+    assert forge.repository_calls.count((9, path)) == (3 if status in (502, 503, 504) else 1)
+    assert len(forge.revoked) == len(forge.minted)
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "http://localhost:{port}/repositories/9002",
+        "{api}/user",
+        "{api}/repositories/9002?extra=1",
+        "{api}/repos/other/d#fragment",
+        "{api}/repos/other/d/extra",
+        "{api}/repositories/not-a-number",
+    ],
+    ids=["other-host", "user", "query", "fragment", "extra-path", "non-numeric-id"],
+)
+def test_release_off_refuses_unsafe_repository_redirect(tmp_path, location):
+    forge = release_forge()
+    forge.repository_moves["/repos/former/d"] = location
+    done, summary = train(tmp_path, forge, release_off="former/d")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert releases_of(tmp_path) == []
+    assert "Release train off: fleet/app, other/d" in summary
+    assert "release_off entry former/d: unsafe repository redirect" in summary
+    assert forge.repository_calls == [(7, "/repos/former/d"), (9, "/repos/former/d")]
+
+
+def test_release_off_refuses_a_second_repository_redirect(tmp_path):
+    forge = release_forge()
+    forge.repository_moves["/repos/former/d"] = "/repos/other/old-name"
+    forge.repository_moves["/repos/other/old-name"] = "/repositories/9002"
+    done, summary = train(tmp_path, forge, release_off="former/d")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert releases_of(tmp_path) == []
+    assert "release_off entry former/d: second repository redirect" in summary
+    assert forge.repository_calls == [
+        (7, "/repos/former/d"),
+        (7, "/repos/other/old-name"),
+        (9, "/repos/former/d"),
+        (9, "/repos/other/old-name"),
+    ]
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {},
+        {"id": "9002"},
+        {"id": True},
+        [],
+        b"{bad JSON",
+        pytest.param(None, id="empty"),
+        pytest.param(b"null", id="null"),
+        pytest.param(b"\xff", id="invalid-utf8"),
+    ],
+)
+@pytest.mark.parametrize("redirect", [False, True])
+def test_release_off_refuses_invalid_repository_metadata(tmp_path, body, redirect):
+    forge = release_forge()
+    path = "/repositories/9002" if redirect else "/repos/former/d"
+    if redirect:
+        forge.repository_moves["/repos/former/d"] = path
+    forge.repository_bodies[path] = body
+    done, summary = train(tmp_path, forge, release_off="former/d")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert releases_of(tmp_path) == []
+    assert "release_off entry former/d:" in summary
+    assert "invalid repository metadata" in summary
+    assert "bad JSON" not in done.stdout + done.stderr + summary
+
+
+def test_release_off_repository_id_does_not_match_another_owner(tmp_path):
+    forge = release_forge()
+    forge.install(11, "former", d=[repository(release=(True, True))])
+    done, summary = train(tmp_path, forge, release_off="former/d")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert releases_of(tmp_path) == [
+        {"owner": "fleet", "name": "app"},
+        {"owner": "other", "name": "d"},
+    ]
+    assert "Release train off: former/d" in summary
+
+
+def test_release_off_public_repository_outside_installations_matches_nothing(tmp_path):
+    forge = release_forge()
+    forge.repository_bodies["/repos/former/d"] = {"id": 99999, "full_name": "other/d"}
+    done, summary = train(tmp_path, forge, release_off="former/d")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert releases_of(tmp_path) == [
+        {"owner": "fleet", "name": "app"},
+        {"owner": "other", "name": "d"},
+    ]
+    assert "Release train off:" not in summary
+
+
+def test_release_off_resolves_repository_metadata_without_a_redirect(tmp_path):
+    forge = release_forge()
+    forge.repository_bodies["/repos/former/d"] = {
+        "id": 9002,
+        "full_name": "other/d",
+        "temp_clone_token": "planted response body must stay private",
+    }
+    done, summary = train(tmp_path, forge, release_off="Former/D")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert releases_of(tmp_path) == [{"owner": "fleet", "name": "app"}]
+    assert "Release train off: other/d" in summary
+    assert "planted response body must stay private" not in done.stdout + done.stderr + summary
+    assert forge.repository_calls == [(7, "/repos/former/d"), (9, "/repos/former/d")]
+
+
+def test_release_off_bounds_repository_lookups_per_installation(tmp_path):
+    forge = Forge(repository(release=(True, True)))
+    entries = [f"former/repo-{number}" for number in range(50)]
+    done, summary = train(tmp_path, forge, release_off=" ".join(entries))
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert releases_of(tmp_path) == [{"owner": "fleet", "name": "app"}]
+    assert forge.repository_calls == [(7, f"/repos/{entry}") for entry in sorted(entries)]
+    assert "::warning" not in summary
+
+
+def test_release_off_ids_resolves_unmatched_entries_within_budget(tmp_path, monkeypatch):
+    """When started is in budget, release_off_ids resolves each unmatched entry without warning."""
+    train_mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    ids = {"former/a": 101, "former/b": 102, "former/c": 103}
+
+    def fake_lookup(api, token, entry):
+        calls.append((api, token, entry))
+        return ids[entry]
+
+    monkeypatch.setattr(train_mod, "release_off_repository_id", fake_lookup)
+    monkeypatch.setattr(train_mod.time, "monotonic", lambda: 100.0)
+    env = {"GITHUB_API_URL": "https://api.example.test"}
+    conf = {"release_off": frozenset(ids)}
+    listed = [{"id": 1, "full_name": "fleet/app"}, {"id": 2, "full_name": "other/d"}]
+    resolved, warnings = train_mod.release_off_ids(env, conf, {"id": 9}, "list-token", listed, 0.0)
+    assert [entry for _, _, entry in calls] == ["former/a", "former/b", "former/c"]
+    assert resolved == frozenset({101, 102, 103})
+    assert warnings == []
+
+
+def test_release_off_ids_closes_installation_when_budget_spent_before_first_lookup(
+    tmp_path, monkeypatch
+):
+    """A spent sweep budget before the first lookup runs 0 lookups and opts out all listed IDs."""
+    train_mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    monkeypatch.setattr(
+        train_mod, "release_off_repository_id", lambda api, token, entry: calls.append(entry)
+    )
+    monkeypatch.setattr(train_mod.time, "monotonic", lambda: float(train_mod.SWEEP_SECONDS + 1))
+    env = {"GITHUB_API_URL": "https://api.example.test"}
+    conf = {"release_off": frozenset({"former/a", "former/b", "former/c"})}
+    listed = [{"id": 9001, "full_name": "fleet/app"}, {"id": 9002, "full_name": "other/d"}]
+    resolved, warnings = train_mod.release_off_ids(env, conf, {"id": 9}, "list-token", listed, 0.0)
+    assert calls == []
+    assert resolved == frozenset({9001, 9002})
+    assert warnings == [
+        (
+            f"::warning title=Merge train::release_off entry former/a: "
+            f"sweep budget of {train_mod.SWEEP_SECONDS} s spent; "
+            f"release train off for installation 9"
+        )
+    ]
+
+
+def test_release_off_ids_stops_after_first_lookup_when_budget_becomes_spent(tmp_path, monkeypatch):
+    """When the sweep budget is spent after the first lookup, the second entry triggers fallback."""
+    train_mod = load_train(tmp_path, monkeypatch)
+    calls = []
+
+    def fake_lookup(api, token, entry):
+        calls.append(entry)
+        return 101
+
+    ticks = itertools.chain(
+        [float(train_mod.SWEEP_SECONDS - 1)],
+        itertools.repeat(float(train_mod.SWEEP_SECONDS + 1)),
+    )
+    monkeypatch.setattr(train_mod, "release_off_repository_id", fake_lookup)
+    monkeypatch.setattr(train_mod.time, "monotonic", lambda: next(ticks))
+    env = {"GITHUB_API_URL": "https://api.example.test"}
+    conf = {"release_off": frozenset({"former/a", "former/b", "former/c"})}
+    listed = [{"id": 9001, "full_name": "fleet/app"}, {"id": 9002, "full_name": "other/d"}]
+    resolved, warnings = train_mod.release_off_ids(env, conf, {"id": 9}, "list-token", listed, 0.0)
+    assert calls == ["former/a"]
+    assert resolved == frozenset({9001, 9002})
+    assert warnings == [
+        (
+            f"::warning title=Merge train::release_off entry former/b: "
+            f"sweep budget of {train_mod.SWEEP_SECONDS} s spent; "
+            f"release train off for installation 9"
+        )
+    ]
+
+
+def test_release_off_ids_allows_lookups_at_exact_sweep_budget_boundary(tmp_path, monkeypatch):
+    """Elapsed time equal to SWEEP_SECONDS is still within budget (> is strict)."""
+    train_mod = load_train(tmp_path, monkeypatch)
+    calls = []
+
+    def fake_lookup(api, token, entry):
+        calls.append(entry)
+        return 9002
+
+    monkeypatch.setattr(train_mod, "release_off_repository_id", fake_lookup)
+    monkeypatch.setattr(train_mod.time, "monotonic", lambda: float(train_mod.SWEEP_SECONDS))
+    env = {"GITHUB_API_URL": "https://api.example.test"}
+    conf = {"release_off": frozenset({"former/a", "former/b"})}
+    listed = [{"id": 9001, "full_name": "fleet/app"}, {"id": 9002, "full_name": "other/d"}]
+    resolved, warnings = train_mod.release_off_ids(env, conf, {"id": 9}, "list-token", listed, 0.0)
+    assert calls == ["former/a", "former/b"]
+    assert resolved == frozenset({9002})
+    assert warnings == []
 
 
 def test_without_the_manifest_check_a_config_alone_is_named(tmp_path):
@@ -5119,6 +5719,41 @@ def test_check_release_off_refuses_invalid_entry(tmp_path, invalid):
     rules = load_rules(tmp_path)
     with pytest.raises(ValueError, match="not owner/name"):
         rules.check_release_off(invalid)
+
+
+def test_release_off_setting_accepts_50_entries(tmp_path, monkeypatch):
+    """Fifty entries, the bound, parse to the casefolded set."""
+    train_mod = load_train(tmp_path, monkeypatch)
+    entries = [f"fleet/repo-{number}" for number in range(50)]
+    assert train_mod.MAX_RELEASE_OFF == 50
+    assert train_mod.release_off_setting(" ".join(entries)) == frozenset(entries)
+
+
+def test_release_off_setting_refuses_51_entries(tmp_path, monkeypatch):
+    """Fifty-one entries are refused with the setting error."""
+    train_mod = load_train(tmp_path, monkeypatch)
+    raw = " ".join(f"fleet/repo-{number}" for number in range(51))
+    with pytest.raises(train_mod.InvalidSettingError, match="release_off.*50"):
+        train_mod.release_off_setting(raw)
+
+
+def test_release_off_setting_counts_repeated_entries(tmp_path, monkeypatch):
+    """The bound counts entries before deduplication, so 51 copies of one name are refused."""
+    train_mod = load_train(tmp_path, monkeypatch)
+    raw = " ".join(["fleet/app"] * 51)
+    with pytest.raises(train_mod.InvalidSettingError, match="release_off.*50"):
+        train_mod.release_off_setting(raw)
+
+
+def test_release_off_over_the_bound_stops_before_any_forge_call(tmp_path):
+    """A release_off over the bound is a setting error: exit 3, no token minted, no call."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    raw = " ".join(f"fleet/repo-{number}" for number in range(51))
+    done, _ = train(tmp_path, forge, release_off=raw)
+    assert done.returncode == 3, done.stdout + done.stderr
+    assert done.stdout.startswith("::error title=Merge train setting::")
+    assert "release_off accepts at most 50 entries" in done.stdout
+    assert (forge.minted, forge.where) == ([], [])
 
 
 @pytest.mark.parametrize(
@@ -8349,7 +8984,9 @@ def test_review_bodies_query_fields(tmp_path, monkeypatch):
         "commit { message committedDate }",
     ):
         assert token in q
-    assert q.count("totalCount") == 3
+    assert "headChecks: commits(last: 1)" in q
+    assert "filterBy: {appId: 347564}" in q
+    assert q.count("totalCount") == 8
 
 
 def test_planted_code_scanning_failure_holds_clean_pull(tmp_path):
@@ -11774,6 +12411,37 @@ def test_adr92_notice_boundary_without_evidence(tmp_path, monkeypatch, when, hol
     assert bool(mod.review_body_hold(p, detail)) is holds
 
 
+def test_adr114_h2_open_findings_hold(tmp_path, monkeypatch):
+    """Budget exemption clears incomplete only; unanswered Sourcery findings still hold."""
+    from test_review_state import ADR92_COMMIT, ADR92_HEAD, ADR114_BUDGET, adr114_head_checks
+
+    mod = load_train(tmp_path, monkeypatch)
+    p = pull(1, "CLEAN", author={"login": "person"}, headRefOid=ADR92_HEAD)
+    detail = _detail(
+        reviews=[
+            _bot_review(9101, "sourcery-ai[bot]", "## Overall Comments\nPlease address this."),
+        ],
+        comments=[
+            {
+                "author": {"login": "sourcery-ai[bot]"},
+                "createdAt": "2026-11-16T16:40:51Z",
+                "body": ADR114_BUDGET,
+            }
+        ],
+        commits=["c"],
+    )
+    detail["headRefOid"] = ADR92_HEAD
+    detail["commits"] = {
+        "totalCount": 1,
+        "nodes": [{"commit": {"message": "c", "committedDate": ADR92_COMMIT}}],
+    }
+    detail["headChecks"] = adr114_head_checks()
+    reason = mod.review_body_hold(p, detail)
+    assert reason is not None
+    assert "review incomplete" not in reason
+    assert "sourcery" in reason.lower() and "findings" in reason.lower()
+
+
 def test_adr92_arming_read_budget(tmp_path, monkeypatch):
     mod = adr92_train(tmp_path, monkeypatch)
     p, detail = _incomplete_review_pull()
@@ -11826,8 +12494,8 @@ def adr92_mutations():
         (
             "E",
             "review_state",
-            "return allowance or paused or names_head or when >= last_commit",
-            "return allowance or paused or names_head or when > last_commit",
+            "holds = allowance or paused or names_head or when >= last_commit",
+            "holds = allowance or paused or names_head or when > last_commit",
             "E-equal-notice",
         ),
         (
@@ -11859,6 +12527,43 @@ def adr92_mutations():
             "test_adr92_arming_rereads[I-hold]",
         ),
     ] + adr92_followup_mutations()
+
+
+# ADR-0114 rows: each removes one leg of the Sourcery budget exemption.
+def adr114_mutations():
+    return [
+        (
+            "114",
+            "review_state",
+            'all(match.group("budget") for match in notices[:MAX_LINES])',
+            "all(False for match in notices[:MAX_LINES])",
+            "test_adr114_p1_pass",
+        ),
+        (
+            "114-any-text",
+            "review_state",
+            'all(match.group("budget") for match in notices[:MAX_LINES])',
+            "all(True for match in notices[:MAX_LINES])",
+            "H3-skip-text",
+        ),
+        (
+            "114-run-summary",
+            "review_state",
+            '                or not match.group("budget")',
+            "                or False",
+            "H3-run-limit",
+        ),
+        (
+            "114-multi-commit",
+            "review_state",
+            "    if isinstance(count, bool) or not isinstance(count, int) or count < 1:",
+            (
+                "    if isinstance(count, bool) or not isinstance(count, int) "
+                "or count < 1 or count != 1:"
+            ),
+            "p3_multi_commit",
+        ),
+    ]
 
 
 def adr92_followup_mutations():
@@ -11898,7 +12603,7 @@ def adr92_followup_mutations():
             'counter = "review_reads"',
             "test_adr92_arming_allowance_beside_admission",
         ),
-    ]
+    ] + adr114_mutations()
 
 
 def adr92_mutation_run(root, selector, log):
