@@ -110,7 +110,8 @@ VULNERABILITY = {"minimumReleaseAge": None, "addLabels": [SECURITY_LABEL], "reba
 # a fix of a pseudo-version requirement with the skip reason `invalid-value`;
 # `auto` lets the fix move the requirement (ADR-0120). The only manager key the
 # preset holds: Renovate merges it onto the top-level block for Go modules alone.
-# A repository's validator warns once about it, under `gomod.vulnerabilityAlerts`.
+# The validator warns about it in this file, not in a repository that extends the
+# preset; the README preset check takes out exactly this value before validating.
 GO_VULNERABILITY = {"vulnerabilityAlerts": {"rangeStrategy": "auto"}}
 # Renovate 44 runs `go mod tidy` after a gomod update only with this option
 # (lib/modules/manager/gomod/artifacts.ts); without it a go.sum misses the hash
