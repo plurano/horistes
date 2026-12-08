@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 from conftest import ROOT, Tree, external, rooted
 
 CONFIG = ".github/zizmor.yml"
@@ -817,35 +818,41 @@ def real_check(day: str) -> subprocess.CompletedProcess:
     return subprocess.run(command, capture_output=True, text=True, check=False, timeout=60)
 
 
-def test_real_repository_ruff_toml_passes_today_and_fails_after_expiry():
-    """The real repository check passes from 2026-11-23 to 2026-12-03 and fails after.
+def test_real_repository_passes_on_the_renewal_date():
+    done = real_check("2026-12-04")
+    assert done.returncode == 0, done.stderr
+    assert "accepted finding(s)" in done.stdout
 
-    The first pass day is the newest entry date in `exceptions.yaml`: before it,
-    the entries end more than their category's 10 days ahead (`category_problem`
-    in `tools/exceptions.py`). 2026-12-03 is the last day of every category C
-    entry and of the `ruff.toml` ignore. Their old end, 2026-11-23, fails after
-    it.
-    """
-    done_early = real_check("2026-11-22")
-    assert done_early.returncode == 1
-    assert "exceptions.yaml: entry 1 ends on 2026-12-03, more than 10 days ahead" in (
-        done_early.stderr
+
+def test_release_and_engine_exceptions_cover_the_category_d_interval(tree):
+    """Exercise the renewed policy independently of entries whose expiry falls in March."""
+    manifest = yaml.safe_load((ROOT / OWN).read_text(encoding="utf-8"))
+    causes = {"plurano/horistes#116", "cordanaLLM/praetor#1878"}
+    entries = [entry for entry in manifest["exceptions"] if entry["issue"] in causes]
+    assert len(entries) == 12
+    paths = {entry["path"]: "" for entry in entries if "path" in entry}
+    ruff_subject = ".config/agent/hooks/block_evasion.py"
+    tree.write(
+        {
+            **paths,
+            ruff_subject: "",
+            OWN: yaml.safe_dump({"exceptions": entries}),
+            RUFF: (ROOT / RUFF).read_text(encoding="utf-8"),
+        }
     )
-    done_pass = real_check("2026-11-23")
-    assert done_pass.returncode == 0, done_pass.stderr
-    assert "accepted finding(s)" in done_pass.stdout
-    done_mid = real_check("2026-11-28")
-    assert done_mid.returncode == 0, done_mid.stderr
-    done_last = real_check("2026-12-03")
-    assert done_last.returncode == 0, done_last.stderr
-    done_fail = real_check("2026-12-04")
-    assert done_fail.returncode == 1
-    assert (
-        "ruff.toml: .config/agent/hooks/block_evasion.py expired on 2026-12-03" in done_fail.stderr
-    )
-    assert "exceptions.yaml: entry 1 expired on 2026-12-03" in done_fail.stderr
-    assert "exceptions.yaml: entry 2 expired on 2026-12-03" in done_fail.stderr
-    assert "exceptions.yaml: entry 12 expired on 2026-12-03" in done_fail.stderr
+
+    early = tree.tool("exceptions.py", "check", "--today", "2026-12-03")
+    assert early.returncode == 1
+    assert "entry 1 ends on 2027-04-03, more than 120 days ahead" in early.stderr
+    for day in ("2026-12-04", "2027-01-15", "2027-04-03"):
+        valid = tree.tool("exceptions.py", "check", "--today", day)
+        assert valid.returncode == 0, valid.stderr
+
+    late = tree.tool("exceptions.py", "check", "--today", "2027-04-04")
+    assert late.returncode == 1
+    assert f"ruff.toml: {ruff_subject} expired on 2027-04-03" in late.stderr
+    for number in range(1, len(entries) + 1):
+        assert f"exceptions.yaml: entry {number} expired on 2027-04-03" in late.stderr
 
 
 def test_category_problem_3d():
