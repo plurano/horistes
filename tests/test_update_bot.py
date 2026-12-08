@@ -234,7 +234,9 @@ def skipped_go_vulnerability_fix(preset: dict) -> list[str]:
     """What leaves a fix of a Go module vulnerability on the lock-file range strategy."""
     alerts = preset.get("gomod", {}).get("vulnerabilityAlerts", {})
     wanted = GO_VULNERABILITY["vulnerabilityAlerts"]["rangeStrategy"]
-    return [] if alerts.get("rangeStrategy") == wanted else ["gomod.vulnerabilityAlerts.rangeStrategy"]
+    if alerts.get("rangeStrategy") == wanted:
+        return []
+    return ["gomod.vulnerabilityAlerts.rangeStrategy"]
 
 
 def untidy_go_update(preset: dict) -> list[str]:
@@ -619,7 +621,10 @@ def test_planted_range_strategy_for_every_manager_is_refused():
     ("planted", "found"),
     [
         ({"enabled": True}, "gomod.enabled"),
-        ({"vulnerabilityAlerts": {"rangeStrategy": "auto", "automerge": True}}, "gomod.vulnerabilityAlerts.automerge"),
+        (
+            {"vulnerabilityAlerts": {"rangeStrategy": "auto", "automerge": True}},
+            "gomod.vulnerabilityAlerts.automerge",
+        ),
     ],
     ids=["manager-key", "alerts-key"],
 )
