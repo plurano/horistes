@@ -826,18 +826,21 @@ it holds exactly the reviewed value, which `tests/test_update_bot.py` pins,
 and validates the rest:
 
 ```sh
-d=$(mktemp -d) && chmod 755 "$d"
-jq 'if .gomod.vulnerabilityAlerts == {"rangeStrategy": "auto"}
-    then del(.gomod.vulnerabilityAlerts) else . end' \
-  default.json >"$d/default.json"
-cp settings-sync.json renovate.json "$d/"
-docker run --rm --network=none -v "$d:/data:ro" -w /data \
-  --entrypoint renovate-config-validator renovate/renovate:<release> \
-  --strict --no-global default.json settings-sync.json renovate.json
+d=$(mktemp -d) && chmod 755 "$d" &&
+  jq 'if .gomod.vulnerabilityAlerts == {"rangeStrategy": "auto"}
+      then del(.gomod.vulnerabilityAlerts) else . end' \
+    default.json >"$d/default.json" &&
+  cp settings-sync.json renovate.json "$d/" &&
+  docker run --rm --network=none -v "$d:/data:ro" -w /data \
+    --entrypoint renovate-config-validator renovate/renovate:<release> \
+    --strict --no-global default.json settings-sync.json renovate.json
 ```
 
-`--no-global` makes it read the files as repository configuration. A Go block
-with any other value reaches the validator and fails the check. The planted
+`--no-global` makes it read the files as repository configuration. Each step
+runs only when the one before succeeded: `jq` writes the first document of a
+file before it fails on trailing text, and the check must not validate that
+part alone. A Go block with any other value reaches the validator and fails
+the check. The planted
 files `tests/fixtures/update-bot/planted-preset.json` and
 `tests/fixtures/update-bot/planted-settings-sync.json` must each fail the
 same command in place of the file they plant.
