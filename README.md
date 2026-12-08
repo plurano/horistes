@@ -740,6 +740,13 @@ Renovate learns of the vulnerability from the OSV database
 from the forge (`vulnerabilityAlerts`). For the Go standard library it reads the
 `toolchain` line of `go.mod`, not the `go` line: a Go repository without a
 `toolchain` line receives a standard-library fix only after the waiting time.
+For a Go module the fix may move the required version itself (`gomod`
+`vulnerabilityAlerts.rangeStrategy` `auto`), since `go.mod` holds no locked
+version and the default `update-lockfile` drops a fix of a pseudo-version
+requirement
+([ADR-0120](docs/adr/0120-a-go-vulnerability-fix-may-move-the-required-version.md)).
+Renovate's validator warns once about this key, under
+`gomod.vulnerabilityAlerts`; that warning is expected.
 
 After a Go module update Renovate runs `go mod tidy` (`postUpdateOptions`,
 [ADR-0051](docs/adr/0051-a-go-module-update-is-tidied.md)), so the proposal
