@@ -1241,6 +1241,8 @@ def repository_route(parts, field, number, *, source):
             return ["actions", "artifacts", "{id}", "zip"]
         case ["actions", "runs", ident, "jobs"] if number(ident):
             return ["actions", "runs", "{id}", "jobs"]
+        case ["actions", "runs", ident, "cancel"] if number(ident):
+            return ["actions", "runs", "{id}", "cancel"]
     return parts
 
 
@@ -12838,6 +12840,8 @@ ISSUE_COMMENT_ROUTE = "POST /repos/{owner}/{repo}/issues/{id}/comments"
 ISSUE_CLOSE_ROUTE = "PATCH /repos/{owner}/{repo}/issues/{id}"
 ADD_LABEL_ROUTE = "POST /repos/{owner}/{repo}/issues/{id}/labels"
 REMOVE_LABEL_ROUTE = "DELETE /repos/{owner}/{repo}/issues/{id}/labels/{label}"
+RUNS_ROUTE = "GET /repos/{owner}/{repo}/actions/runs"
+CANCEL_ROUTE = "POST /repos/{owner}/{repo}/actions/runs/{id}/cancel"
 
 FORGE_ISSUED_URLS = {
     ("download_artifact", "art['archive_download_url']"): (ARCHIVE_ROUTE,),
@@ -13366,6 +13370,14 @@ def dependency_hold_fault_forge():
     return Forge(repository(*held_pair(), rules=LINEAR))
 
 
+def held_draft_runs_fault_forge():
+    """A security update holds a dependency update whose head has one queued run."""
+    update, fix = held_pair()
+    forge = Forge(repository(update, fix, rules=LINEAR))
+    forge.runs = [{"id": 901, "head_sha": update["headRefOid"], "status": "queued"}]
+    return forge
+
+
 def unsigned_label_fault_forge():
     """An unsigned dependency update asks the update bot to recreate it."""
     forge = Forge(repository(unsigned_dep_pull(1, "CLEAN")))
@@ -13441,9 +13453,8 @@ FAULT_SCENARIOS = {
     **dict.fromkeys(
         ("Draft", f"{ADD_LABEL_ROUTE} [apply_dependency_holds]"), dependency_hold_fault_forge
     ),
-    **dict.fromkeys(
-        ("Ready", f"{REMOVE_LABEL_ROUTE} [apply_dependency_holds]"), HELD_DRAFT_SCENARIO
-    ),
+    **dict.fromkeys(("Ready", f"{REMOVE_LABEL_ROUTE} [apply_hold_removals]"), HELD_DRAFT_SCENARIO),
+    **dict.fromkeys((RUNS_ROUTE, CANCEL_ROUTE), held_draft_runs_fault_forge),
     "Dequeue": functools.partial(pull_fault_forge, queue=True, isInMergeQueue=True),
     "Disarm": functools.partial(
         pull_fault_forge, "BLOCKED", autoMergeRequest=armed_squash("change 1 (#1)")

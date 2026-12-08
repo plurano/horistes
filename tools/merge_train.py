@@ -2678,9 +2678,7 @@ def warn_cannot_cancel(installation, notes):
         return
     installation["_cancel_warned"] = True
     account = (installation.get("account") or {}).get("login") or "unknown"
-    sys.stdout.write(
-        f"::warning title=Merge train cannot cancel::{account} has not accepted actions: write\n"
-    )
+    annotate("warning", "Merge train cannot cancel", f"{account} has not accepted actions: write")
 
 
 def one(env, conf, installation, target, now, started):
