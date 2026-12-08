@@ -85,11 +85,13 @@ URGENT_LABEL = "merge-train: urgent"
 COMPARE_FILE_LIMIT = 300
 HOLD_EVENT_PAGE = 20
 RUN_PAGE = 100
+RUN_PAGES = 5
 READY_BATCH_LIMIT = 100
 CANCEL_STATUSES = ("queued", "pending", "waiting", "requested")
 HOLD_LABELS = frozenset({SECURITY_HOLD_LABEL, SESSION_HOLD_LABEL})
 NO_CANCEL_RIGHT = "queued runs not cancelled: the installation has not accepted actions: write"
-MORE_RUNS_NOTE = "more runs than one page read"
+MORE_RUNS_NOTE = f"more runs than {RUN_PAGES} pages read"
+CANCEL_BUDGET_NOTE = "run cancels stopped: the sweep budget is spent"
 # Review states that block a session pull request whatever its checks do (record 0079).
 REVIEW_BLOCKS = ("REVIEW_REQUIRED", "CHANGES_REQUESTED")
 READ_ATTEMPTS = 3
@@ -1280,21 +1282,34 @@ def session_release_reason(pull, why, conf, now):
     return "no session pull request waits"
 
 
-def read_runs(env, status, per_page=RUN_PAGE):
+def read_runs(env, status, page=1):
     """One page of workflow runs of one status in the repository."""
     api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
-    url = f"{api}/actions/runs?status={status}&per_page={per_page}"
+    url = f"{api}/actions/runs?status={status}&per_page={RUN_PAGE}&page={page}"
     return call(url, env["TRAIN_TOKEN"], "GET")
 
 
 def cancel_run(env, run_id):
-    """Cancel one queued workflow run; HTTP 409 means it already ended."""
+    """Cancel one run that has not started; False when it started or ended first.
+
+    The status is read again just before the cancel; HTTP 409 means it ended in between.
+    """
     api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
+    run = call(f"{api}/actions/runs/{run_id}", env["TRAIN_TOKEN"], "GET")
+    if run.get("status") not in CANCEL_STATUSES:
+        return False
     try:
         call(f"{api}/actions/runs/{run_id}/cancel", env["TRAIN_TOKEN"], "POST")
     except RefusedError as err:
         if "HTTP 409" not in str(err):
             raise
+        return False
+    return True
+
+
+def budget_spent(started):
+    """Whether a sweep that records its start has run past SWEEP_SECONDS."""
+    return started is not None and over_budget(started)
 
 
 def apply_hold_removals(env, removals, remaining, drafts, changes, conf):
@@ -1335,55 +1350,98 @@ def apply_hold_removals(env, removals, remaining, drafts, changes, conf):
     return queued_answer
 
 
-def collect_held_runs(env, by_head, queued_answer):
-    """Collect not-started workflow run ids per held draft pull number across the four statuses."""
+def held_run_pages(env, status, queued_answer, started):
+    """Up to RUN_PAGES pages of one run status; (runs, last page full, stopped on the budget)."""
+    runs = []
+    for page in range(1, RUN_PAGES + 1):
+        reuse = status == "queued" and page == 1 and queued_answer is not None
+        if not reuse and budget_spent(started):
+            return runs, False, True
+        answer = queued_answer if reuse else read_runs(env, status, page)
+        batch = (answer.get("workflow_runs") or [])[:RUN_PAGE]
+        runs.extend(batch)
+        if len(batch) < RUN_PAGE:
+            return runs, False, False
+    return runs, True, False
+
+
+def match_held_runs(runs, by_head, seen_runs, runs_by_pull):
+    """File each unseen run under the held drafts whose head SHA and branch it carries."""
+    for run in runs:
+        run_id = run.get("id")
+        key = (run.get("head_sha"), run.get("head_branch"))
+        if run_id is None or run_id in seen_runs or key not in by_head:
+            continue
+        seen_runs.add(run_id)
+        for number in by_head[key]:
+            runs_by_pull[number].append(run_id)
+
+
+def collect_held_runs(env, by_head, queued_answer, started=None):
+    """Not-started run ids per held draft across the four statuses; (runs, truncated, stopped)."""
     runs_by_pull = {number: [] for numbers in by_head.values() for number in numbers}
     seen_runs = set()
     truncated = False
     for status in CANCEL_STATUSES:
-        answer = (
-            queued_answer
-            if status == "queued" and queued_answer is not None
-            else read_runs(env, status)
-        )
-        runs = answer.get("workflow_runs") or []
-        if len(runs) >= RUN_PAGE:
-            truncated = True
-        for run in runs[:RUN_PAGE]:
-            run_id = run.get("id")
-            head_sha = run.get("head_sha")
-            if run_id is not None and head_sha in by_head and run_id not in seen_runs:
-                seen_runs.add(run_id)
-                for number in by_head[head_sha]:
-                    runs_by_pull[number].append(run_id)
-    return runs_by_pull, truncated
+        runs, full, stopped = held_run_pages(env, status, queued_answer, started)
+        truncated = truncated or full
+        match_held_runs(runs, by_head, seen_runs, runs_by_pull)
+        if stopped:
+            return runs_by_pull, truncated, True
+    return runs_by_pull, truncated, False
+
+
+def cancel_pull_runs(env, run_ids, started):
+    """Cancel one held draft's runs until the budget is spent; (note, stopped)."""
+    cancelled = skipped = 0
+    stopped = False
+    for run_id in run_ids:
+        if budget_spent(started):
+            stopped = True
+            break
+        if cancel_run(env, run_id):
+            cancelled += 1
+        else:
+            skipped += 1
+    if not cancelled and not skipped:
+        return "", stopped
+    note = f"cancelled {cancelled} queued runs on the held draft"
+    if skipped:
+        note += f" ({skipped} started or ended first)"
+    return note, stopped
+
+
+def add_note(notes, number, note):
+    """Append one note to a pull request's notes."""
+    notes[number] = f"{notes[number]}; {note}" if number in notes else note
 
 
 def cancel_held_draft_runs(env, held_drafts, notes, conf, queued_answer):
     """Cancel queued, pending, waiting and requested runs on every held draft."""
     if not held_drafts:
         return
+    conf = conf or {}
+    started = conf.get("sweep_started")
     by_head = {}
     for pull in held_drafts:
-        by_head.setdefault(pull["headRefOid"], []).append(pull["number"])
-    runs_by_pull, truncated = collect_held_runs(env, by_head, queued_answer)
+        key = (pull["headRefOid"], pull["headRefName"])
+        by_head.setdefault(key, []).append(pull["number"])
+    runs_by_pull, truncated, stopped = collect_held_runs(env, by_head, queued_answer, started)
     # Fail closed: a setting without the minted right is a token without actions: write.
-    actions_write = (conf or {}).get("actions_write", False)
+    actions_write = conf.get("actions_write", False)
     for pull in held_drafts:
-        number = pull["number"]
-        run_ids = runs_by_pull.get(number, [])
-        if not run_ids:
+        run_ids = runs_by_pull.get(pull["number"], [])
+        if stopped or not run_ids:
             continue
+        note = NO_CANCEL_RIGHT
         if actions_write:
-            for run_id in run_ids:
-                cancel_run(env, run_id)
-            note = f"cancelled {len(run_ids)} queued runs on the held draft"
-        else:
-            note = NO_CANCEL_RIGHT
-        notes[number] = f"{notes[number]}; {note}" if number in notes else note
-    if truncated:
-        first = held_drafts[0]["number"]
-        notes[first] = f"{notes[first]}; {MORE_RUNS_NOTE}" if first in notes else MORE_RUNS_NOTE
+            note, stopped = cancel_pull_runs(env, run_ids, started)
+        if note:
+            add_note(notes, pull["number"], note)
+    first = held_drafts[0]["number"]
+    for note, on in ((MORE_RUNS_NOTE, truncated), (CANCEL_BUDGET_NOTE, stopped)):
+        if on:
+            add_note(notes, first, note)
 
 
 def apply_dependency_holds(env, rows, additions, removals, notes, conf=None):
@@ -2686,7 +2744,7 @@ def one(env, conf, installation, target, now, started):
     rights = repository_rights(conf, installation)
     token = mint(env, conf, installation, rights, [target["name"]])
     local = {**env, "GITHUB_REPOSITORY": target["full_name"], "TRAIN_TOKEN": token}
-    conf = {**conf, "actions_write": rights.get("actions") == "write"}
+    conf = {**conf, "actions_write": rights.get("actions") == "write", "sweep_started": started}
     section_notes = []
     notes = {}
     reader = PullPageReader(started)
