@@ -36,7 +36,10 @@ It is not renewed in category `C` again.
   interval of ADR-0073.
 - Its reason names the open cause, a revisit trigger (the cause closes or its pull request
   merges) and the condition for removing the entry.
-- An entry whose cause has closed is removed, and its suppression is fixed instead.
+- A closed cause starts the revisit; it does not remove the entry by itself. An engine line keeps
+  its entry until re-adoption of a fixed engine release produces a compliant file, even when the
+  engine issue closed earlier. An entry whose suppression this repository can fix is fixed and
+  removed instead of renewed.
 - No rule, threshold or category interval changes.
 
 On 2026-12-04 this renews the eleven engine lines and the `CIIBestPracticesID` entry: entered
