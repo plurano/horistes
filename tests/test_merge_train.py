@@ -16620,3 +16620,216 @@ def test_held_draft_past_the_window_has_its_runs_cancelled(tmp_path):
     assert forge.cancels == [971]
     assert "Held drafts past the pull requests read:" in summary
     assert "- #101: cancelled 1 queued runs on the held draft" in summary
+
+
+def held_pull(**override):
+    """A re-read pull request that is an open held draft on head a*40 and branch b."""
+    body = {
+        "state": "open",
+        "draft": True,
+        "head": {"sha": "a" * 40, "ref": "b"},
+        "labels": [{"name": SESSION}],
+    }
+    return {**body, **override}
+
+
+def scripted_cancel_call(calls, answers):
+    """A call() stand-in answering by (method, path) or, for issues, (method, path, label, page).
+
+    A list answer is consumed in order; an exception answer is raised.
+    """
+
+    def fake_call(url, token, method="GET", *rest):
+        path, _, query = url.split("/repos/fleet/app/", 1)[-1].partition("?")
+        calls.append((method, path))
+        key = (method, path)
+        if path == "issues":
+            asked = parse_qs(query)
+            key = (method, path, asked["labels"][0], asked.get("page", [""])[0])
+        answer = answers.get(key, [] if path == "issues" else {})
+        if isinstance(answer, list) and path != "issues":
+            answer = answer.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    return fake_call
+
+
+def two_queued_runs():
+    """Runs 77 and 78, both queued on held head a*40 and branch b."""
+    runs = [
+        {"id": n, "head_sha": "a" * 40, "head_branch": "b", "status": "queued"} for n in (77, 78)
+    ]
+    return {"workflow_runs": runs, "total_count": 2}
+
+
+def test_release_waits_when_the_budget_runs_out_after_the_queue_read(tmp_path, monkeypatch):
+    """The sweep budget is read again before every READY write, not only before the queue read."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    checks = iter([False, False, True])
+    monkeypatch.setattr(mod, "call", fake_cancel_call(calls))
+    monkeypatch.setattr(mod, "graphql", lambda *args: calls.append(("READY", args[2]["id"])))
+    monkeypatch.setattr(mod, "over_budget", lambda started: next(checks))
+    drafts = {5, 6}
+    changes = {}
+    removals = [
+        ({"number": n, "id": f"PR_{n}"}, SESSION, "released from the session hold") for n in (5, 6)
+    ]
+    conf = {"ready_batch": 4, "sweep_started": 0.0}
+    mod.apply_hold_removals(
+        CANCEL_ENV, removals, {5: {SESSION}, 6: {SESSION}}, drafts, changes, conf
+    )
+    assert [call for call in calls if call[0] == "READY"] == [("READY", "PR_5")]
+    assert drafts == {6}
+    assert changes[6] == [mod.RELEASE_BUDGET_NOTE]
+
+
+def test_run_gone_before_its_re_read_is_skipped_and_the_next_cancelled(tmp_path, monkeypatch):
+    """HTTP 404 on one run's re-read is a deleted run, not an Actions refusal."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    gone = mod.RefusedError("GET fixture/repos/fleet/app/actions/runs/77: HTTP 404 Not Found")
+    answers = {
+        ("GET", "actions/runs"): two_queued_runs(),
+        ("GET", "pulls/5"): held_pull(),
+        ("GET", "actions/runs/77"): gone,
+        ("GET", "actions/runs/78"): {"id": 78, "status": "queued"},
+    }
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    notes = {}
+    mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, {"actions_write": True})
+    assert [call for call in calls if call[0] == "POST"] == [("POST", "actions/runs/78/cancel")]
+    assert notes == {5: "cancelled 1 queued runs on the held draft (1 started or ended first)"}
+
+
+def test_pull_readied_between_cancels_keeps_the_rest_of_its_runs(tmp_path, monkeypatch):
+    """The held drafts on a head are re-read before every cancel, not only before the first."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    answers = {
+        ("GET", "actions/runs"): two_queued_runs(),
+        ("GET", "pulls/5"): [held_pull(), held_pull(draft=False)],
+        ("GET", "actions/runs/77"): {"id": 77, "status": "queued"},
+        ("GET", "actions/runs/78"): {"id": 78, "status": "queued"},
+    }
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    notes = {}
+    mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, {"actions_write": True})
+    assert [call for call in calls if call[0] == "POST"] == [("POST", "actions/runs/77/cancel")]
+    assert notes == {5: f"cancelled 1 queued runs on the held draft; {mod.NOT_HELD_NOTE}"}
+
+
+def test_pull_gone_at_the_re_read_keeps_its_runs_without_a_refusal(tmp_path, monkeypatch):
+    """HTTP 404 on a held draft's re-read means it is no held draft: runs kept, no refusal note."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    gone = mod.RefusedError("GET fixture/repos/fleet/app/pulls/5: HTTP 404 Not Found")
+    answers = {("GET", "actions/runs"): two_queued_runs(), ("GET", "pulls/5"): gone}
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    notes = {}
+    mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, {"actions_write": True})
+    assert [call for call in calls if call[0] == "POST"] == []
+    assert notes == {5: mod.NOT_HELD_NOTE}
+
+
+def test_vanished_draft_past_the_window_is_skipped(tmp_path, monkeypatch):
+    """A pull request found by hold label and gone at its re-read is skipped; the sweep goes on."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    labelled = [{"number": n, "pull_request": {}} for n in (1101, 1102)]
+    answers = {
+        ("GET", "issues", SESSION, "1"): labelled,
+        ("GET", "pulls/1101"): mod.RefusedError("GET pulls/1101: HTTP 404 Not Found"),
+        ("GET", "pulls/1102"): held_pull(head={"sha": "c" * 40, "ref": "d"}),
+    }
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    held = mod.held_past_window(CANCEL_ENV, [], None)
+    assert held == [{"number": 1102, "headRefOid": "c" * 40, "headRefName": "d"}]
+
+
+def test_every_held_draft_past_the_window_is_re_read(tmp_path, monkeypatch):
+    """More than PULL_LIMIT held drafts across both hold labels are all re-read and swept."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    answers = {
+        ("GET", "issues", HOLD, "1"): [
+            {"number": n, "pull_request": {}} for n in range(1001, 1061)
+        ],
+        ("GET", "issues", SESSION, "1"): [
+            {"number": n, "pull_request": {}} for n in range(1061, 1121)
+        ],
+    }
+    answers.update({("GET", f"pulls/{n}"): held_pull() for n in range(1001, 1121)})
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    held = mod.held_past_window(CANCEL_ENV, [], None)
+    assert [pull["number"] for pull in held] == list(range(1001, 1121))
+
+
+def test_labelled_issues_do_not_hide_held_drafts(tmp_path, monkeypatch):
+    """Issues carrying a hold label fill a whole page; the held draft on the next page is found."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    answers = {
+        ("GET", "issues", SESSION, "1"): [{"number": n} for n in range(1, 101)],
+        ("GET", "issues", SESSION, "2"): [{"number": 1101, "pull_request": {}}],
+        ("GET", "pulls/1101"): held_pull(),
+    }
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    held = mod.held_past_window(CANCEL_ENV, [], None)
+    assert [pull["number"] for pull in held] == [1101]
+    assert calls.count(("GET", "issues")) == 3
+
+
+def test_label_pages_stop_when_the_sweep_budget_is_spent(tmp_path, monkeypatch):
+    """A spent sweep budget stops before the next label page and re-reads nothing."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    checks = iter([False] + [True] * 20)
+    full_page = [{"number": n, "pull_request": {}} for n in range(1, 101)]
+    answers = {("GET", "issues", HOLD, "1"): full_page}
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    monkeypatch.setattr(mod, "over_budget", lambda started: next(checks))
+    assert mod.held_past_window(CANCEL_ENV, [], 0.0) == []
+    assert calls == [("GET", "issues")]
+
+
+def test_cancel_warning_survives_a_later_refusal(tmp_path, monkeypatch, capfd):
+    """A repository refused after its held-draft notes still warns about the missing right."""
+    mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "repository_rights", lambda conf, installation: {"actions": "read"})
+    monkeypatch.setattr(mod, "mint", lambda *args: "fixture")
+    monkeypatch.setattr(mod, "revoke", lambda *args: None)
+    monkeypatch.setattr(mod, "fetch", lambda *args: {})
+
+    def run(env, conf, repo, now, notes):
+        notes[5] = mod.NO_CANCEL_RIGHT
+        return [], notes, "ok"
+
+    def close_issues(*args):
+        raise mod.RefusedError("PATCH fixture/repos/fleet/app/issues/9: HTTP 500")
+
+    monkeypatch.setattr(mod, "run", run)
+    monkeypatch.setattr(mod, "close_issues", close_issues)
+    monkeypatch.setattr(mod, "unsigned_bot_entries", lambda target, notes: [])
+    target = {"name": "app", "full_name": "fleet/app"}
+    with pytest.raises(mod.RefusedError):
+        mod.one(CANCEL_ENV, {"switch": "on"}, {"account": {"login": "fleet"}}, target, None, 0.0)
+    out = capfd.readouterr().out
+    assert out.count("::warning title=Merge train cannot cancel::") == 1
+
+
+def test_sweep_budget_leaves_room_for_one_read_and_its_retries(tmp_path, monkeypatch):
+    """A read started just before the sweep budget ends, retries included, ends inside the job.
+
+    The budget is checked before a request starts, as graphql does; a started read runs at most
+    READ_ATTEMPTS times TIMEOUT plus its backoffs, which the job timeout must still cover.
+    """
+    mod = load_train(tmp_path, monkeypatch)
+    workflow = yaml.safe_load(TRAIN.read_text(encoding="utf-8"))
+    job_seconds = workflow["jobs"]["train"]["timeout-minutes"] * 60
+    read_seconds = (
+        mod.READ_ATTEMPTS * mod.TIMEOUT + (mod.READ_ATTEMPTS - 1) * mod.READ_BACKOFF_SECONDS
+    )
+    assert mod.SWEEP_SECONDS + read_seconds < job_seconds

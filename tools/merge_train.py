@@ -1306,7 +1306,13 @@ def cancel_run(env, run_id, started):
     The status is read again just before the cancel; HTTP 409 means it ended in between.
     """
     api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
-    run = call(f"{api}/actions/runs/{run_id}", env["TRAIN_TOKEN"], "GET")
+    try:
+        run = call(f"{api}/actions/runs/{run_id}", env["TRAIN_TOKEN"], "GET")
+    except RefusedError as err:
+        # The run list answered, so a 404 here is a run deleted since, not Actions refused.
+        if "HTTP 404" not in str(err):
+            raise
+        return "skipped"
     if run.get("status") not in CANCEL_STATUSES:
         return "skipped"
     if budget_spent(started):
@@ -1360,9 +1366,12 @@ def apply_hold_removals(env, removals, remaining, drafts, changes, conf):
         number = pull["number"]
         would_ready = number in drafts and not (remaining[number] - {label}) & HOLD_LABELS
         if would_ready:
+            started = conf.get("sweep_started")
             if queued is None:
-                queued = queued_run_count(env, conf.get("sweep_started"))
-            wait = release_wait(queued, readied, batch)
+                queued = queued_run_count(env, started)
+            # Checked again before every READY write: the queue read or earlier writes may spend it.
+            spent = budget_spent(started)
+            wait = RELEASE_BUDGET_NOTE if spent else release_wait(queued, readied, batch)
             if wait:
                 changes.setdefault(number, []).append(wait)
                 continue
@@ -1409,7 +1418,13 @@ def waiting_runs(runs, sha, branch):
 def held_draft_head(env, number):
     """Re-read one pull request; its (head SHA, branch) while an open held draft, else None."""
     api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
-    pull = call(f"{api}/pulls/{number}", env["TRAIN_TOKEN"], "GET")
+    try:
+        pull = call(f"{api}/pulls/{number}", env["TRAIN_TOKEN"], "GET")
+    except RefusedError as err:
+        # A pull request deleted since it was listed is no held draft; other refusals raise.
+        if "HTTP 404" not in str(err):
+            raise
+        return None
     labels = {label.get("name") for label in pull.get("labels") or []}
     if pull.get("state") != "open" or pull.get("draft") is not True or not labels & HOLD_LABELS:
         return None
@@ -1417,33 +1432,47 @@ def held_draft_head(env, number):
     return head.get("sha"), head.get("ref")
 
 
-def cancel_pull_runs(env, run_ids, started):
-    """Cancel one held head's runs until the budget is spent; (note, stopped)."""
-    counts = {"cancelled": 0, "skipped": 0}
-    stopped = False
-    for run_id in run_ids:
-        outcome = "stopped" if budget_spent(started) else cancel_run(env, run_id, started)
-        if outcome == "stopped":
-            stopped = True
-            break
-        counts[outcome] += 1
-    cancelled, skipped = counts["cancelled"], counts["skipped"]
-    if not cancelled and not skipped:
-        return "", stopped
-    note = f"cancelled {cancelled} queued runs on the held draft"
-    if skipped:
-        note += f" ({skipped} started or ended first)"
-    return note, stopped
-
-
-def cancel_if_held(env, key, numbers, run_ids, started):
-    """Re-read every pull request on one head, then cancel its runs; (note, stopped)."""
+def held_check(env, key, numbers, started):
+    """Re-read every pull request on one head; (NOT_HELD_NOTE or "", stopped)."""
     for number in numbers:
         if budget_spent(started):
             return "", True
         if held_draft_head(env, number) != key:
             return NOT_HELD_NOTE, False
-    return cancel_pull_runs(env, run_ids, started)
+    return "", False
+
+
+def cancel_note(counts, kept):
+    """The note for one held head: runs cancelled or left, then why the rest were kept."""
+    cancelled, skipped = counts["cancelled"], counts["skipped"]
+    parts = []
+    if cancelled or skipped:
+        parts.append(f"cancelled {cancelled} queued runs on the held draft")
+        if skipped:
+            parts[0] += f" ({skipped} started or ended first)"
+    if kept:
+        parts.append(kept)
+    return "; ".join(parts)
+
+
+def cancel_pull_runs(env, key, numbers, run_ids, started):
+    """Cancel one held head's runs, re-reading its pull requests before each; (note, stopped).
+
+    A person may ready, close or push a pull request between two cancels; the forge still
+    leaves a gap between the last re-read and the cancel it allows.
+    """
+    counts = {"cancelled": 0, "skipped": 0}
+    kept, stopped = "", False
+    for run_id in run_ids:
+        kept, stopped = held_check(env, key, numbers, started)
+        if kept or stopped:
+            break
+        outcome = "stopped" if budget_spent(started) else cancel_run(env, run_id, started)
+        if outcome == "stopped":
+            stopped = True
+            break
+        counts[outcome] += 1
+    return cancel_note(counts, kept), stopped
 
 
 def cancel_head_runs(env, key, numbers, notes, conf):
@@ -1456,7 +1485,7 @@ def cancel_head_runs(env, key, numbers, notes, conf):
     note = NO_CANCEL_RIGHT
     # Fail closed: a setting without the minted right is a token without actions: write.
     if conf.get("actions_write", False):
-        note, stopped = cancel_if_held(env, key, numbers, run_ids, started)
+        note, stopped = cancel_pull_runs(env, key, numbers, run_ids, started)
     if note:
         for number in numbers:
             add_note(notes, number, note)
@@ -1493,20 +1522,39 @@ def cancel_held_draft_runs(env, held_drafts, notes, conf):
             add_note(notes, first, note)
 
 
+def labelled_items(env, label, started):
+    """Open issues and pull requests with one label, every page up to MAX_PAGES of PULL_LIMIT.
+
+    Issues carrying a hold label must not push held drafts off the first page; a spent sweep
+    budget stops before the next page and keeps those read.
+    """
+    api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
+    items = []
+    for page in range(1, MAX_PAGES + 1):
+        if budget_spent(started):
+            break
+        query = urllib.parse.urlencode(
+            {"state": "open", "labels": label, "per_page": PULL_LIMIT, "page": page}
+        )
+        batch = call(f"{api}/issues?{query}", env["TRAIN_TOKEN"], "GET")
+        items += batch
+        if len(batch) < PULL_LIMIT:
+            break
+    return items
+
+
 def held_past_window(env, rows, started):
     """Open held drafts past the oldest PULL_LIMIT pull requests, found by hold label."""
-    api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
     listed = {pull["number"] for pull, _ in rows}
     found = set()
     for label in sorted(HOLD_LABELS):
-        if budget_spent(started):
-            return []
-        query = urllib.parse.urlencode({"state": "open", "labels": label, "per_page": PULL_LIMIT})
-        for item in call(f"{api}/issues?{query}", env["TRAIN_TOKEN"], "GET"):
-            if "pull_request" in item and item.get("number") not in listed:
-                found.add(item["number"])
+        found |= {
+            item["number"]
+            for item in labelled_items(env, label, started)
+            if "pull_request" in item and item.get("number") not in listed
+        }
     held = []
-    for number in sorted(found)[:PULL_LIMIT]:
+    for number in sorted(found):
         if budget_spent(started):
             break
         head = held_draft_head(env, number)
@@ -2837,6 +2885,8 @@ def one(env, conf, installation, target, now, started):
         err.unsigned_bots = unsigned_bot_entries(target, notes)
         raise
     finally:
+        # Before revoke, so a later refusal in this repository cannot skip the warning.
+        warn_cannot_cancel(installation, notes)
         revoke(env, token)
     moved = any(
         note.startswith(
@@ -2855,7 +2905,6 @@ def one(env, conf, installation, target, now, started):
         for note in notes.values()
     )
     section = report(target["full_name"], repo, rows, notes, outcome) if rows else []
-    warn_cannot_cancel(installation, notes)
     if split_note := reader.split_note():
         section_notes.insert(0, split_note)
     if section_notes:
