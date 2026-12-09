@@ -16885,8 +16885,9 @@ def test_cancel_warning_survives_a_later_refusal(tmp_path, monkeypatch, capfd):
 def test_sweep_budget_leaves_room_for_one_read_and_its_retries(tmp_path, monkeypatch):
     """A read started just before the sweep budget ends, retries included, ends inside the job.
 
-    The budget is checked before a request starts, as graphql does; a started read runs at most
-    READ_ATTEMPTS times TIMEOUT plus its backoffs, which the job timeout must still cover.
+    The budget is checked before a request starts, as graphql does; a started read is estimated at
+    READ_ATTEMPTS times TIMEOUT plus its backoffs (each whole attempt within TIMEOUT), which the
+    job timeout must still cover.
     """
     mod = load_train(tmp_path, monkeypatch)
     workflow = yaml.safe_load(TRAIN.read_text(encoding="utf-8"))
