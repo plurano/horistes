@@ -55,6 +55,7 @@ SHARED = {
     "minimumReleaseAge",
     "osvVulnerabilityAlerts",
     "vulnerabilityAlerts",
+    "gomod",
     "automerge",
     "gitIgnoredAuthors",
     "postUpdateOptions",
@@ -105,6 +106,13 @@ SECURITY_LABEL = "security"
 # train never updates there (ADR-0044), so the fix would wait for a person.
 REBASE = "behind-base-branch"
 VULNERABILITY = {"minimumReleaseAge": None, "addLabels": [SECURITY_LABEL], "rebaseWhen": REBASE}
+# go.mod holds no locked version, so the block's default `update-lockfile` drops
+# a fix of a pseudo-version requirement with the skip reason `invalid-value`;
+# `auto` lets the fix move the requirement (ADR-0120). The only manager key the
+# preset holds: Renovate merges it onto the top-level block for Go modules alone.
+# The validator warns about it in this file, not in a repository that extends the
+# preset; the README preset check takes out exactly this value before validating.
+GO_VULNERABILITY = {"vulnerabilityAlerts": {"rangeStrategy": "auto"}}
 # Renovate 44 runs `go mod tidy` after a gomod update only with this option
 # (lib/modules/manager/gomod/artifacts.ts); without it a go.sum misses the hash
 # of a newly needed module.
@@ -200,6 +208,11 @@ def outside_the_preset(preset: dict) -> list[str]:
         out += [f"packageRules[{number}].{key}" for key in sorted(set(rule) - RULE)]
     alerts = preset.get("vulnerabilityAlerts", {})
     out += [f"vulnerabilityAlerts.{key}" for key in sorted(set(alerts) - set(VULNERABILITY))]
+    gomod = preset.get("gomod", {})
+    out += [f"gomod.{key}" for key in sorted(set(gomod) - set(GO_VULNERABILITY))]
+    go_alerts = gomod.get("vulnerabilityAlerts", {})
+    allowed = set(GO_VULNERABILITY["vulnerabilityAlerts"])
+    out += [f"gomod.vulnerabilityAlerts.{key}" for key in sorted(set(go_alerts) - allowed)]
     return out
 
 
@@ -222,6 +235,15 @@ def stale_vulnerability_fix(preset: dict) -> list[str]:
     """What leaves a fix of a known vulnerability behind its base branch."""
     rebase = preset.get("vulnerabilityAlerts", {}).get("rebaseWhen")
     return [] if rebase == REBASE else ["vulnerabilityAlerts.rebaseWhen"]
+
+
+def skipped_go_vulnerability_fix(preset: dict) -> list[str]:
+    """What leaves a fix of a Go module vulnerability on the lock-file range strategy."""
+    alerts = preset.get("gomod", {}).get("vulnerabilityAlerts", {})
+    wanted = GO_VULNERABILITY["vulnerabilityAlerts"]["rangeStrategy"]
+    if alerts.get("rangeStrategy") == wanted:
+        return []
+    return ["gomod.vulnerabilityAlerts.rangeStrategy"]
 
 
 def untidy_go_update(preset: dict) -> list[str]:
@@ -551,6 +573,73 @@ def test_planted_extra_key_in_the_vulnerability_block_is_refused():
     preset = copy.deepcopy(PRESET)
     preset["vulnerabilityAlerts"]["automerge"] = True
     assert outside_the_preset(preset) == ["vulnerabilityAlerts.automerge"]
+
+
+def without_go_block() -> dict:
+    """A copy of the preset without its `gomod` block."""
+    return {key: copy.deepcopy(value) for key, value in PRESET.items() if key != "gomod"}
+
+
+def test_a_go_vulnerability_fix_moves_a_pseudo_version_requirement():
+    assert skipped_go_vulnerability_fix(PRESET) == []
+    assert PRESET["gomod"] == GO_VULNERABILITY
+
+
+@pytest.mark.parametrize(
+    "gomod",
+    [
+        None,
+        {},
+        {"vulnerabilityAlerts": {}},
+        {"vulnerabilityAlerts": {"rangeStrategy": "update-lockfile"}},
+        {"vulnerabilityAlerts": {"rangeStrategy": "replace"}},
+    ],
+    ids=["no-block", "empty-block", "empty-alerts", "update-lockfile", "replace"],
+)
+def test_planted_go_vulnerability_fix_left_on_the_lock_file_is_refused(gomod):
+    preset = without_go_block()
+    if gomod is not None:
+        preset["gomod"] = gomod
+    assert skipped_go_vulnerability_fix(preset) == ["gomod.vulnerabilityAlerts.rangeStrategy"]
+
+
+def test_planted_go_range_on_another_manager_is_refused():
+    preset = {**without_go_block(), "npm": GO_VULNERABILITY}
+    assert skipped_go_vulnerability_fix(preset) == ["gomod.vulnerabilityAlerts.rangeStrategy"]
+    assert outside_the_preset(preset) == ["npm"]
+
+
+def test_planted_go_range_as_a_rule_inside_the_block_is_refused():
+    # Renovate copies the block into the rule it forces on each fix; a rule nested
+    # there never sets the range strategy, and the fix keeps `update-lockfile`.
+    preset = without_go_block()
+    rule = {"matchManagers": ["gomod"], "rangeStrategy": "auto"}
+    preset["vulnerabilityAlerts"]["packageRules"] = [rule]
+    assert skipped_go_vulnerability_fix(preset) == ["gomod.vulnerabilityAlerts.rangeStrategy"]
+    assert outside_the_preset(preset) == ["vulnerabilityAlerts.packageRules"]
+
+
+def test_planted_range_strategy_for_every_manager_is_refused():
+    preset = copy.deepcopy(PRESET)
+    preset["vulnerabilityAlerts"]["rangeStrategy"] = "auto"
+    assert outside_the_preset(preset) == ["vulnerabilityAlerts.rangeStrategy"]
+
+
+@pytest.mark.parametrize(
+    ("planted", "found"),
+    [
+        ({"enabled": True}, "gomod.enabled"),
+        (
+            {"vulnerabilityAlerts": {"rangeStrategy": "auto", "automerge": True}},
+            "gomod.vulnerabilityAlerts.automerge",
+        ),
+    ],
+    ids=["manager-key", "alerts-key"],
+)
+def test_planted_extra_key_in_the_go_block_is_refused(planted, found):
+    preset = copy.deepcopy(PRESET)
+    preset["gomod"] = {**preset["gomod"], **planted}
+    assert outside_the_preset(preset) == [found]
 
 
 def test_commits_of_the_bot_carry_the_sign_off_the_gate_asks_for():

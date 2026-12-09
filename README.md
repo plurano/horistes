@@ -745,6 +745,15 @@ Renovate learns of the vulnerability from the OSV database
 from the forge (`vulnerabilityAlerts`). For the Go standard library it reads the
 `toolchain` line of `go.mod`, not the `go` line: a Go repository without a
 `toolchain` line receives a standard-library fix only after the waiting time.
+For a Go module a fix found in the OSV database may move the required version
+itself (`gomod` `vulnerabilityAlerts.rangeStrategy` `auto`), since `go.mod`
+holds no locked version and the default `update-lockfile` drops a fix of a
+pseudo-version requirement
+([ADR-0120](docs/adr/0120-a-go-vulnerability-fix-may-move-the-required-version.md)).
+A fix from the forge's Dependabot alerts is built from the top-level block:
+the Go setting does not reach it, and it keeps `update-lockfile`. Renovate's
+validator warns about the Go setting; the preset check below takes it out
+first.
 
 After a Go module update Renovate runs `go mod tidy` (`postUpdateOptions`,
 [ADR-0051](docs/adr/0051-a-go-module-update-is-tidied.md)), so the proposal
@@ -814,18 +823,32 @@ Such a repository names both presets:
   would receive no toolchain proposal, and nothing reports that.
 
 Check a changed preset before it is merged, with the validator that ships in
-the Renovate image:
+the Renovate image. The validator warns about the Go block of `default.json`
+that Renovate applies
+([ADR-0120](docs/adr/0120-a-go-vulnerability-fix-may-move-the-required-version.md)),
+and any warning makes it exit 1. The check therefore takes the block out when
+it holds exactly the reviewed value, which `tests/test_update_bot.py` pins,
+and validates the rest:
 
 ```sh
-docker run --rm --network=none -v "$PWD:/data:ro" -w /data \
-  --entrypoint renovate-config-validator renovate/renovate:<release> \
-  --strict --no-global default.json settings-sync.json renovate.json
+d=$(mktemp -d) && chmod 755 "$d" &&
+  jq 'if .gomod.vulnerabilityAlerts == {"rangeStrategy": "auto"}
+      then del(.gomod.vulnerabilityAlerts) else . end' \
+    default.json >"$d/default.json" &&
+  cp settings-sync.json renovate.json "$d/" &&
+  docker run --rm --network=none -v "$d:/data:ro" -w /data \
+    --entrypoint renovate-config-validator renovate/renovate:<release> \
+    --strict --no-global default.json settings-sync.json renovate.json
 ```
 
-`--no-global` makes it read the files as repository configuration. The
-planted files `tests/fixtures/update-bot/planted-preset.json` and
+`--no-global` makes it read the files as repository configuration. Each step
+runs only when the one before succeeded: `jq` writes the first document of a
+file before it fails on trailing text, and the check must not validate that
+part alone. A Go block with any other value reaches the validator and fails
+the check. The planted
+files `tests/fixtures/update-bot/planted-preset.json` and
 `tests/fixtures/update-bot/planted-settings-sync.json` must each fail the
-same command.
+same command in place of the file they plant.
 
 ## Licence
 

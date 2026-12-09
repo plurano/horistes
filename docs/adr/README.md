@@ -106,5 +106,8 @@ record that supersedes it.
 | [0112](0112-the-test-stage-runs-on-parallel-workers.md) | 2026-11-22 | The test stage runs on parallel workers | Accepted |
 | [0114](0114-a-sourcery-budget-skip-yields-to-a-coderabbit-review-on-the-head.md) | 2026-11-22 | A Sourcery budget skip yields to a CodeRabbit review on the head | Accepted |
 | [0115](0115-scorecard-callers-publish-by-visibility.md) | 2026-11-23 | Scorecard callers publish results for public repositories | Accepted |
+| [0116](0116-the-train-splits-a-pull-page-the-forge-times-out-on.md) | 2026-11-25 | The train splits a pull page the forge times out on | Accepted |
 | [0116](0116-the-shared-update-header-names-no-command.md) | 2026-11-23 | The shared update header names no command | Accepted |
 | [0117](0117-undated-images-outside-docker-hub-keep-the-waiting-time.md) | 2026-11-23 | Undated images outside Docker Hub keep the waiting time | Accepted |
+| [0119](0119-an-exception-whose-cause-stays-open-renews-in-category-d.md) | 2026-12-08 | An exception whose cause stays open renews in category D | Accepted |
+| [0120](0120-a-go-vulnerability-fix-may-move-the-required-version.md) | 2026-12-08 | A Go vulnerability fix may move the required version | Accepted |
