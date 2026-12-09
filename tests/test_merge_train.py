@@ -568,7 +568,6 @@ class Forge:
         self.issue_lists: list[str] = []
         self.run_reads: list[int] = []
         self.cancels: list[int] = []
-        self.reruns: list[int] = []
         self.cancel_statuses: dict[int, int] = {}
         self.run_starts: dict[int, str] = {}
         self.run_attempts: dict[int, int] = {}
@@ -1206,18 +1205,6 @@ class Forge:
                 run["status"] = "cancelled"
         return 202, {}
 
-    def rerun_run(self, header: str, full: str, run_id: int) -> tuple[int, dict]:
-        """Re-run one workflow run with actions: write; record the re-run."""
-        token_repo, rights = self.repo_of(header)
-        assert token_repo == full and rights.get("actions") == "write", (
-            token_repo,
-            rights,
-            full,
-        )
-        self.reruns.append(run_id)
-        self.write(full, ("rerun", run_id))
-        return 201, {}
-
     def label_write(self, header: str, full: str, write: tuple) -> tuple[int, dict]:
         """Record a label write made with write rights; removing a missing label is a 404."""
         token_repo, rights = self.repo_of(header)
@@ -1333,7 +1320,7 @@ def repository_route(parts, field, number, *, source):
             return ["actions", "artifacts", "{id}", "zip"]
         case ["actions", "runs", ident, "jobs"] if number(ident):
             return ["actions", "runs", "{id}", "jobs"]
-        case ["actions", "runs", ident, "cancel" | "rerun"] if number(ident):
+        case ["actions", "runs", ident, "cancel"] if number(ident):
             return ["actions", "runs", "{id}", parts[-1]]
         case ["actions", "runs", ident] if number(ident):
             return ["actions", "runs", "{id}"]
@@ -1839,11 +1826,6 @@ class Handler(BaseHTTPRequestHandler):
             full, _, tail = self.path.removeprefix("/repos/").partition("/actions/runs/")
             run_id = int(tail.removesuffix("/cancel"))
             self.answer(*self.server.forge.cancel_run(self.headers["Authorization"], full, run_id))
-            return
-        if re.fullmatch(r"/repos/[^/]+/[^/]+/actions/runs/\d+/rerun", self.path):
-            full, _, tail = self.path.removeprefix("/repos/").partition("/actions/runs/")
-            run_id = int(tail.removesuffix("/rerun"))
-            self.answer(*self.server.forge.rerun_run(self.headers["Authorization"], full, run_id))
             return
         if self.path.startswith("/repos/") and self.path.endswith("/comments"):
             full, _, tail = self.path.removeprefix("/repos/").partition("/issues/")
@@ -7361,12 +7343,8 @@ STOPPED = [
 ]
 REFRESH_CALL = (
     "outcome = refresh(\n"
-    "        served,\n"
-    "        notes,\n"
-    "        lambda run: run_jobs(env, run),\n"
-    "        lambda pull: toggle_refresh(env, pull),\n"
-    "        conf,\n"
-    "        rerun,\n"
+    "        served, notes, lambda run: run_jobs(env, run),"
+    " lambda pull: toggle_refresh(env, pull), conf\n"
     "    )"
 )
 GUARD = "if refreshed_since(pull, max(created for _, created in runs)):"
@@ -12954,7 +12932,6 @@ ADD_LABEL_ROUTE = "POST /repos/{owner}/{repo}/issues/{id}/labels"
 REMOVE_LABEL_ROUTE = "DELETE /repos/{owner}/{repo}/issues/{id}/labels/{label}"
 RUNS_ROUTE = "GET /repos/{owner}/{repo}/actions/runs"
 CANCEL_ROUTE = "POST /repos/{owner}/{repo}/actions/runs/{id}/cancel"
-RERUN_ROUTE = "POST /repos/{owner}/{repo}/actions/runs/{id}/rerun"
 
 FORGE_ISSUED_URLS = {
     ("download_artifact", "art['archive_download_url']"): (ARCHIVE_ROUTE,),
@@ -13591,7 +13568,6 @@ FAULT_SCENARIOS = {
     **dict.fromkeys(("Ready", f"{REMOVE_LABEL_ROUTE} [apply_hold_removals]"), HELD_DRAFT_SCENARIO),
     **dict.fromkeys((RUNS_ROUTE, RUN_ROUTE, CANCEL_ROUTE, PULL_ROUTE), held_draft_runs_fault_forge),
     ISSUES_ROUTE: window_held_fault_forge,
-    RERUN_ROUTE: lambda: rerun_forge(),
     "Dequeue": functools.partial(pull_fault_forge, queue=True, isInMergeQueue=True),
     "Disarm": functools.partial(
         pull_fault_forge, "BLOCKED", autoMergeRequest=armed_squash("change 1 (#1)")
@@ -17004,6 +16980,24 @@ def test_refusal_after_a_cancel_keeps_the_count_on_its_head(tmp_path, monkeypatc
     }
 
 
+def test_refused_pull_re_read_is_not_an_actions_refusal(tmp_path, monkeypatch):
+    """HTTP 403 on a held draft's re-read raises; only Actions calls are noted as refused."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    refused = mod.RefusedError("GET fixture/repos/fleet/app/pulls/5: HTTP 403 Forbidden")
+    answers = {
+        ("GET", "actions/runs"): two_queued_runs(),
+        ("GET", "pulls/5"): [held_pull(), refused],
+        ("GET", "actions/runs/77"): {"id": 77, "status": "queued", "run_attempt": 1},
+    }
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    notes = {}
+    with pytest.raises(mod.RefusedError, match="pulls/5: HTTP 403"):
+        mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, CANCEL_CONF)
+    assert [call for call in calls if call[0] == "POST"] == [("POST", "actions/runs/77/cancel")]
+    assert notes == {}
+
+
 def test_refused_run_list_is_noted_on_its_own_head_only(tmp_path, monkeypatch):
     """HTTP 403 on the second head's run list leaves the first head's cancel note alone."""
     mod = load_train(tmp_path, monkeypatch)
@@ -17067,95 +17061,3 @@ def test_cancel_run_checks_the_budget_before_its_status_read(tmp_path, monkeypat
     outcome = mod.cancel_run(CANCEL_ENV, 77, 0.0)
     assert outcome == ("stopped" if spent else "cancelled")
     assert [call[1] for call in calls] == sent
-
-
-def cancelled_jobs(*ran: str, attempt: int = 1) -> list[dict]:
-    """The jobs of one run cancelled after the steps named in `ran` succeeded."""
-    return [
-        {
-            "id": 1,
-            "name": "Validate",
-            "conclusion": "cancelled",
-            "run_attempt": attempt,
-            "steps": [{"name": n, "conclusion": "success"} for n in ran],
-        }
-    ]
-
-
-CANCELLED_NEWEST = [
-    suite(201, "FAILURE", 20, 7),
-    suite(202, "CANCELLED", 21, 7),
-    suite(203, "SUCCESS", 20, 8),
-]
-
-
-def rerun_forge(jobs=None, **fields) -> Forge:
-    """A released dependency update whose newest run was cancelled before it started."""
-    fields = {"headRefName": "renovate/go-snaps", **fields}
-    forge = Forge(repository(pull(1, "BLOCKED", suites=CANCELLED_NEWEST, **fields)))
-    forge.jobs[202] = cancelled_jobs() if jobs is None else jobs
-    return forge
-
-
-def test_a_released_run_cancelled_before_it_started_is_re_run(tmp_path):
-    """A workflow without ready_for_review starts no run at release; the train re-runs it."""
-    forge = rerun_forge()
-    done, summary = train(tmp_path, forge)
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert forge.reruns == [202]
-    assert forge.writes == [("rerun", 202)]
-    assert "### fleet/app: re-ran #1" in summary
-    assert "| #1 | BLOCKED | re-ran 1 runs cancelled before they started |" in summary
-
-
-@pytest.mark.parametrize(
-    ("jobs", "fields"),
-    [
-        (cancelled_jobs("Set up job"), {}),
-        (cancelled_jobs(attempt=2), {}),
-        ([], {}),
-        ([{"id": 1, "name": "Validate", "conclusion": "success", "run_attempt": 1}], {}),
-        (cancelled_jobs(), {"headRefName": "feat/person-change"}),
-        (cancelled_jobs(), {"isCrossRepository": True}),
-    ],
-    ids=["after-a-step", "second-attempt", "no-jobs", "not-cancelled", "person-branch", "fork"],
-)
-def test_a_cancelled_run_the_train_did_not_leave_is_not_re_run(tmp_path, jobs, fields):
-    """Only a dependency update's first attempt cancelled before any step ran is re-run."""
-    forge = rerun_forge(jobs, **fields)
-    done, summary = train(tmp_path, forge)
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert forge.reruns == []
-    assert forge.writes == []
-    assert "re-ran" not in summary
-
-
-def test_without_actions_write_a_cancelled_run_is_not_re_run(tmp_path):
-    """An installation without actions: write cancels nothing, so it re-runs nothing either."""
-    forge = rerun_forge()
-    forge.installations[0]["permissions"] = dict(WRITE_READ_ACTIONS)
-    done, summary = train(tmp_path, forge)
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert forge.reruns == []
-    assert "re-ran" not in summary
-
-
-def test_refused_re_run_is_noted_after_the_runs_re_run(tmp_path, monkeypatch):
-    """HTTP 403 on the second re-run keeps the first in the note; nothing refuses the sweep."""
-    mod = load_train(tmp_path, monkeypatch)
-    calls = []
-    refused = mod.RefusedError("POST fixture/repos/fleet/app/actions/runs/78/rerun: HTTP 403")
-
-    def fake_call(url, token, method="GET", *rest):
-        calls.append(url.rsplit("/repos/fleet/app/", 1)[-1])
-        if url.endswith("/78/rerun"):
-            raise refused
-        return {}
-
-    monkeypatch.setattr(mod, "call", fake_call)
-    note = mod.rerun_runs(CANCEL_ENV, [77, 78, 79])
-    assert calls == ["actions/runs/77/rerun", "actions/runs/78/rerun"]
-    assert note == (
-        "re-ran 1 runs cancelled before they started; runs not yet re-run left alone: "
-        "POST fixture/repos/fleet/app/actions/runs/78/rerun: HTTP 403"
-    )

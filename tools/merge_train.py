@@ -96,8 +96,6 @@ RELEASE_BUDGET_NOTE = "release waits: the sweep budget is spent"
 NOT_HELD_NOTE = "runs kept: no longer an open held draft on this head"
 QUEUE_UNREAD_NOTE = "released without the queue count"
 RUNS_REFUSED_NOTE = "held draft runs not yet cancelled left alone"
-RERUN_NOTE = "re-ran {} runs cancelled before they started"
-RERUN_REFUSED_NOTE = "runs not yet re-run left alone"
 # Refusals of run requests when Actions is off or not granted; others raise.
 RUN_READ_REFUSALS = ("HTTP 403", "HTTP 404")
 # Review states that block a session pull request whatever its checks do (record 0079).
@@ -1332,29 +1330,6 @@ def cancel_run(env, run_id, started):
     return "cancelled"
 
 
-def rerun_run(env, run_id):
-    """Re-run one workflow run; a re-run needs no trigger type."""
-    api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
-    call(f"{api}/actions/runs/{run_id}/rerun", env["TRAIN_TOKEN"], "POST")
-
-
-def rerun_runs(env, runs):
-    """Re-run released runs the train cancelled before they started; the pull request's note.
-
-    HTTP 403 or 404 (Actions off or not granted) is noted after the runs re-run so far.
-    """
-    done = 0
-    try:
-        for run in runs:
-            rerun_run(env, run)
-            done += 1
-    except RefusedError as err:
-        if not run_read_refused(err):
-            raise
-        return f"{RERUN_NOTE.format(done)}; {RERUN_REFUSED_NOTE}: {str(err).splitlines()[0]}"
-    return RERUN_NOTE.format(done)
-
-
 def budget_spent(started):
     """Whether a sweep that records its start has run past SWEEP_SECONDS."""
     return started is not None and over_budget(started)
@@ -1436,9 +1411,9 @@ def head_runs(env, sha, started):
 def waiting_runs(runs, sha, branch):
     """Ids of the first-attempt runs on this head SHA and branch that have not started, each once.
 
-    A later attempt is a re-run someone asked for, and release re-runs only first attempts,
-    so it stays. A run created while the pages are read shifts later runs onto the next page,
-    so a run can be listed twice; one created after its page was read is found by the next sweep.
+    A later attempt is a re-run someone asked for, so it stays. A run created while the pages
+    are read shifts later runs onto the next page, so a run can be listed twice; one created
+    after its page was read is found by the next sweep.
     """
     return list(
         dict.fromkeys(
@@ -1520,20 +1495,22 @@ def cancel_pull_runs(env, key, numbers, run_ids, conf):
     """
     counts = {"cancelled": 0, "skipped": 0}
     kept, stop = "", ""
-    try:
-        for run_id in run_ids:
-            kept, spent = held_check(env, key, numbers, conf)
-            if kept:
-                break
+    for run_id in run_ids:
+        kept, spent = held_check(env, key, numbers, conf)
+        if kept:
+            break
+        try:
             outcome = "stopped" if spent else cancel_run(env, run_id, conf.get("sweep_started"))
-            if outcome == "stopped":
-                stop = "budget"
-                break
-            counts[outcome] += 1
-    except RefusedError as err:
-        if not run_read_refused(err):
-            raise
-        kept, stop = refused_note(err), "refused"
+        except RefusedError as err:
+            # Only the Actions calls; a refused pull request re-read is not an Actions refusal.
+            if not run_read_refused(err):
+                raise
+            kept, stop = refused_note(err), "refused"
+            break
+        if outcome == "stopped":
+            stop = "budget"
+            break
+        counts[outcome] += 1
     return cancel_note(counts, kept), stop
 
 
@@ -2687,14 +2664,8 @@ def serve_pending(env, conf, repo, served, notes, now, lease):
     holding = [pull["number"] for pull, reason in served if in_flight(pull, reason)]
     if holding:
         return f"#{holding[0]} is armed and in flight"
-    rerun = partial(rerun_runs, env) if conf.get("actions_write", False) else None
     outcome = refresh(
-        served,
-        notes,
-        lambda run: run_jobs(env, run),
-        lambda pull: toggle_refresh(env, pull),
-        conf,
-        rerun,
+        served, notes, lambda run: run_jobs(env, run), lambda pull: toggle_refresh(env, pull), conf
     )
     if not outcome:
         advance(env, conf, repo, served, notes, check_retry)

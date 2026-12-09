@@ -612,44 +612,6 @@ jobs:
               return failed == {DRAFT_STEP}
 
 
-          def cancelled_before_start(jobs):
-              """Whether a run's first attempt was cancelled before any of its steps ran.
-
-              That is how the train leaves a run it cancels on a held draft (decision record 0106). A
-              run with no jobs read, or a re-run attempt, is left to a person.
-              """
-              return bool(jobs) and all(
-                  job.get("conclusion") == "cancelled"
-                  and job.get("run_attempt") == 1
-                  and all(
-                      step.get("conclusion") in (None, "skipped", "cancelled")
-                      for step in job.get("steps") or []
-                  )
-                  for job in jobs
-              )
-
-
-          def restart_kinds(pull, runs, jobs, conf):
-              """Each red run with its restart, "refresh" or "rerun"; None when one needs a person.
-
-              Only a same-repository dependency update, the kind the train holds and cancels runs on,
-              has a run cancelled before it started re-run.
-              """
-              held_kind = pull["headRefName"].startswith(conf["dependency"]) and not pull[
-                  "isCrossRepository"
-              ]
-              kinds = []
-              for run, _ in runs:
-                  read = jobs(run) if run else []
-                  if run and stopped_at_draft_step(read):
-                      kinds.append((run, "refresh"))
-                  elif run and held_kind and cancelled_before_start(read):
-                      kinds.append((run, "rerun"))
-                  else:
-                      return None
-              return kinds
-
-
           def refreshed_since(pull, created):
               """Whether REFRESH_LABEL was removed at or after a run was created: no run followed it."""
               when = datetime.fromisoformat(created)
@@ -660,27 +622,17 @@ jobs:
               )
 
 
-          def refresh(rows, notes, jobs, toggle, conf, rerun=None):
+          def refresh(rows, notes, jobs, toggle, conf):
               """Give the oldest pull request whose red runs stopped at the draft step a fresh event.
 
               A re-run replays the draft payload; a label event carries the current one
               (decision record 0041). Once per failed run: a refresh that started no run
               is left to a person. jobs reads a run's jobs; toggle adds and removes REFRESH_LABEL.
-              A run the train cancelled before it started is re-run instead: marking the draft
-              ready starts no run in a workflow without ready_for_review (decision record 0106).
-              rerun re-runs runs and returns the note; None without actions: write.
               """
               for pull in refresh_candidates(rows, conf):
                   runs = red_runs(pull)
-                  kinds = restart_kinds(pull, runs, jobs, conf)
-                  if kinds is None:
+                  if not all(run and stopped_at_draft_step(jobs(run)) for run, _ in runs):
                       continue
-                  cancelled = [run for run, kind in kinds if kind == "rerun"]
-                  if cancelled:
-                      if rerun is None:
-                          continue
-                      notes[pull["number"]] = rerun(cancelled)
-                      return f"re-ran #{pull['number']}"
                   if refreshed_since(pull, max(created for _, created in runs)):
                       notes[pull["number"]] = STILL_STOPPED
                       continue
