@@ -84,6 +84,20 @@ RETRY_DEFERRED = object()
 URGENT_LABEL = "merge-train: urgent"
 COMPARE_FILE_LIMIT = 300
 HOLD_EVENT_PAGE = 20
+RUN_PAGE = 100
+RUN_PAGES = 5
+READY_BATCH_LIMIT = 100
+CANCEL_STATUSES = ("queued", "pending", "waiting", "requested")
+HOLD_LABELS = frozenset({SECURITY_HOLD_LABEL, SESSION_HOLD_LABEL})
+NO_CANCEL_RIGHT = "queued runs not cancelled: the installation has not accepted actions: write"
+MORE_RUNS_NOTE = f"more runs than {RUN_PAGES} pages read on a held head"
+CANCEL_BUDGET_NOTE = "run cancels stopped: the sweep budget is spent"
+RELEASE_BUDGET_NOTE = "release waits: the sweep budget is spent"
+NOT_HELD_NOTE = "runs kept: no longer an open held draft on this head"
+QUEUE_UNREAD_NOTE = "released without the queue count"
+RUNS_REFUSED_NOTE = "held draft runs not yet cancelled left alone"
+# Refusals of run requests when Actions is off or not granted; others raise.
+RUN_READ_REFUSALS = ("HTTP 403", "HTTP 404")
 # Review states that block a session pull request whatever its checks do (record 0079).
 REVIEW_BLOCKS = ("REVIEW_REQUIRED", "CHANGES_REQUESTED")
 READ_ATTEMPTS = 3
@@ -419,6 +433,15 @@ def check_session_hold_hours(raw, error_cls=ValueError):
     return int(raw)
 
 
+def check_ready_batch(raw, error_cls=ValueError):
+    """Maximum held drafts readied per repository per sweep, whole number from 1 to 100."""
+    if not re.fullmatch(r"[0-9]{1,3}", raw) or not 1 <= int(raw) <= READY_BATCH_LIMIT:
+        # Bounded per repository per sweep like session_hold_hours (ADR-0106);
+        # anything outside 1..100 stops before any forge request (exit 3).
+        raise error_cls(f"ready_batch is {raw!r}, not a whole number from 1 to {READY_BATCH_LIMIT}")
+    return int(raw)
+
+
 def session_candidate(pull, default_branch, conf, replaced=frozenset()):
     """An open, unheld, unsuperseded session branch whose checks have not gone red."""
     author = pull.get("author") or {}
@@ -691,6 +714,7 @@ def settings(env):
         env.get("TRAIN_REQUIRED_STATUS", ""), InvalidSettingError
     )
     hours = check_session_hold_hours(env.get("TRAIN_SESSION_HOLD_HOURS", "4"), InvalidSettingError)
+    ready_batch = check_ready_batch(env.get("TRAIN_READY_BATCH", "1"), InvalidSettingError)
     return {
         "switch": switch,
         "method": method,
@@ -708,6 +732,7 @@ def settings(env):
             name.strip() for name in env.get("TRAIN_SESSION_AUTHORS", "").split(",") if name.strip()
         ),
         "session_hold": timedelta(hours=hours),
+        "ready_batch": ready_batch,
         "regenerate": check_regenerate_label(
             env.get("TRAIN_REGENERATE_LABEL", "rebase"), InvalidSettingError
         ),
@@ -1250,7 +1275,7 @@ def hold_dependency_updates(env, repo, rows, notes, conf, now):
         )
         for pull in release
     ]
-    apply_dependency_holds(env, rows, additions, removals, notes)
+    apply_dependency_holds(env, rows, additions, removals, notes, conf, unread)
     return {pull["number"]: label for pull, label, _ in additions}
 
 
@@ -1263,7 +1288,330 @@ def session_release_reason(pull, why, conf, now):
     return "no session pull request waits"
 
 
-def apply_dependency_holds(env, rows, additions, removals, notes):
+def read_runs(env, params):
+    """One page of the repository's workflow runs that match the query parameters."""
+    api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
+    query = urllib.parse.urlencode({**params, "per_page": RUN_PAGE})
+    return call(f"{api}/actions/runs?{query}", env["TRAIN_TOKEN"], "GET")
+
+
+def run_read_refused(err):
+    """Whether the forge refused a run request because Actions is not open to the token."""
+    return any(code in str(err) for code in RUN_READ_REFUSALS)
+
+
+def cancel_run(env, run_id, started):
+    """Cancel one first-attempt run that has not started: cancelled, skipped or stopped.
+
+    The sweep budget is checked before the status read and before the cancel. The status is
+    read again just before the cancel; HTTP 409 means it ended in between. A run re-run since
+    it was listed is a later attempt and is skipped.
+    """
+    if budget_spent(started):
+        return "stopped"
+    api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
+    try:
+        run = call(f"{api}/actions/runs/{run_id}", env["TRAIN_TOKEN"], "GET")
+    except RefusedError as err:
+        # The run list answered, so a 404 here is a run deleted since, not Actions refused.
+        if "HTTP 404" not in str(err):
+            raise
+        return "skipped"
+    if run.get("status") not in CANCEL_STATUSES or run.get("run_attempt") != 1:
+        return "skipped"
+    if budget_spent(started):
+        return "stopped"
+    try:
+        call(f"{api}/actions/runs/{run_id}/cancel", env["TRAIN_TOKEN"], "POST")
+    except RefusedError as err:
+        if "HTTP 409" not in str(err):
+            raise
+        return "skipped"
+    return "cancelled"
+
+
+def budget_spent(started):
+    """Whether a sweep that records its start has run past SWEEP_SECONDS."""
+    return started is not None and over_budget(started)
+
+
+def queued_run_count(env, started):
+    """Queued runs in the repository; (count, note), count None when releases must wait."""
+    if budget_spent(started):
+        return None, RELEASE_BUDGET_NOTE
+    try:
+        answer = read_runs(env, {"status": "queued"})
+    except RefusedError as err:
+        if not run_read_refused(err):
+            raise
+        return 0, f"{QUEUE_UNREAD_NOTE}: {str(err).splitlines()[0]}"
+    runs = answer.get("workflow_runs") or []
+    return answer.get("total_count", len(runs)), ""
+
+
+def release_wait(queued, readied, batch):
+    """Why a release waits this sweep; empty when it goes ahead."""
+    count, note = queued
+    if count is None:
+        return note
+    if readied >= max(0, batch - count):
+        return f"release waits: ready batch full ({readied} of {batch}, {count} runs queued)"
+    return ""
+
+
+def apply_hold_removals(env, removals, remaining, drafts, changes, conf):
+    """Release holds within the repository's ready_batch budget."""
+    api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
+    conf = conf or {}
+    batch = conf.get("ready_batch", 1)
+    queued = None
+    readied = 0
+    for pull, label, note in removals:
+        number = pull["number"]
+        would_ready = number in drafts and not (remaining[number] - {label}) & HOLD_LABELS
+        if would_ready:
+            started = conf.get("sweep_started")
+            if queued is None:
+                queued = queued_run_count(env, started)
+            # Checked again before every READY write: the queue read or earlier writes may spend it.
+            spent = budget_spent(started)
+            wait = RELEASE_BUDGET_NOTE if spent else release_wait(queued, readied, batch)
+            if wait:
+                changes.setdefault(number, []).append(wait)
+                continue
+            graphql(env, READY, {"id": pull["id"]})
+            drafts.remove(number)
+            readied += 1
+            if queued[1]:
+                changes.setdefault(number, []).append(queued[1])
+        remaining[number].discard(label)
+        name = urllib.parse.quote(label, safe="")
+        try:
+            call(f"{api}/issues/{number}/labels/{name}", env["TRAIN_TOKEN"], "DELETE")
+        except RefusedError as err:
+            if "HTTP 404" not in str(err):
+                raise
+        changes.setdefault(number, []).append(note)
+
+
+def head_runs(env, sha, started):
+    """Up to RUN_PAGES pages of runs on one head SHA; (runs, last page full, stopped)."""
+    runs = []
+    for page in range(1, RUN_PAGES + 1):
+        if budget_spent(started):
+            return runs, False, True
+        answer = read_runs(env, {"head_sha": sha, "page": page})
+        batch = (answer.get("workflow_runs") or [])[:RUN_PAGE]
+        runs.extend(batch)
+        if len(batch) < RUN_PAGE:
+            return runs, False, False
+    return runs, True, False
+
+
+def waiting_runs(runs, sha, branch):
+    """Ids of the first-attempt runs on this head SHA and branch that have not started, each once.
+
+    A later attempt is a re-run someone asked for, so it stays. A run created while the pages
+    are read shifts later runs onto the next page, so a run can be listed twice; one created
+    after its page was read is found by the next sweep.
+    """
+    return list(
+        dict.fromkeys(
+            run["id"]
+            for run in runs
+            if run.get("id") is not None
+            and (run.get("head_sha"), run.get("head_branch")) == (sha, branch)
+            and run.get("status") in CANCEL_STATUSES
+            and run.get("run_attempt") == 1
+        )
+    )
+
+
+def train_branch(env, head, prefixes):
+    """Whether a REST head is a dependency branch in this repository, the only kind the train holds.
+
+    A person who may label pull requests can put a hold label on any draft; the label alone
+    does not make a pull request the train's to cancel runs on.
+    """
+    own = (head.get("repo") or {}).get("full_name") or ""
+    ref = head.get("ref") or ""
+    return own.casefold() == env["GITHUB_REPOSITORY"].casefold() and ref.startswith(prefixes)
+
+
+def held_draft_head(env, number, prefixes):
+    """Re-read one pull request; its (head SHA, branch) while an open held draft, else None."""
+    api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
+    try:
+        pull = call(f"{api}/pulls/{number}", env["TRAIN_TOKEN"], "GET")
+    except RefusedError as err:
+        # A pull request deleted since it was listed is no held draft; other refusals raise.
+        if "HTTP 404" not in str(err):
+            raise
+        return None
+    labels = {label.get("name") for label in pull.get("labels") or []}
+    if pull.get("state") != "open" or pull.get("draft") is not True or not labels & HOLD_LABELS:
+        return None
+    head = pull.get("head") or {}
+    if not train_branch(env, head, prefixes):
+        return None
+    return head.get("sha"), head.get("ref")
+
+
+def held_check(env, key, numbers, conf):
+    """Re-read every pull request on one head; (NOT_HELD_NOTE or "", stopped)."""
+    for number in numbers:
+        if budget_spent(conf.get("sweep_started")):
+            return "", True
+        if held_draft_head(env, number, conf.get("dependency", ())) != key:
+            return NOT_HELD_NOTE, False
+    return "", False
+
+
+def cancel_note(counts, kept):
+    """The note for one held head: runs cancelled or left, then why the rest were kept."""
+    cancelled, skipped = counts["cancelled"], counts["skipped"]
+    parts = []
+    if cancelled or skipped:
+        parts.append(f"cancelled {cancelled} queued runs on the held draft")
+        if skipped:
+            parts[0] += f" ({skipped} started or ended first)"
+    if kept:
+        parts.append(kept)
+    return "; ".join(parts)
+
+
+def refused_note(err):
+    """The note for the runs an Actions refusal leaves alone."""
+    return f"{RUNS_REFUSED_NOTE}: {str(err).splitlines()[0]}"
+
+
+def cancel_pull_runs(env, key, numbers, run_ids, conf):
+    """Cancel one held head's runs, re-reading its pull requests before each; (note, stop).
+
+    stop is "budget" or "refused" when the sweep's cancels end on this head, else "". A refusal
+    keeps the count of the runs already cancelled. A person may ready, close or push a pull
+    request between two cancels; the forge still leaves a gap between the last re-read and
+    the cancel it allows.
+    """
+    counts = {"cancelled": 0, "skipped": 0}
+    kept, stop = "", ""
+    for run_id in run_ids:
+        kept, spent = held_check(env, key, numbers, conf)
+        if kept:
+            break
+        try:
+            outcome = "stopped" if spent else cancel_run(env, run_id, conf.get("sweep_started"))
+        except RefusedError as err:
+            # Only the Actions calls; a refused pull request re-read is not an Actions refusal.
+            if not run_read_refused(err):
+                raise
+            kept, stop = refused_note(err), "refused"
+            break
+        if outcome == "stopped":
+            stop = "budget"
+            break
+        counts[outcome] += 1
+    return cancel_note(counts, kept), stop
+
+
+def cancel_head_runs(env, key, numbers, notes, conf):
+    """Cancel the not-started runs on one held head; (last page full, stop)."""
+    try:
+        runs, full, spent = head_runs(env, key[0], conf.get("sweep_started"))
+    except RefusedError as err:
+        if not run_read_refused(err):
+            raise
+        add_notes(notes, numbers, refused_note(err))
+        return False, "refused"
+    run_ids = waiting_runs(runs, *key)
+    if spent or not run_ids:
+        return full, "budget" if spent else ""
+    note, stop = NO_CANCEL_RIGHT, ""
+    # Fail closed: a setting without the minted right is a token without actions: write.
+    if conf.get("actions_write", False):
+        note, stop = cancel_pull_runs(env, key, numbers, run_ids, conf)
+    add_notes(notes, numbers, note)
+    return full, stop
+
+
+def add_note(notes, number, note):
+    """Append one note to a pull request's notes."""
+    notes[number] = f"{notes[number]}; {note}" if number in notes else note
+
+
+def add_notes(notes, numbers, note):
+    """Append one note, when there is one, to each pull request on a head."""
+    for number in numbers if note else ():
+        add_note(notes, number, note)
+
+
+def cancel_held_draft_runs(env, held_drafts, notes, conf):
+    """Cancel queued, pending, waiting and requested runs on every held draft's head.
+
+    An Actions refusal or a spent sweep budget ends the cancels; a refusal is noted on the
+    head it answered, after the runs already cancelled there.
+    """
+    if not held_drafts:
+        return
+    conf = conf or {}
+    by_head = {}
+    for pull in held_drafts:
+        by_head.setdefault((pull["headRefOid"], pull["headRefName"]), []).append(pull["number"])
+    first = held_drafts[0]["number"]
+    truncated, stop = False, ""
+    for key, numbers in by_head.items():
+        full, stop = cancel_head_runs(env, key, numbers, notes, conf)
+        truncated = truncated or full
+        if stop:
+            break
+    for note, on in ((MORE_RUNS_NOTE, truncated), (CANCEL_BUDGET_NOTE, stop == "budget")):
+        if on:
+            add_note(notes, first, note)
+
+
+def labelled_items(env, label, started):
+    """Open issues and pull requests with one label, every page up to MAX_PAGES of PULL_LIMIT.
+
+    Issues carrying a hold label must not push held drafts off the first page; a spent sweep
+    budget stops before the next page and keeps those read.
+    """
+    api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
+    items = []
+    for page in range(1, MAX_PAGES + 1):
+        if budget_spent(started):
+            break
+        query = urllib.parse.urlencode(
+            {"state": "open", "labels": label, "per_page": PULL_LIMIT, "page": page}
+        )
+        batch = call(f"{api}/issues?{query}", env["TRAIN_TOKEN"], "GET")
+        items += batch
+        if len(batch) < PULL_LIMIT:
+            break
+    return items
+
+
+def held_past_window(env, rows, conf):
+    """Open held drafts past the oldest PULL_LIMIT pull requests, found by hold label."""
+    started = conf.get("sweep_started")
+    listed = {pull["number"] for pull, _ in rows}
+    found = set()
+    for label in sorted(HOLD_LABELS):
+        found |= {
+            item["number"]
+            for item in labelled_items(env, label, started)
+            if "pull_request" in item and item.get("number") not in listed
+        }
+    held = []
+    for number in sorted(found):
+        if budget_spent(started):
+            break
+        head = held_draft_head(env, number, conf.get("dependency", ()))
+        if head is not None:
+            held.append({"number": number, "headRefOid": head[0], "headRefName": head[1]})
+    return held
+
+
+def apply_dependency_holds(env, rows, additions, removals, notes, conf=None, unread=False):
     """Share label, draft and ready writes; only the last remaining hold may ready a draft."""
     api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
     remaining = {pull["number"]: set(label_names(pull)) for pull, _ in rows}
@@ -1279,20 +1627,21 @@ def apply_dependency_holds(env, rows, additions, removals, notes):
             graphql(env, DRAFT, {"id": pull["id"]})
             drafts.add(number)
         changes.setdefault(number, []).append(note)
-    for pull, label, note in removals:
-        number = pull["number"]
-        remaining[number].discard(label)
-        if number in drafts and not remaining[number] & {SECURITY_HOLD_LABEL, SESSION_HOLD_LABEL}:
-            graphql(env, READY, {"id": pull["id"]})
-            drafts.remove(number)
-        name = urllib.parse.quote(label, safe="")
-        try:
-            call(f"{api}/issues/{number}/labels/{name}", env["TRAIN_TOKEN"], "DELETE")
-        except RefusedError as err:
-            if "HTTP 404" not in str(err):
-                raise
-        changes.setdefault(number, []).append(note)
+    apply_hold_removals(env, removals, remaining, drafts, changes, conf)
     notes.update({number: "; ".join(messages) for number, messages in changes.items()})
+    conf = conf or {}
+    # Only same-repository dependency branches are the train's: a hold label alone is not.
+    held_drafts = [
+        pull
+        for pull, _ in rows
+        if pull["number"] in drafts
+        and remaining[pull["number"]] & HOLD_LABELS
+        and pull["headRefName"].startswith(conf.get("dependency", ()))
+        and pull.get("isCrossRepository") is False
+    ]
+    if unread:
+        held_drafts += held_past_window(env, rows, conf)
+    cancel_held_draft_runs(env, held_drafts, notes, conf)
 
 
 def bot_identity(env, conf, token):
@@ -2340,6 +2689,11 @@ def report(name, repo, rows, notes, outcome):
     ]
     if repo["pullRequests"]["pageInfo"]["hasNextPage"]:
         lines += ["", "Only the 100 oldest open pull requests were read."]
+    listed = {pull["number"] for pull, _ in rows}
+    past = [number for number in notes if number not in listed]
+    if past:
+        lines += ["", "Held drafts past the pull requests read:", ""]
+        lines += [f"- #{note_cell(number)}: {note_cell(notes[number])}" for number in past]
     return lines
 
 
@@ -2540,13 +2894,36 @@ def unsigned_bot_entries(target, notes):
     ]
 
 
-def one(env, conf, installation, target, now, started):
-    """The train in one repository, with a token for that repository alone."""
-    rights = WRITE_RIGHTS if conf["switch"] == "on" else READ_RIGHTS
+def repository_rights(conf, installation):
+    """The token permissions for one repository, requesting actions write only when granted."""
+    if conf["switch"] != "on":
+        rights = READ_RIGHTS
+    elif (installation.get("permissions") or {}).get("actions") == "write":
+        rights = {**WRITE_RIGHTS, "actions": "write"}
+    else:
+        rights = WRITE_RIGHTS
     if conf["required_status"]:
         rights = {**rights, **STATUS_RIGHTS}
+    return rights
+
+
+def warn_cannot_cancel(installation, notes):
+    """Warn once per installation when queued runs on a held draft could not be cancelled."""
+    if installation.get("_cancel_warned") or not any(
+        NO_CANCEL_RIGHT in note for note in notes.values()
+    ):
+        return
+    installation["_cancel_warned"] = True
+    account = (installation.get("account") or {}).get("login") or "unknown"
+    annotate("warning", "Merge train cannot cancel", f"{account} has not accepted actions: write")
+
+
+def one(env, conf, installation, target, now, started):
+    """The train in one repository, with a token for that repository alone."""
+    rights = repository_rights(conf, installation)
     token = mint(env, conf, installation, rights, [target["name"]])
     local = {**env, "GITHUB_REPOSITORY": target["full_name"], "TRAIN_TOKEN": token}
+    conf = {**conf, "actions_write": rights.get("actions") == "write", "sweep_started": started}
     section_notes = []
     notes = {}
     reader = PullPageReader(started)
@@ -2561,6 +2938,8 @@ def one(env, conf, installation, target, now, started):
         err.unsigned_bots = unsigned_bot_entries(target, notes)
         raise
     finally:
+        # Before revoke, so a later refusal in this repository cannot skip the warning.
+        warn_cannot_cancel(installation, notes)
         revoke(env, token)
     moved = any(
         note.startswith(
