@@ -1303,10 +1303,11 @@ def run_read_refused(err):
 
 
 def cancel_run(env, run_id, started):
-    """Cancel one run that has not started: cancelled, skipped or stopped.
+    """Cancel one first-attempt run that has not started: cancelled, skipped or stopped.
 
     The sweep budget is checked before the status read and before the cancel. The status is
-    read again just before the cancel; HTTP 409 means it ended in between.
+    read again just before the cancel; HTTP 409 means it ended in between. A run re-run since
+    it was listed is a later attempt and is skipped.
     """
     if budget_spent(started):
         return "stopped"
@@ -1318,7 +1319,7 @@ def cancel_run(env, run_id, started):
         if "HTTP 404" not in str(err):
             raise
         return "skipped"
-    if run.get("status") not in CANCEL_STATUSES:
+    if run.get("status") not in CANCEL_STATUSES or run.get("run_attempt") != 1:
         return "skipped"
     if budget_spent(started):
         return "stopped"
@@ -1433,10 +1434,11 @@ def head_runs(env, sha, started):
 
 
 def waiting_runs(runs, sha, branch):
-    """Ids of the runs on this head SHA and branch that have not started, each once.
+    """Ids of the first-attempt runs on this head SHA and branch that have not started, each once.
 
-    A run created while the pages are read shifts later runs onto the next page, so a run
-    can be listed twice; one created after its page was read is found by the next sweep.
+    A later attempt is a re-run someone asked for, and release re-runs only first attempts,
+    so it stays. A run created while the pages are read shifts later runs onto the next page,
+    so a run can be listed twice; one created after its page was read is found by the next sweep.
     """
     return list(
         dict.fromkeys(
@@ -1445,6 +1447,7 @@ def waiting_runs(runs, sha, branch):
             if run.get("id") is not None
             and (run.get("head_sha"), run.get("head_branch")) == (sha, branch)
             and run.get("status") in CANCEL_STATUSES
+            and run.get("run_attempt") == 1
         )
     )
 

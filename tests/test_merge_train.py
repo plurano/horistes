@@ -571,6 +571,7 @@ class Forge:
         self.reruns: list[int] = []
         self.cancel_statuses: dict[int, int] = {}
         self.run_starts: dict[int, str] = {}
+        self.run_attempts: dict[int, int] = {}
 
     def _init_admission(self) -> None:
         """Initialize the request serialization and response admission state."""
@@ -1125,7 +1126,9 @@ class Forge:
         start = (page - 1) * per_page
         return 200, {
             "total_count": len(matching),
-            "workflow_runs": matching[start : start + per_page],
+            "workflow_runs": [
+                {"run_attempt": 1, **run} for run in matching[start : start + per_page]
+            ],
         }
 
     def action_run(self, header: str, full: str, run_id: int) -> tuple[int, dict]:
@@ -1139,7 +1142,9 @@ class Forge:
         self.run_reads.append(run_id)
         for run in self.runs:
             if run.get("repo", "fleet/app") == full and run.get("id") == run_id:
-                return 200, {"id": run_id, "status": self.run_starts.get(run_id, run["status"])}
+                attempt = self.run_attempts.get(run_id, run.get("run_attempt", 1))
+                status = self.run_starts.get(run_id, run["status"])
+                return 200, {"id": run_id, "status": status, "run_attempt": attempt}
         return 404, {"message": "Not Found"}
 
     def _open_nodes(self, full: str) -> list[dict]:
@@ -16170,6 +16175,52 @@ def test_t1_planted_undraft_redraft_cancels_queued_runs_on_held_head(tmp_path):
     assert "cancelled 3 queued runs on the held draft" in summary
 
 
+def later_attempt_forge(attempt):
+    """Held dependency update #1 with queued run 301 at the given attempt and queued run 302."""
+    update, session = session_pair()
+    update["labels"] = {"nodes": [{"name": SESSION}]}
+    forge = Forge(repository(update, session, rules=LINEAR))
+    head = {"head_sha": update["headRefOid"], "head_branch": update["headRefName"]}
+    forge.runs = [
+        {"id": 301, **head, "status": "queued", "run_attempt": attempt},
+        {"id": 302, **head, "status": "queued"},
+    ]
+    return forge
+
+
+def test_a_queued_later_attempt_on_a_held_draft_is_not_cancelled(tmp_path):
+    """A re-run someone asked for stays queued; release re-runs only first attempts."""
+    forge = later_attempt_forge(2)
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.cancels == [302]
+    assert 301 not in forge.run_reads
+    assert [run["status"] for run in forge.runs] == ["queued", "cancelled"]
+    assert "cancelled 1 queued runs on the held draft" in summary
+
+
+def test_a_run_re_run_after_it_was_listed_is_not_cancelled(tmp_path):
+    """The status re-read just before the cancel sees the new attempt and skips the run."""
+    forge = later_attempt_forge(1)
+    forge.run_attempts[301] = 2
+    done, _ = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.cancels == [302]
+    assert 301 in forge.run_reads
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [({"run_attempt": 1}, [7]), ({"run_attempt": 3}, []), ({}, [])],
+    ids=["first", "later", "missing"],
+)
+def test_waiting_runs_lists_only_first_attempts(tmp_path, monkeypatch, fields, expected):
+    """Positive, negative and boundary: an attempt number other than 1, or none, stays."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    run = {"id": 7, "head_sha": "a", "head_branch": "b", "status": "queued", **fields}
+    assert merge_train.waiting_runs([run], "a", "b") == expected
+
+
 def test_t2_fresh_hold_drafts_then_cancels(tmp_path):
     """t2: newly held dependency update with 1 queued run gets DRAFT then cancel."""
     update, session = session_pair()
@@ -16391,7 +16442,7 @@ def fake_cancel_call(calls):
         if method == "POST":
             return {}
         if url.endswith("/actions/runs/77"):
-            return {"id": 77, "status": "queued"}
+            return {"id": 77, "status": "queued", "run_attempt": 1}
         if url.endswith("/pulls/5"):
             return {
                 "state": "open",
@@ -16399,7 +16450,13 @@ def fake_cancel_call(calls):
                 "head": OWN_HEAD,
                 "labels": [{"name": SESSION}],
             }
-        run = {"id": 77, "head_sha": "a" * 40, "head_branch": "b", "status": "queued"}
+        run = {
+            "id": 77,
+            "head_sha": "a" * 40,
+            "head_branch": "b",
+            "status": "queued",
+            "run_attempt": 1,
+        }
         return {"workflow_runs": [run], "total_count": 1}
 
     return fake_call
@@ -16687,7 +16744,8 @@ def scripted_cancel_call(calls, answers):
 def two_queued_runs():
     """Runs 77 and 78, both queued on held head a*40 and branch b."""
     runs = [
-        {"id": n, "head_sha": "a" * 40, "head_branch": "b", "status": "queued"} for n in (77, 78)
+        {"id": n, "head_sha": "a" * 40, "head_branch": "b", "status": "queued", "run_attempt": 1}
+        for n in (77, 78)
     ]
     return {"workflow_runs": runs, "total_count": 2}
 
@@ -16723,7 +16781,7 @@ def test_run_gone_before_its_re_read_is_skipped_and_the_next_cancelled(tmp_path,
         ("GET", "actions/runs"): two_queued_runs(),
         ("GET", "pulls/5"): held_pull(),
         ("GET", "actions/runs/77"): gone,
-        ("GET", "actions/runs/78"): {"id": 78, "status": "queued"},
+        ("GET", "actions/runs/78"): {"id": 78, "status": "queued", "run_attempt": 1},
     }
     monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
     notes = {}
@@ -16739,8 +16797,8 @@ def test_pull_readied_between_cancels_keeps_the_rest_of_its_runs(tmp_path, monke
     answers = {
         ("GET", "actions/runs"): two_queued_runs(),
         ("GET", "pulls/5"): [held_pull(), held_pull(draft=False)],
-        ("GET", "actions/runs/77"): {"id": 77, "status": "queued"},
-        ("GET", "actions/runs/78"): {"id": 78, "status": "queued"},
+        ("GET", "actions/runs/77"): {"id": 77, "status": "queued", "run_attempt": 1},
+        ("GET", "actions/runs/78"): {"id": 78, "status": "queued", "run_attempt": 1},
     }
     monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
     notes = {}
@@ -16933,7 +16991,7 @@ def test_refusal_after_a_cancel_keeps_the_count_on_its_head(tmp_path, monkeypatc
     answers = {
         ("GET", "actions/runs"): two_queued_runs(),
         ("GET", "pulls/5"): [held_pull(), held_pull()],
-        ("GET", "actions/runs/77"): {"id": 77, "status": "queued"},
+        ("GET", "actions/runs/77"): {"id": 77, "status": "queued", "run_attempt": 1},
         ("GET", "actions/runs/78"): refused,
     }
     monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
@@ -16955,7 +17013,7 @@ def test_refused_run_list_is_noted_on_its_own_head_only(tmp_path, monkeypatch):
     answers = {
         ("GET", "actions/runs"): [first, refused],
         ("GET", "pulls/5"): held_pull(),
-        ("GET", "actions/runs/77"): {"id": 77, "status": "queued"},
+        ("GET", "actions/runs/77"): {"id": 77, "status": "queued", "run_attempt": 1},
     }
     monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
     held = [*HELD_FIVE, {"number": 6, "headRefOid": "c" * 40, "headRefName": "b"}]
@@ -16972,9 +17030,27 @@ def test_run_listed_twice_across_pages_is_cancelled_once(tmp_path, monkeypatch):
     mod = load_train(tmp_path, monkeypatch)
     assert mod.waiting_runs(
         [
-            {"id": 77, "head_sha": "a" * 40, "head_branch": "b", "status": "queued"},
-            {"id": 78, "head_sha": "a" * 40, "head_branch": "b", "status": "queued"},
-            {"id": 77, "head_sha": "a" * 40, "head_branch": "b", "status": "queued"},
+            {
+                "id": 77,
+                "head_sha": "a" * 40,
+                "head_branch": "b",
+                "status": "queued",
+                "run_attempt": 1,
+            },
+            {
+                "id": 78,
+                "head_sha": "a" * 40,
+                "head_branch": "b",
+                "status": "queued",
+                "run_attempt": 1,
+            },
+            {
+                "id": 77,
+                "head_sha": "a" * 40,
+                "head_branch": "b",
+                "status": "queued",
+                "run_attempt": 1,
+            },
         ],
         "a" * 40,
         "b",
