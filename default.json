@@ -1,7 +1,7 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "description": [
-    "Defaults for every repository of the family: the recommended base, a sign-off line on the commits of the bot, three days of waiting after a release except for a fix of a known vulnerability, which carries the label security for the merge train and is rebased as soon as it falls behind, no edit mark for the generated-file commits of the merge-train app, no merge by the bot, go mod tidy after a Go module update, and no proposal for the machine a job runs on; own releases of the family's organisations wait for no release age; digest updates of container images wait for no release age; forks of outside projects keep three days.",
+    "Defaults for every repository of the family: the recommended base, a sign-off line on the commits of the bot, three days of waiting after a release except for a fix of a known vulnerability, which carries the label security for the merge train and is rebased as soon as it falls behind and, for a Go module, may move the required version itself because go.mod holds no locked version, no edit mark for the generated-file commits of the merge-train app, no merge by the bot, go mod tidy after a Go module update, and no proposal for the machine a job runs on; own releases of the family's organisations wait for no release age; digest updates of container images wait for no release age; forks of outside projects keep three days.",
     "The PR header carries the repository template's description and verification checklist, with every box unticked; CI runs the required checks."
   ],
   "extends": [
@@ -16,6 +16,11 @@
       "security"
     ],
     "rebaseWhen": "behind-base-branch"
+  },
+  "gomod": {
+    "vulnerabilityAlerts": {
+      "rangeStrategy": "auto"
+    }
   },
   "automerge": false,
   "gitIgnoredAuthors": [
