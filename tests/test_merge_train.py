@@ -47,6 +47,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urldefrag, urljoin, urlsplit
 
 import pytest
+import yaml
 from conftest import ROOT, measured
 
 sys.path.insert(0, str(ROOT / "tools"))
@@ -94,12 +95,19 @@ SERIAL_GRACE_SECONDS = 0.5
 CLIENT_ID = "Iv23planted"
 WRITE = {
     "metadata": "read",
-    "actions": "read",
+    "actions": "write",
     "contents": "write",
     "pull_requests": "write",
     "workflows": "write",
     "checks": "read",
 }
+WRITE_READ_ACTIONS = {**WRITE, "actions": "read"}
+WRITE_TOKEN_RIGHTS = (
+    WRITE,
+    WRITE_READ_ACTIONS,
+    {**WRITE, "statuses": "read"},
+    {**WRITE_READ_ACTIONS, "statuses": "read"},
+)
 READ = {"metadata": "read", "contents": "read", "pull_requests": "read", "checks": "read"}
 STATUSES = {"statuses": "read"}
 ISSUES = {"issues": "write"}
@@ -535,6 +543,7 @@ class Forge:
         self.ungranted: set[int] = set()
         self.jobs: dict[int, list[dict]] = {}
         self.jobs_calls: list[int] = []
+        self._init_runs()
         # Queued HTTP faults by REST route or GraphQL operation name.
         self.rest_faults: dict[str | tuple[str, str, str], list[int | str | tuple[int, bytes]]] = {}
         self.fault_requests: list[tuple[str, str]] = []
@@ -549,6 +558,19 @@ class Forge:
         self.repository_bodies: dict[str, object] = {}
         self.repository_calls: list[tuple[int, str]] = []
         self.install(7, "fleet", app=list(reads))
+
+    def _init_runs(self) -> None:
+        """Initialize the workflow runs, their reads and the cancels the train sends."""
+        self.runs: list[dict] = []
+        self.runs_calls: list[tuple[str, str, str, int]] = []
+        self.pull_overrides: dict[int, dict] = {}
+        self.pull_reads: list[int] = []
+        self.issue_lists: list[str] = []
+        self.run_reads: list[int] = []
+        self.cancels: list[int] = []
+        self.cancel_statuses: dict[int, int] = {}
+        self.run_starts: dict[int, str] = {}
+        self.run_attempts: dict[int, int] = {}
 
     def _init_admission(self) -> None:
         """Initialize the request serialization and response admission state."""
@@ -625,9 +647,22 @@ class Forge:
         }
         self.artifacts.setdefault((repo, name), []).append(art)
 
-    def install(self, number: int, account: str, suspended: bool = False, **repos) -> None:
+    def install(
+        self,
+        number: int,
+        account: str,
+        suspended: bool = False,
+        permissions: dict | None = None,
+        **repos,
+    ) -> None:
         self.installations.append(
-            {"id": number, "account": account, "suspended": suspended, "repos": list(repos)}
+            {
+                "id": number,
+                "account": account,
+                "suspended": suspended,
+                "permissions": dict(WRITE if permissions is None else permissions),
+                "repos": list(repos),
+            }
         )
         for name, reads in repos.items():
             self.reads[f"{account}/{name}"] = list(reads)
@@ -671,10 +706,20 @@ class Forge:
         if names is None and body["permissions"] == {"metadata": "read"}:
             token = f"list-token-{number}"
             self.tokens[token] = ("list", number, None)
-        elif names is not None and number in self.ungranted:
-            return 422, {
-                "message": "The permissions requested are not granted to this installation."
-            }
+        elif names is not None and (
+            number in self.ungranted
+            or (
+                body["permissions"].get("actions") == "write"
+                and (inst.get("permissions") or {}).get("actions") != "write"
+            )
+        ):
+            # An installation that has not accepted the requested permissions
+            # answers HTTP 422 with the forge's ungranted-permissions message,
+            # matching the live endpoint when a token asks for actions: write
+            # while the installation only grants actions: read on its token
+            # request (decision records 0059 and 0106).
+            message = "The permissions requested are not granted to this installation."
+            return 422, {"message": message}
         elif "issues" in body["permissions"] and not self.issue_right:
             return 422, {"message": "The permissions requested are not granted."}
         elif names and len(names) == 1 and names[0] in inst["repos"]:
@@ -683,6 +728,8 @@ class Forge:
             self.tokens[token] = ("repo", number, full, body["permissions"])
         else:
             return 422, {"message": f"stand-in forge: token request {body} not expected"}
+        if token in self.revoked:
+            self.revoked.remove(token)
         return 201, {"token": token}
 
     def repo_of(self, header: str) -> tuple:
@@ -723,12 +770,16 @@ class Forge:
         full, rights = self.repo_of(header)
         mutation = GRAPHQL_MUTATIONS.get(operation)
         if mutation is not None:
-            assert rights in (WRITE, {**WRITE, **STATUSES}), rights
+            assert rights in WRITE_TOKEN_RIGHTS, rights
         if mutation == "convertPullRequestToDraft":
             self.write(full, ("draft", variables["id"]))
+            if not self.mutation_statuses.get("convertPullRequestToDraft"):
+                self._set_pull_draft(full, variables["id"], True)
             return {"data": {"convertPullRequestToDraft": {"pullRequest": {"isDraft": True}}}}
         if mutation == "markPullRequestReadyForReview":
             self.write(full, ("ready", variables["id"]))
+            if not self.mutation_statuses.get("markPullRequestReadyForReview"):
+                self._set_pull_draft(full, variables["id"], False)
             return {"data": {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": False}}}}
         if mutation == "disablePullRequestAutoMerge":
             self.write(full, ("disarm", variables["id"]))
@@ -1021,10 +1072,16 @@ class Forge:
         if full == "fleet/app":
             self.writes.append(write)
 
+    def _set_pull_draft(self, full: str, pull_id: str, is_draft: bool) -> None:
+        nodes = (self.active_reads.get(full) or {}).get("pullRequests", {}).get("nodes", [])
+        for node in nodes:
+            if node.get("id") == pull_id:
+                node["isDraft"] = is_draft
+
     def update(self, header: str, full: str, number: int, body: dict) -> tuple[int, dict]:
         """Record a branch update made with write rights; answer as queued, else accepted."""
         token_repo, rights = self.repo_of(header)
-        assert token_repo == full and rights in (WRITE, {**WRITE, **STATUSES}), (
+        assert token_repo == full and rights in WRITE_TOKEN_RIGHTS, (
             token_repo,
             rights,
             full,
@@ -1036,7 +1093,7 @@ class Forge:
     def run_jobs(self, header: str, full: str, run_id: int) -> tuple[int, dict]:
         """Record a jobs read made with write rights; return the jobs queued for that run."""
         token_repo, rights = self.repo_of(header)
-        assert token_repo == full and rights in (WRITE, {**WRITE, **STATUSES}), (
+        assert token_repo == full and rights in WRITE_TOKEN_RIGHTS, (
             token_repo,
             rights,
             full,
@@ -1044,10 +1101,114 @@ class Forge:
         self.jobs_calls.append(run_id)
         return 200, {"jobs": self.jobs.get(run_id, [])}
 
+    def action_runs(self, header: str, full: str, query: dict[str, list[str]]) -> tuple[int, dict]:
+        """List one page of workflow runs in full filtered by status or head, recording it."""
+        status = query.get("status", [""])[0]
+        head_sha = query.get("head_sha", [""])[0]
+        per_page = int(query.get("per_page", ["30"])[0])
+        page = int(query.get("page", ["1"])[0])
+        token_repo, rights = self.repo_of(header)
+        assert token_repo == full and rights.get("actions") in ("read", "write"), (
+            token_repo,
+            rights,
+            full,
+        )
+        assert per_page == 100, per_page
+        self.runs_calls.append((full, status, head_sha, page))
+        matching = [
+            run
+            for run in self.runs
+            if run.get("repo", "fleet/app") == full
+            and (not status or run.get("status") == status)
+            and (not head_sha or run.get("head_sha") == head_sha)
+        ]
+        start = (page - 1) * per_page
+        return 200, {
+            "total_count": len(matching),
+            "workflow_runs": [
+                {"run_attempt": 1, **run} for run in matching[start : start + per_page]
+            ],
+        }
+
+    def action_run(self, header: str, full: str, run_id: int) -> tuple[int, dict]:
+        """Read one workflow run's current status, recording the read."""
+        token_repo, rights = self.repo_of(header)
+        assert token_repo == full and rights.get("actions") in ("read", "write"), (
+            token_repo,
+            rights,
+            full,
+        )
+        self.run_reads.append(run_id)
+        for run in self.runs:
+            if run.get("repo", "fleet/app") == full and run.get("id") == run_id:
+                attempt = self.run_attempts.get(run_id, run.get("run_attempt", 1))
+                status = self.run_starts.get(run_id, run["status"])
+                return 200, {"id": run_id, "status": status, "run_attempt": attempt}
+        return 404, {"message": "Not Found"}
+
+    def _open_nodes(self, full: str) -> list[dict]:
+        return (self.active_reads.get(full) or {}).get("pullRequests", {}).get("nodes", [])
+
+    def pull_rest(self, header: str, full: str, number: int) -> tuple[int, dict]:
+        """Read one pull request as REST shows it, with any planted override, recording it."""
+        token_repo, _ = self.repo_of(header)
+        assert token_repo == full, (token_repo, full)
+        self.pull_reads.append(number)
+        for node in self._open_nodes(full):
+            if node.get("number") == number:
+                labels = [item["name"] for item in node.get("labels", {}).get("nodes", [])]
+                body = {
+                    "number": number,
+                    "state": "open",
+                    "draft": node["isDraft"],
+                    "head": {
+                        "sha": node["headRefOid"],
+                        "ref": node["headRefName"],
+                        "repo": {
+                            "full_name": "fork/app" if node.get("isCrossRepository") else full
+                        },
+                    },
+                    "labels": [{"name": name} for name in labels],
+                }
+                return 200, {**body, **self.pull_overrides.get(number, {})}
+        return 404, {"message": "Not Found"}
+
+    def issue_list(self, header: str, full: str, query: dict[str, list[str]]) -> tuple[int, list]:
+        """List open pull requests carrying every label asked for, as the issues list does."""
+        token_repo, _ = self.repo_of(header)
+        assert token_repo == full, (token_repo, full)
+        assert query.get("state") == ["open"] and query.get("per_page") == ["100"], query
+        wanted = query["labels"][0]
+        self.issue_lists.append(wanted)
+        items = []
+        for node in self._open_nodes(full):
+            labels = {item["name"] for item in node.get("labels", {}).get("nodes", [])}
+            if set(wanted.split(",")) <= labels:
+                items.append({"number": node["number"], "pull_request": {}})
+        return 200, items[:100]
+
+    def cancel_run(self, header: str, full: str, run_id: int) -> tuple[int, dict]:
+        """Cancel one workflow run with actions: write; record the cancel and update state."""
+        token_repo, rights = self.repo_of(header)
+        assert token_repo == full and rights.get("actions") == "write", (
+            token_repo,
+            rights,
+            full,
+        )
+        self.cancels.append(run_id)
+        self.write(full, ("cancel", run_id))
+        if run_id in self.cancel_statuses:
+            code = self.cancel_statuses[run_id]
+            return code, {"message": f"stand-in forge: cancel HTTP {code}"}
+        for run in self.runs:
+            if run.get("repo", "fleet/app") == full and run.get("id") == run_id:
+                run["status"] = "cancelled"
+        return 202, {}
+
     def label_write(self, header: str, full: str, write: tuple) -> tuple[int, dict]:
         """Record a label write made with write rights; removing a missing label is a 404."""
         token_repo, rights = self.repo_of(header)
-        assert token_repo == full and rights in (WRITE, {**WRITE, **STATUSES}), (
+        assert token_repo == full and rights in WRITE_TOKEN_RIGHTS, (
             token_repo,
             rights,
             full,
@@ -1057,6 +1218,17 @@ class Forge:
         if write[0] == "unlabel" and self.unlabel_status:
             return self.unlabel_status, {"message": "stand-in forge: label removal failed"}
         self.write(full, write)
+        nodes = (self.active_reads.get(full) or {}).get("pullRequests", {}).get("nodes", [])
+        for node in nodes:
+            if node.get("number") == write[1]:
+                current = [item["name"] for item in node.get("labels", {}).get("nodes", [])]
+                if write[0] == "label":
+                    for added in write[2:]:
+                        if added not in current:
+                            current.append(added)
+                elif write[0] == "unlabel":
+                    current = [name for name in current if name != write[2]]
+                node["labels"] = {"nodes": [{"name": name} for name in current]}
         return 200, {}
 
     def issue_write(self, header: str, full: str, write: tuple) -> tuple[int, dict]:
@@ -1071,6 +1243,7 @@ class Forge:
                 "id": i["id"],
                 "account": {"login": i["account"]},
                 "suspended_at": OLD if i["suspended"] else None,
+                "permissions": i["permissions"],
             }
             for i in self.installations
         ]
@@ -1114,6 +1287,9 @@ class Forge:
 
 ARTIFACTS_ROUTE = "GET /repos/{owner}/{repo}/actions/artifacts"
 JOBS_ROUTE = "GET /repos/{owner}/{repo}/actions/runs/{id}/jobs"
+RUN_ROUTE = "GET /repos/{owner}/{repo}/actions/runs/{id}"
+PULL_ROUTE = "GET /repos/{owner}/{repo}/pulls/{id}"
+ISSUES_ROUTE = "GET /repos/{owner}/{repo}/issues"
 INSTALLATION_REPOSITORIES_ROUTE = "GET /installation/repositories"
 REVOKE_ROUTE = "DELETE /installation/token"
 
@@ -1144,6 +1320,10 @@ def repository_route(parts, field, number, *, source):
             return ["actions", "artifacts", "{id}", "zip"]
         case ["actions", "runs", ident, "jobs"] if number(ident):
             return ["actions", "runs", "{id}", "jobs"]
+        case ["actions", "runs", ident, "cancel"] if number(ident):
+            return ["actions", "runs", "{id}", parts[-1]]
+        case ["actions", "runs", ident] if number(ident):
+            return ["actions", "runs", "{id}"]
     return parts
 
 
@@ -1619,11 +1799,34 @@ class Handler(BaseHTTPRequestHandler):
             full, _, tail = path.removeprefix("/repos/").partition("/actions/runs/")
             run_id = int(tail.removesuffix("/jobs"))
             self.answer(*self.server.forge.run_jobs(self.headers["Authorization"], full, run_id))
+        elif re.fullmatch(r"/repos/[^/]+/[^/]+/actions/runs", path):
+            full = path.removeprefix("/repos/").removesuffix("/actions/runs")
+            query = parse_qs(urlsplit(self.path).query)
+            self.answer(*self.server.forge.action_runs(self.headers["Authorization"], full, query))
+        elif self.route == RUN_ROUTE:
+            full, _, tail = path.removeprefix("/repos/").partition("/actions/runs/")
+            self.answer(
+                *self.server.forge.action_run(self.headers["Authorization"], full, int(tail))
+            )
+        elif self.route == PULL_ROUTE:
+            full, _, tail = path.removeprefix("/repos/").partition("/pulls/")
+            self.answer(
+                *self.server.forge.pull_rest(self.headers["Authorization"], full, int(tail))
+            )
+        elif self.route == ISSUES_ROUTE:
+            full = path.removeprefix("/repos/").removesuffix("/issues")
+            query = parse_qs(urlsplit(self.path).query)
+            self.answer(*self.server.forge.issue_list(self.headers["Authorization"], full, query))
         else:
             raise AssertionError(self.path)
 
     def _serve_post(self) -> None:
         """Serve REST POST requests after the common fault check."""
+        if re.fullmatch(r"/repos/[^/]+/[^/]+/actions/runs/\d+/cancel", self.path):
+            full, _, tail = self.path.removeprefix("/repos/").partition("/actions/runs/")
+            run_id = int(tail.removesuffix("/cancel"))
+            self.answer(*self.server.forge.cancel_run(self.headers["Authorization"], full, run_id))
+            return
         if self.path.startswith("/repos/") and self.path.endswith("/comments"):
             full, _, tail = self.path.removeprefix("/repos/").partition("/issues/")
             number = int(tail.removesuffix("/comments"))
@@ -1729,6 +1932,7 @@ REPORT_LINES = re.compile(
     r"- .+|Not reached within .*|No release run, the job matrix holds .*|"
     r"Release train off: .*|Release pull requests and releases next: .*|"
     r"Only the 100 oldest open pull requests were read\.|"
+    r"Held drafts past the pull requests read:|"
     r"Split open pull request page to .*|Closed issue #.*|note: .*"
 )
 REPORT_ANNOTATION = re.compile(r"::(?:error|warning|notice) title=(?:(?!::).)*::.*")
@@ -1990,6 +2194,7 @@ TRAIN_DEFAULTS = {
     "TRAIN_REQUIRED_STATUS": "",
     "TRAIN_SESSION_AUTHORS": "",
     "TRAIN_SESSION_HOLD_HOURS": "4",
+    "TRAIN_READY_BATCH": "1",
 }
 
 
@@ -5871,7 +6076,7 @@ def test_rights_token_carries_actions_read_and_storage_url_never_receives_author
     assert done.returncode == 0
     repo_token_mint = [m for m in forge.minted if m[1].get("repositories") == ["app"]]
     assert len(repo_token_mint) == 1
-    assert repo_token_mint[0][1]["permissions"]["actions"] == "read"
+    assert repo_token_mint[0][1]["permissions"]["actions"] == "write"
     assert len(forge.storage_auth_seen) == 0
 
 
@@ -12725,6 +12930,8 @@ ISSUE_COMMENT_ROUTE = "POST /repos/{owner}/{repo}/issues/{id}/comments"
 ISSUE_CLOSE_ROUTE = "PATCH /repos/{owner}/{repo}/issues/{id}"
 ADD_LABEL_ROUTE = "POST /repos/{owner}/{repo}/issues/{id}/labels"
 REMOVE_LABEL_ROUTE = "DELETE /repos/{owner}/{repo}/issues/{id}/labels/{label}"
+RUNS_ROUTE = "GET /repos/{owner}/{repo}/actions/runs"
+CANCEL_ROUTE = "POST /repos/{owner}/{repo}/actions/runs/{id}/cancel"
 
 FORGE_ISSUED_URLS = {
     ("download_artifact", "art['archive_download_url']"): (ARCHIVE_ROUTE,),
@@ -13253,6 +13460,36 @@ def dependency_hold_fault_forge():
     return Forge(repository(*held_pair(), rules=LINEAR))
 
 
+def held_draft_runs_fault_forge():
+    """A security update holds a dependency update whose head has one queued run."""
+    update, fix = held_pair()
+    forge = Forge(repository(update, fix, rules=LINEAR))
+    forge.runs = [
+        {
+            "id": 901,
+            "head_sha": update["headRefOid"],
+            "head_branch": update["headRefName"],
+            "status": "queued",
+        }
+    ]
+    return forge
+
+
+def window_held_fault_forge():
+    """A held draft past the 100 oldest open pull requests has one queued run."""
+    held = pull(101, "BLOCKED", headRefName="renovate/late", isDraft=True, labels=(SESSION,))
+    forge = Forge(repository(*(pull(n, "BLOCKED") for n in range(1, 101)), held, rules=LINEAR))
+    forge.runs = [
+        {
+            "id": 971,
+            "head_sha": held["headRefOid"],
+            "head_branch": held["headRefName"],
+            "status": "queued",
+        }
+    ]
+    return forge
+
+
 def unsigned_label_fault_forge():
     """An unsigned dependency update asks the update bot to recreate it."""
     forge = Forge(repository(unsigned_dep_pull(1, "CLEAN")))
@@ -13328,9 +13565,9 @@ FAULT_SCENARIOS = {
     **dict.fromkeys(
         ("Draft", f"{ADD_LABEL_ROUTE} [apply_dependency_holds]"), dependency_hold_fault_forge
     ),
-    **dict.fromkeys(
-        ("Ready", f"{REMOVE_LABEL_ROUTE} [apply_dependency_holds]"), HELD_DRAFT_SCENARIO
-    ),
+    **dict.fromkeys(("Ready", f"{REMOVE_LABEL_ROUTE} [apply_hold_removals]"), HELD_DRAFT_SCENARIO),
+    **dict.fromkeys((RUNS_ROUTE, RUN_ROUTE, CANCEL_ROUTE, PULL_ROUTE), held_draft_runs_fault_forge),
+    ISSUES_ROUTE: window_held_fault_forge,
     "Dequeue": functools.partial(pull_fault_forge, queue=True, isInMergeQueue=True),
     "Disarm": functools.partial(
         pull_fault_forge, "BLOCKED", autoMergeRequest=armed_squash("change 1 (#1)")
@@ -15875,3 +16112,953 @@ def test_hold_labels_setting_boundary(tmp_path):
     done, _ = train(tmp_path, forge, hold_labels="x" * 4096)
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == [landed(1)]
+
+
+def test_t1_planted_undraft_redraft_cancels_queued_runs_on_held_head(tmp_path):
+    """t1: person-readied session-held PR is drafted again and its 3 not-started runs cancelled."""
+    update, session = session_pair()
+    update["labels"] = {"nodes": [{"name": SESSION}]}
+    head = update["headRefOid"]
+    branch = update["headRefName"]
+    other_head = session["headRefOid"]
+    forge = Forge(repository(update, session, rules=LINEAR))
+    forge.runs = [
+        {"id": 101, "head_sha": head, "head_branch": branch, "status": "queued"},
+        {"id": 102, "head_sha": head, "head_branch": branch, "status": "queued"},
+        {"id": 103, "head_sha": head, "head_branch": branch, "status": "pending"},
+        {"id": 104, "head_sha": head, "head_branch": branch, "status": "in_progress"},
+        {
+            "id": 105,
+            "head_sha": other_head,
+            "head_branch": session["headRefName"],
+            "status": "queued",
+        },
+    ]
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [
+        ("draft", "PR_1"),
+        ("cancel", 101),
+        ("cancel", 102),
+        ("cancel", 103),
+    ], forge.writes
+    assert forge.cancels == [101, 102, 103]
+    remaining_on_head = [
+        r for r in forge.runs if r["head_sha"] == head and r["status"] in ("queued", "pending")
+    ]
+    assert len(remaining_on_head) == 0
+    assert [r["id"] for r in forge.runs if r["status"] != "cancelled"] == [104, 105]
+    assert "cancelled 3 queued runs on the held draft" in summary
+
+
+def later_attempt_forge(attempt):
+    """Held dependency update #1 with queued run 301 at the given attempt and queued run 302."""
+    update, session = session_pair()
+    update["labels"] = {"nodes": [{"name": SESSION}]}
+    forge = Forge(repository(update, session, rules=LINEAR))
+    head = {"head_sha": update["headRefOid"], "head_branch": update["headRefName"]}
+    forge.runs = [
+        {"id": 301, **head, "status": "queued", "run_attempt": attempt},
+        {"id": 302, **head, "status": "queued"},
+    ]
+    return forge
+
+
+def test_a_queued_later_attempt_on_a_held_draft_is_not_cancelled(tmp_path):
+    """A re-run someone asked for stays queued; release re-runs only first attempts."""
+    forge = later_attempt_forge(2)
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.cancels == [302]
+    assert 301 not in forge.run_reads
+    assert [run["status"] for run in forge.runs] == ["queued", "cancelled"]
+    assert "cancelled 1 queued runs on the held draft" in summary
+
+
+def test_a_run_re_run_after_it_was_listed_is_not_cancelled(tmp_path):
+    """The status re-read just before the cancel sees the new attempt and skips the run."""
+    forge = later_attempt_forge(1)
+    forge.run_attempts[301] = 2
+    done, _ = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.cancels == [302]
+    assert 301 in forge.run_reads
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [({"run_attempt": 1}, [7]), ({"run_attempt": 3}, []), ({}, [])],
+    ids=["first", "later", "missing"],
+)
+def test_waiting_runs_lists_only_first_attempts(tmp_path, monkeypatch, fields, expected):
+    """Positive, negative and boundary: an attempt number other than 1, or none, stays."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    run = {"id": 7, "head_sha": "a", "head_branch": "b", "status": "queued", **fields}
+    assert merge_train.waiting_runs([run], "a", "b") == expected
+
+
+def test_t2_fresh_hold_drafts_then_cancels(tmp_path):
+    """t2: newly held dependency update with 1 queued run gets DRAFT then cancel."""
+    update, session = session_pair()
+    forge = Forge(repository(update, session, rules=LINEAR))
+    forge.runs = [
+        {
+            "id": 201,
+            "head_sha": update["headRefOid"],
+            "head_branch": update["headRefName"],
+            "status": "queued",
+        }
+    ]
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [
+        ("label", 1, SESSION),
+        ("draft", "PR_1"),
+        ("cancel", 201),
+    ], forge.writes
+    assert forge.cancels == [201]
+    assert "cancelled 1 queued runs on the held draft" in summary
+
+
+def test_t3_no_actions_write_right_skips_cancel_and_warns_once(tmp_path):
+    """t3: installation with actions: read mints actions: read, skips cancel, warns once."""
+    update1, session1 = session_pair()
+    update2, session2 = session_pair()
+    forge = Forge(repository(update1, session1, rules=LINEAR))
+    forge.installations[0]["permissions"] = dict(WRITE_READ_ACTIONS)
+    forge.installations[0]["repos"].append("second")
+    forge.reads["fleet/second"] = [repository(update2, session2, rules=LINEAR)]
+    forge.runs = [
+        {
+            "id": 301,
+            "head_sha": update1["headRefOid"],
+            "head_branch": update1["headRefName"],
+            "status": "queued",
+            "repo": "fleet/app",
+        },
+        {
+            "id": 302,
+            "head_sha": update2["headRefOid"],
+            "head_branch": update2["headRefName"],
+            "status": "queued",
+            "repo": "fleet/second",
+        },
+    ]
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    repo_mints = [m for m in forge.minted if "repositories" in m[1]]
+    assert repo_mints == [
+        (7, {"permissions": WRITE_READ_ACTIONS, "repositories": ["app"]}),
+        (7, {"permissions": WRITE_READ_ACTIONS, "repositories": ["second"]}),
+    ]
+    assert forge.cancels == []
+    assert "queued runs not cancelled: the installation has not accepted actions: write" in summary
+    warnings = [
+        line
+        for line in done.stdout.splitlines()
+        if line.startswith("::warning title=Merge train cannot cancel::")
+    ]
+    assert len(warnings) == 1
+    assert "fleet" in warnings[0]
+
+
+def test_t4_person_draft_without_hold_label_is_not_cancelled(tmp_path):
+    """t4: a person draft without a train hold label has no runs cancelled."""
+    person_draft = pull(1, "BLOCKED", isDraft=True)
+    forge = Forge(repository(person_draft))
+    forge.runs = [
+        {
+            "id": 401,
+            "head_sha": person_draft["headRefOid"],
+            "head_branch": person_draft["headRefName"],
+            "status": "queued",
+        }
+    ]
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.cancels == []
+    assert forge.writes == []
+    assert "cancelled" not in summary
+
+
+def test_t5_ready_batch_releases_four_then_remaining_two_next_sweep(tmp_path):
+    """t5: 6 held drafts released with ready_batch 4 and 0 queued -> 4 readied, 2 next sweep."""
+    pulls = [
+        pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        for n in range(1, 7)
+    ]
+    forge = Forge(repository(*pulls, rules=LINEAR))
+    s1 = tmp_path / "s1"
+    s1.mkdir()
+    done1, summary1 = train(s1, forge, session_authors="lusoris", ready_batch="4")
+    assert done1.returncode == 0, done1.stdout + done1.stderr
+    assert forge.writes == [
+        ("ready", "PR_1"),
+        ("unlabel", 1, SESSION),
+        ("ready", "PR_2"),
+        ("unlabel", 2, SESSION),
+        ("ready", "PR_3"),
+        ("unlabel", 3, SESSION),
+        ("ready", "PR_4"),
+        ("unlabel", 4, SESSION),
+    ], forge.writes
+    assert summary1.count("release waits: ready batch full (4 of 4, 0 runs queued)") == 2
+    assert "| #5 | BLOCKED | release waits: ready batch full (4 of 4, 0 runs queued) |" in summary1
+    assert "| #6 | BLOCKED | release waits: ready batch full (4 of 4, 0 runs queued) |" in summary1
+
+    forge.writes.clear()
+    s2 = tmp_path / "s2"
+    s2.mkdir()
+    done2, summary2 = train(s2, forge, session_authors="lusoris", ready_batch="4")
+    assert done2.returncode == 0, done2.stdout + done2.stderr
+    assert forge.writes == [
+        ("ready", "PR_5"),
+        ("unlabel", 5, SESSION),
+        ("ready", "PR_6"),
+        ("unlabel", 6, SESSION),
+    ], forge.writes
+    assert "release waits" not in summary2
+
+
+@pytest.mark.parametrize(
+    ("queued_count", "expected_ready", "wait_note"),
+    [
+        (3, 1, "release waits: ready batch full (1 of 4, 3 runs queued)"),
+        (5, 0, "release waits: ready batch full (0 of 4, 5 runs queued)"),
+    ],
+    ids=["3-queued", "5-queued"],
+)
+def test_t6_ready_batch_boundary_with_queued_runs(
+    tmp_path, queued_count, expected_ready, wait_note
+):
+    """t6: ready_batch 4 with 3 queued runs readies 1; with 5 queued runs readies 0."""
+    pulls = [
+        pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        for n in range(1, 4)
+    ]
+    forge = Forge(repository(*pulls, rules=LINEAR))
+    forge.runs = [
+        {"id": 600 + i, "head_sha": "other-head", "status": "queued"} for i in range(queued_count)
+    ]
+    done, summary = train(tmp_path, forge, session_authors="lusoris", ready_batch="4")
+    assert done.returncode == 0, done.stdout + done.stderr
+    ready_writes = [w for w in forge.writes if w[0] == "ready"]
+    assert len(ready_writes) == expected_ready
+    assert summary.count(wait_note) == 3 - expected_ready
+
+
+@pytest.mark.parametrize("raw", ["0", "101", "x"])
+def test_t7_ready_batch_invalid_inputs_refused_by_name(tmp_path, raw):
+    """t7 negative: ready_batch '0', '101', 'x' refused by name before any forge call."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    done, _ = train(tmp_path, forge, ready_batch=raw)
+    assert done.returncode == 3, done.stdout + done.stderr
+    assert "ready_batch" in done.stdout
+    assert (forge.minted, forge.writes) == ([], [])
+
+
+@pytest.mark.parametrize("raw", ["1", "100"])
+def test_t7_ready_batch_boundary_inputs_accepted(tmp_path, raw):
+    """t7 positive boundary: ready_batch '1' and '100' accepted."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    done, _ = train(tmp_path, forge, ready_batch=raw)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [landed(1)]
+
+
+def test_t9_ready_batch_default_readies_one_held_draft_per_sweep(tmp_path):
+    """t9: workflow default ready_batch 1: two held drafts at 0 queued -> 1 readied, 1 waits."""
+    source = ROOT / ".github/workflows/merge-train.yml"
+    workflow = yaml.safe_load(source.read_text(encoding="utf-8"))
+    trigger = workflow.get("on", workflow.get(True))  # YAML 1.1 reads a bare "on" key as True
+    default = trigger["workflow_call"]["inputs"]["ready_batch"]["default"]
+    assert default == TRAIN_DEFAULTS["TRAIN_READY_BATCH"] == "1"
+    pulls = [
+        pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        for n in (1, 2)
+    ]
+    forge = Forge(repository(*pulls, rules=LINEAR))
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [("ready", "PR_1"), ("unlabel", 1, SESSION)], forge.writes
+    assert "| #2 | BLOCKED | release waits: ready batch full (1 of 1, 0 runs queued) |" in summary
+
+
+def test_t8_no_held_draft_reads_no_runs(tmp_path):
+    """t8: when the repository has no held draft, no GET to /actions/runs is made."""
+    forge = Forge(repository(pull(1, "CLEAN"), pull(2, "BLOCKED", isDraft=True)))
+    forge.runs = [
+        {"id": 801, "head_sha": f"{1:040x}", "head_branch": "feat/change-1", "status": "queued"}
+    ]
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.runs_calls == []
+    assert forge.cancels == []
+    assert forge.writes == [landed(1)]
+
+
+CANCEL_ENV = {
+    "GITHUB_REPOSITORY": "fleet/app",
+    "GITHUB_API_URL": "fixture",
+    "TRAIN_TOKEN": "fixture",
+}
+HELD_FIVE = [{"number": 5, "headRefOid": "a" * 40, "headRefName": "b"}]
+# Branch b stands for a dependency branch: only those are the train's to hold.
+CANCEL_CONF = {"actions_write": True, "dependency": ("b",)}
+OWN_HEAD = {"sha": "a" * 40, "ref": "b", "repo": {"full_name": "fleet/app"}}
+RUNS_KEY = ("GET", "/repos/{owner}/{repo}/actions/runs", "direct")
+REFUSED_RUNS = (403, b'{"message": "Resource not accessible by integration"}')
+
+
+def fake_cancel_call(calls):
+    """A call() stand-in: held draft #5 on head a*40 and branch b, one queued run 77."""
+
+    def fake_call(url, token, method="GET", *rest):
+        calls.append((method, url.rsplit("/", 1)[-1].partition("?")[0]))
+        if method == "POST":
+            return {}
+        if url.endswith("/actions/runs/77"):
+            return {"id": 77, "status": "queued", "run_attempt": 1}
+        if url.endswith("/pulls/5"):
+            return {
+                "state": "open",
+                "draft": True,
+                "head": OWN_HEAD,
+                "labels": [{"name": SESSION}],
+            }
+        run = {
+            "id": 77,
+            "head_sha": "a" * 40,
+            "head_branch": "b",
+            "status": "queued",
+            "run_attempt": 1,
+        }
+        return {"workflow_runs": [run], "total_count": 1}
+
+    return fake_call
+
+
+@pytest.mark.parametrize(
+    ("conf", "cancels"),
+    [(CANCEL_CONF, 1), ({}, 0), (None, 0), ({**CANCEL_CONF, "actions_write": False}, 0)],
+    ids=["write", "unset", "no-conf", "read"],
+)
+def test_held_draft_cancel_fails_closed_without_the_write_setting(
+    tmp_path, monkeypatch, conf, cancels
+):
+    """Only a setting that names actions: write cancels; a missing setting cancels nothing."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    monkeypatch.setattr(mod, "call", fake_cancel_call(calls))
+    notes = {}
+    mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, conf)
+    assert [call for call in calls if call[0] == "POST"] == [("POST", "cancel")] * cancels
+    expected = "cancelled 1 queued runs on the held draft" if cancels else mod.NO_CANCEL_RIGHT
+    assert notes == {5: expected}
+
+
+def test_cancel_409_not_counted_and_full_head_pages_noted(tmp_path):
+    """A 409 cancel is not counted as cancelled, and five full head pages note truncation."""
+    update, session = session_pair()
+    head, branch = update["headRefOid"], update["headRefName"]
+    forge = Forge(repository(update, session, rules=LINEAR))
+    forge.runs = [{"id": 901, "head_sha": head, "head_branch": branch, "status": "queued"}] + [
+        {"id": 1000 + i, "head_sha": head, "head_branch": branch, "status": "completed"}
+        for i in range(499)
+    ]
+    forge.cancel_statuses[901] = 409
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.cancels == [901]
+    assert "cancelled 0 queued runs on the held draft (1 started or ended first)" in summary
+    assert "more runs than 5 pages read on a held head" in summary
+    assert [call[3] for call in forge.runs_calls if call[2] == head] == [1, 2, 3, 4, 5]
+
+
+def test_held_run_behind_many_other_runs_is_read_by_its_head(tmp_path):
+    """600 queued runs elsewhere and 100 ended runs on the head still leave the held run found."""
+    update, session = session_pair()
+    head, branch = update["headRefOid"], update["headRefName"]
+    forge = Forge(repository(update, session, rules=LINEAR))
+    forge.runs = [
+        {"id": 2000 + i, "head_sha": "other", "head_branch": "x", "status": "queued"}
+        for i in range(600)
+    ]
+    forge.runs += [
+        {"id": 3000 + i, "head_sha": head, "head_branch": branch, "status": "completed"}
+        for i in range(100)
+    ]
+    forge.runs.append({"id": 950, "head_sha": head, "head_branch": branch, "status": "queued"})
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.cancels == [950]
+    assert [(call[2], call[3]) for call in forge.runs_calls] == [(head, 1), (head, 2)]
+    assert "cancelled 1 queued runs on the held draft" in summary
+    assert "more runs than" not in summary
+
+
+def test_run_started_after_the_list_is_not_cancelled(tmp_path):
+    """A run listed queued that is in_progress at the status re-read gets no cancel."""
+    update, session = session_pair()
+    head, branch = update["headRefOid"], update["headRefName"]
+    forge = Forge(repository(update, session, rules=LINEAR))
+    forge.runs = [
+        {"id": 111, "head_sha": head, "head_branch": branch, "status": "queued"},
+        {"id": 112, "head_sha": head, "head_branch": branch, "status": "queued"},
+    ]
+    forge.run_starts[111] = "in_progress"
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.run_reads == [111, 112]
+    assert forge.cancels == [112]
+    assert "cancelled 1 queued runs on the held draft (1 started or ended first)" in summary
+
+
+def test_run_on_another_branch_with_the_held_head_is_not_cancelled(tmp_path):
+    """Only runs on the held draft's own branch match; the same SHA elsewhere is left alone."""
+    update, session = session_pair()
+    head = update["headRefOid"]
+    forge = Forge(repository(update, session, rules=LINEAR))
+    forge.runs = [
+        {"id": 121, "head_sha": head, "head_branch": update["headRefName"], "status": "queued"},
+        {"id": 122, "head_sha": head, "head_branch": "main", "status": "queued"},
+    ]
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.cancels == [121]
+    assert [r["id"] for r in forge.runs if r["status"] == "queued"] == [122]
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"state": "closed"},
+        {"draft": False},
+        {"labels": []},
+        {"head": {"sha": "f" * 40, "ref": "renovate/go-snaps"}},
+    ],
+    ids=["closed", "readied", "unlabelled", "new-head"],
+)
+def test_pull_no_longer_held_at_the_re_read_keeps_its_runs(tmp_path, override):
+    """A held draft closed, readied, unlabelled or pushed after the snapshot keeps its runs."""
+    update, session = session_pair()
+    head, branch = update["headRefOid"], update["headRefName"]
+    forge = Forge(repository(update, session, rules=LINEAR))
+    forge.runs = [{"id": 131, "head_sha": head, "head_branch": branch, "status": "queued"}]
+    forge.pull_overrides[1] = override
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.pull_reads == [1]
+    assert forge.cancels == []
+    assert "runs kept: no longer an open held draft on this head" in summary
+
+
+def test_pull_still_held_at_the_re_read_has_its_runs_cancelled(tmp_path):
+    """The re-read of a still-held draft lets its queued run be cancelled."""
+    update, session = session_pair()
+    head, branch = update["headRefOid"], update["headRefName"]
+    forge = Forge(repository(update, session, rules=LINEAR))
+    forge.runs = [{"id": 132, "head_sha": head, "head_branch": branch, "status": "queued"}]
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.pull_reads == [1]
+    assert forge.cancels == [132]
+    assert "runs kept" not in summary
+
+
+@pytest.mark.parametrize(
+    ("spent_after", "sent"),
+    [(0, []), (1, ["runs"]), (2, ["runs", "5"]), (3, ["runs", "5", "77"])],
+    ids=["before-runs", "before-pull", "before-run", "before-cancel"],
+)
+def test_held_draft_cancel_stops_when_the_sweep_budget_is_spent(
+    tmp_path, monkeypatch, spent_after, sent
+):
+    """A spent sweep budget stops the next run read, pull re-read, run re-read or cancel."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    checks = iter([False] * spent_after + [True] * 20)
+    monkeypatch.setattr(mod, "call", fake_cancel_call(calls))
+    monkeypatch.setattr(mod, "over_budget", lambda started: next(checks))
+    notes = {}
+    conf = {**CANCEL_CONF, "sweep_started": 0.0}
+    mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, conf)
+    assert [call[1] for call in calls] == sent
+    assert notes == {5: mod.CANCEL_BUDGET_NOTE}
+
+
+@pytest.mark.parametrize(("spent", "reads"), [(True, 0), (False, 1)], ids=["spent", "open"])
+def test_release_waits_when_the_sweep_budget_is_spent(tmp_path, monkeypatch, spent, reads):
+    """A spent sweep budget reads no queued runs and readies no held draft."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    monkeypatch.setattr(mod, "call", fake_cancel_call(calls))
+    monkeypatch.setattr(mod, "graphql", lambda *args: calls.append(("READY", args[2]["id"])))
+    monkeypatch.setattr(mod, "over_budget", lambda started: spent)
+    drafts = {5}
+    changes = {}
+    removals = [({"number": 5, "id": "PR_5"}, SESSION, "released from the session hold")]
+    conf = {"ready_batch": 4, "sweep_started": 0.0}
+    mod.apply_hold_removals(CANCEL_ENV, removals, {5: {SESSION}}, drafts, changes, conf)
+    assert len([call for call in calls if call[1] == "runs"]) == reads
+    if spent:
+        assert (calls, drafts) == ([], {5})
+        assert changes == {5: [mod.RELEASE_BUDGET_NOTE]}
+    else:
+        assert ("READY", "PR_5") in calls and drafts == set()
+
+
+def test_refused_run_read_leaves_held_runs_and_the_repository_trains_on(tmp_path):
+    """HTTP 403 on the held head's run read is noted; the hold writes stand, nothing refuses."""
+    update, session = session_pair()
+    forge = Forge(repository(update, session, rules=LINEAR))
+    forge.runs = [
+        {
+            "id": 141,
+            "head_sha": update["headRefOid"],
+            "head_branch": update["headRefName"],
+            "status": "queued",
+        }
+    ]
+    forge.rest_faults[RUNS_KEY] = [REFUSED_RUNS]
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [("label", 1, SESSION), ("draft", "PR_1")], forge.writes
+    assert forge.cancels == []
+    assert "held draft runs not yet cancelled left alone: GET " in summary
+    assert "HTTP 403" in summary
+    assert "Refused:" not in summary
+
+
+def test_refused_run_read_with_another_status_still_refuses(tmp_path):
+    """HTTP 500 on the run read is not an Actions refusal: the repository is refused."""
+    update, session = session_pair()
+    forge = Forge(repository(update, session, rules=LINEAR))
+    forge.runs = [
+        {
+            "id": 142,
+            "head_sha": update["headRefOid"],
+            "head_branch": update["headRefName"],
+            "status": "queued",
+        }
+    ]
+    forge.rest_faults[RUNS_KEY] = [(500, b'{"message": "stand-in forge: HTTP 500"}')]
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert forge.cancels == []
+    assert "held draft runs not yet cancelled left alone" not in summary
+    assert "Refused:" in summary
+    assert "HTTP 500" in summary
+
+
+def test_refused_queue_read_releases_within_the_batch_and_notes_it(tmp_path):
+    """HTTP 403 on the queue count releases at most ready_batch drafts and says so."""
+    pulls = [
+        pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        for n in (1, 2)
+    ]
+    forge = Forge(repository(*pulls, rules=LINEAR))
+    forge.rest_faults[RUNS_KEY] = [REFUSED_RUNS]
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [("ready", "PR_1"), ("unlabel", 1, SESSION)], forge.writes
+    assert "released without the queue count: GET " in summary
+    assert "release waits: ready batch full (1 of 1, 0 runs queued)" in summary
+
+
+@pytest.mark.parametrize(("count", "label_reads"), [(100, 0), (101, 2)], ids=["full", "past"])
+def test_label_reads_only_past_a_full_window(tmp_path, count, label_reads):
+    """Hold labels are read only when open pull requests run past the 100 read."""
+    forge = Forge(repository(*(pull(n, "BLOCKED") for n in range(1, count + 1)), rules=LINEAR))
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert len(forge.issue_lists) == label_reads
+    assert sorted(forge.issue_lists) == sorted([HOLD, SESSION])[:label_reads]
+    assert forge.runs_calls == []
+    assert "Held drafts past" not in summary
+
+
+def test_held_draft_past_the_window_has_its_runs_cancelled(tmp_path):
+    """A held draft past the 100 oldest open pull requests is found by its label and swept."""
+    forge = window_held_fault_forge()
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.pull_reads == [101, 101]
+    assert forge.cancels == [971]
+    assert "Held drafts past the pull requests read:" in summary
+    assert "- #101: cancelled 1 queued runs on the held draft" in summary
+
+
+def held_pull(**override):
+    """A re-read pull request that is an open held draft on head a*40 and branch b."""
+    body = {"state": "open", "draft": True, "head": OWN_HEAD, "labels": [{"name": SESSION}]}
+    return {**body, **override}
+
+
+def scripted_cancel_call(calls, answers):
+    """A call() stand-in answering by (method, path) or, for issues, (method, path, label, page).
+
+    A list answer is consumed in order; an exception answer is raised.
+    """
+
+    def fake_call(url, token, method="GET", *rest):
+        path, _, query = url.split("/repos/fleet/app/", 1)[-1].partition("?")
+        calls.append((method, path))
+        key = (method, path)
+        if path == "issues":
+            asked = parse_qs(query)
+            key = (method, path, asked["labels"][0], asked.get("page", [""])[0])
+        answer = answers.get(key, [] if path == "issues" else {})
+        if isinstance(answer, list) and path != "issues":
+            answer = answer.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    return fake_call
+
+
+def two_queued_runs():
+    """Runs 77 and 78, both queued on held head a*40 and branch b."""
+    runs = [
+        {"id": n, "head_sha": "a" * 40, "head_branch": "b", "status": "queued", "run_attempt": 1}
+        for n in (77, 78)
+    ]
+    return {"workflow_runs": runs, "total_count": 2}
+
+
+def test_release_waits_when_the_budget_runs_out_after_the_queue_read(tmp_path, monkeypatch):
+    """The sweep budget is read again before every READY write, not only before the queue read."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    checks = iter([False, False, True])
+    monkeypatch.setattr(mod, "call", fake_cancel_call(calls))
+    monkeypatch.setattr(mod, "graphql", lambda *args: calls.append(("READY", args[2]["id"])))
+    monkeypatch.setattr(mod, "over_budget", lambda started: next(checks))
+    drafts = {5, 6}
+    changes = {}
+    removals = [
+        ({"number": n, "id": f"PR_{n}"}, SESSION, "released from the session hold") for n in (5, 6)
+    ]
+    conf = {"ready_batch": 4, "sweep_started": 0.0}
+    mod.apply_hold_removals(
+        CANCEL_ENV, removals, {5: {SESSION}, 6: {SESSION}}, drafts, changes, conf
+    )
+    assert [call for call in calls if call[0] == "READY"] == [("READY", "PR_5")]
+    assert drafts == {6}
+    assert changes[6] == [mod.RELEASE_BUDGET_NOTE]
+
+
+def test_run_gone_before_its_re_read_is_skipped_and_the_next_cancelled(tmp_path, monkeypatch):
+    """HTTP 404 on one run's re-read is a deleted run, not an Actions refusal."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    gone = mod.RefusedError("GET fixture/repos/fleet/app/actions/runs/77: HTTP 404 Not Found")
+    answers = {
+        ("GET", "actions/runs"): two_queued_runs(),
+        ("GET", "pulls/5"): held_pull(),
+        ("GET", "actions/runs/77"): gone,
+        ("GET", "actions/runs/78"): {"id": 78, "status": "queued", "run_attempt": 1},
+    }
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    notes = {}
+    mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, CANCEL_CONF)
+    assert [call for call in calls if call[0] == "POST"] == [("POST", "actions/runs/78/cancel")]
+    assert notes == {5: "cancelled 1 queued runs on the held draft (1 started or ended first)"}
+
+
+def test_pull_readied_between_cancels_keeps_the_rest_of_its_runs(tmp_path, monkeypatch):
+    """The held drafts on a head are re-read before every cancel, not only before the first."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    answers = {
+        ("GET", "actions/runs"): two_queued_runs(),
+        ("GET", "pulls/5"): [held_pull(), held_pull(draft=False)],
+        ("GET", "actions/runs/77"): {"id": 77, "status": "queued", "run_attempt": 1},
+        ("GET", "actions/runs/78"): {"id": 78, "status": "queued", "run_attempt": 1},
+    }
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    notes = {}
+    mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, CANCEL_CONF)
+    assert [call for call in calls if call[0] == "POST"] == [("POST", "actions/runs/77/cancel")]
+    assert notes == {5: f"cancelled 1 queued runs on the held draft; {mod.NOT_HELD_NOTE}"}
+
+
+def test_pull_gone_at_the_re_read_keeps_its_runs_without_a_refusal(tmp_path, monkeypatch):
+    """HTTP 404 on a held draft's re-read means it is no held draft: runs kept, no refusal note."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    gone = mod.RefusedError("GET fixture/repos/fleet/app/pulls/5: HTTP 404 Not Found")
+    answers = {("GET", "actions/runs"): two_queued_runs(), ("GET", "pulls/5"): gone}
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    notes = {}
+    mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, CANCEL_CONF)
+    assert [call for call in calls if call[0] == "POST"] == []
+    assert notes == {5: mod.NOT_HELD_NOTE}
+
+
+def test_vanished_draft_past_the_window_is_skipped(tmp_path, monkeypatch):
+    """A pull request found by hold label and gone at its re-read is skipped; the sweep goes on."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    labelled = [{"number": n, "pull_request": {}} for n in (1101, 1102)]
+    answers = {
+        ("GET", "issues", SESSION, "1"): labelled,
+        ("GET", "pulls/1101"): mod.RefusedError("GET pulls/1101: HTTP 404 Not Found"),
+        ("GET", "pulls/1102"): held_pull(head={**OWN_HEAD, "sha": "c" * 40}),
+    }
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    held = mod.held_past_window(CANCEL_ENV, [], CANCEL_CONF)
+    assert held == [{"number": 1102, "headRefOid": "c" * 40, "headRefName": "b"}]
+
+
+def test_every_held_draft_past_the_window_is_re_read(tmp_path, monkeypatch):
+    """More than PULL_LIMIT held drafts across both hold labels are all re-read and swept."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    answers = {
+        ("GET", "issues", HOLD, "1"): [
+            {"number": n, "pull_request": {}} for n in range(1001, 1061)
+        ],
+        ("GET", "issues", SESSION, "1"): [
+            {"number": n, "pull_request": {}} for n in range(1061, 1121)
+        ],
+    }
+    answers.update({("GET", f"pulls/{n}"): held_pull() for n in range(1001, 1121)})
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    held = mod.held_past_window(CANCEL_ENV, [], CANCEL_CONF)
+    assert [pull["number"] for pull in held] == list(range(1001, 1121))
+
+
+def test_labelled_issues_do_not_hide_held_drafts(tmp_path, monkeypatch):
+    """Issues carrying a hold label fill a whole page; the held draft on the next page is found."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    answers = {
+        ("GET", "issues", SESSION, "1"): [{"number": n} for n in range(1, 101)],
+        ("GET", "issues", SESSION, "2"): [{"number": 1101, "pull_request": {}}],
+        ("GET", "pulls/1101"): held_pull(),
+    }
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    held = mod.held_past_window(CANCEL_ENV, [], CANCEL_CONF)
+    assert [pull["number"] for pull in held] == [1101]
+    assert calls.count(("GET", "issues")) == 3
+
+
+def test_label_pages_stop_when_the_sweep_budget_is_spent(tmp_path, monkeypatch):
+    """A spent sweep budget stops before the next label page and re-reads nothing."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    checks = iter([False] + [True] * 20)
+    full_page = [{"number": n, "pull_request": {}} for n in range(1, 101)]
+    answers = {("GET", "issues", HOLD, "1"): full_page}
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    monkeypatch.setattr(mod, "over_budget", lambda started: next(checks))
+    assert mod.held_past_window(CANCEL_ENV, [], {**CANCEL_CONF, "sweep_started": 0.0}) == []
+    assert calls == [("GET", "issues")]
+
+
+def test_cancel_warning_survives_a_later_refusal(tmp_path, monkeypatch, capfd):
+    """A repository refused after its held-draft notes still warns about the missing right."""
+    mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "repository_rights", lambda conf, installation: {"actions": "read"})
+    monkeypatch.setattr(mod, "mint", lambda *args: "fixture")
+    monkeypatch.setattr(mod, "revoke", lambda *args: None)
+    monkeypatch.setattr(mod, "fetch", lambda *args: {})
+
+    def run(env, conf, repo, now, notes):
+        notes[5] = mod.NO_CANCEL_RIGHT
+        return [], notes, "ok"
+
+    def close_issues(*args):
+        raise mod.RefusedError("PATCH fixture/repos/fleet/app/issues/9: HTTP 500")
+
+    monkeypatch.setattr(mod, "run", run)
+    monkeypatch.setattr(mod, "close_issues", close_issues)
+    monkeypatch.setattr(mod, "unsigned_bot_entries", lambda target, notes: [])
+    target = {"name": "app", "full_name": "fleet/app"}
+    with pytest.raises(mod.RefusedError):
+        mod.one(CANCEL_ENV, {"switch": "on"}, {"account": {"login": "fleet"}}, target, None, 0.0)
+    out = capfd.readouterr().out
+    assert out.count("::warning title=Merge train cannot cancel::") == 1
+
+
+def test_sweep_budget_leaves_room_for_one_read_and_its_retries(tmp_path, monkeypatch):
+    """A read started just before the sweep budget ends, retries included, ends inside the job.
+
+    The budget is checked before a request starts, as graphql does; a started read is estimated at
+    READ_ATTEMPTS times TIMEOUT plus its backoffs (each whole attempt within TIMEOUT), which the
+    job timeout must still cover.
+    """
+    mod = load_train(tmp_path, monkeypatch)
+    workflow = yaml.safe_load(TRAIN.read_text(encoding="utf-8"))
+    job_seconds = workflow["jobs"]["train"]["timeout-minutes"] * 60
+    read_seconds = (
+        mod.READ_ATTEMPTS * mod.TIMEOUT + (mod.READ_ATTEMPTS - 1) * mod.READ_BACKOFF_SECONDS
+    )
+    assert mod.SWEEP_SECONDS + read_seconds < job_seconds
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"headRefName": "feat/person-change"},
+        {"headRefName": "renovate/go-snaps", "isCrossRepository": True},
+    ],
+    ids=["person-branch", "fork"],
+)
+def test_hold_label_on_a_draft_the_train_does_not_hold_cancels_nothing(tmp_path, fields):
+    """A hold label a person put on another draft reads and cancels none of its runs."""
+    held = pull(1, "BLOCKED", isDraft=True, labels=(SESSION,), **fields)
+    forge = Forge(repository(held, rules=LINEAR))
+    forge.runs = [
+        {
+            "id": 161,
+            "head_sha": held["headRefOid"],
+            "head_branch": held["headRefName"],
+            "status": "queued",
+        }
+    ]
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [call for call in forge.runs_calls if call[2] == held["headRefOid"]] == []
+    assert forge.cancels == []
+    assert "cancelled" not in summary
+
+
+@pytest.mark.parametrize(
+    ("head", "found"),
+    [
+        (OWN_HEAD, True),
+        ({**OWN_HEAD, "ref": "feat/person-change"}, False),
+        ({**OWN_HEAD, "repo": {"full_name": "fork/app"}}, False),
+        ({**OWN_HEAD, "repo": None}, False),
+        ({**OWN_HEAD, "repo": {"full_name": "FLEET/App"}}, True),
+    ],
+    ids=["dependency", "person-branch", "fork", "fork-deleted", "name-case"],
+)
+def test_past_the_window_only_dependency_branches_are_held(tmp_path, monkeypatch, head, found):
+    """A labelled draft past the window counts only on a dependency branch of this repository."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    answers = {
+        ("GET", "issues", SESSION, "1"): [{"number": 1101, "pull_request": {}}],
+        ("GET", "pulls/1101"): held_pull(head=head),
+    }
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    held = mod.held_past_window(CANCEL_ENV, [], CANCEL_CONF)
+    assert [pull["number"] for pull in held] == ([1101] if found else [])
+
+
+def test_without_dependency_branches_no_held_draft_is_swept(tmp_path, monkeypatch):
+    """A setting naming no dependency branch fails closed: no re-read lets a cancel through."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    monkeypatch.setattr(mod, "call", fake_cancel_call(calls))
+    notes = {}
+    mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, {"actions_write": True})
+    assert [call for call in calls if call[0] == "POST"] == []
+    assert notes == {5: mod.NOT_HELD_NOTE}
+
+
+def test_refusal_after_a_cancel_keeps_the_count_on_its_head(tmp_path, monkeypatch):
+    """HTTP 403 on the second run's re-read keeps the first cancel in the note of that head."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    refused = mod.RefusedError("GET fixture/repos/fleet/app/actions/runs/78: HTTP 403 Forbidden")
+    answers = {
+        ("GET", "actions/runs"): two_queued_runs(),
+        ("GET", "pulls/5"): [held_pull(), held_pull()],
+        ("GET", "actions/runs/77"): {"id": 77, "status": "queued", "run_attempt": 1},
+        ("GET", "actions/runs/78"): refused,
+    }
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    notes = {}
+    mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, CANCEL_CONF)
+    assert [call for call in calls if call[0] == "POST"] == [("POST", "actions/runs/77/cancel")]
+    assert notes == {
+        5: "cancelled 1 queued runs on the held draft; "
+        f"{mod.RUNS_REFUSED_NOTE}: GET fixture/repos/fleet/app/actions/runs/78: HTTP 403 Forbidden"
+    }
+
+
+def test_refused_pull_re_read_is_not_an_actions_refusal(tmp_path, monkeypatch):
+    """HTTP 403 on a held draft's re-read raises; only Actions calls are noted as refused."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    refused = mod.RefusedError("GET fixture/repos/fleet/app/pulls/5: HTTP 403 Forbidden")
+    answers = {
+        ("GET", "actions/runs"): two_queued_runs(),
+        ("GET", "pulls/5"): [held_pull(), refused],
+        ("GET", "actions/runs/77"): {"id": 77, "status": "queued", "run_attempt": 1},
+    }
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    notes = {}
+    with pytest.raises(mod.RefusedError, match="pulls/5: HTTP 403"):
+        mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, CANCEL_CONF)
+    assert [call for call in calls if call[0] == "POST"] == [("POST", "actions/runs/77/cancel")]
+    assert notes == {}
+
+
+def test_refused_run_list_is_noted_on_its_own_head_only(tmp_path, monkeypatch):
+    """HTTP 403 on the second head's run list leaves the first head's cancel note alone."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    refused = mod.RefusedError("GET fixture/repos/fleet/app/actions/runs: HTTP 403 Forbidden")
+    first = {"workflow_runs": [two_queued_runs()["workflow_runs"][0]], "total_count": 1}
+    answers = {
+        ("GET", "actions/runs"): [first, refused],
+        ("GET", "pulls/5"): held_pull(),
+        ("GET", "actions/runs/77"): {"id": 77, "status": "queued", "run_attempt": 1},
+    }
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    held = [*HELD_FIVE, {"number": 6, "headRefOid": "c" * 40, "headRefName": "b"}]
+    notes = {}
+    mod.cancel_held_draft_runs(CANCEL_ENV, held, notes, CANCEL_CONF)
+    assert notes == {
+        5: "cancelled 1 queued runs on the held draft",
+        6: f"{mod.RUNS_REFUSED_NOTE}: GET fixture/repos/fleet/app/actions/runs: HTTP 403 Forbidden",
+    }
+
+
+def test_run_listed_twice_across_pages_is_cancelled_once(tmp_path, monkeypatch):
+    """A run shifted onto the next page by a newer one is re-read and cancelled only once."""
+    mod = load_train(tmp_path, monkeypatch)
+    assert mod.waiting_runs(
+        [
+            {
+                "id": 77,
+                "head_sha": "a" * 40,
+                "head_branch": "b",
+                "status": "queued",
+                "run_attempt": 1,
+            },
+            {
+                "id": 78,
+                "head_sha": "a" * 40,
+                "head_branch": "b",
+                "status": "queued",
+                "run_attempt": 1,
+            },
+            {
+                "id": 77,
+                "head_sha": "a" * 40,
+                "head_branch": "b",
+                "status": "queued",
+                "run_attempt": 1,
+            },
+        ],
+        "a" * 40,
+        "b",
+    ) == [77, 78]
+
+
+@pytest.mark.parametrize(("spent", "sent"), [(True, []), (False, ["77", "cancel"])])
+def test_cancel_run_checks_the_budget_before_its_status_read(tmp_path, monkeypatch, spent, sent):
+    """cancel_run sends no run-status read once the sweep budget is spent."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    monkeypatch.setattr(mod, "call", fake_cancel_call(calls))
+    monkeypatch.setattr(mod, "over_budget", lambda started: spent)
+    outcome = mod.cancel_run(CANCEL_ENV, 77, 0.0)
+    assert outcome == ("stopped" if spent else "cancelled")
+    assert [call[1] for call in calls] == sent
