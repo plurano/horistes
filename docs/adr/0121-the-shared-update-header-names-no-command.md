@@ -29,8 +29,10 @@ template sets its own `prHeader` in its `renovate.json`
 from [`.github/pull_request_template.md`](../../.github/pull_request_template.md)
 in its own `renovate.json` and checks it with `pr_header_problems` in
 [`tests/test_update_bot.py`](../../tests/test_update_bot.py). The preset is
-checked separately with `neutral_header_problems`, which refuses any checklist
-item that contains a backtick (a command name).
+checked separately with `neutral_header_problems`, which refuses a checklist
+item that contains a backtick, a command that the repository template's
+checklist names in a code span (in any case, with or without backticks), or
+HISS wording (the word HISS or Power-of-10).
 
 ## Decision
 

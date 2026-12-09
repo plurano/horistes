@@ -703,8 +703,31 @@ def pr_header_problems(preset: dict) -> list[str]:
     return problems
 
 
+# The commands this repository's checklist names, lower-cased: the code spans
+# of the template's checklist items. A preset item naming one is refused with
+# or without backticks.
+TEMPLATE_COMMANDS = tuple(
+    span.lower() for item in PR_CHECKLIST for span in re.findall(r"`([^`]+)`", item)
+)
+HISS_WORDING = re.compile(r"\bhiss\b|\bpower-of-10\b", re.IGNORECASE)
+
+
+def checklist_item_problem(item: str) -> str | None:
+    """Why one whitespace-joined preset checklist item is not neutral, or None.
+
+    A backtick or a template command (any case) names a command; that wins over
+    HISS wording, the word HISS or Power-of-10 (any case).
+    """
+    lowered = item.lower()
+    if "`" in item or any(command in lowered for command in TEMPLATE_COMMANDS):
+        return f"names a command: {item}"
+    if HISS_WORDING.search(item):
+        return f"names HISS wording: {item}"
+    return None
+
+
 def neutral_header_problems(preset: dict) -> list[str]:
-    """Preset header problems: missing sections or a checklist item that names a command."""
+    """Preset header problems: missing or empty sections, a ticked box, or a non-neutral item."""
     header = preset.get("prHeader")
     if not isinstance(header, str) or not header.strip():
         return ["prHeader"]
@@ -715,8 +738,9 @@ def neutral_header_problems(preset: dict) -> list[str]:
     if re.search(r"\[[xX]\]", header):
         problems.append("ticked box")
     for item in PR_CHECKBOX.findall(header):
-        if "`" in item:
-            problems.append(f"names a command: {' '.join(item.split())}")
+        problem = checklist_item_problem(" ".join(item.split()))
+        if problem:
+            problems.append(problem)
     return problems
 
 
@@ -729,6 +753,54 @@ def test_planted_preset_header_naming_a_command_is_refused(item):
     header = PRESET["prHeader"] + f"\n{item}\n"
     problem = f"names a command: {' '.join(item.split())}"
     assert neutral_header_problems({**PRESET, "prHeader": header}) == [problem]
+
+
+def test_template_commands_are_the_checklist_code_spans():
+    spans = [re.search(r"`([^`]+)`", item).group(1) for item in COMMAND_CHECKLIST_ITEMS]
+    assert tuple(span.lower() for span in spans) == TEMPLATE_COMMANDS
+
+
+@pytest.mark.parametrize("item", COMMAND_CHECKLIST_ITEMS)
+def test_planted_preset_header_naming_a_plain_command_is_refused(item):
+    plain = item.replace("`", "")
+    header = PRESET["prHeader"] + f"\n{plain}\n"
+    problem = f"names a command: {' '.join(plain.split())}"
+    assert neutral_header_problems({**PRESET, "prHeader": header}) == [problem]
+
+
+def test_planted_preset_header_command_on_a_continuation_line_is_refused():
+    item = f"- [ ] Local verification passed:\n  {TEMPLATE_COMMANDS[0]}"
+    header = PRESET["prHeader"] + f"\n{item}\n"
+    problem = f"names a command: {' '.join(item.split())}"
+    assert neutral_header_problems({**PRESET, "prHeader": header}) == [problem]
+
+
+def test_planted_preset_header_upper_case_command_is_refused():
+    item = f"- [ ] Run {TEMPLATE_COMMANDS[0].upper()}"
+    header = PRESET["prHeader"] + f"\n{item}\n"
+    assert neutral_header_problems({**PRESET, "prHeader": header}) == [f"names a command: {item}"]
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "- [ ] No new HISS infractions",
+        "- [ ] No new NASA Power-of-10 infractions",
+        "- [ ] no new hiss findings",
+    ],
+)
+def test_planted_preset_header_hiss_wording_is_refused(item):
+    header = PRESET["prHeader"] + f"\n{item}\n"
+    problem = f"names HISS wording: {item}"
+    assert neutral_header_problems({**PRESET, "prHeader": header}) == [problem]
+
+
+@pytest.mark.parametrize(
+    "item", ["- [ ] Check this change by hand", "- [ ] No hissing noise in the logs"]
+)
+def test_neutral_item_with_hiss_inside_a_word_is_accepted(item):
+    header = PRESET["prHeader"] + f"\n{item}\n"
+    assert neutral_header_problems({**PRESET, "prHeader": header}) == []
 
 
 @pytest.mark.parametrize("mark", ["x", "X"])
