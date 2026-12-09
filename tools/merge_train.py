@@ -95,7 +95,9 @@ CANCEL_BUDGET_NOTE = "run cancels stopped: the sweep budget is spent"
 RELEASE_BUDGET_NOTE = "release waits: the sweep budget is spent"
 NOT_HELD_NOTE = "runs kept: no longer an open held draft on this head"
 QUEUE_UNREAD_NOTE = "released without the queue count"
-RUNS_REFUSED_NOTE = "held draft runs left alone"
+RUNS_REFUSED_NOTE = "held draft runs not yet cancelled left alone"
+RERUN_NOTE = "re-ran {} runs cancelled before they started"
+RERUN_REFUSED_NOTE = "runs not yet re-run left alone"
 # Refusals of run requests when Actions is off or not granted; others raise.
 RUN_READ_REFUSALS = ("HTTP 403", "HTTP 404")
 # Review states that block a session pull request whatever its checks do (record 0079).
@@ -1303,8 +1305,11 @@ def run_read_refused(err):
 def cancel_run(env, run_id, started):
     """Cancel one run that has not started: cancelled, skipped or stopped.
 
-    The status is read again just before the cancel; HTTP 409 means it ended in between.
+    The sweep budget is checked before the status read and before the cancel. The status is
+    read again just before the cancel; HTTP 409 means it ended in between.
     """
+    if budget_spent(started):
+        return "stopped"
     api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
     try:
         run = call(f"{api}/actions/runs/{run_id}", env["TRAIN_TOKEN"], "GET")
@@ -1324,6 +1329,29 @@ def cancel_run(env, run_id, started):
             raise
         return "skipped"
     return "cancelled"
+
+
+def rerun_run(env, run_id):
+    """Re-run one workflow run; a re-run needs no trigger type."""
+    api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
+    call(f"{api}/actions/runs/{run_id}/rerun", env["TRAIN_TOKEN"], "POST")
+
+
+def rerun_runs(env, runs):
+    """Re-run released runs the train cancelled before they started; the pull request's note.
+
+    HTTP 403 or 404 (Actions off or not granted) is noted after the runs re-run so far.
+    """
+    done = 0
+    try:
+        for run in runs:
+            rerun_run(env, run)
+            done += 1
+    except RefusedError as err:
+        if not run_read_refused(err):
+            raise
+        return f"{RERUN_NOTE.format(done)}; {RERUN_REFUSED_NOTE}: {str(err).splitlines()[0]}"
+    return RERUN_NOTE.format(done)
 
 
 def budget_spent(started):
@@ -1405,17 +1433,34 @@ def head_runs(env, sha, started):
 
 
 def waiting_runs(runs, sha, branch):
-    """Ids of the runs on this head SHA and branch that have not started."""
-    return [
-        run["id"]
-        for run in runs
-        if run.get("id") is not None
-        and (run.get("head_sha"), run.get("head_branch")) == (sha, branch)
-        and run.get("status") in CANCEL_STATUSES
-    ]
+    """Ids of the runs on this head SHA and branch that have not started, each once.
+
+    A run created while the pages are read shifts later runs onto the next page, so a run
+    can be listed twice; one created after its page was read is found by the next sweep.
+    """
+    return list(
+        dict.fromkeys(
+            run["id"]
+            for run in runs
+            if run.get("id") is not None
+            and (run.get("head_sha"), run.get("head_branch")) == (sha, branch)
+            and run.get("status") in CANCEL_STATUSES
+        )
+    )
 
 
-def held_draft_head(env, number):
+def train_branch(env, head, prefixes):
+    """Whether a REST head is a dependency branch in this repository, the only kind the train holds.
+
+    A person who may label pull requests can put a hold label on any draft; the label alone
+    does not make a pull request the train's to cancel runs on.
+    """
+    own = (head.get("repo") or {}).get("full_name") or ""
+    ref = head.get("ref") or ""
+    return own.casefold() == env["GITHUB_REPOSITORY"].casefold() and ref.startswith(prefixes)
+
+
+def held_draft_head(env, number, prefixes):
     """Re-read one pull request; its (head SHA, branch) while an open held draft, else None."""
     api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
     try:
@@ -1429,15 +1474,17 @@ def held_draft_head(env, number):
     if pull.get("state") != "open" or pull.get("draft") is not True or not labels & HOLD_LABELS:
         return None
     head = pull.get("head") or {}
+    if not train_branch(env, head, prefixes):
+        return None
     return head.get("sha"), head.get("ref")
 
 
-def held_check(env, key, numbers, started):
+def held_check(env, key, numbers, conf):
     """Re-read every pull request on one head; (NOT_HELD_NOTE or "", stopped)."""
     for number in numbers:
-        if budget_spent(started):
+        if budget_spent(conf.get("sweep_started")):
             return "", True
-        if held_draft_head(env, number) != key:
+        if held_draft_head(env, number, conf.get("dependency", ())) != key:
             return NOT_HELD_NOTE, False
     return "", False
 
@@ -1455,41 +1502,56 @@ def cancel_note(counts, kept):
     return "; ".join(parts)
 
 
-def cancel_pull_runs(env, key, numbers, run_ids, started):
-    """Cancel one held head's runs, re-reading its pull requests before each; (note, stopped).
+def refused_note(err):
+    """The note for the runs an Actions refusal leaves alone."""
+    return f"{RUNS_REFUSED_NOTE}: {str(err).splitlines()[0]}"
 
-    A person may ready, close or push a pull request between two cancels; the forge still
-    leaves a gap between the last re-read and the cancel it allows.
+
+def cancel_pull_runs(env, key, numbers, run_ids, conf):
+    """Cancel one held head's runs, re-reading its pull requests before each; (note, stop).
+
+    stop is "budget" or "refused" when the sweep's cancels end on this head, else "". A refusal
+    keeps the count of the runs already cancelled. A person may ready, close or push a pull
+    request between two cancels; the forge still leaves a gap between the last re-read and
+    the cancel it allows.
     """
     counts = {"cancelled": 0, "skipped": 0}
-    kept, stopped = "", False
-    for run_id in run_ids:
-        kept, stopped = held_check(env, key, numbers, started)
-        if kept or stopped:
-            break
-        outcome = "stopped" if budget_spent(started) else cancel_run(env, run_id, started)
-        if outcome == "stopped":
-            stopped = True
-            break
-        counts[outcome] += 1
-    return cancel_note(counts, kept), stopped
+    kept, stop = "", ""
+    try:
+        for run_id in run_ids:
+            kept, spent = held_check(env, key, numbers, conf)
+            if kept:
+                break
+            outcome = "stopped" if spent else cancel_run(env, run_id, conf.get("sweep_started"))
+            if outcome == "stopped":
+                stop = "budget"
+                break
+            counts[outcome] += 1
+    except RefusedError as err:
+        if not run_read_refused(err):
+            raise
+        kept, stop = refused_note(err), "refused"
+    return cancel_note(counts, kept), stop
 
 
 def cancel_head_runs(env, key, numbers, notes, conf):
-    """Cancel the not-started runs on one held head; (last page full, stopped)."""
-    started = conf.get("sweep_started")
-    runs, full, stopped = head_runs(env, key[0], started)
+    """Cancel the not-started runs on one held head; (last page full, stop)."""
+    try:
+        runs, full, spent = head_runs(env, key[0], conf.get("sweep_started"))
+    except RefusedError as err:
+        if not run_read_refused(err):
+            raise
+        add_notes(notes, numbers, refused_note(err))
+        return False, "refused"
     run_ids = waiting_runs(runs, *key)
-    if stopped or not run_ids:
-        return full, stopped
-    note = NO_CANCEL_RIGHT
+    if spent or not run_ids:
+        return full, "budget" if spent else ""
+    note, stop = NO_CANCEL_RIGHT, ""
     # Fail closed: a setting without the minted right is a token without actions: write.
     if conf.get("actions_write", False):
-        note, stopped = cancel_pull_runs(env, key, numbers, run_ids, started)
-    if note:
-        for number in numbers:
-            add_note(notes, number, note)
-    return full, stopped
+        note, stop = cancel_pull_runs(env, key, numbers, run_ids, conf)
+    add_notes(notes, numbers, note)
+    return full, stop
 
 
 def add_note(notes, number, note):
@@ -1497,8 +1559,18 @@ def add_note(notes, number, note):
     notes[number] = f"{notes[number]}; {note}" if number in notes else note
 
 
+def add_notes(notes, numbers, note):
+    """Append one note, when there is one, to each pull request on a head."""
+    for number in numbers if note else ():
+        add_note(notes, number, note)
+
+
 def cancel_held_draft_runs(env, held_drafts, notes, conf):
-    """Cancel queued, pending, waiting and requested runs on every held draft's head."""
+    """Cancel queued, pending, waiting and requested runs on every held draft's head.
+
+    An Actions refusal or a spent sweep budget ends the cancels; a refusal is noted on the
+    head it answered, after the runs already cancelled there.
+    """
     if not held_drafts:
         return
     conf = conf or {}
@@ -1506,18 +1578,13 @@ def cancel_held_draft_runs(env, held_drafts, notes, conf):
     for pull in held_drafts:
         by_head.setdefault((pull["headRefOid"], pull["headRefName"]), []).append(pull["number"])
     first = held_drafts[0]["number"]
-    truncated = stopped = False
-    try:
-        for key, numbers in by_head.items():
-            full, stopped = cancel_head_runs(env, key, numbers, notes, conf)
-            truncated = truncated or full
-            if stopped:
-                break
-    except RefusedError as err:
-        if not run_read_refused(err):
-            raise
-        add_note(notes, first, f"{RUNS_REFUSED_NOTE}: {str(err).splitlines()[0]}")
-    for note, on in ((MORE_RUNS_NOTE, truncated), (CANCEL_BUDGET_NOTE, stopped)):
+    truncated, stop = False, ""
+    for key, numbers in by_head.items():
+        full, stop = cancel_head_runs(env, key, numbers, notes, conf)
+        truncated = truncated or full
+        if stop:
+            break
+    for note, on in ((MORE_RUNS_NOTE, truncated), (CANCEL_BUDGET_NOTE, stop == "budget")):
         if on:
             add_note(notes, first, note)
 
@@ -1543,8 +1610,9 @@ def labelled_items(env, label, started):
     return items
 
 
-def held_past_window(env, rows, started):
+def held_past_window(env, rows, conf):
     """Open held drafts past the oldest PULL_LIMIT pull requests, found by hold label."""
+    started = conf.get("sweep_started")
     listed = {pull["number"] for pull, _ in rows}
     found = set()
     for label in sorted(HOLD_LABELS):
@@ -1557,7 +1625,7 @@ def held_past_window(env, rows, started):
     for number in sorted(found):
         if budget_spent(started):
             break
-        head = held_draft_head(env, number)
+        head = held_draft_head(env, number, conf.get("dependency", ()))
         if head is not None:
             held.append({"number": number, "headRefOid": head[0], "headRefName": head[1]})
     return held
@@ -1581,13 +1649,18 @@ def apply_dependency_holds(env, rows, additions, removals, notes, conf=None, unr
         changes.setdefault(number, []).append(note)
     apply_hold_removals(env, removals, remaining, drafts, changes, conf)
     notes.update({number: "; ".join(messages) for number, messages in changes.items()})
+    conf = conf or {}
+    # Only same-repository dependency branches are the train's: a hold label alone is not.
     held_drafts = [
         pull
         for pull, _ in rows
-        if pull["number"] in drafts and remaining[pull["number"]] & HOLD_LABELS
+        if pull["number"] in drafts
+        and remaining[pull["number"]] & HOLD_LABELS
+        and pull["headRefName"].startswith(conf.get("dependency", ()))
+        and pull.get("isCrossRepository") is False
     ]
     if unread:
-        held_drafts += held_past_window(env, rows, (conf or {}).get("sweep_started"))
+        held_drafts += held_past_window(env, rows, conf)
     cancel_held_draft_runs(env, held_drafts, notes, conf)
 
 
@@ -2611,8 +2684,14 @@ def serve_pending(env, conf, repo, served, notes, now, lease):
     holding = [pull["number"] for pull, reason in served if in_flight(pull, reason)]
     if holding:
         return f"#{holding[0]} is armed and in flight"
+    rerun = partial(rerun_runs, env) if conf.get("actions_write", False) else None
     outcome = refresh(
-        served, notes, lambda run: run_jobs(env, run), lambda pull: toggle_refresh(env, pull), conf
+        served,
+        notes,
+        lambda run: run_jobs(env, run),
+        lambda pull: toggle_refresh(env, pull),
+        conf,
+        rerun,
     )
     if not outcome:
         advance(env, conf, repo, served, notes, check_retry)
