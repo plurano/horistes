@@ -14,23 +14,29 @@ runs:
   using: composite
   steps:
     - name: Mutate the changed code
+      id: mutate
       env:
         BASE_SHA: ${{ inputs.base-sha }}
         HEAD_SHA: ${{ inputs.head-sha }}
       run: |
+        workspace=$(mktemp -d "$RUNNER_TEMP/rust-mutation.XXXXXXXX")
+        printf 'workspace=%s\n' "$workspace" >> "$GITHUB_OUTPUT"
         cargo mutants --version
-        git diff --end-of-options "$BASE_SHA...$HEAD_SHA" -- '*.rs' > "$RUNNER_TEMP/pr.diff"
-        if [ ! -s "$RUNNER_TEMP/pr.diff" ]; then
+        git diff --end-of-options "$BASE_SHA...$HEAD_SHA" -- '*.rs' > "$workspace/pr.diff"
+        if [ ! -s "$workspace/pr.diff" ]; then
           echo "No Rust change; nothing to mutate." >> "$GITHUB_STEP_SUMMARY"
           exit 0
         fi
-        cargo mutants --in-diff "$RUNNER_TEMP/pr.diff" --timeout 300 \
-          --all-features --cargo-arg=--locked -o "$RUNNER_TEMP"
+        cargo mutants --in-diff "$workspace/pr.diff" --timeout 300 \
+          --all-features --cargo-arg=--locked -o "$workspace"
       shell: bash
     - name: Summarise missed mutants
       if: always()
+      env:
+        WORKSPACE: ${{ steps.mutate.outputs.workspace }}
       run: |
-        out="$RUNNER_TEMP/mutants.out"
+        [ -n "$WORKSPACE" ] || exit 0
+        out="$WORKSPACE/mutants.out"
         [ -d "$out" ] || exit 0
         for kind in caught missed timeout unviable; do
           printf '%s: %s\n' "$kind" "$(wc -l < "$out/$kind.txt")"
