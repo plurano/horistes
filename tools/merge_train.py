@@ -3045,11 +3045,12 @@ def release_is_off(target, conf, resolved):
 
 
 def refuse_required_status(installation, target, context, tally, refusals, reason):
-    """Count and report one repository refused for its required status permission."""
+    """Count and report a repository affected by a refused token request with statuses: read."""
     tally["refused"] += 1
     refusals.append(
         f"{target['full_name']}: required status {context}: "
-        f"installation {installation['id']} has not accepted statuses: read: {reason}"
+        f"installation {installation['id']} refused the token request "
+        f"that adds statuses: read: {reason}"
     )
 
 

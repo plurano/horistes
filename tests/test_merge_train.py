@@ -12080,7 +12080,7 @@ def test_status_right_refusal_still_lands_plain_repository(tmp_path):
     assert forge.where == [("fleet/plain", landed(2))]
     assert (
         "::error title=Merge train refused::fleet/gated: required status ctx: "
-        "installation 7 has not accepted statuses: read"
+        "installation 7 refused the token request that adds statuses: read: "
     ) in done.stdout
     assert "| fleet | 2 | 1 | 0 | 1 |" in summary
 
@@ -12099,11 +12099,12 @@ def test_status_right_refusal_avoids_second_gated_token_request(tmp_path):
     ]
     assert forge.where == [("fleet/plain", landed(3))]
     for repo, context in (("gated", "ctx"), ("second", "check")):
-        prefix = (
-            f"::error title=Merge train refused::fleet/{repo}: required status {context}: "
-            "installation 7 has not accepted statuses: read"
-        )
+        prefix = f"::error title=Merge train refused::fleet/{repo}: required status {context}: "
         (refusal,) = [line for line in done.stdout.splitlines() if line.startswith(prefix)]
+        assert "has not accepted statuses: read" not in refusal
+        assert refusal.startswith(
+            f"{prefix}installation 7 refused the token request that adds statuses: read: "
+        )
         assert "The permissions requested are not granted to this installation." in refusal
     assert "| fleet | 3 | 1 | 0 | 2 |" in summary
 
