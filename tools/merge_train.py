@@ -2046,7 +2046,8 @@ def disarm_red_scanning(env, rows, notes, conf):
         cause = has_red_code_scanning(pull) or auto_merge_hold(pull, reason, conf)
         if cause:
             graphql(env, DISARM, {"id": pull["id"]})
-            pull["autoMergeRequest"] = None
+            if needs_publication(pull, conf):
+                pull["autoMergeRequest"] = None
             notes[pull["number"]] = f"disarmed: {cause}"
 
 
