@@ -31,10 +31,13 @@ in the summary. When the label is the cause, the summary records
 
 `re_arm_drifted` skips pull requests carrying those same labels, so a title
 change cannot re-arm a pull request disarmed earlier in the sweep.
+Both steps treat a label connection read short of its `totalCount` as a hold
+because the hold label may be past the first page.
 
 ## Consequences
 
 - A pull request read with a hold label ends each successful sweep unarmed.
+- A pull request with an incomplete label read stays disarmed until its labels fit one page.
 - After the hold label is removed, the train can arm the pull request on a
   later update or land it directly when it is CLEAN.
 - The forge can still merge an armed pull request between a push and the

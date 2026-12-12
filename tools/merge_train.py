@@ -300,6 +300,7 @@ SKIP_UNSIGNED_STILL = (
 SKIP_UNSIGNED_LABELS_INCOMPLETE = (
     "skipped: dependency update without Signed-off-by, labels not fully read, no recreate asked"
 )
+HOLD_LABELS_INCOMPLETE = "labels not fully read"
 SKIP_UNSIGNED_HEAD_MOVED = (
     "skipped: dependency update without Signed-off-by, head moved since the sweep read, "
     "no recreate asked"
@@ -1975,12 +1976,14 @@ def re_arm_after_review(env, conf, pull, notes):
 
 
 def auto_merge_hold(pull, reason, conf):
-    """Return the review, status or label hold reason for auto-merge."""
+    """Return the auto-merge hold reason, including for an incomplete label read."""
     cause = (reason if reason.startswith(REVIEW_BODY) else None) or required_status_hold(pull, conf)
     if cause:
         return cause
     label = min(label_names(pull) & (conf["hold"] | HOLD_LABELS), default=None)
-    return f"labelled {label}" if label is not None else None
+    if label is not None:
+        return f"labelled {label}"
+    return None if labels_complete(pull) else HOLD_LABELS_INCOMPLETE
 
 
 def re_arm_drifted(env, conf, served, held, notes):

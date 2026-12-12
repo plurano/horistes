@@ -8372,6 +8372,53 @@ def test_unarmed_pull_with_hold_label_has_no_write(tmp_path):
     assert forge.writes == []
 
 
+def test_armed_pull_with_incomplete_label_read_is_disarmed(tmp_path):
+    """Disarm when an unread label might be a hold label."""
+    labels = tuple(f"other-label-{i}" for i in range(50))
+    pull_node = pull(1, "BLOCKED", labels=labels, autoMergeRequest=armed_squash("change 1 (#1)"))
+    pull_node["labels"]["totalCount"] = 51
+    forge = Forge(repository(pull_node))
+    done, summary = train(tmp_path, forge, required_status="", review_bots="")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [disarmed(1)]
+    assert "disarmed: labels not fully read |" in summary
+
+
+def test_retitled_armed_pull_with_incomplete_label_read_is_disarmed_once(tmp_path):
+    """Skip headline refresh when an unread label might be a hold label."""
+    labels = tuple(f"other-label-{i}" for i in range(50))
+    pull_node = pull(1, "BLOCKED", labels=labels, autoMergeRequest=armed_squash())
+    pull_node["labels"]["totalCount"] = 51
+    forge = Forge(repository(pull_node))
+    done, summary = train(tmp_path, forge, required_status="", review_bots="")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [disarmed(1)]
+    assert "disarmed: labels not fully read |" in summary
+
+
+def test_read_hold_label_takes_priority_over_incomplete_label_read(tmp_path):
+    """Name the read hold label even when the label connection is incomplete."""
+    labels = ("hold", *(f"other-label-{i}" for i in range(49)))
+    pull_node = pull(1, "BLOCKED", labels=labels, autoMergeRequest=armed_squash("change 1 (#1)"))
+    pull_node["labels"]["totalCount"] = 51
+    forge = Forge(repository(pull_node))
+    done, summary = train(tmp_path, forge, required_status="", review_bots="")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [disarmed(1)]
+    assert "disarmed: labelled hold |" in summary
+
+
+def test_unarmed_pull_with_incomplete_label_read_has_no_write(tmp_path):
+    """An incomplete label read does not need a disarm when auto-merge is off."""
+    labels = tuple(f"other-label-{i}" for i in range(50))
+    pull_node = pull(1, "BLOCKED", labels=labels)
+    pull_node["labels"]["totalCount"] = 51
+    forge = Forge(repository(pull_node))
+    done, _ = train(tmp_path, forge, required_status="", review_bots="")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+
+
 def test_armed_pull_with_label_outside_hold_set_has_no_write(tmp_path):
     """An unrelated label leaves auto-merge on while checks are pending."""
     waiting = pull(
@@ -15180,7 +15227,8 @@ def test_retry_hold_all_held_conflict_keeps_other_holds(tmp_path):
 def test_retry_hold_urgent_after_spent_budget_is_updated(tmp_path):
     forge = retry_behind_forge(6, range(2, 6))
     forge.reads["fleet/app"][0]["pullRequests"]["nodes"][-1]["labels"] = {
-        "nodes": [{"name": "merge-train: urgent"}]
+        "totalCount": 1,
+        "nodes": [{"name": "merge-train: urgent"}],
     }
     forge.update_answers[1] = (422, f"{CONFLICT}.")
     done, summary = train(tmp_path, forge)
@@ -15221,7 +15269,8 @@ def test_retry_hold_all_held_in_flight_keeps_other_holds(tmp_path):
 def test_retry_hold_deferral_ends_advancement_before_later_urgent(tmp_path):
     forge = retry_behind_forge(7, range(2, 6))
     forge.reads["fleet/app"][0]["pullRequests"]["nodes"][-1]["labels"] = {
-        "nodes": [{"name": "merge-train: urgent"}]
+        "totalCount": 1,
+        "nodes": [{"name": "merge-train: urgent"}],
     }
     forge.update_answers[1] = (422, f"{CONFLICT}.")
     done, summary = train(tmp_path, forge)
