@@ -58,11 +58,11 @@
 #   Once no such security update is open, the train marks the held pull
 #   requests ready again and removes the label. A held pull request a person
 #   marks ready keeps the label and is not held again (decision record 0062).
-# - When `required_status` names a commit status context, a pull request whose
-#   head commit lacks that context or reports a state other than SUCCESS is
-#   held from landing, an armed pull request held by it is disarmed and a
-#   queued one is dequeued (decision record 0076). While the check is active,
-#   the train never arms auto-merge. An empty input turns the check off.
+# - `required_status` takes whitespace-separated `owner/repo=context` entries
+#   and at most one bare context as a fallback (decision record 0123).
+#   Where a context resolves, the train holds pull requests without SUCCESS
+#   on the head commit, disarms or dequeues held ones and skips arming
+#   auto-merge (decision record 0076). An empty input turns the check off.
 # - After that write, it closes the open issues that the pull requests it
 #   merged in the last 7 days name as closed (`Closes #N` and the forge's
 #   other closing forms): the forge leaves them open when the app merges, and
@@ -115,7 +115,7 @@
 # signs a JWT of the app (openssl, the key through a pipe, never a file).
 # For every repository the job mints a token limited to that repository, with
 # contents, pull requests and workflows write, checks and actions read, commit
-# statuses read when required_status is set (read rights only when `switch` is off),
+# statuses read when a context resolves for that repository (read rights only when `switch` is off),
 # and revokes it when the repository is done.
 # Only when an issue is to be closed, a second token for that repository
 # carries issues write alone, for the comment and the close.
@@ -239,9 +239,11 @@ on:
         default: "1"
       required_status:
         description: >-
-          Commit status context the head commit must report as success before
-          the train updates or lands a pull request; while it is set the train
-          arms none. Empty turns the check off.
+          Whitespace-separated owner/repo=context entries and at most one bare
+          context as a fallback. Repository names are matched case-insensitively.
+          Context names cannot contain whitespace. Where a context resolves, the
+          head must report it as SUCCESS before the train updates or lands a pull
+          request, and the train skips arming auto-merge. Empty turns the check off.
         type: string
         required: false
         default: ""
@@ -309,6 +311,7 @@ jobs:
           REQUIRED_STATUS_NAME = re.compile(
               r"^[A-Za-z0-9](?:[A-Za-z0-9._/: -]{0,98}[A-Za-z0-9._/:-])?$"
           )
+          REQUIRED_STATUS_REPOSITORY = re.compile(r"[A-Za-z0-9][A-Za-z0-9-]*/[A-Za-z0-9._-]+")
 
 
           class NoSignOffError(ValueError):
@@ -807,13 +810,27 @@ jobs:
 
 
           def check_required_status(raw, error_cls=ValueError):
-              """Status context required on the head commit, or empty string when off."""
-              name = (raw or "").strip()
-              if not name:
-                  return ""
-              if not REQUIRED_STATUS_NAME.match(name):
-                  raise error_cls(f"required_status {raw!r} is not a status context name")
-              return name
+              """Return the bare fallback and overrides keyed by casefolded repository names."""
+              default = ""
+              overrides = {}
+              for token in (raw or "").split():
+                  repository, separator, context = token.partition("=")
+                  if not separator:
+                      context = repository
+                  if not REQUIRED_STATUS_NAME.fullmatch(context):
+                      raise error_cls(f"required_status {context!r} is not a status context name")
+                  if not separator:
+                      if default:
+                          raise error_cls("required_status accepts at most one bare context")
+                      default = context
+                      continue
+                  if not REQUIRED_STATUS_REPOSITORY.fullmatch(repository):
+                      raise error_cls(f"required_status repository {repository!r} is not owner/repo")
+                  key = repository.casefold()
+                  if key in overrides:
+                      raise error_cls(f"required_status duplicate repository {repository!r}")
+                  overrides[key] = context
+              return default, overrides
 
 
           QUERY = """
