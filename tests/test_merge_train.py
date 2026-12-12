@@ -8329,6 +8329,60 @@ def armed_squash(headline: str = "old title (#1)", method: str = "SQUASH") -> di
     return {"enabledAt": OLD, "commitHeadline": headline, "mergeMethod": method}
 
 
+@pytest.mark.parametrize(
+    ("labels", "held_label"),
+    [
+        pytest.param(("hold",), "hold", id="configured"),
+        pytest.param((HOLD,), HOLD, id="security"),
+        pytest.param((SESSION,), SESSION, id="session"),
+        pytest.param(("hold", "do-not-merge"), "do-not-merge", id="first-sorted"),
+    ],
+)
+def test_armed_pull_with_hold_label_is_disarmed(tmp_path, labels, held_label):
+    """Disarm for a configured or managed hold, using the first label in sorted order."""
+    held = pull(1, "CLEAN", labels=labels, autoMergeRequest=armed_squash("change 1 (#1)"))
+    forge = Forge(repository(held))
+    done, summary = train(
+        tmp_path, forge, required_status="", review_bots="", session_authors="lusoris"
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    if held_label in (HOLD, SESSION):
+        # With no waiting security or session pull request, the sweep also releases its label.
+        assert forge.writes == [disarmed(1), ("unlabel", 1, held_label)]
+    else:
+        assert forge.writes == [disarmed(1)]
+        assert f"disarmed: labelled {held_label} |" in summary
+
+
+def test_armed_pull_with_hold_label_and_title_drift_is_disarmed_once(tmp_path):
+    """A held retitled pull request stays disarmed through the headline refresh step."""
+    held = pull(1, "CLEAN", labels=("hold",), autoMergeRequest=armed_squash())
+    forge = Forge(repository(held))
+    done, summary = train(tmp_path, forge, required_status="", review_bots="")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [disarmed(1)]
+    assert "disarmed: labelled hold |" in summary
+
+
+def test_unarmed_pull_with_hold_label_has_no_write(tmp_path):
+    """A hold keeps a clean pull request idle when auto-merge is already off."""
+    forge = Forge(repository(pull(1, "CLEAN", labels=("hold",))))
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+
+
+def test_armed_pull_with_label_outside_hold_set_has_no_write(tmp_path):
+    """An unrelated label leaves auto-merge on while checks are pending."""
+    waiting = pull(
+        1, "BLOCKED", labels=("documentation",), autoMergeRequest=armed_squash("change 1 (#1)")
+    )
+    forge = Forge(repository(waiting))
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+
+
 def test_retitled_armed_pull_request_is_re_armed_with_new_headline(tmp_path):
     """An armed pull request retitled after arming is disarmed and armed again (ADR-0064)."""
     retitled = pull(

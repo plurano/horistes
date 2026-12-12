@@ -112,3 +112,4 @@ record that supersedes it.
 | [0119](0119-an-exception-whose-cause-stays-open-renews-in-category-d.md) | 2026-12-08 | An exception whose cause stays open renews in category D | Accepted |
 | [0120](0120-a-go-vulnerability-fix-may-move-the-required-version.md) | 2026-12-08 | A Go vulnerability fix may move the required version | Accepted |
 | [0121](0121-the-shared-update-header-names-no-command.md) | 2026-11-23 | The shared update header names no command | Accepted |
+| [0122](0122-the-train-disarms-an-armed-pull-request-a-hold-label-covers.md) | 2026-12-10 | The train disarms an armed pull request a hold label covers | Accepted |

@@ -69,6 +69,8 @@
 #   that holds for auto-merges the forge carries out for the app too
 #   (decision record 0039). Same repository only; an issue reopened after the
 #   merge stays open.
+# - An armed pull request with a label in `hold_labels` or a managed security
+#   or session hold label is disarmed (decision record 0122).
 #
 # Left alone: drafts, superseded pull requests (label `superseded`, a body
 # that says "Superseded by #N", or another open pull request whose body says
