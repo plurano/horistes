@@ -33,6 +33,7 @@ in the summary. When the label is the cause, the summary records
 change cannot re-arm a pull request disarmed earlier in the sweep.
 Both steps treat a label connection read short of its `totalCount` as a hold
 because the hold label may be past the first page.
+The arming step also skips a pull request whose labels were not fully read.
 
 ## Consequences
 

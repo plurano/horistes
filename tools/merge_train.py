@@ -1209,10 +1209,15 @@ def advance(env, conf, repo, rows, notes, check_retry=None):
     While `required_status` or `review_bots` is set an armed pull request is disarmed
     before its update: auto-merge would otherwise land the new head before the train
     reads its status or listed review (decision records 0076 and 0092).
+    An incomplete label read blocks arming and keeps a disarmed pull request idle.
     """
     for pull, arming in updatable(repo, rows, notes, conf)[:PULL_LIMIT]:
         if arming and has_red_code_scanning(pull):
             notes[pull["number"]] = "not armed: code-scanning check failed"
+            continue
+        if (arming or pull["autoMergeRequest"]) and not labels_complete(pull):
+            if arming:
+                notes[pull["number"]] = HOLD_LABELS_INCOMPLETE
             continue
         hold = check_retry(pull) if check_retry is not None else None
         if hold is RETRY_DEFERRED:

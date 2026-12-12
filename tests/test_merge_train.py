@@ -3226,6 +3226,37 @@ def test_behind_pull_request_is_armed_and_updated(tmp_path):
     assert "| #1 | BEHIND | armed, updated from the default branch |" in summary
 
 
+def test_behind_with_incomplete_labels_is_not_armed_or_updated(tmp_path):
+    labels = tuple(f"other-label-{i}" for i in range(50))
+    pull_node = pull(1, "BEHIND", labels=labels)
+    pull_node["labels"]["totalCount"] = 51
+    forge = Forge(repository(pull_node))
+    done, summary = train(tmp_path, forge, required_status="", review_bots="")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert "| #1 | BEHIND | labels not fully read |" in summary
+
+
+def test_behind_with_incomplete_labels_leaves_next_pull_eligible(tmp_path):
+    labels = tuple(f"other-label-{i}" for i in range(50))
+    pull_node = pull(1, "BEHIND", labels=labels)
+    pull_node["labels"]["totalCount"] = 51
+    forge = Forge(repository(pull_node, pull(2, "BEHIND")))
+    done, _ = train(tmp_path, forge, required_status="", review_bots="")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [armed(2), updated(2)]
+
+
+def test_armed_behind_with_incomplete_labels_is_only_disarmed(tmp_path):
+    labels = tuple(f"other-label-{i}" for i in range(50))
+    pull_node = pull(1, "BEHIND", labels=labels, autoMergeRequest=armed_squash("change 1 (#1)"))
+    pull_node["labels"]["totalCount"] = 51
+    forge = Forge(repository(pull_node))
+    done, _ = train(tmp_path, forge, required_status="", review_bots="")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [disarmed(1)]
+
+
 def test_unarmed_behind_is_not_updated_without_auto_merge(tmp_path):
     forge = Forge(repository(pull(1, "BEHIND"), auto_merge=False))
     done, summary = train(tmp_path, forge)
