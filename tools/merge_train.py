@@ -300,6 +300,7 @@ SKIP_UNSIGNED_STILL = (
 SKIP_UNSIGNED_LABELS_INCOMPLETE = (
     "skipped: dependency update without Signed-off-by, labels not fully read, no recreate asked"
 )
+HOLD_LABELS_INCOMPLETE = "labels not fully read"
 SKIP_UNSIGNED_HEAD_MOVED = (
     "skipped: dependency update without Signed-off-by, head moved since the sweep read, "
     "no recreate asked"
@@ -1208,10 +1209,15 @@ def advance(env, conf, repo, rows, notes, check_retry=None):
     While `required_status` or `review_bots` is set an armed pull request is disarmed
     before its update: auto-merge would otherwise land the new head before the train
     reads its status or listed review (decision records 0076 and 0092).
+    An incomplete label read blocks arming and keeps a disarmed pull request idle.
     """
     for pull, arming in updatable(repo, rows, notes, conf)[:PULL_LIMIT]:
         if arming and has_red_code_scanning(pull):
             notes[pull["number"]] = "not armed: code-scanning check failed"
+            continue
+        if (arming or pull["autoMergeRequest"]) and not labels_complete(pull):
+            if arming:
+                notes[pull["number"]] = HOLD_LABELS_INCOMPLETE
             continue
         hold = check_retry(pull) if check_retry is not None else None
         if hold is RETRY_DEFERRED:
@@ -1974,15 +1980,26 @@ def re_arm_after_review(env, conf, pull, notes):
     return f"re-armed #{pull['number']}"
 
 
+def auto_merge_hold(pull, reason, conf):
+    """Return the auto-merge hold reason, including for an incomplete label read."""
+    cause = (reason if reason.startswith(REVIEW_BODY) else None) or required_status_hold(pull, conf)
+    if cause:
+        return cause
+    label = min(label_names(pull) & (conf["hold"] | HOLD_LABELS), default=None)
+    if label is not None:
+        return f"labelled {label}"
+    return None if labels_complete(pull) else HOLD_LABELS_INCOMPLETE
+
+
 def re_arm_drifted(env, conf, served, held, notes):
-    """Re-arm an armed squash pull request whose headline drifted from its title.
+    """Refresh a drifted squash headline on an armed pull request without a hold.
 
     With required_status or review_bots, disarm for direct landing by the train.
     Otherwise read reviews again before disarming and re-arming; a held review or
     lack of sign-off ends the run disarmed, so later steps do not read it as armed.
     """
     for pull, reason in served[:PULL_LIMIT]:
-        if reason.startswith(REVIEW_BODY) or required_status_hold(pull, conf):
+        if auto_merge_hold(pull, reason, conf):
             continue
         if pull["number"] in held or not drifted(pull, conf):
             continue
@@ -2002,12 +2019,7 @@ def re_arm_drifted(env, conf, served, held, notes):
 
 
 def disarm_red_scanning(env, rows, notes, conf):
-    """Disarm or dequeue a pull request a hold covers.
-
-    Auto-merge comes off where red code scanning, a review body or the required status
-    holds the pull request; a queued one the required status holds leaves the merge
-    queue (decision record 0076).
-    """
+    """Disarm or dequeue a held pull request (decision records 0068, 0070, 0076 and 0122)."""
     for pull, reason in rows:
         if pull.get("isInMergeQueue"):
             status_hold = required_status_hold(pull, conf)
@@ -2016,11 +2028,7 @@ def disarm_red_scanning(env, rows, notes, conf):
                 notes[pull["number"]] = f"dequeued: {status_hold}"
         if not pull.get("autoMergeRequest"):
             continue
-        cause = (
-            has_red_code_scanning(pull)
-            or (reason if reason.startswith(REVIEW_BODY) else None)
-            or required_status_hold(pull, conf)
-        )
+        cause = has_red_code_scanning(pull) or auto_merge_hold(pull, reason, conf)
         if cause:
             graphql(env, DISARM, {"id": pull["id"]})
             notes[pull["number"]] = f"disarmed: {cause}"
