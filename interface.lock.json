@@ -209,6 +209,11 @@
           "required": false,
           "type": "string"
         },
+        "release_age_repositories": {
+          "default": "",
+          "required": false,
+          "type": "string"
+        },
         "release_off": {
           "default": "",
           "required": false,

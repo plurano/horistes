@@ -32,6 +32,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 
 sys.path.insert(0, os.environ["RUNNER_TEMP"])
+from cargo_release_age import newest_publication
 from release_workflows import MAX_RELEASES, check_hold_labels
 from review_state import is_bot_dependency, review_evidence, review_incomplete
 from train_rules import (
@@ -53,6 +54,7 @@ from train_rules import (
     issues_to_close,
     label_names,
     lease_until,
+    needs_publication,
     newest_suites,
     pull_query,
     refresh,
@@ -721,6 +723,9 @@ def settings(env):
         "method": method,
         "accept": frozenset(("CLEAN", *accept)),
         "min_age": timedelta(days=int(age)),
+        "release_age_repositories": check_release_off(
+            env.get("TRAIN_RELEASE_AGE_REPOSITORIES", ""), InvalidSettingError
+        ),
         "hold": frozenset(name for name in hold.split(",") if name),
         "dependency": tuple(env["TRAIN_DEPENDENCY_BRANCHES"].split()),
         "person": tuple(env["TRAIN_PERSON_BRANCHES"].split()),
@@ -1195,6 +1200,10 @@ def prepare_update(env, conf, pull, notes, arming):
             notes[pull["number"]] = err.note
             return False
         notes[pull["number"]] = "armed, updated from the default branch"
+    elif needs_publication(pull, conf):
+        notes[pull["number"]] = (
+            "updated from the default branch, release evidence will be checked again"
+        )
     elif (conf.get("required_status") or conf.get("review_bots")) and pull["autoMergeRequest"]:
         graphql(env, DISARM, {"id": pull["id"]})
         notes[pull["number"]] = "disarmed, updated from the default branch"
@@ -1822,16 +1831,18 @@ def validate_artifact(env, pull, data, allowlist):
     return manifest, file_bytes
 
 
+def contents_at(env, path, revision):
+    """Read one repository file at a caller-selected immutable commit."""
+    url = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/contents/{path}?ref={revision}"
+    return call(url, env["TRAIN_TOKEN"], "GET")
+
+
 def filter_changed_files(env, pull, file_bytes):
     """Files from the artifact whose content differs from headRefOid."""
     changed = {}
     for path, data in file_bytes.items():
-        url = (
-            f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/"
-            f"contents/{path}?ref={pull['headRefOid']}"
-        )
         try:
-            head_file = call(url, env["TRAIN_TOKEN"], "GET")
+            head_file = contents_at(env, path, pull["headRefOid"])
         except RefusedError as err:
             if "HTTP 404" in str(err):
                 head_file = None
@@ -1982,6 +1993,8 @@ def re_arm_after_review(env, conf, pull, notes):
 
 def auto_merge_hold(pull, reason, conf):
     """Return the auto-merge hold reason, including for an incomplete label read."""
+    if needs_publication(pull, conf):
+        return "the train verifies release evidence on the exact head before merging"
     cause = (reason if reason.startswith(REVIEW_BODY) else None) or required_status_hold(pull, conf)
     if cause:
         return cause
@@ -2023,6 +2036,8 @@ def disarm_red_scanning(env, rows, notes, conf):
     for pull, reason in rows:
         if pull.get("isInMergeQueue"):
             status_hold = required_status_hold(pull, conf)
+            if needs_publication(pull, conf) and reason.startswith("dependency release "):
+                status_hold = reason
             if status_hold:
                 graphql(env, DEQUEUE, {"id": pull["id"]})
                 notes[pull["number"]] = f"dequeued: {status_hold}"
@@ -2428,10 +2443,15 @@ def completed_attempt(commit):
     return stamp, commit["oid"], failed
 
 
+def compare_at(env, base, head):
+    """Read the repository comparison at the two caller-selected commits."""
+    url = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/compare/{base}...{head}"
+    return call(url, env["TRAIN_TOKEN"], "GET")
+
+
 def own_diff(env, base, head):
     """Merge-base file changes, excluding context and hunk offsets; refuse a full page."""
-    url = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/compare/{base}...{head}"
-    files = call(url, env["TRAIN_TOKEN"], "GET")["files"]
+    files = compare_at(env, base, head)["files"]
     if len(files) >= COMPARE_FILE_LIMIT:
         raise ValueError("300 files may hide part of the own diff")
     return sorted(diff_file(file) for file in files)
@@ -2609,11 +2629,32 @@ def lander_lease(repo, now):
         raise RefusedError(f"{err}") from err
 
 
+def dependency_publication_hold(env, pull, minimum, now):
+    """Hold an opted-in update unless every target clears the publication window."""
+    try:
+        newest = newest_publication(
+            partial(compare_at, env),
+            partial(contents_at, env, "Cargo.lock"),
+            pull["baseRefOid"],
+            pull["headRefOid"],
+        )
+    except (RefusedError, OSError, http.client.HTTPException, KeyError, TypeError, ValueError):
+        return "dependency release publication evidence unavailable for this head"
+    if now - newest < minimum:
+        return (
+            f"dependency release published {newest:%Y-%m-%d %H:%M}Z, younger than the minimum age"
+        )
+    return None
+
+
 def run(env, conf, repo, now, notes=None):
     """Execute one merge train cycle across served pull requests."""
     if notes is None:
         notes = {}
     pulls = repo["pullRequests"]["nodes"]
+    release_age_repos = conf.get("release_age_repositories")
+    if release_age_repos and env["GITHUB_REPOSITORY"].casefold() in release_age_repos:
+        conf = {**conf, "publication_hold": partial(dependency_publication_hold, env)}
     replaced = superseded(pulls)
     verdicts = [(pull, verdict(pull, repo, conf, now, replaced)) for pull in pulls]
     rows = hold_review_bodies(env, conf, verdicts)
