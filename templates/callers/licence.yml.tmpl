@@ -26,6 +26,9 @@ with the engine it becomes the hosted gate's trigger function.
 Concurrency is set here and not in the shared workflow, so a consumer's group
 never collides with another caller's.
 
+Push filter: .DefaultBranchPattern holds one YAML-quoted Actions pattern for the
+consumer default branch. The renderer derives it from DefaultBranch.
+
 Licence header: the rendered caller starts with the consumer's own header,
 written from .Licence (working names, as above), so the consumer's licence
 check accepts it (#3). The empty note inside each field line renders as
@@ -43,7 +46,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   push:
-    branches: [main]
+    branches: [<% .DefaultBranchPattern %>]
   merge_group:
 
 permissions: {}
