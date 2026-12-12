@@ -180,7 +180,7 @@ jobs:
         id: release
         if: steps.settings.outputs.skip == 'false'
         continue-on-error: true
-        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        uses: googleapis/release-please-action@21a2b05a5faf3c5fea4996318c611f7d506ce848 # v5.0.1
         with:
           token: ${{ steps.token.outputs.token }}
           repo-url: ${{ matrix.repository.owner }}/${{ matrix.repository.name }}
@@ -203,7 +203,7 @@ jobs:
         id: release-pr
         if: steps.settings.outputs.frozen == 'false'
         continue-on-error: true
-        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        uses: googleapis/release-please-action@21a2b05a5faf3c5fea4996318c611f7d506ce848 # v5.0.1
         with:
           token: ${{ steps.token.outputs.token }}
           repo-url: ${{ matrix.repository.owner }}/${{ matrix.repository.name }}
@@ -218,7 +218,7 @@ jobs:
 
       - name: Open or update the release pull request, second attempt
         if: steps.release-pr.outcome == 'failure'
-        uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        uses: googleapis/release-please-action@21a2b05a5faf3c5fea4996318c611f7d506ce848 # v5.0.1
         with:
           token: ${{ steps.token.outputs.token }}
           repo-url: ${{ matrix.repository.owner }}/${{ matrix.repository.name }}
