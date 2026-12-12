@@ -19,6 +19,19 @@
         "path"
       ]
     },
+    "actions/rust-mutation/action.yml": {
+      "inputs": {
+        "base-sha": {
+          "default": null,
+          "required": true
+        },
+        "head-sha": {
+          "default": null,
+          "required": true
+        }
+      },
+      "outputs": []
+    },
     "actions/verified-download/action.yml": {
       "inputs": {
         "max-bytes": {
