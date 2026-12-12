@@ -280,6 +280,11 @@
           "required": false,
           "type": "string"
         },
+        "issues_permission": {
+          "default": "write",
+          "required": false,
+          "type": "string"
+        },
         "manifest_file": {
           "default": ".release-please-manifest.json",
           "required": false,
@@ -294,7 +299,9 @@
       "jobs": {
         "release-please": "Release please"
       },
-      "outputs": [],
+      "outputs": [
+        "prs_created"
+      ],
       "secrets": {
         "app_private_key": {
           "required": true
