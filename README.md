@@ -401,6 +401,7 @@ The rendered licence caller skips its job on a draft and reports the draft.
 
 ```toml
 RunnerTag = "ubuntu-26.04"
+DefaultBranch = "main"
 
 [Shared]
 Repository = "owner/name"
@@ -411,6 +412,8 @@ Version = "<the version that commit carries, written as a comment>"
 CopyrightText = "2026 Owner <owner@example.org>"
 Identifier = "EUPL-1.2"
 ```
+
+The licence caller uses `DefaultBranch` as its literal push branch. Existing contexts that omit it continue to use `main`.
 
 Every rendered caller starts with the consumer's own licence header, written
 from `.Licence`, so the consumer's licence check accepts the file
