@@ -936,6 +936,19 @@ def test_render_command_prints_the_caller(tree):
     assert done.stdout == RENDERED
 
 
+@pytest.mark.parametrize("codepoint", [0x80, 0x85, 0x2028, 0x1F600])
+def test_render_command_preserves_unicode_branch_in_workflow(tree, codepoint):
+    context = f'DefaultBranch = "release\\U{codepoint:08X}+stable"\n' + CONTEXT_FILE
+    done = run_render(tree, context)
+    assert done.returncode == 0, done.stderr
+    doc = ciwf.loads(done.stdout, REAL)
+    assert ciwf.triggers(doc)["push"]["branches"] == [f"release{chr(codepoint)}" + r"\+stable"]
+    name = CALLER_TEMPLATES[REAL]
+    tree.write({name: done.stdout})
+    lint = actionlint(tree, name, *ACTIONLINT_CONFIG)
+    assert lint.returncode == 0, lint.stdout + lint.stderr
+
+
 def test_render_command_fails_on_a_context_without_a_field(tree):
     done = run_render(tree, CONTEXT_FILE.replace('Version = "v1.2.3"\n', ""))
     assert done.returncode == 3

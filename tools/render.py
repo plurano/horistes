@@ -35,7 +35,6 @@ Exit codes: 0 pass, 1 a template fails the check, 3 input error.
 from __future__ import annotations
 
 import argparse
-import json
 import re
 import subprocess
 import sys
@@ -113,7 +112,7 @@ def _default_branch_pattern(context: dict, where: str) -> str:
         raise ciwf.ReadError(f"{where}: DefaultBranch is not a valid Git branch name")
     # Git forbids the other Actions filter metacharacters in a ref.
     pattern = branch.replace("!", r"\!").replace("+", r"\+")
-    return json.dumps(pattern, ensure_ascii=False)
+    return yaml.safe_dump(pattern, default_style='"', allow_unicode=False).rstrip("\n")
 
 
 def _value(name: str, context: dict, where: str) -> str:
