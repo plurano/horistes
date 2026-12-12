@@ -3,12 +3,12 @@
 """Read publication evidence for exact, immutable crates.io lockfile updates."""
 
 import base64
-import http.client
 import json
 import re
 import shutil
 import subprocess
 import tomllib
+import urllib.request
 from datetime import UTC, datetime
 
 SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
@@ -27,7 +27,8 @@ def git_blob_id(data):
         raise ValueError("Git is unavailable for blob verification")
     try:
         result = subprocess.run(
-            [git, "hash-object", "--stdin", "--no-filters"],
+            ["git", "hash-object", "--stdin", "--no-filters"],
+            executable=git,
             input=data,
             capture_output=True,
             timeout=5,
@@ -53,7 +54,10 @@ def read_lock(contents, revision, expected_blob=None):
     blob = git_blob_id(raw)
     if blob != item["sha"] or (expected_blob is not None and blob != expected_blob):
         raise ValueError("Cargo.lock blob disagrees with the immutable comparison")
-    return tomllib.loads(raw.decode())
+    try:
+        return tomllib.loads(raw.decode())
+    except RecursionError as err:
+        raise ValueError("unsupported Cargo.lock nesting") from err
 
 
 def changes(before, after):
@@ -97,19 +101,17 @@ def published(name, version):
     """No forge credential is sent to the public registry."""
     if not NAME.fullmatch(name) or not VERSION.fullmatch(version):
         raise ValueError("unsupported registry target")
-    conn = http.client.HTTPSConnection("crates.io", timeout=5)
-    try:
-        conn.request(
-            "GET",
-            f"/api/v1/crates/{name}/{version}",
-            headers={"User-Agent": "Horistes (github.com/plurano/horistes)"},
-        )
-        response = conn.getresponse()
+    # Install only HTTPS transport. Redirect and local-file handlers are absent.
+    opener = urllib.request.OpenerDirector()
+    opener.add_handler(urllib.request.HTTPSHandler())
+    request = urllib.request.Request(
+        f"https://crates.io/api/v1/crates/{name}/{version}",
+        headers={"User-Agent": "Horistes (github.com/plurano/horistes)"},
+    )
+    with opener.open(request, timeout=5) as response:
         if response.status != 200:
             raise ValueError(f"registry returned HTTP {response.status}")
         body = response.read(65537)
-    finally:
-        conn.close()
     if len(body) > 65536:
         raise ValueError("registry response exceeds byte limit")
     return json.loads(body)["version"]

@@ -3226,6 +3226,23 @@ def test_queued_dependency_evaluates_release_evidence_before_queue_verdict(
     assert writes == ([({}, train_mod.DEQUEUE, {"id": update["id"]})] if reason else [])
 
 
+@pytest.mark.parametrize("error", [ValueError("hash timeout"), OSError("git unavailable")])
+def test_regeneration_refuses_unavailable_git_blob(tmp_path, monkeypatch, error):
+    train_mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(train_mod, "contents_at", lambda *_: {"sha": "a" * 40})
+
+    def missing(_data):
+        raise error
+
+    monkeypatch.setattr(train_mod, "git_blob_id", missing)
+    with pytest.raises(
+        train_mod.RefusedError, match="cannot verify the Git blob for docs/intro.md"
+    ):
+        train_mod.filter_changed_files(
+            {}, {"headRefOid": "b" * 40}, {"docs/intro.md": b"some bytes"}
+        )
+
+
 def test_spent_sweep_budget_holds_release_without_forge_reads(tmp_path, monkeypatch):
     train_mod = load_train(tmp_path, monkeypatch)
     monkeypatch.setattr(train_mod, "over_budget", lambda started: started == 123)

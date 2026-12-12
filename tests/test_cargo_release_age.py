@@ -118,6 +118,17 @@ def test_republished_checksum_and_wrong_blob_are_unverified():
         check_publications(evidence.__getitem__, BASE, HEAD, registry)
 
 
+def test_lock_reader_refuses_parser_depth_errors(monkeypatch):
+    evidence = responses()
+
+    def limit(_source):
+        raise RecursionError("parser nesting limit")
+
+    monkeypatch.setattr(age.tomllib, "loads", limit)
+    with pytest.raises(ValueError, match="unsupported Cargo.lock nesting"):
+        check_publications(evidence.__getitem__, BASE, HEAD, registry)
+
+
 def test_missing_lockfile_content_is_unavailable():
     evidence = responses()
     evidence[f"contents/Cargo.lock?ref={HEAD}"]["content"] = None
@@ -140,23 +151,26 @@ def test_unrelated_metadata_and_unknown_lock_shapes_are_held():
 
 
 def test_registry_read_has_a_fixed_host_deadline_and_size_bound(monkeypatch):
-    from unittest.mock import Mock
+    from unittest.mock import MagicMock
 
-    conn = Mock()
-    transport = Mock(return_value=conn)
-    response = conn.getresponse.return_value
+    response = MagicMock()
+    response.__enter__.return_value = response
     response.status = 200
     response.read.return_value = b'{"version":{"num":"1.0.230"}}'
-    monkeypatch.setattr(age.http.client, "HTTPSConnection", transport)
+    requests = []
+
+    def serve(_handler, request):
+        requests.append(request)
+        return response
+
+    monkeypatch.setattr(age.urllib.request.HTTPSHandler, "https_open", serve)
     assert age.published("serde", "1.0.230") == {"num": "1.0.230"}
-    transport.assert_called_once_with("crates.io", timeout=5)
-    conn.request.assert_called_once_with(
-        "GET",
-        "/api/v1/crates/serde/1.0.230",
-        headers={"User-Agent": "Horistes (github.com/plurano/horistes)"},
-    )
+    (request,) = requests
+    assert request.full_url == "https://crates.io/api/v1/crates/serde/1.0.230"
+    assert request.get_method() == "GET" and request.timeout == 5
+    assert request.get_header("Authorization") is None
     response.read.assert_called_once_with(65537)
-    conn.close.assert_called_once()
+    response.__exit__.assert_called_once()
     response.read.return_value = b"x" * 65537
     with pytest.raises(ValueError, match="byte limit"):
         age.published("serde", "1.0.230")

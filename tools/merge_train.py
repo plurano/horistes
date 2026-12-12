@@ -1848,7 +1848,10 @@ def filter_changed_files(env, pull, file_bytes):
                 head_file = None
             else:
                 raise
-        blob_sha = git_blob_id(data)
+        try:
+            blob_sha = git_blob_id(data)
+        except (OSError, ValueError) as err:
+            raise RefusedError(f"cannot verify the Git blob for {path}: {err}") from err
         if head_file and head_file.get("sha") == blob_sha:
             continue
         changed[path] = data
