@@ -3182,7 +3182,7 @@ def test_release_age_uses_the_current_heads_artifacts(
         createdAt=(NOW - timedelta(days=opened)).isoformat(),
     )
 
-    def publication(compare, contents, base, head):
+    def publication(compare, contents, base, head, *, registry):
         assert (base, head) == ("a" * 40, update["headRefOid"])
         if published is None:
             raise ValueError("unknown release")
@@ -3202,6 +3202,40 @@ def test_release_age_uses_the_current_heads_artifacts(
     assert (rules.too_young(update, set(), conf, NOW) is None) is lands
 
 
+@pytest.mark.parametrize(
+    "reason", [None, "dependency release publication evidence unavailable for this head"]
+)
+def test_queued_dependency_evaluates_release_evidence_before_queue_verdict(
+    tmp_path, monkeypatch, reason
+):
+    rules = load_rules(tmp_path)
+    train_mod = load_train(tmp_path, monkeypatch)
+    update = pull(1, "CLEAN", headRefName="renovate/crates", isInMergeQueue=True)
+    conf = {
+        "hold": set(),
+        "dependency": ("renovate/",),
+        "security": set(),
+        "min_age": timedelta(days=3),
+        "publication_hold": lambda *_: reason,
+    }
+    decision = rules.verdict(update, repository(update), conf, NOW)
+    assert decision == (reason or "in the merge queue")
+    writes = []
+    monkeypatch.setattr(train_mod, "graphql", lambda *args: writes.append(args))
+    train_mod.disarm_red_scanning({}, [(update, decision)], {}, conf)
+    assert writes == ([({}, train_mod.DEQUEUE, {"id": update["id"]})] if reason else [])
+
+
+def test_spent_sweep_budget_holds_release_without_forge_reads(tmp_path, monkeypatch):
+    train_mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(train_mod, "over_budget", lambda started: started == 123)
+    monkeypatch.setattr(train_mod, "compare_at", lambda *_: pytest.fail("unexpected read"))
+    update = {"baseRefOid": "b" * 40, "headRefOid": "a" * 40}
+    assert "evidence unavailable" in train_mod.dependency_publication_hold(
+        {}, update, timedelta(days=3), NOW, started=123
+    )
+
+
 def test_release_age_keeps_a_dependency_head_under_direct_train_control(tmp_path, monkeypatch):
     train_mod = load_train(tmp_path, monkeypatch)
     rules = load_rules(tmp_path)
@@ -3215,6 +3249,14 @@ def test_release_age_keeps_a_dependency_head_under_direct_train_control(tmp_path
     repo = repository(update)
     assert rules.updatable(repo, [(update, "behind")], {}, conf) == [(update, False)]
     assert "exact head" in train_mod.auto_merge_hold(update, "land", conf)
+    update["autoMergeRequest"] = {"enabledAt": NOW.isoformat()}
+    reason = "merge state BLOCKED"
+    assert rules.in_flight(update, reason)
+    mutations = []
+    monkeypatch.setattr(train_mod, "graphql", lambda *args: mutations.append(args))
+    train_mod.disarm_red_scanning({}, [(update, reason)], {}, conf)
+    assert mutations == [({}, train_mod.DISARM, {"id": update["id"]})]
+    assert not rules.in_flight(update, reason)
 
 
 def test_dependency_update_younger_than_minimum_age_does_not_land(tmp_path):

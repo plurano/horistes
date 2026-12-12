@@ -65,8 +65,8 @@ PINS: tuple[Pin, ...] = (
     ),
     Pin(
         "tools/merge_train.py",
-        ("blob_sha = hashlib.sha1(",),
-        ("blob_sha = hashlib.sha1(",),
+        ("blob_sha = git_blob_id(",),
+        ("blob_sha = git_blob_id(",),
         ("crypto_weaknesses_justification",),
     ),
     Pin(

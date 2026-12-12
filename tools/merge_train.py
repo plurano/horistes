@@ -32,7 +32,7 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 
 sys.path.insert(0, os.environ["RUNNER_TEMP"])
-from cargo_release_age import newest_publication
+from cargo_release_age import git_blob_id, newest_publication, published
 from release_workflows import MAX_RELEASES, check_hold_labels
 from review_state import is_bot_dependency, review_evidence, review_incomplete
 from train_rules import (
@@ -1848,7 +1848,7 @@ def filter_changed_files(env, pull, file_bytes):
                 head_file = None
             else:
                 raise
-        blob_sha = hashlib.sha1(f"blob {len(data)}\0".encode() + data).hexdigest()
+        blob_sha = git_blob_id(data)
         if head_file and head_file.get("sha") == blob_sha:
             continue
         changed[path] = data
@@ -2046,6 +2046,7 @@ def disarm_red_scanning(env, rows, notes, conf):
         cause = has_red_code_scanning(pull) or auto_merge_hold(pull, reason, conf)
         if cause:
             graphql(env, DISARM, {"id": pull["id"]})
+            pull["autoMergeRequest"] = None
             notes[pull["number"]] = f"disarmed: {cause}"
 
 
@@ -2629,14 +2630,21 @@ def lander_lease(repo, now):
         raise RefusedError(f"{err}") from err
 
 
-def dependency_publication_hold(env, pull, minimum, now):
+def dependency_publication_hold(env, pull, minimum, now, started=None):
     """Hold an opted-in update unless every target clears the publication window."""
+
+    def read(fetch, *args):
+        if budget_spent(started):
+            raise ValueError("sweep budget exhausted")
+        return fetch(*args)
+
     try:
         newest = newest_publication(
-            partial(compare_at, env),
-            partial(contents_at, env, "Cargo.lock"),
+            partial(read, compare_at, env),
+            partial(read, contents_at, env, "Cargo.lock"),
             pull["baseRefOid"],
             pull["headRefOid"],
+            registry=partial(read, published),
         )
     except (RefusedError, OSError, http.client.HTTPException, KeyError, TypeError, ValueError):
         return "dependency release publication evidence unavailable for this head"
@@ -2654,7 +2662,12 @@ def run(env, conf, repo, now, notes=None):
     pulls = repo["pullRequests"]["nodes"]
     release_age_repos = conf.get("release_age_repositories")
     if release_age_repos and env["GITHUB_REPOSITORY"].casefold() in release_age_repos:
-        conf = {**conf, "publication_hold": partial(dependency_publication_hold, env)}
+        conf = {
+            **conf,
+            "publication_hold": partial(
+                dependency_publication_hold, env, started=conf.get("sweep_started")
+            ),
+        }
     replaced = superseded(pulls)
     verdicts = [(pull, verdict(pull, repo, conf, now, replaced)) for pull in pulls]
     rows = hold_review_bodies(env, conf, verdicts)

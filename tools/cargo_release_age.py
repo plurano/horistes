@@ -3,11 +3,12 @@
 """Read publication evidence for exact, immutable crates.io lockfile updates."""
 
 import base64
-import hashlib
+import http.client
 import json
 import re
+import shutil
+import subprocess
 import tomllib
-import urllib.request
 from datetime import UTC, datetime
 
 SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
@@ -19,6 +20,24 @@ MAX_CRATES = 8
 MAX_LOCK_BYTES = 1024 * 1024
 
 
+def git_blob_id(data):
+    """Use Git's native object format for comparison with forge blob IDs."""
+    git = shutil.which("git")
+    if not git:
+        raise ValueError("Git is unavailable for blob verification")
+    try:
+        result = subprocess.run(
+            [git, "hash-object", "--stdin", "--no-filters"],
+            input=data,
+            capture_output=True,
+            timeout=5,
+            check=True,
+        )
+    except subprocess.SubprocessError as err:
+        raise ValueError("Git could not verify the blob ID") from err
+    return result.stdout.decode("ascii").strip()
+
+
 def read_lock(contents, revision, expected_blob=None):
     """Load the entire root lockfile at an immutable revision."""
     if not OID.fullmatch(revision):
@@ -26,10 +45,12 @@ def read_lock(contents, revision, expected_blob=None):
     item = contents(revision)
     if item["type"] != "file" or item["encoding"] != "base64" or item["size"] > MAX_LOCK_BYTES:
         raise ValueError("unsupported Cargo.lock")
+    if not isinstance(item["content"], str):
+        raise ValueError("unsupported Cargo.lock content")
     raw = base64.b64decode("".join(item["content"].splitlines()), validate=True)
     if len(raw) != item["size"] or len(raw) > MAX_LOCK_BYTES:
         raise ValueError("incomplete Cargo.lock")
-    blob = hashlib.sha1(f"blob {len(raw)}\0".encode() + raw, usedforsecurity=False).hexdigest()
+    blob = git_blob_id(raw)
     if blob != item["sha"] or (expected_blob is not None and blob != expected_blob):
         raise ValueError("Cargo.lock blob disagrees with the immutable comparison")
     return tomllib.loads(raw.decode())
@@ -74,12 +95,21 @@ def changes(before, after):
 
 def published(name, version):
     """No forge credential is sent to the public registry."""
-    url = f"https://crates.io/api/v1/crates/{name}/{version}"
-    request = urllib.request.Request(
-        url, headers={"User-Agent": "Horistes (github.com/plurano/horistes)"}
-    )
-    with urllib.request.urlopen(request, timeout=5) as response:
+    if not NAME.fullmatch(name) or not VERSION.fullmatch(version):
+        raise ValueError("unsupported registry target")
+    conn = http.client.HTTPSConnection("crates.io", timeout=5)
+    try:
+        conn.request(
+            "GET",
+            f"/api/v1/crates/{name}/{version}",
+            headers={"User-Agent": "Horistes (github.com/plurano/horistes)"},
+        )
+        response = conn.getresponse()
+        if response.status != 200:
+            raise ValueError(f"registry returned HTTP {response.status}")
         body = response.read(65537)
+    finally:
+        conn.close()
     if len(body) > 65536:
         raise ValueError("registry response exceeds byte limit")
     return json.loads(body)["version"]

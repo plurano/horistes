@@ -524,6 +524,10 @@ jobs:
               held = sorted(labels & (conf["hold"] | {SECURITY_HOLD_LABEL, SESSION_HOLD_LABEL}))
               if pull["baseRefName"] != repo["defaultBranchRef"]["name"]:
                   return "not for the default branch"
+              if pull.get("isInMergeQueue") and needs_publication(pull, conf):
+                  publication = too_young(pull, labels, conf, now)
+                  if publication:
+                      return publication
               if pull["isDraft"]:
                   return "draft"
               if "superseded" in labels or pull["number"] in replaced:

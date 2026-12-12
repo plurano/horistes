@@ -3,7 +3,6 @@
 """Artifact identity and publication checks at the forge revisions used by the train."""
 
 import base64
-import hashlib
 import sys
 from datetime import UTC, datetime
 from pathlib import Path
@@ -27,9 +26,7 @@ def lock(version, checksum):
     ).encode()
     return {
         "type": "file",
-        "sha": hashlib.sha1(
-            f"blob {len(records)}\0".encode() + records, usedforsecurity=False
-        ).hexdigest(),
+        "sha": age.git_blob_id(records),
         "size": len(records),
         "encoding": "base64",
         "content": base64.b64encode(records).decode(),
@@ -121,6 +118,13 @@ def test_republished_checksum_and_wrong_blob_are_unverified():
         check_publications(evidence.__getitem__, BASE, HEAD, registry)
 
 
+def test_missing_lockfile_content_is_unavailable():
+    evidence = responses()
+    evidence[f"contents/Cargo.lock?ref={HEAD}"]["content"] = None
+    with pytest.raises(ValueError, match="unsupported Cargo.lock content"):
+        check_publications(evidence.__getitem__, BASE, HEAD, registry)
+
+
 def test_unrelated_metadata_and_unknown_lock_shapes_are_held():
     before = {"package": [{"name": "a"}]}
     for after in (
@@ -136,20 +140,43 @@ def test_unrelated_metadata_and_unknown_lock_shapes_are_held():
 
 
 def test_registry_read_has_a_fixed_host_deadline_and_size_bound(monkeypatch):
-    from io import BytesIO
+    from unittest.mock import Mock
 
-    requests = []
-
-    def tiny(request, *, timeout):
-        requests.append((request, timeout))
-        return BytesIO(b'{"version":{"num":"1.0.230"}}')
-
-    monkeypatch.setattr(age.urllib.request, "urlopen", tiny)
+    conn = Mock()
+    transport = Mock(return_value=conn)
+    response = conn.getresponse.return_value
+    response.status = 200
+    response.read.return_value = b'{"version":{"num":"1.0.230"}}'
+    monkeypatch.setattr(age.http.client, "HTTPSConnection", transport)
     assert age.published("serde", "1.0.230") == {"num": "1.0.230"}
-    request, timeout = requests.pop()
-    assert request.full_url == "https://crates.io/api/v1/crates/serde/1.0.230"
-    assert request.get_header("Authorization") is None
-    assert timeout == 5
-    monkeypatch.setattr(age.urllib.request, "urlopen", lambda *a, **kw: BytesIO(b"x" * 65537))
+    transport.assert_called_once_with("crates.io", timeout=5)
+    conn.request.assert_called_once_with(
+        "GET",
+        "/api/v1/crates/serde/1.0.230",
+        headers={"User-Agent": "Horistes (github.com/plurano/horistes)"},
+    )
+    response.read.assert_called_once_with(65537)
+    conn.close.assert_called_once()
+    response.read.return_value = b"x" * 65537
     with pytest.raises(ValueError, match="byte limit"):
         age.published("serde", "1.0.230")
+    response.status = 302
+    with pytest.raises(ValueError, match="HTTP 302"):
+        age.published("serde", "1.0.230")
+    with pytest.raises(ValueError, match="registry target"):
+        age.published("/invalid", "1.0.230")
+
+
+def test_git_blob_reader_matches_the_known_empty_blob_and_fails_closed(monkeypatch):
+    assert age.git_blob_id(b"") == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    with monkeypatch.context() as patch:
+        patch.setattr(age.shutil, "which", lambda _: None)
+        with pytest.raises(ValueError, match="unavailable"):
+            age.git_blob_id(b"")
+
+    def timed_out(*_args, **_kwargs):
+        raise age.subprocess.TimeoutExpired("git", 5)
+
+    monkeypatch.setattr(age.subprocess, "run", timed_out)
+    with pytest.raises(ValueError, match="could not verify"):
+        age.git_blob_id(b"")
