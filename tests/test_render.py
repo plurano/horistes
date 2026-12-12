@@ -96,7 +96,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   push:
-    branches: [main]
+    branches: ["main"]
   merge_group:
 
 permissions: {{}}
@@ -274,6 +274,23 @@ def rendered_real_template(template=REAL):
 
 def test_licence_template_renders_into_the_recorded_caller():
     assert rendered_real_template() == RENDERED
+
+
+@pytest.mark.parametrize(
+    ("branch", "pattern"),
+    [("main", "main"), ("release/stable", "release/stable"), ("!ship+1,yes", r"\!ship\+1,yes")],
+)
+def test_licence_push_is_one_literal_default_branch(branch, pattern):
+    text = render.render((ROOT / REAL).read_text(), {**CONTEXT, "DefaultBranch": branch}, REAL)
+    doc = ciwf.loads(text, REAL)
+    assert ciwf.triggers(doc)["push"]["branches"] == [pattern]
+    assert doc["jobs"]["licence"]["name"] == doc["jobs"]["result"]["name"] == "Licence"
+
+
+@pytest.mark.parametrize("branch", ["", "release/**", "main\n  forged: true", True])
+def test_licence_refuses_invalid_branch(branch):
+    with pytest.raises(ciwf.ReadError, match="DefaultBranch"):
+        render.render((ROOT / REAL).read_text(), {**CONTEXT, "DefaultBranch": branch}, REAL)
 
 
 def test_scorecard_template_renders_into_the_recorded_caller():
@@ -917,6 +934,19 @@ def test_render_command_prints_the_caller(tree):
     done = run_render(tree, CONTEXT_FILE)
     assert done.returncode == 0, done.stderr
     assert done.stdout == RENDERED
+
+
+@pytest.mark.parametrize("codepoint", [0x80, 0x85, 0x2028, 0x1F600])
+def test_render_command_preserves_unicode_branch_in_workflow(tree, codepoint):
+    context = f'DefaultBranch = "release\\U{codepoint:08X}+stable"\n' + CONTEXT_FILE
+    done = run_render(tree, context)
+    assert done.returncode == 0, done.stderr
+    doc = ciwf.loads(done.stdout, REAL)
+    assert ciwf.triggers(doc)["push"]["branches"] == [f"release{chr(codepoint)}" + r"\+stable"]
+    name = CALLER_TEMPLATES[REAL]
+    tree.write({name: done.stdout})
+    lint = actionlint(tree, name, *ACTIONLINT_CONFIG)
+    assert lint.returncode == 0, lint.stdout + lint.stderr
 
 
 def test_render_command_fails_on_a_context_without_a_field(tree):

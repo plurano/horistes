@@ -3,7 +3,7 @@ SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
 SPDX-License-Identifier: EUPL-1.2
 -->
 
-# ADR-0123: The train resolves required status per repository
+# ADR-0124: The train resolves required status per repository
 
 - **Status**: Accepted
 - **Date**: 2026-12-12

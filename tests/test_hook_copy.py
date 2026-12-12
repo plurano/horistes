@@ -134,9 +134,12 @@ def test_hook_copy_workflow_structure() -> None:
         assert "${{" not in step.get("run", ""), f"unexpanded expression in {step.get('name')}"
 
 
+RELEASE_PLEASE_WORKFLOW = ".github/workflows/release-please.yml"
+
+
 def check_release_please_workflow(root: Path = ROOT) -> None:
     """Verify structure, security, and action pin invariants for release-please.yml."""
-    workflow_path = root / ".github/workflows/release-please.yml"
+    workflow_path = root / RELEASE_PLEASE_WORKFLOW
     doc = ciwf.load(workflow_path)
     assert doc.get("permissions") == {}
     job = doc["jobs"]["release-please"]
@@ -150,10 +153,71 @@ def check_release_please_workflow(root: Path = ROOT) -> None:
     assert_action_pin(steps[0]["uses"], "actions/create-github-app-token", raw_lines[0])
     assert_action_pin(steps[1]["uses"], "googleapis/release-please-action", raw_lines[1])
 
+    call = doc["on"]["workflow_call"]
+    issues_permission = call["inputs"]["issues_permission"]
+    assert issues_permission["default"] == "write"
+    assert issues_permission["required"] is False
+    assert steps[0]["with"]["permission-issues"] == "${{ inputs.issues_permission }}"
+    assert steps[1]["id"] == "release"
+    assert job["outputs"]["prs_created"] == "${{ steps.release.outputs.prs_created }}"
+    assert call["outputs"]["prs_created"]["value"] == (
+        "${{ jobs.release-please.outputs.prs_created }}"
+    )
+
 
 def test_release_please_workflow_structure() -> None:
     """Structure and security invariants for release-please.yml."""
     check_release_please_workflow()
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        pytest.param(
+            "permission-issues: ${{ inputs.issues_permission }}",
+            "permission-issues: write",
+            id="issues-literal",
+        ),
+        pytest.param("id: release", "id: release-step", id="step-id"),
+        pytest.param(
+            "prs_created: ${{ steps.release.outputs.prs_created }}",
+            "prs_created: ${{ steps.release.outputs.release_created }}",
+            id="job-output",
+        ),
+        pytest.param(
+            "value: ${{ jobs.release-please.outputs.prs_created }}",
+            "value: ${{ jobs.release-please.outputs.pr }}",
+            id="call-output",
+        ),
+        pytest.param(
+            "\n        default: write\n",
+            '\n        default: ""\n',
+            id="default-none",
+        ),
+        pytest.param(
+            "required: false\n        default: write",
+            "required: true\n        default: write",
+            id="issues-required",
+        ),
+    ],
+)
+def test_release_please_workflow_refuses_broken_wiring(tmp_path: Path, old: str, new: str) -> None:
+    """Reject each planted change to the caller input or output wiring."""
+    source = (ROOT / RELEASE_PLEASE_WORKFLOW).read_text(encoding="utf-8")
+    assert source.count(old) == 1, old
+    target = tmp_path / RELEASE_PLEASE_WORKFLOW
+    target.parent.mkdir(parents=True)
+    target.write_text(source.replace(old, new, 1), encoding="utf-8")
+    with pytest.raises(AssertionError):
+        check_release_please_workflow(tmp_path)
+
+
+def test_release_please_workflow_accepts_unmodified_copy(tmp_path: Path) -> None:
+    """Accept the workflow in the same fixture layout as the planted cases."""
+    target = tmp_path / RELEASE_PLEASE_WORKFLOW
+    target.parent.mkdir(parents=True)
+    shutil.copyfile(ROOT / RELEASE_PLEASE_WORKFLOW, target)
+    check_release_please_workflow(tmp_path)
 
 
 @pytest.mark.parametrize(
