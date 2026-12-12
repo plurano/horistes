@@ -78,8 +78,9 @@
 # other than the default branch, the labels in `hold_labels`, heads in
 # `person_branches` (release pull requests by default: a release is a
 # person's act), dependency updates younger than `min_age_days` (3 days,
-# the fleet's minimum age: age counts from the pull request's opening; a
-# rebase or a new version pushed onto an open update does not restart it;
+# the fleet's minimum age). For callers listed in release_age_repositories
+# age follows every changed artifact at the current head. Other callers use
+# the pull request opening time;
 # an unsigned aged bot update gets labels that ask its update bot to recreate
 # it once, decision record 0105),
 # a security label or "[SECURITY]" in the title, in any letter case, skips
@@ -159,6 +160,14 @@ on:
         description: >-
           Merge states landed besides CLEAN, separated by spaces: UNSTABLE,
           HAS_HOOKS. Only for a repository that declares them acceptable.
+        type: string
+        required: false
+        default: ""
+      release_age_repositories:
+        description: >-
+          Space-separated owner/name repositories whose dependency updates require
+          verified release timestamps. Currently supports crates.io version changes
+          confined to the root Cargo.lock. Missing or unsupported evidence holds the update.
         type: string
         required: false
         default: ""
@@ -416,16 +425,23 @@ jobs:
               return fixes[0], hold, []
 
 
+          def needs_publication(pull, conf):
+              """Whether this dependency head requires release publication evidence."""
+              return (bool(conf.get("publication_hold")) and bool(conf["min_age"])
+                      and pull["headRefName"].startswith(conf["dependency"]) and not is_security(pull, conf))
+
+
           def too_young(pull, labels, conf, now):
               """Why a dependency update waits for its minimum age, or None.
 
-              Age counts from the pull request's opening; a rebase or a new version pushed
-              onto an open update does not restart it.
+              Opted-in repositories use the proposed artifacts. Other callers use the opening time.
               """
               if not pull["headRefName"].startswith(conf["dependency"]):
                   return None
               if is_security(pull, conf):
                   return None
+              if needs_publication(pull, conf):
+                  return conf["publication_hold"](pull, conf["min_age"], now)
               created = datetime.fromisoformat(pull["createdAt"])
               if now - created < conf["min_age"]:
                   return f"dependency update opened {created:%Y-%m-%d %H:%M}Z, younger than the minimum age"
@@ -508,6 +524,10 @@ jobs:
               held = sorted(labels & (conf["hold"] | {SECURITY_HOLD_LABEL, SESSION_HOLD_LABEL}))
               if pull["baseRefName"] != repo["defaultBranchRef"]["name"]:
                   return "not for the default branch"
+              if pull.get("isInMergeQueue") and needs_publication(pull, conf):
+                  publication = too_young(pull, labels, conf, now)
+                  if publication:
+                      return publication
               if pull["isDraft"]:
                   return "draft"
               if "superseded" in labels or pull["number"] in replaced:
@@ -566,7 +586,8 @@ jobs:
               arms = not conf.get("required_status") and not conf.get("review_bots")
               for pull in behind:
                   if pull["autoMergeRequest"] or repo["autoMergeAllowed"]:
-                      picked.append((pull, arms and not pull["autoMergeRequest"]))
+                      arm = arms and not pull["autoMergeRequest"] and not needs_publication(pull, conf)
+                      picked.append((pull, arm))
                   else:
                       notes[pull["number"]] = "behind: auto-merge off, not armed, not updated"
               return picked
@@ -830,6 +851,7 @@ jobs:
                 pageInfo { hasNextPage endCursor }
                 nodes {
                   number id title body createdAt isDraft isCrossRepository baseRefName headRefName headRefOid
+                  baseRefOid
                   mergeStateStatus isInMergeQueue reviewDecision
                   author { login __typename }
                   autoMergeRequest { enabledAt commitHeadline mergeMethod }
@@ -909,6 +931,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             tools/merge_train.py
+            tools/cargo_release_age.py
             tools/review_state.py
             tools/release_workflows.py
             tools/release_labels.py
@@ -936,6 +959,7 @@ jobs:
           TRAIN_SWITCH: ${{ inputs.switch }}
           TRAIN_MERGE_METHOD: ${{ inputs.merge_method }}
           TRAIN_ACCEPT_STATES: ${{ inputs.accept_states }}
+          TRAIN_RELEASE_AGE_REPOSITORIES: ${{ inputs.release_age_repositories }}
           TRAIN_MIN_AGE_DAYS: ${{ inputs.min_age_days }}
           TRAIN_HOLD_LABELS: ${{ inputs.hold_labels }}
           TRAIN_DEPENDENCY_BRANCHES: ${{ inputs.dependency_branches }}

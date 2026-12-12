@@ -42,6 +42,7 @@ from collections import Counter
 from collections.abc import Iterator
 from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urldefrag, urljoin, urlsplit
@@ -2244,6 +2245,7 @@ def train(
         source = source.replace("READ_BACKOFF_SECONDS = 5", "READ_BACKOFF_SECONDS = 0")
         path = tmp_path / "train.py"
         path.write_text(source, encoding="utf-8")
+        shutil.copyfile(ROOT / "tools/cargo_release_age.py", tmp_path / "cargo_release_age.py")
         shutil.copyfile(ROOT / "tools/review_state.py", tmp_path / "review_state.py")
         shutil.copyfile(ROOT / "tools/release_workflows.py", tmp_path / "release_workflows.py")
         command = [sys.executable, *flags, str(path)]
@@ -2298,7 +2300,7 @@ CHECKOUT = {
     "path": "merge-train-source",
     "persist-credentials": False,
     "sparse-checkout": (
-        "tools/merge_train.py\ntools/review_state.py\ntools/release_workflows.py\n"
+        "tools/merge_train.py\ntools/cargo_release_age.py\ntools/review_state.py\ntools/release_workflows.py\n"
         "tools/release_labels.py\ntools/release_plan.py\n"
     ),
 }
@@ -3163,6 +3165,115 @@ def test_rebased_dependency_update_lands_when_pull_request_is_old_enough(tmp_pat
     done, _ = train(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == [landed(1)]
+
+
+@pytest.mark.parametrize(
+    ("opened", "published", "lands"), [(1, 4, True), (7, 1, False), (7, None, False)]
+)
+def test_release_age_uses_the_current_heads_artifacts(
+    tmp_path, monkeypatch, opened, published, lands
+):
+    train_mod = load_train(tmp_path, monkeypatch)
+    update = pull(
+        1,
+        "CLEAN",
+        headRefName="renovate/crates",
+        baseRefOid="a" * 40,
+        createdAt=(NOW - timedelta(days=opened)).isoformat(),
+    )
+
+    def publication(compare, contents, base, head, *, registry):
+        assert (base, head) == ("a" * 40, update["headRefOid"])
+        if published is None:
+            raise ValueError("unknown release")
+        return NOW - timedelta(days=published)
+
+    monkeypatch.setattr(train_mod, "newest_publication", publication)
+    conf = {
+        "dependency": ("renovate/",),
+        "security": set(),
+        "min_age": timedelta(days=3),
+        "publication_hold": partial(
+            train_mod.dependency_publication_hold,
+            {"GITHUB_API_URL": "https://api.github.com", "GITHUB_REPOSITORY": "example/repo"},
+        ),
+    }
+    rules = load_rules(tmp_path)
+    assert (rules.too_young(update, set(), conf, NOW) is None) is lands
+
+
+@pytest.mark.parametrize(
+    "reason", [None, "dependency release publication evidence unavailable for this head"]
+)
+def test_queued_dependency_evaluates_release_evidence_before_queue_verdict(
+    tmp_path, monkeypatch, reason
+):
+    rules = load_rules(tmp_path)
+    train_mod = load_train(tmp_path, monkeypatch)
+    update = pull(1, "CLEAN", headRefName="renovate/crates", isInMergeQueue=True)
+    conf = {
+        "hold": set(),
+        "dependency": ("renovate/",),
+        "security": set(),
+        "min_age": timedelta(days=3),
+        "publication_hold": lambda *_: reason,
+    }
+    decision = rules.verdict(update, repository(update), conf, NOW)
+    assert decision == (reason or "in the merge queue")
+    writes = []
+    monkeypatch.setattr(train_mod, "graphql", lambda *args: writes.append(args))
+    train_mod.disarm_red_scanning({}, [(update, decision)], {}, conf)
+    assert writes == ([({}, train_mod.DEQUEUE, {"id": update["id"]})] if reason else [])
+
+
+@pytest.mark.parametrize("error", [ValueError("hash timeout"), OSError("git unavailable")])
+def test_regeneration_refuses_unavailable_git_blob(tmp_path, monkeypatch, error):
+    train_mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(train_mod, "contents_at", lambda *_: {"sha": "a" * 40})
+
+    def missing(_data):
+        raise error
+
+    monkeypatch.setattr(train_mod, "git_blob_id", missing)
+    with pytest.raises(
+        train_mod.RefusedError, match="cannot verify the Git blob for docs/intro.md"
+    ):
+        train_mod.filter_changed_files(
+            {}, {"headRefOid": "b" * 40}, {"docs/intro.md": b"some bytes"}
+        )
+
+
+def test_spent_sweep_budget_holds_release_without_forge_reads(tmp_path, monkeypatch):
+    train_mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(train_mod, "over_budget", lambda started: started == 123)
+    monkeypatch.setattr(train_mod, "compare_at", lambda *_: pytest.fail("unexpected read"))
+    update = {"baseRefOid": "b" * 40, "headRefOid": "a" * 40}
+    assert "evidence unavailable" in train_mod.dependency_publication_hold(
+        {}, update, timedelta(days=3), NOW, started=123
+    )
+
+
+def test_release_age_keeps_a_dependency_head_under_direct_train_control(tmp_path, monkeypatch):
+    train_mod = load_train(tmp_path, monkeypatch)
+    rules = load_rules(tmp_path)
+    update = pull(1, "BEHIND", headRefName="renovate/crates")
+    conf = {
+        "dependency": ("renovate/",),
+        "security": set(),
+        "min_age": timedelta(days=3),
+        "publication_hold": lambda *_: None,
+    }
+    repo = repository(update)
+    assert rules.updatable(repo, [(update, "behind")], {}, conf) == [(update, False)]
+    assert "exact head" in train_mod.auto_merge_hold(update, "land", conf)
+    update["autoMergeRequest"] = {"enabledAt": NOW.isoformat()}
+    reason = "merge state BLOCKED"
+    assert rules.in_flight(update, reason)
+    mutations = []
+    monkeypatch.setattr(train_mod, "graphql", lambda *args: mutations.append(args))
+    train_mod.disarm_red_scanning({}, [(update, reason)], {}, conf)
+    assert mutations == [({}, train_mod.DISARM, {"id": update["id"]})]
+    assert not rules.in_flight(update, reason)
 
 
 def test_dependency_update_younger_than_minimum_age_does_not_land(tmp_path):
@@ -15982,7 +16093,7 @@ def test_adr92_mutation_run_uses_test_owned_report_paths(tmp_path, monkeypatch):
 def test_adr92_mutations_reject_defects(tmp_path, section, module_name, old, new, selector):
     root = tmp_path / "mutation"
     (root / "tools").mkdir(parents=True)
-    for name in ("review_state", "merge_train", "release_workflows"):
+    for name in ("review_state", "merge_train", "release_workflows", "cargo_release_age"):
         source = (ROOT / "tools" / f"{name}.py").read_text()
         (root / "tools" / f"{name}.py").write_text(source)
     path = root / "tools" / f"{module_name}.py"
@@ -16177,7 +16288,7 @@ def test_adr93_mutations_reject_defects(tmp_path, section, module_name, old, new
     workflow = root / ".github/workflows/merge-train.yml"
     workflow.parent.mkdir(parents=True)
     workflow.write_text(TRAIN.read_text())
-    for name in ("review_state", "merge_train", "release_workflows"):
+    for name in ("review_state", "merge_train", "release_workflows", "cargo_release_age"):
         (root / "tools" / f"{name}.py").write_text((ROOT / "tools" / f"{name}.py").read_text())
     path = workflow if module_name == "rules" else root / "tools" / f"{module_name}.py"
     source = path.read_text()
