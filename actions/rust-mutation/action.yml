@@ -1,0 +1,41 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+---
+name: Rust changed-line mutation testing
+description: Run the installed cargo-mutants over a pull request's Rust diff
+inputs:
+  base-sha:
+    description: Pull request base commit
+    required: true
+  head-sha:
+    description: Pull request head commit
+    required: true
+runs:
+  using: composite
+  steps:
+    - name: Mutate the changed code
+      env:
+        BASE_SHA: ${{ inputs.base-sha }}
+        HEAD_SHA: ${{ inputs.head-sha }}
+      run: |
+        cargo mutants --version
+        git diff --end-of-options "$BASE_SHA...$HEAD_SHA" -- '*.rs' > "$RUNNER_TEMP/pr.diff"
+        if [ ! -s "$RUNNER_TEMP/pr.diff" ]; then
+          echo "No Rust change; nothing to mutate." >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+        fi
+        cargo mutants --in-diff "$RUNNER_TEMP/pr.diff" --timeout 300 \
+          --all-features --cargo-arg=--locked -o "$RUNNER_TEMP"
+      shell: bash
+    - name: Summarise missed mutants
+      if: always()
+      run: |
+        out="$RUNNER_TEMP/mutants.out"
+        [ -d "$out" ] || exit 0
+        for kind in caught missed timeout unviable; do
+          printf '%s: %s\n' "$kind" "$(wc -l < "$out/$kind.txt")"
+        done >> "$GITHUB_STEP_SUMMARY"
+        if [ -s "$out/missed.txt" ]; then
+          { echo '```'; cat "$out/missed.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+        fi
+      shell: bash
