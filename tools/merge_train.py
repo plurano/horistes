@@ -2988,6 +2988,7 @@ def release_is_off(target, conf, resolved):
 
 def sweep(env, conf, started):
     """Run the train in every repository; the per-account tally, the sections, the refusals."""
+    default_status, status_by_repo = conf["required_status"]
     accounts, sections, refusals, skipped, releases, off, identity = {}, [], [], [], [], [], {}
     unsigned_bots = []
     for installation in pages(env, app_jwt(env, conf), "/app/installations"):
@@ -3009,10 +3010,12 @@ def sweep(env, conf, started):
                 skipped.append(target["full_name"])
                 continue
             tally["repositories"] += 1
+            context = status_by_repo.get(target["full_name"].casefold(), default_status)
+            repo_conf = {**conf, **identity, "required_status": context}
             try:
                 now = datetime.now(UTC)
                 outcome, section, moved, release, unsigned = one(
-                    env, {**conf, **identity}, installation, target, now, started
+                    env, repo_conf, installation, target, now, started
                 )
             except UngrantedError as err:
                 rest = len(targets) - index

@@ -11851,15 +11851,13 @@ def test_behind_pr_not_armed_or_updated_when_required_status_absent(tmp_path):
 
 
 def test_check_required_status_validates_and_strips(tmp_path):
-    """The check_required_status helper strips whitespace and validates context names."""
+    """Empty and bare policies yield the default, with context names limited to 100 characters."""
     rules = load_rules(tmp_path)
-    assert rules.check_required_status("") == ""
-    assert rules.check_required_status("   ") == ""
-    assert rules.check_required_status("lanes/booked") == "lanes/booked"
-    assert rules.check_required_status("  lanes/booked  ") == "lanes/booked"
-    assert rules.check_required_status("ci/circleci: build") == "ci/circleci: build"
-    assert rules.check_required_status("has space") == "has space"
-    assert rules.check_required_status("x" * 100) == "x" * 100
+    assert rules.check_required_status("") == ("", {})
+    assert rules.check_required_status("   ") == ("", {})
+    assert rules.check_required_status("lanes/booked") == ("lanes/booked", {})
+    assert rules.check_required_status("  lanes/booked  ") == ("lanes/booked", {})
+    assert rules.check_required_status("x" * 100) == ("x" * 100, {})
     with pytest.raises(ValueError, match="not a status context name"):
         rules.check_required_status("pipe|inside")
     with pytest.raises(ValueError, match="not a status context name"):
@@ -11868,23 +11866,90 @@ def test_check_required_status_validates_and_strips(tmp_path):
         rules.check_required_status("x" * 101)
 
 
-def test_required_status_with_spaces_end_to_end(tmp_path):
-    """A status name with internal spaces holds while absent and lands on SUCCESS."""
-    status_name = "ci/circleci: build"
-    p_absent = pull(1, "CLEAN")
-    forge_absent = Forge(repository(p_absent))
-    done_absent, summary_absent = train(tmp_path, forge_absent, required_status=status_name)
-    assert done_absent.returncode == 0, done_absent.stdout + done_absent.stderr
-    assert forge_absent.writes == []
-    assert f"status {status_name} absent: held" in summary_absent
-    assert f"| #1 | CLEAN | status {status_name} absent: held |" in summary_absent
+@pytest.mark.parametrize(
+    ("setting", "message"),
+    [
+        pytest.param("ctx fallback", "at most one bare context", id="two-bare"),
+        pytest.param("fleet/app=ctx Fleet/APP=other", "duplicate repository", id="duplicate"),
+        pytest.param("fleet=ctx", "is not owner/repo", id="missing-slash"),
+        pytest.param("/app=ctx", "is not owner/repo", id="missing-owner"),
+        pytest.param("fleet/=ctx", "is not owner/repo", id="missing-repo"),
+        pytest.param("fleet/app/extra=ctx", "is not owner/repo", id="extra-slash"),
+        pytest.param("fleet/a?b=ctx", "is not owner/repo", id="invalid-repo"),
+        pytest.param("fleet/app=", "is not a status context name", id="empty-context"),
+        pytest.param("fleet/app=pipe|inside", "is not a status context name", id="invalid-context"),
+    ],
+)
+def test_required_status_invalid_setting_stops_before_any_call(tmp_path, setting, message):
+    """Malformed status policy fails through InvalidSettingError before the first forge call."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    done, _ = train(tmp_path, forge, required_status=setting)
+    assert done.returncode == 3, done.stdout + done.stderr
+    assert done.stdout.startswith("::error title=Merge train setting::")
+    assert message in done.stdout
+    assert not forge.request_ledger
 
-    p_success = pull(1, "CLEAN", status=ctx(status_name, "SUCCESS"))
-    forge_success = Forge(repository(p_success))
-    done_success, summary_success = train(tmp_path, forge_success, required_status=status_name)
-    assert done_success.returncode == 0, done_success.stdout + done_success.stderr
-    assert forge_success.writes == [landed(1)]
-    assert "### fleet/app: landed #1" in summary_success
+
+@pytest.mark.parametrize(
+    ("state", "writes"),
+    [
+        pytest.param("CLEAN", [landed(1)], id="clean"),
+        pytest.param("BEHIND", [armed(1), updated(1)], id="behind"),
+    ],
+)
+def test_planted_required_status_other_repository_leaves_train_unchanged(tmp_path, state, writes):
+    """An entry for another repository leaves landing, arming and token permissions alone."""
+    forge = Forge(repository(pull(1, state, author={"login": "person"}), rules=()))
+    done, _ = train(tmp_path, forge, required_status="owner/other=ctx")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == writes
+    assert forge.minted[1] == (7, {"permissions": WRITE, "repositories": ["app"]})
+    assert forge.read_calls and all("status" not in variables for _, variables in forge.read_calls)
+
+
+@pytest.mark.parametrize(
+    ("status", "auto_merge", "writes"),
+    [
+        pytest.param(None, None, [], id="absent"),
+        pytest.param(None, {"enabledAt": OLD}, [disarmed(1)], id="armed"),
+        pytest.param(ctx("ctx", "SUCCESS"), None, [landed(1)], id="success"),
+    ],
+)
+def test_planted_required_status_entry_checks_head(tmp_path, status, auto_merge, writes):
+    """The matching entry holds an absent status, disarms a held pull and lands on SUCCESS."""
+    p = pull(1, "CLEAN", status=status, autoMergeRequest=auto_merge, author={"login": "person"})
+    forge = Forge(repository(p))
+    done, summary = train(tmp_path, forge, required_status="Fleet/APP=ctx")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == writes
+    if status is None:
+        assert "status ctx absent: held" in summary
+    assert forge.minted[1] == (7, {"permissions": {**WRITE, **STATUSES}, "repositories": ["app"]})
+    assert forge.read_calls and {variables.get("status") for _, variables in forge.read_calls} == {
+        "ctx"
+    }
+
+
+def test_required_status_entry_overrides_bare_context(tmp_path):
+    """The entry and bare fallback select different contexts in the same installation."""
+    forge = Forge(repository(pull(1, "CLEAN", status=ctx("ctx", "SUCCESS"))))
+    forge.install(
+        9,
+        "other",
+        override=[repository(pull(2, "CLEAN", status=ctx("override", "SUCCESS")))],
+        fallback=[repository(pull(3, "CLEAN"))],
+    )
+    done, summary = train(
+        tmp_path, forge, required_status="fallback\tOTHER/OVERRIDE=override\nfleet/app=ctx"
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.where == [("fleet/app", landed(1)), ("other/override", landed(2))]
+    assert "status fallback absent: held" in summary
+    assert {(full, variables.get("status")) for full, variables in forge.read_calls} == {
+        ("fleet/app", "ctx"),
+        ("other/override", "override"),
+        ("other/fallback", "fallback"),
+    }
 
 
 def test_required_status_hold_with_empty_nodes_reports_absent(tmp_path):
