@@ -37,6 +37,10 @@ the run before the first forge call.
   The train can then land a CLEAN pull request. While the check is active,
   the train skips arming auto-merge, disarms held armed pull requests and
   dequeues held queued pull requests.
+- If the forge refuses permissions for a repository token that requests
+  `statuses: read`, a bare context keeps the installation-wide skip. With
+  only repository entries, the train refuses repositories with a context
+  and still serves repositories without one.
 - A single bare context still applies to every repository. Callers using a
   context that contains whitespace must switch to one without whitespace.
 

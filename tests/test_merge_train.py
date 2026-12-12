@@ -541,8 +541,7 @@ class Forge:
         self.merged_pulls: dict[str, list[dict]] = {}
         self.issue_right = True
         self.ungranted: set[int] = set()
-        self.jobs: dict[int, list[dict]] = {}
-        self.jobs_calls: list[int] = []
+        self.ungranted_statuses: set[int] = set()
         self._init_runs()
         # Queued HTTP faults by REST route or GraphQL operation name.
         self.rest_faults: dict[str | tuple[str, str, str], list[int | str | tuple[int, bytes]]] = {}
@@ -571,6 +570,8 @@ class Forge:
         self.cancel_statuses: dict[int, int] = {}
         self.run_starts: dict[int, str] = {}
         self.run_attempts: dict[int, int] = {}
+        self.jobs: dict[int, list[dict]] = {}
+        self.jobs_calls: list[int] = []
 
     def _init_admission(self) -> None:
         """Initialize the request serialization and response admission state."""
@@ -700,32 +701,31 @@ class Forge:
         return ""
 
     def mint(self, number: int, body: dict) -> tuple[int, dict]:
+        """Record accepted and refused token requests so tests can count retries."""
         self.minted.append((number, body))
         (inst,) = [i for i in self.installations if i["id"] == number]
         names = body.get("repositories")
-        if names is None and body["permissions"] == {"metadata": "read"}:
+        permissions = body["permissions"]
+        if names is None and permissions == {"metadata": "read"}:
             token = f"list-token-{number}"
             self.tokens[token] = ("list", number, None)
         elif names is not None and (
             number in self.ungranted
+            or (number in self.ungranted_statuses and "statuses" in permissions)
             or (
-                body["permissions"].get("actions") == "write"
+                permissions.get("actions") == "write"
                 and (inst.get("permissions") or {}).get("actions") != "write"
             )
         ):
-            # An installation that has not accepted the requested permissions
-            # answers HTTP 422 with the forge's ungranted-permissions message,
-            # matching the live endpoint when a token asks for actions: write
-            # while the installation only grants actions: read on its token
-            # request (decision records 0059 and 0106).
+            # The forge reports unaccepted permissions as HTTP 422 (ADR-0059, ADR-0106).
             message = "The permissions requested are not granted to this installation."
             return 422, {"message": message}
-        elif "issues" in body["permissions"] and not self.issue_right:
+        elif "issues" in permissions and not self.issue_right:
             return 422, {"message": "The permissions requested are not granted."}
         elif names and len(names) == 1 and names[0] in inst["repos"]:
             full = f"{inst['account']}/{names[0]}"
             token = "planted-token" if full == "fleet/app" else f"token-{full}"
-            self.tokens[token] = ("repo", number, full, body["permissions"])
+            self.tokens[token] = ("repo", number, full, permissions)
         else:
             return 422, {"message": f"stand-in forge: token request {body} not expected"}
         if token in self.revoked:
@@ -11950,6 +11950,79 @@ def test_required_status_entry_overrides_bare_context(tmp_path):
         ("other/override", "override"),
         ("other/fallback", "fallback"),
     }
+
+
+def forge_without_status_rights(**repos):
+    """Fleet accepts the ordinary train rights and refuses requests for status access."""
+    forge = Forge()
+    forge.installations.clear()
+    forge.install(7, "fleet", gated=[repository(pull(1, "CLEAN"))], **repos)
+    forge.ungranted_statuses.add(7)
+    return forge
+
+
+def test_status_right_refusal_still_lands_plain_repository(tmp_path):
+    """Refuse the gated repository while the plain repository lands its clean pull."""
+    forge = forge_without_status_rights(plain=[repository(pull(2, "CLEAN"))])
+    done, summary = train(tmp_path, forge, required_status="fleet/gated=ctx")
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("fleet/plain", landed(2))]
+    assert (
+        "::error title=Merge train refused::fleet/gated: required status ctx: "
+        "installation 7 has not accepted statuses: read"
+    ) in done.stdout
+    assert "| fleet | 2 | 1 | 0 | 1 |" in summary
+
+
+def test_status_right_refusal_avoids_second_gated_token_request(tmp_path):
+    """Reuse the installation's refusal for the second gated repository and land the plain pull."""
+    forge = forge_without_status_rights(
+        second=[repository(pull(2, "CLEAN"))], plain=[repository(pull(3, "CLEAN"))]
+    )
+    done, summary = train(tmp_path, forge, required_status="fleet/gated=ctx fleet/second=check")
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.minted == [
+        (7, {"permissions": {"metadata": "read"}}),
+        (7, {"permissions": {**WRITE, **STATUSES}, "repositories": ["gated"]}),
+        (7, {"permissions": WRITE, "repositories": ["plain"]}),
+    ]
+    assert forge.where == [("fleet/plain", landed(3))]
+    for repo, context in (("gated", "ctx"), ("second", "check")):
+        prefix = (
+            f"::error title=Merge train refused::fleet/{repo}: required status {context}: "
+            "installation 7 has not accepted statuses: read"
+        )
+        (refusal,) = [line for line in done.stdout.splitlines() if line.startswith(prefix)]
+        assert "The permissions requested are not granted to this installation." in refusal
+    assert "| fleet | 3 | 1 | 0 | 2 |" in summary
+
+
+def test_default_required_status_keeps_installation_wide_refusal(tmp_path):
+    """A bare context keeps the installation-wide skip when its repo token is refused."""
+    forge = Forge()
+    forge.installations.clear()
+    forge.install(
+        7, "fleet", first=[repository(pull(1, "CLEAN"))], second=[repository(pull(2, "CLEAN"))]
+    )
+    forge.ungranted.add(7)
+    done, summary = train(tmp_path, forge, required_status="ctx")
+    assert done.returncode == 1, done.stdout + done.stderr
+    refusals = [
+        line
+        for line in done.stdout.splitlines()
+        if line.startswith("::error title=Merge train refused::")
+    ]
+    assert len(refusals) == 1, refusals
+    assert refusals[0].startswith(
+        "::error title=Merge train refused::fleet: installation 7 has not accepted "
+        "the rights the train asks for; 2 repositories skipped: "
+    )
+    assert "The permissions requested are not granted to this installation." in refusals[0]
+    assert "| fleet | 2 | 0 | 0 | 2 |" in summary
+    assert forge.minted == [
+        (7, {"permissions": {"metadata": "read"}}),
+        (7, {"permissions": {**WRITE, **STATUSES}, "repositories": ["first"]}),
+    ]
 
 
 def test_required_status_hold_with_empty_nodes_reports_absent(tmp_path):
