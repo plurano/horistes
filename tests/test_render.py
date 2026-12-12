@@ -96,7 +96,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   push:
-    branches: [main]
+    branches: ["main"]
   merge_group:
 
 permissions: {{}}
@@ -274,6 +274,23 @@ def rendered_real_template(template=REAL):
 
 def test_licence_template_renders_into_the_recorded_caller():
     assert rendered_real_template() == RENDERED
+
+
+@pytest.mark.parametrize(
+    ("branch", "pattern"),
+    [("main", "main"), ("release/stable", "release/stable"), ("!ship+1,yes", r"\!ship\+1,yes")],
+)
+def test_licence_push_is_one_literal_default_branch(branch, pattern):
+    text = render.render((ROOT / REAL).read_text(), {**CONTEXT, "DefaultBranch": branch}, REAL)
+    doc = ciwf.loads(text, REAL)
+    assert ciwf.triggers(doc)["push"]["branches"] == [pattern]
+    assert doc["jobs"]["licence"]["name"] == doc["jobs"]["result"]["name"] == "Licence"
+
+
+@pytest.mark.parametrize("branch", ["", "release/**", "main\n  forged: true", True])
+def test_licence_refuses_invalid_branch(branch):
+    with pytest.raises(ciwf.ReadError, match="DefaultBranch"):
+        render.render((ROOT / REAL).read_text(), {**CONTEXT, "DefaultBranch": branch}, REAL)
 
 
 def test_scorecard_template_renders_into_the_recorded_caller():
