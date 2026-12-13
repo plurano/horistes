@@ -11974,6 +11974,12 @@ def test_check_required_status_validates_and_strips(tmp_path):
         {"fleet/" + "a" * 100: "ctx"},
     )
     assert rules.check_required_status("a" * 39 + "/app=ctx") == ("", {"a" * 39 + "/app": "ctx"})
+    assert rules.check_required_status("a-b/app=ctx") == ("", {"a-b/app": "ctx"})
+    assert rules.check_required_status("a/app=ctx") == ("", {"a/app": "ctx"})
+    assert rules.check_required_status("a-" * 19 + "a" + "/app=ctx") == (
+        "",
+        {"a-" * 19 + "a" + "/app": "ctx"},
+    )
     with pytest.raises(ValueError, match="not a status context name"):
         rules.check_required_status("pipe|inside")
     with pytest.raises(ValueError, match="not a status context name"):
@@ -11993,6 +11999,8 @@ def test_check_required_status_validates_and_strips(tmp_path):
         pytest.param("fleet/app/extra=ctx", "is not owner/repo", id="extra-slash"),
         pytest.param("fleet/a?b=ctx", "is not owner/repo", id="invalid-repo"),
         pytest.param("a" * 40 + "/app=ctx", "is not owner/repo", id="owner-over-39"),
+        pytest.param("a-/app=ctx", "is not owner/repo", id="owner-trailing-dash"),
+        pytest.param("a--b/app=ctx", "is not owner/repo", id="owner-double-dash"),
         pytest.param("fleet/" + "a" * 101 + "=ctx", "is not owner/repo", id="repo-over-100"),
         pytest.param("fleet/app=", "is not a status context name", id="empty-context"),
         pytest.param("fleet/app=pipe|inside", "is not a status context name", id="invalid-context"),
