@@ -13200,6 +13200,9 @@ LIST_INSTALLATIONS_ROUTE = "GET /app/installations"
 MINT_ROUTE = "POST /app/installations/{id}/access_tokens"
 ISSUE_COMMENT_ROUTE = "POST /repos/{owner}/{repo}/issues/{id}/comments"
 ISSUE_CLOSE_ROUTE = "PATCH /repos/{owner}/{repo}/issues/{id}"
+# The issue comment route has two callers; each is its own fault case.
+CLOSE_COMMENT_CASE = f"{ISSUE_COMMENT_ROUTE} [close_issues]"
+FORCED_COMMENT_CASE = f"{ISSUE_COMMENT_ROUTE} [forced_arm_failure]"
 ADD_LABEL_ROUTE = "POST /repos/{owner}/{repo}/issues/{id}/labels"
 REMOVE_LABEL_ROUTE = "DELETE /repos/{owner}/{repo}/issues/{id}/labels/{label}"
 RUNS_ROUTE = "GET /repos/{owner}/{repo}/actions/runs"
@@ -13831,7 +13834,8 @@ FAULT_SCENARIOS = {
         ),
         stopped_forge,
     ),
-    **dict.fromkeys((ISSUE_COMMENT_ROUTE, ISSUE_CLOSE_ROUTE), issue_fault_forge),
+    **dict.fromkeys((CLOSE_COMMENT_CASE, ISSUE_CLOSE_ROUTE), issue_fault_forge),
+    FORCED_COMMENT_CASE: lambda: forced_refusal_forge(),
     **dict.fromkeys(
         ("Arm", "PUT /repos/{owner}/{repo}/pulls/{id}/update-branch"),
         functools.partial(pull_fault_forge, "BEHIND"),
@@ -14162,11 +14166,25 @@ def run_fault_scenario(tmp_path, forge, case, train_mod, monkeypatch, capfd, cal
     )
 
 
+def assert_forced_comment_note(reason, destinations):
+    """A refused re-arm comment stays a bounded note on the pull request's row."""
+    assert_one_line_fault_output(destinations["stdout"])
+    rows = [line for line in destinations["summary"].splitlines() if "HTTP 502" in line]
+    assert len(rows) == 1, rows
+    assert rows[0].startswith("| #1 | ") and "not re-armed after a bot force push: " in rows[0]
+    assert rows[0].endswith(f"; comment not posted: {reason[:200]} |"), rows[0]
+    assert_fault_diagnostics(destinations, stdout=rows, summary=rows)
+
+
 def assert_fault_disposition(case, forge, code, refusals, output, origin):
     """Check the scenario's exit, writes, exact diagnostics and release destinations."""
     route = case.partition(" [")[0]
     reason = fault_reason(route, forge, origin)
-    if route in FAULT_NOTES or case in RELEASE_FAULTS or case == REVOKE_ROUTE:
+    if case == FORCED_COMMENT_CASE:
+        assert code == 0 and refusals == [], output
+        assert forge.writes == [armed(1)]
+        assert_forced_comment_note(reason, output)
+    elif route in FAULT_NOTES or case in RELEASE_FAULTS or case == REVOKE_ROUTE:
         assert code == 0 and refusals == [], output
         if route in FAULT_NOTES:
             assert_note_disposition(route, forge, reason, output)
@@ -15630,6 +15648,13 @@ def forced_forge(state="BLOCKED", **fields):
     p = pull(1, state, suites=[None], **fields)
     forge = Forge(repository(p))
     forge.arm_histories[1] = arm_history()
+    return forge
+
+
+def forced_refusal_forge():
+    """A forced re-arm the forge refuses, so the train posts its refusal comment."""
+    forge = forced_forge()
+    forge.mutation_statuses["enablePullRequestAutoMerge"] = [403]
     return forge
 
 
