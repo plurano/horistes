@@ -17,10 +17,20 @@ set -euo pipefail
 mirror="${DOCKER_HUB_MIRROR:-https://mirror.gcr.io}"
 readonly mirror
 
-# merge_config reads daemon.json on stdin and keeps every existing key, adding
-# the mirror to registry-mirrors once.
+# merge_config reads daemon.json on stdin and keeps every existing key and the
+# order of existing registry-mirrors, appending the mirror only when absent.
 merge_config() {
-	jq --arg m "$mirror" '.["registry-mirrors"] = (((.["registry-mirrors"] // []) + [$m]) | unique)'
+	jq --arg m "$mirror" '.["registry-mirrors"] = ((.["registry-mirrors"] // []) | if any(.[]; . == $m) then . else . + [$m] end)'
+}
+
+# merged_from prints the merge of daemon.json text $1; Docker reads
+# whitespace-only configuration as empty, so that text starts from {}.
+merged_from() {
+	local text="$1"
+	if [[ "$text" =~ ^[[:space:]]*$ ]]; then
+		text='{}'
+	fi
+	printf '%s' "$text" | merge_config
 }
 
 if [[ "${1:-}" == --print ]]; then
@@ -28,11 +38,11 @@ if [[ "${1:-}" == --print ]]; then
 		printf 'usage: %s [--print FILE]\n' "$0" >&2
 		exit 2
 	fi
+	text=''
 	if [[ -s "$2" ]]; then
-		merge_config <"$2"
-	else
-		printf '{}' | merge_config
+		text="$(<"$2")"
 	fi
+	merged_from "$text"
 	exit 0
 fi
 if [[ $# -ne 0 ]]; then
@@ -54,7 +64,16 @@ current='{}'
 if sudo test -s "$conf"; then
 	current="$(sudo cat "$conf")"
 fi
-merged="$(printf '%s' "$current" | merge_config)"
+merged="$(merged_from "$current")"
+# Validate a candidate first so a rejected mirror never replaces the live
+# configuration and leaves Docker down on a persistent runner.
+candidate="$(mktemp)"
+trap 'rm -f "$candidate"' EXIT
+printf '%s\n' "$merged" >"$candidate"
+if ! sudo dockerd --validate --config-file "$candidate" >/dev/null; then
+	printf '::error title=Docker Hub mirror::dockerd rejected the merged configuration; %s is unchanged\n' "$conf"
+	exit 1
+fi
 printf '%s\n' "$merged" | sudo tee "$conf" >/dev/null
 sudo systemctl restart docker
 

@@ -109,8 +109,35 @@ def test_print_is_idempotent_and_keeps_existing_mirrors(tmp_path: Path) -> None:
     kept = run_mirror("--print", str(other))
     assert kept.returncode == 0, kept.stderr
     assert json.loads(kept.stdout) == {
-        "registry-mirrors": [DEFAULT_MIRROR, "https://other.example"]
+        "registry-mirrors": ["https://other.example", DEFAULT_MIRROR]
     }
+
+
+def test_print_keeps_existing_mirror_order(tmp_path: Path) -> None:
+    """Existing mirrors keep their order (Docker tries them in order); the default is appended."""
+    require_jq()
+    ordered = tmp_path / "ordered.json"
+    ordered.write_text(
+        '{"registry-mirrors":["https://z-primary.example","https://a-backup.example"]}',
+        encoding="utf-8",
+    )
+    kept = run_mirror("--print", str(ordered))
+    assert kept.returncode == 0, kept.stderr
+    assert json.loads(kept.stdout)["registry-mirrors"] == [
+        "https://z-primary.example",
+        "https://a-backup.example",
+        DEFAULT_MIRROR,
+    ]
+
+
+def test_print_whitespace_only_file_starts_from_empty_object(tmp_path: Path) -> None:
+    """Whitespace-only daemon.json, which Docker reads as empty, starts from {}."""
+    require_jq()
+    blank = tmp_path / "blank.json"
+    blank.write_text(" \n\t\n", encoding="utf-8")
+    merged = run_mirror("--print", str(blank))
+    assert merged.returncode == 0, merged.stderr
+    assert json.loads(merged.stdout) == {"registry-mirrors": [DEFAULT_MIRROR]}
 
 
 def test_print_missing_or_empty_file_starts_from_empty_object(tmp_path: Path) -> None:
@@ -133,6 +160,74 @@ def test_print_empty_input_uses_script_default(tmp_path: Path) -> None:
     empty = run_mirror("--print", str(tmp_path / "absent.json"), mirror="")
     assert empty.returncode == 0, empty.stderr
     assert json.loads(empty.stdout) == {"registry-mirrors": [DEFAULT_MIRROR]}
+
+
+SUDO_STUB = """#!/usr/bin/env bash
+case "$1" in
+test | cat) exit 1 ;;
+dockerd)
+	cp "$4" "$STUB_DIR/validated.json"
+	[[ "$STUB_VALIDATE" == ok ]] && exit 0
+	printf 'unable to configure the Docker daemon\\n' >&2
+	exit 1
+	;;
+tee) cat >"$STUB_DIR/installed.json" ;;
+systemctl) printf '%s\\n' "$*" >>"$STUB_DIR/calls" ;;
+*) exit 99 ;;
+esac
+"""
+DOCKER_STUB = """#!/usr/bin/env bash
+if [[ "$1" == info && "${2:-}" == --format ]]; then
+	printf '["https://mirror.gcr.io/"]\\n'
+fi
+"""
+
+
+def run_apply(tmp_path: Path, validate: str) -> subprocess.CompletedProcess[str]:
+    """Run apply mode on a stubbed Linux runner; sudo, dockerd and docker are recording stubs."""
+    stubs = tmp_path / "bin"
+    stubs.mkdir()
+    for name, text in {
+        "uname": "#!/usr/bin/env bash\nprintf 'Linux\\n'\n",
+        "sudo": SUDO_STUB,
+        "docker": DOCKER_STUB,
+    }.items():
+        stub = stubs / name
+        stub.write_text(text, encoding="utf-8")
+        stub.chmod(0o755)
+    env = os.environ.copy()
+    env.pop("DOCKER_HUB_MIRROR", None)
+    env.update(
+        PATH=f"{stubs}{os.pathsep}{env.get('PATH', '')}",
+        STUB_DIR=str(tmp_path),
+        STUB_VALIDATE=validate,
+    )
+    return subprocess.run(
+        ["bash", str(SCRIPT)], env=env, capture_output=True, text=True, timeout=30, check=False
+    )
+
+
+def test_apply_installs_only_a_validated_configuration(tmp_path: Path) -> None:
+    """dockerd validates the merged candidate before it replaces the live daemon.json."""
+    require_jq()
+    done = run_apply(tmp_path, "ok")
+    assert done.returncode == 0, done.stderr
+    validated = json.loads((tmp_path / "validated.json").read_text(encoding="utf-8"))
+    installed = json.loads((tmp_path / "installed.json").read_text(encoding="utf-8"))
+    assert validated == installed == {"registry-mirrors": [DEFAULT_MIRROR]}
+    assert (tmp_path / "calls").read_text(encoding="utf-8") == "systemctl restart docker\n"
+    assert "docker.io pulls go through https://mirror.gcr.io" in done.stdout
+
+
+def test_apply_rejected_configuration_leaves_daemon_untouched(tmp_path: Path) -> None:
+    """A candidate dockerd rejects is never installed and Docker is never restarted."""
+    require_jq()
+    done = run_apply(tmp_path, "reject")
+    assert done.returncode == 1, done.stdout
+    assert (tmp_path / "validated.json").exists()
+    assert not (tmp_path / "installed.json").exists()
+    assert not (tmp_path / "calls").exists()
+    assert "dockerd rejected the merged configuration" in done.stdout
 
 
 def test_print_respects_docker_hub_mirror_override(tmp_path: Path) -> None:
