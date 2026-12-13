@@ -108,4 +108,8 @@ vulnerability block and release-age exceptions.
   windows, the merge train brings it up to date through the forge update-branch
   merge (`update()` in [tools/merge_train.py](../../tools/merge_train.py));
   Renovate itself changes that branch only inside the window or after a
-  requested rebase.
+  requested rebase. The train does not refresh it when the default branch
+  requires linear history, or when the pull request is unarmed and the
+  repository disallows auto-merge (`updatable()` in
+  [merge-train.yml](../../.github/workflows/merge-train.yml) notes the skip);
+  there, request a Renovate rebase or rebase the branch by hand.
