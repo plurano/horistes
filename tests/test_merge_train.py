@@ -11962,7 +11962,7 @@ def test_behind_pr_not_armed_or_updated_when_required_status_absent(tmp_path):
 
 
 def test_check_required_status_validates_and_strips(tmp_path):
-    """Empty, bare and repository policies accept 100-character context and repository names."""
+    """Empty, bare and repository policies accept 39-character owners and 100-character names."""
     rules = load_rules(tmp_path)
     assert rules.check_required_status("") == ("", {})
     assert rules.check_required_status("   ") == ("", {})
@@ -11973,6 +11973,7 @@ def test_check_required_status_validates_and_strips(tmp_path):
         "",
         {"fleet/" + "a" * 100: "ctx"},
     )
+    assert rules.check_required_status("a" * 39 + "/app=ctx") == ("", {"a" * 39 + "/app": "ctx"})
     with pytest.raises(ValueError, match="not a status context name"):
         rules.check_required_status("pipe|inside")
     with pytest.raises(ValueError, match="not a status context name"):
@@ -11991,6 +11992,7 @@ def test_check_required_status_validates_and_strips(tmp_path):
         pytest.param("fleet/=ctx", "is not owner/repo", id="missing-repo"),
         pytest.param("fleet/app/extra=ctx", "is not owner/repo", id="extra-slash"),
         pytest.param("fleet/a?b=ctx", "is not owner/repo", id="invalid-repo"),
+        pytest.param("a" * 40 + "/app=ctx", "is not owner/repo", id="owner-over-39"),
         pytest.param("fleet/" + "a" * 101 + "=ctx", "is not owner/repo", id="repo-over-100"),
         pytest.param("fleet/app=", "is not a status context name", id="empty-context"),
         pytest.param("fleet/app=pipe|inside", "is not a status context name", id="invalid-context"),
