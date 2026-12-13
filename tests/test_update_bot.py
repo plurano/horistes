@@ -55,6 +55,7 @@ SHARED = {
     "minimumReleaseAge",
     "osvVulnerabilityAlerts",
     "vulnerabilityAlerts",
+    "gomod",
     "automerge",
     "gitIgnoredAuthors",
     "postUpdateOptions",
@@ -105,6 +106,13 @@ SECURITY_LABEL = "security"
 # train never updates there (ADR-0044), so the fix would wait for a person.
 REBASE = "behind-base-branch"
 VULNERABILITY = {"minimumReleaseAge": None, "addLabels": [SECURITY_LABEL], "rebaseWhen": REBASE}
+# go.mod holds no locked version, so the block's default `update-lockfile` drops
+# a fix of a pseudo-version requirement with the skip reason `invalid-value`;
+# `auto` lets the fix move the requirement (ADR-0120). The only manager key the
+# preset holds: Renovate merges it onto the top-level block for Go modules alone.
+# The validator warns about it in this file, not in a repository that extends the
+# preset; the README preset check takes out exactly this value before validating.
+GO_VULNERABILITY = {"vulnerabilityAlerts": {"rangeStrategy": "auto"}}
 # Renovate 44 runs `go mod tidy` after a gomod update only with this option
 # (lib/modules/manager/gomod/artifacts.ts); without it a go.sum misses the hash
 # of a newly needed module.
@@ -112,6 +120,12 @@ TIDY = "gomodTidy"
 # The keys both files may hold: Renovate appends these lists, the repository's
 # entries behind the preset's.
 APPENDED = {"$schema", "extends", "packageRules"}
+# Keys a repository replaces with its own value; the same value in both files is still refused.
+REPLACED = {"prHeader"}
+COMMAND_CHECKLIST_ITEMS = (
+    "- [ ] Local verification passed: `make verify-all`",
+    "- [ ] Agent contexts in sync: `standardsctl compile-context --verify`",
+)
 # The settings-sync preset: the managers it switches off, and the one block
 # such a manager may hold. Allow-lists again: a misspelt manager is an unknown
 # key here, and a block that does more than switch off is refused.
@@ -194,6 +208,11 @@ def outside_the_preset(preset: dict) -> list[str]:
         out += [f"packageRules[{number}].{key}" for key in sorted(set(rule) - RULE)]
     alerts = preset.get("vulnerabilityAlerts", {})
     out += [f"vulnerabilityAlerts.{key}" for key in sorted(set(alerts) - set(VULNERABILITY))]
+    gomod = preset.get("gomod", {})
+    out += [f"gomod.{key}" for key in sorted(set(gomod) - set(GO_VULNERABILITY))]
+    go_alerts = gomod.get("vulnerabilityAlerts", {})
+    allowed = set(GO_VULNERABILITY["vulnerabilityAlerts"])
+    out += [f"gomod.vulnerabilityAlerts.{key}" for key in sorted(set(go_alerts) - allowed)]
     return out
 
 
@@ -218,6 +237,15 @@ def stale_vulnerability_fix(preset: dict) -> list[str]:
     return [] if rebase == REBASE else ["vulnerabilityAlerts.rebaseWhen"]
 
 
+def skipped_go_vulnerability_fix(preset: dict) -> list[str]:
+    """What leaves a fix of a Go module vulnerability on the lock-file range strategy."""
+    alerts = preset.get("gomod", {}).get("vulnerabilityAlerts", {})
+    wanted = GO_VULNERABILITY["vulnerabilityAlerts"]["rangeStrategy"]
+    if alerts.get("rangeStrategy") == wanted:
+        return []
+    return ["gomod.vulnerabilityAlerts.rangeStrategy"]
+
+
 def untidy_go_update(preset: dict) -> list[str]:
     """What leaves a Go module update without running go mod tidy."""
     options = preset.get("postUpdateOptions")
@@ -228,7 +256,8 @@ def untidy_go_update(preset: dict) -> list[str]:
 
 def said_twice(config: dict, preset: dict) -> list[str]:
     """The keys a repository's own file repeats from the preset it extends."""
-    return sorted((set(config) & set(preset)) - APPENDED)
+    shared = (set(config) & set(preset)) - APPENDED
+    return sorted(key for key in shared if key not in REPLACED or config[key] == preset[key])
 
 
 def outside_settings_sync(preset: dict) -> list[str]:
@@ -546,6 +575,73 @@ def test_planted_extra_key_in_the_vulnerability_block_is_refused():
     assert outside_the_preset(preset) == ["vulnerabilityAlerts.automerge"]
 
 
+def without_go_block() -> dict:
+    """A copy of the preset without its `gomod` block."""
+    return {key: copy.deepcopy(value) for key, value in PRESET.items() if key != "gomod"}
+
+
+def test_a_go_vulnerability_fix_moves_a_pseudo_version_requirement():
+    assert skipped_go_vulnerability_fix(PRESET) == []
+    assert PRESET["gomod"] == GO_VULNERABILITY
+
+
+@pytest.mark.parametrize(
+    "gomod",
+    [
+        None,
+        {},
+        {"vulnerabilityAlerts": {}},
+        {"vulnerabilityAlerts": {"rangeStrategy": "update-lockfile"}},
+        {"vulnerabilityAlerts": {"rangeStrategy": "replace"}},
+    ],
+    ids=["no-block", "empty-block", "empty-alerts", "update-lockfile", "replace"],
+)
+def test_planted_go_vulnerability_fix_left_on_the_lock_file_is_refused(gomod):
+    preset = without_go_block()
+    if gomod is not None:
+        preset["gomod"] = gomod
+    assert skipped_go_vulnerability_fix(preset) == ["gomod.vulnerabilityAlerts.rangeStrategy"]
+
+
+def test_planted_go_range_on_another_manager_is_refused():
+    preset = {**without_go_block(), "npm": GO_VULNERABILITY}
+    assert skipped_go_vulnerability_fix(preset) == ["gomod.vulnerabilityAlerts.rangeStrategy"]
+    assert outside_the_preset(preset) == ["npm"]
+
+
+def test_planted_go_range_as_a_rule_inside_the_block_is_refused():
+    # Renovate copies the block into the rule it forces on each fix; a rule nested
+    # there never sets the range strategy, and the fix keeps `update-lockfile`.
+    preset = without_go_block()
+    rule = {"matchManagers": ["gomod"], "rangeStrategy": "auto"}
+    preset["vulnerabilityAlerts"]["packageRules"] = [rule]
+    assert skipped_go_vulnerability_fix(preset) == ["gomod.vulnerabilityAlerts.rangeStrategy"]
+    assert outside_the_preset(preset) == ["vulnerabilityAlerts.packageRules"]
+
+
+def test_planted_range_strategy_for_every_manager_is_refused():
+    preset = copy.deepcopy(PRESET)
+    preset["vulnerabilityAlerts"]["rangeStrategy"] = "auto"
+    assert outside_the_preset(preset) == ["vulnerabilityAlerts.rangeStrategy"]
+
+
+@pytest.mark.parametrize(
+    ("planted", "found"),
+    [
+        ({"enabled": True}, "gomod.enabled"),
+        (
+            {"vulnerabilityAlerts": {"rangeStrategy": "auto", "automerge": True}},
+            "gomod.vulnerabilityAlerts.automerge",
+        ),
+    ],
+    ids=["manager-key", "alerts-key"],
+)
+def test_planted_extra_key_in_the_go_block_is_refused(planted, found):
+    preset = copy.deepcopy(PRESET)
+    preset["gomod"] = {**preset["gomod"], **planted}
+    assert outside_the_preset(preset) == [found]
+
+
 def test_commits_of_the_bot_carry_the_sign_off_the_gate_asks_for():
     assert PRESET["extends"] == ["config:recommended", ":gitSignOff"]
 
@@ -607,45 +703,161 @@ def pr_header_problems(preset: dict) -> list[str]:
     return problems
 
 
-def test_preset_pr_header_carries_the_repository_template():
+# The commands this repository's checklist names, lower-cased: the code spans
+# of the template's checklist items. A preset item naming one is refused with
+# or without backticks.
+TEMPLATE_COMMANDS = tuple(
+    span.lower() for item in PR_CHECKLIST for span in re.findall(r"`([^`]+)`", item)
+)
+HISS_WORDING = re.compile(r"\bhiss\b|\bpower-of-10\b", re.IGNORECASE)
+
+
+def checklist_item_problem(item: str) -> str | None:
+    """Why one whitespace-joined preset checklist item is not neutral, or None.
+
+    A backtick or a template command (any case) names a command; that wins over
+    HISS wording, the word HISS or Power-of-10 (any case).
+    """
+    lowered = item.lower()
+    if "`" in item or any(command in lowered for command in TEMPLATE_COMMANDS):
+        return f"names a command: {item}"
+    if HISS_WORDING.search(item):
+        return f"names HISS wording: {item}"
+    return None
+
+
+def neutral_header_problems(preset: dict) -> list[str]:
+    """Preset header problems: missing or empty sections, a ticked box, or a non-neutral item."""
+    header = preset.get("prHeader")
+    if not isinstance(header, str) or not header.strip():
+        return ["prHeader"]
+    problems = [
+        f"{heading}: missing" for heading in PR_HEADINGS if heading not in header.splitlines()
+    ]
+    problems.extend(empty_sections(header))
+    if re.search(r"\[[xX]\]", header):
+        problems.append("ticked box")
+    for item in PR_CHECKBOX.findall(header):
+        problem = checklist_item_problem(" ".join(item.split()))
+        if problem:
+            problems.append(problem)
+    return problems
+
+
+def test_preset_pr_header_names_no_command():
+    assert neutral_header_problems(PRESET) == []
+
+
+@pytest.mark.parametrize("item", COMMAND_CHECKLIST_ITEMS)
+def test_planted_preset_header_naming_a_command_is_refused(item):
+    header = PRESET["prHeader"] + f"\n{item}\n"
+    problem = f"names a command: {' '.join(item.split())}"
+    assert neutral_header_problems({**PRESET, "prHeader": header}) == [problem]
+
+
+def test_template_commands_are_the_checklist_code_spans():
+    spans = [re.search(r"`([^`]+)`", item).group(1) for item in COMMAND_CHECKLIST_ITEMS]
+    assert tuple(span.lower() for span in spans) == TEMPLATE_COMMANDS
+
+
+@pytest.mark.parametrize("item", COMMAND_CHECKLIST_ITEMS)
+def test_planted_preset_header_naming_a_plain_command_is_refused(item):
+    plain = item.replace("`", "")
+    header = PRESET["prHeader"] + f"\n{plain}\n"
+    problem = f"names a command: {' '.join(plain.split())}"
+    assert neutral_header_problems({**PRESET, "prHeader": header}) == [problem]
+
+
+def test_planted_preset_header_command_on_a_continuation_line_is_refused():
+    item = f"- [ ] Local verification passed:\n  {TEMPLATE_COMMANDS[0]}"
+    header = PRESET["prHeader"] + f"\n{item}\n"
+    problem = f"names a command: {' '.join(item.split())}"
+    assert neutral_header_problems({**PRESET, "prHeader": header}) == [problem]
+
+
+def test_planted_preset_header_upper_case_command_is_refused():
+    item = f"- [ ] Run {TEMPLATE_COMMANDS[0].upper()}"
+    header = PRESET["prHeader"] + f"\n{item}\n"
+    assert neutral_header_problems({**PRESET, "prHeader": header}) == [f"names a command: {item}"]
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "- [ ] No new HISS infractions",
+        "- [ ] No new NASA Power-of-10 infractions",
+        "- [ ] no new hiss findings",
+    ],
+)
+def test_planted_preset_header_hiss_wording_is_refused(item):
+    header = PRESET["prHeader"] + f"\n{item}\n"
+    problem = f"names HISS wording: {item}"
+    assert neutral_header_problems({**PRESET, "prHeader": header}) == [problem]
+
+
+@pytest.mark.parametrize(
+    "item", ["- [ ] Check this change by hand", "- [ ] No hissing noise in the logs"]
+)
+def test_neutral_item_with_hiss_inside_a_word_is_accepted(item):
+    header = PRESET["prHeader"] + f"\n{item}\n"
+    assert neutral_header_problems({**PRESET, "prHeader": header}) == []
+
+
+@pytest.mark.parametrize("mark", ["x", "X"])
+def test_planted_neutral_header_ticked_box_is_refused(mark):
+    header = PRESET["prHeader"] + f"\n- [{mark}] Verification claimed by the bot\n"
+    assert neutral_header_problems({**PRESET, "prHeader": header}) == ["ticked box"]
+
+
+@pytest.mark.parametrize("missing", PR_HEADINGS)
+def test_planted_neutral_header_missing_heading_is_refused(missing):
+    header = PRESET["prHeader"].replace(missing, "")
+    assert neutral_header_problems({**PRESET, "prHeader": header}) == [f"{missing}: missing"]
+
+
+def test_own_pr_header_carries_the_repository_template():
     assert PR_HEADINGS and PR_CHECKLIST
-    assert pr_header_problems(PRESET) == []
+    assert pr_header_problems(CONFIG) == []
+
+
+def test_planted_same_pr_header_in_both_files_is_refused():
+    assert said_twice({**CONFIG, "prHeader": PRESET["prHeader"]}, PRESET) == ["prHeader"]
 
 
 def test_planted_preset_without_a_pr_header_is_refused():
-    preset = {key: value for key, value in PRESET.items() if key != "prHeader"}
+    preset = {key: value for key, value in CONFIG.items() if key != "prHeader"}
     assert pr_header_problems(preset) == ["prHeader"]
 
 
 @pytest.mark.parametrize("mark", ["x", "X"])
 def test_planted_ticked_pr_header_is_refused(mark):
-    header = PRESET["prHeader"] + f"\n- [{mark}] Verification claimed by the bot\n"
-    assert pr_header_problems({**PRESET, "prHeader": header}) == ["ticked box"]
+    header = CONFIG["prHeader"] + f"\n- [{mark}] Verification claimed by the bot\n"
+    assert pr_header_problems({**CONFIG, "prHeader": header}) == ["ticked box"]
 
 
 @pytest.mark.parametrize("missing", PR_HEADINGS + PR_CHECKLIST)
 def test_planted_incomplete_pr_header_is_refused(missing):
-    header = PRESET["prHeader"].replace(missing, "")
-    assert pr_header_problems({**PRESET, "prHeader": header}) == [missing]
+    header = CONFIG["prHeader"].replace(missing, "")
+    assert pr_header_problems({**CONFIG, "prHeader": header}) == [missing]
 
 
 def test_pr_header_accepts_a_folded_checklist_item():
-    header = re.sub(r"\n[ \t]+", " ", PRESET["prHeader"])
-    assert pr_header_problems({**PRESET, "prHeader": header}) == []
+    header = re.sub(r"\n[ \t]+", " ", CONFIG["prHeader"])
+    assert pr_header_problems({**CONFIG, "prHeader": header}) == []
 
 
 def with_description(text: str) -> dict:
-    """The preset with the text under its Description heading swapped for `text`."""
+    """The repository header with the text under its Description heading swapped for `text`."""
     pattern = re.compile(rf"(?<=^{DESCRIPTION}\n).*?(?=^## )", re.DOTALL | re.MULTILINE)
-    header, count = pattern.subn(lambda _: text, PRESET["prHeader"], count=1)
+    header, count = pattern.subn(lambda _: text, CONFIG["prHeader"], count=1)
     assert count == 1
-    return {**PRESET, "prHeader": header}
+    return {**CONFIG, "prHeader": header}
 
 
 def test_planted_header_copied_from_the_template_is_refused():
     # The template leaves the Description to the author: a comment and no text.
     assert DESCRIPTION in PR_HEADINGS
-    assert pr_header_problems({**PRESET, "prHeader": PR_TEMPLATE}) == [f"{DESCRIPTION}: no text"]
+    assert pr_header_problems({**CONFIG, "prHeader": PR_TEMPLATE}) == [f"{DESCRIPTION}: no text"]
 
 
 @pytest.mark.parametrize(
