@@ -9,7 +9,6 @@ import os
 import re
 import stat
 import subprocess
-import tempfile
 import threading
 import time
 from dataclasses import dataclass, field
@@ -52,9 +51,10 @@ class GitOutput:
     data: bytearray = field(default_factory=bytearray)
     exceeded: bool = False
     error: OSError | None = None
+    done: bool = False
 
 
-def _read_git(stream: BinaryIO, output: GitOutput) -> None:
+def _read_git(stream: BinaryIO, output: GitOutput, changed: threading.Event) -> None:
     """One worker, at most budget/chunk + 1 fixed-size reads, including the EOF probe."""
     try:
         with stream:
@@ -68,6 +68,9 @@ def _read_git(stream: BinaryIO, output: GitOutput) -> None:
                     break
     except OSError as err:
         output.error = err
+    finally:
+        output.done = True
+        changed.set()
 
 
 def _deadline_error(command: str) -> ciwf.ReadError:
@@ -77,51 +80,76 @@ def _deadline_error(command: str) -> ciwf.ReadError:
     )
 
 
-def _git_output(process: subprocess.Popen, command: str) -> bytes:
-    """Join under one deadline; every exit kills a live child and reaps it with a timeout."""
-    output = GitOutput()
-    worker = threading.Thread(target=_read_git, args=(process.stdout, output), daemon=True)
+def _settled(outputs: tuple[GitOutput, GitOutput]) -> bool:
+    """Both streams ended, or one broke its budget or failed, so waiting longer adds nothing."""
+    return all(output.done for output in outputs) or any(
+        output.exceeded or output.error for output in outputs
+    )
+
+
+def _wait_readers(outputs: tuple[GitOutput, GitOutput], changed: threading.Event, deadline: float):
+    """Wait for both readers under one deadline; each reader signals once, so three waits bound it."""
+    for _ in range(len(outputs) + 1):
+        if _settled(outputs):
+            return
+        if not changed.wait(timeout=max(0, deadline - time.monotonic())):
+            break
+        changed.clear()
+    if not _settled(outputs):
+        raise TimeoutError
+
+
+def _git_output(process: subprocess.Popen, command: str) -> tuple[bytes, bytes]:
+    """Drain stdout and stderr under one deadline and one byte budget each, while Git runs.
+
+    Every exit kills a live child and reaps it with a timeout.
+    """
+    outputs = (GitOutput(), GitOutput())
+    changed = threading.Event()
+    workers = [
+        threading.Thread(target=_read_git, args=(stream, output, changed), daemon=True)
+        for stream, output in zip((process.stdout, process.stderr), outputs, strict=True)
+    ]
     deadline = time.monotonic() + DEADLINE_SECONDS
-    worker.start()
+    for worker in workers:
+        worker.start()
     try:
-        worker.join(timeout=DEADLINE_SECONDS)
-        if worker.is_alive():
-            raise _deadline_error(command)
-        if output.error:
-            raise output.error
-        if output.exceeded:
-            raise ciwf.ReadError(f"{command}: byte budget {MAX_GIT_BYTES} exceeded")
+        try:
+            _wait_readers(outputs, changed, deadline)
+        except TimeoutError:
+            raise _deadline_error(command) from None
+        for output, label in zip(outputs, ("byte budget", "stderr byte budget"), strict=True):
+            if output.error:
+                raise output.error
+            if output.exceeded:
+                raise ciwf.ReadError(f"{command}: {label} {MAX_GIT_BYTES} exceeded")
         process.wait(timeout=max(0, deadline - time.monotonic()))
-        return bytes(output.data)
+        return bytes(outputs[0].data), bytes(outputs[1].data)
     except subprocess.TimeoutExpired as err:
         raise _deadline_error(command) from err
     finally:
         if process.poll() is None:
             process.kill()
         process.wait(timeout=DEADLINE_SECONDS)
-        worker.join(timeout=DEADLINE_SECONDS)
+        for worker in workers:
+            worker.join(timeout=DEADLINE_SECONDS)
 
 
 def git(root: Path, *args: str) -> str:
     """Bound Git stdout before decoding, and stderr before replacement-decoded diagnostics."""
     command = f"git {' '.join(args)}"
     try:
-        with tempfile.TemporaryFile() as errors:
-            process = subprocess.Popen(
-                ["git", "-C", str(root), *args],
-                stdout=subprocess.PIPE,
-                stderr=errors,
-                env=ciwf.git_env(),
-            )
-            data = _git_output(process, command)
-            errors.seek(0)
-            stderr = errors.read(MAX_GIT_BYTES + 1)
-            if len(stderr) > MAX_GIT_BYTES:
-                raise ciwf.ReadError(f"{command}: stderr byte budget {MAX_GIT_BYTES} exceeded")
-            if process.returncode != 0:
-                message = stderr.decode("utf-8", errors="replace").strip() or process.returncode
-                raise ciwf.ReadError(f"{command}: {message}")
-            return data.decode("utf-8")
+        process = subprocess.Popen(
+            ["git", "-C", str(root), *args],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=ciwf.git_env(),
+        )
+        data, stderr = _git_output(process, command)
+        if process.returncode != 0:
+            message = stderr.decode("utf-8", errors="replace").strip() or process.returncode
+            raise ciwf.ReadError(f"{command}: {message}")
+        return data.decode("utf-8")
     except (OSError, subprocess.TimeoutExpired, UnicodeDecodeError) as err:
         raise ciwf.ReadError(f"{command}: {err} (byte budget {MAX_GIT_BYTES})") from err
 
@@ -304,16 +332,21 @@ def _record_names(output: str, label: str) -> list[str]:
 
 def changed_records(root: Path, base: str) -> dict[str, Changes]:
     """Added lines and deletion boundaries plus local new records absent from git diff."""
-    names = _record_names(
-        git(root, "diff", "-z", "--name-only", "--no-renames", base, "--", "docs/adr"),
-        "changed file limit",
-    )
+    # A clean filter can hide an edit from git diff, so attributes are judged on every
+    # tracked and new record before the diff decides which records changed.
+    tracked = _record_names(git(root, "ls-files", "-z", "--", "docs/adr"), "tracked file limit")
     untracked = _record_names(
         git(root, "ls-files", "--others", "--exclude-standard", "-z", "--", "docs/adr"),
         "new file limit",
     )
-    all_names = limited(list(dict.fromkeys([*names, *untracked])), MAX_FILES, "changed file limit")
-    _check_attributes(root, all_names)
+    checked = limited(list(dict.fromkeys([*tracked, *untracked])), MAX_FILES, "record file limit")
+    _check_attributes(root, checked)
+    names = _record_names(
+        git(root, "diff", "-z", "--name-only", "--no-renames", base, "--", "docs/adr"),
+        "changed file limit",
+    )
+    # A record deleted from the index still has a diff; judge its attributes too.
+    _check_attributes(root, sorted(set(names) - set(checked)))
     changed: dict[str, Changes] = {}
     diff_lines = 0
     for name in names:

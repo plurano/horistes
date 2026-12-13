@@ -63,7 +63,25 @@ HEADING = re.compile(r"^ {0,3}(#{1,6})(?:[ \t]+(.*?)(?:[ \t]+#+)?)?[ \t]*$")
 TOP_ITEM = re.compile(r"^ {0,3}(?:[-*+]|\d{1,9}[.)])(?:[ \t]|$)")
 CODE_SPAN = re.compile(r"(?<!`)(?P<ticks>`+)(?!`)(?P<code>.+?)(?<!`)(?P=ticks)(?!`)", re.DOTALL)
 CODE_SPAN_OPEN = re.compile(r"(?<!`)(?P<ticks>`+)(?!`)")
-PARAGRAPH_BREAK = re.compile(r"\n[ \t]*\r?\n")
+# A code span lives inside one paragraph. The paragraph ends at a blank line or at a
+# line that starts a block able to interrupt it (CommonMark 0.31.2: ATX heading, fence,
+# block quote, thematic break, HTML block types 1-6, list item).
+HTML_BLOCK_TAGS = (
+    "address|article|aside|base|basefont|blockquote|body|caption|center|col|colgroup|dd|"
+    "details|dialog|dir|div|dl|dt|fieldset|figcaption|figure|footer|form|frame|frameset|"
+    "h[1-6]|head|header|hr|html|iframe|legend|li|link|main|menu|menuitem|nav|noframes|ol|"
+    "optgroup|option|p|param|search|section|summary|table|tbody|td|tfoot|th|thead|title|tr|"
+    "track|ul"
+)
+PARAGRAPH_BREAK = re.compile(
+    r"\n(?:[ \t]*(?:\r?\n|\Z)"
+    r"| {0,3}(?:#{1,6}(?=[ \t]|\r?\n|\Z)"
+    r"|`{3}|~{3}|>"
+    r"|(?:-[ \t]*-[ \t]*-[- \t]*|\*[ \t]*\*[ \t]*\*[* \t]*|_[ \t]*_[ \t]*_[_ \t]*)(?=\r?\n|\Z)"
+    r"|<!--|<\?|<![A-Za-z]|<!\[CDATA\[|<(?i:script|pre|style|textarea)(?=[ \t>]|\r?\n|\Z)"
+    rf"|</?(?i:{HTML_BLOCK_TAGS})(?=[ \t>]|/>|\r?\n|\Z)"
+    r"|[-+*][ \t]+\S|1[.)][ \t]+\S))"
+)
 MARKDOWN_TOKEN = re.compile(r"`+|<!--")
 # A bare path, identifier, flag or call names code; it does not restate it.
 POINTER_SHAPE = re.compile(r"[\w.:/@+\[\]-]+(?:\(\))?")
@@ -259,7 +277,7 @@ def _section(line: str, section: str, content_indent: int) -> str:
 
 
 def code_span_at(text: str, pos: int) -> re.Match[str] | None:
-    """Match one inline code span at pos, bounded before the next blank-line break."""
+    """Match one inline code span at pos, bounded before the next paragraph break."""
     paragraph_end = PARAGRAPH_BREAK.search(text, pos)
     end = paragraph_end.start() if paragraph_end is not None else len(text)
     return CODE_SPAN.match(text, pos, end)

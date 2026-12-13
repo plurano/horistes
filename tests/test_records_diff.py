@@ -175,8 +175,17 @@ def test_planted_diff_beyond_the_line_limit_fails_closed(monkeypatch):
 
 def test_planted_changed_names_beyond_the_file_limit_fails_closed(tree, monkeypatch):
     repo = base_repo(tree)
+    git = records_diff.git
+
+    def names(root, *args):
+        if "--name-only" in args:
+            return f"{OLD}\0{NEW}\0"
+        if args[0] == "ls-files":
+            return "" if "--others" in args else f"{OLD}\0"
+        return git(root, *args)
+
     monkeypatch.setattr(records_diff, "MAX_FILES", 1)
-    monkeypatch.setattr(records_diff, "git", lambda *args: f"{OLD}\0{NEW}\0")
+    monkeypatch.setattr(records_diff, "git", names)
     with pytest.raises(records.ciwf.ReadError, match="changed file limit"):
         records_diff.changed_records(repo.root, "main")
 
@@ -426,10 +435,10 @@ def test_planted_git_byte_output_decode_errors(tree, monkeypatch, returncode):
 
     def byte_output(command, **kwargs):
         if command[:3] == ["git", "-C", str(repo.root)]:
-            kwargs["stderr"].write(b"\xff")
             return SimpleNamespace(
                 returncode=returncode,
                 stdout=io.BytesIO(b"\xff"),
+                stderr=io.BytesIO(b"\xff"),
                 wait=lambda **kwargs: returncode,
                 poll=lambda: returncode,
             )

@@ -113,12 +113,34 @@ def test_code_span_helpers_positive_negative_and_boundaries(text, expected, stri
         pytest.param("```a`", 2, None, id="deep-inside-opener-run"),
         pytest.param("plain", 0, None, id="non-backtick-position"),
         pytest.param("`a`", 3, None, id="at-end-of-string"),
+        pytest.param("`x\n## h`", 0, None, id="atx-heading-breaks"),
+        pytest.param("`x\n   # h`", 0, None, id="indented-heading-breaks"),
+        pytest.param("`x\n    # h`", 0, (0, 11, "x\n    # h"), id="code-indent-keeps"),
+        pytest.param("`x\n#tag`", 0, (0, 8, "x\n#tag"), id="hash-without-space-keeps"),
+        pytest.param("`x\n<!-- c -->`", 0, None, id="html-comment-breaks"),
+        pytest.param("`x\n<div>y`", 0, None, id="block-tag-breaks"),
+        pytest.param("`x\n<span>y`", 0, (0, 11, "x\n<span>y"), id="inline-tag-keeps"),
+        pytest.param("`x\n```\ny`", 0, None, id="fence-breaks"),
+        pytest.param("`x\n> q`", 0, None, id="quote-breaks"),
+        pytest.param("`x\n- - -\ny`", 0, None, id="thematic-break-breaks"),
+        pytest.param("`x\n- item`", 0, None, id="bullet-breaks"),
+        pytest.param("`x\n-item`", 0, (0, 9, "x\n-item"), id="dash-without-space-keeps"),
+        pytest.param("`x\n1. item`", 0, None, id="ordered-one-breaks"),
+        pytest.param("`x\n2. item`", 0, (0, 11, "x\n2. item"), id="ordered-two-keeps"),
     ],
 )
 def test_code_span_at_positions(text, pos, expected):
     match = records.code_span_at(text, pos)
     actual = None if match is None else (match.start(), match.end(), match.group("code"))
     assert actual == expected
+
+
+def test_planted_span_across_headings_keeps_comment_masked():
+    """A heading ends the paragraph, so the comment between two headings stays hidden."""
+    text = "Before `\n## Context\n<!-- hidden 42 -->\n## Next `\n"
+    visible = records.visible_text(text)
+    assert "42" not in visible
+    assert len(visible) == len(text)
 
 
 @pytest.mark.parametrize(

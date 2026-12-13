@@ -43,12 +43,12 @@ def test_planted_git_output_byte_budget_reaps_child(tmp_path, monkeypatch, extra
         assert all(process.returncode != 0 for process in processes)
 
 
-@pytest.mark.parametrize("close_stdout", [False, True], ids=["open-stdout", "closed-stdout"])
+@pytest.mark.parametrize("close_stdout", [False, True], ids=["open-output", "closed-output"])
 def test_planted_git_deadline_kills_and_reaps_child(tmp_path, monkeypatch, close_stdout):
     processes = []
     popen = records_diff.subprocess.Popen
     body = (
-        "import os,time; os.close(1); time.sleep(5)"
+        "import os,time; os.close(1); os.close(2); time.sleep(5)"
         if close_stdout
         else "import time; time.sleep(5)"
     )
@@ -68,6 +68,39 @@ def test_planted_git_deadline_kills_and_reaps_child(tmp_path, monkeypatch, close
     ) as raised:
         records_diff.git(tmp_path, "diff")
     assert (raised.value.__cause__ is not None) is close_stdout
+    assert processes and all(process.returncode is not None for process in processes)
+
+
+@pytest.mark.parametrize("extra", [0, 64], ids=["at-budget", "over-budget"])
+def test_planted_git_stderr_budget_holds_while_child_runs(tmp_path, monkeypatch, extra):
+    """A child that keeps writing stderr without exiting stops at the budget, not the deadline."""
+    processes = []
+    popen = records_diff.subprocess.Popen
+    size = 128 + extra
+    body = (
+        "import sys,time; sys.stderr.buffer.write(b'e' * {size}); sys.stderr.buffer.flush(); "
+        "time.sleep(30 if {extra} else 0); sys.exit(1)"
+    ).format(size=size, extra=extra)
+
+    def writer(command, **kwargs):
+        if command[:3] == ["git", "-C", str(tmp_path)]:
+            process = popen([sys.executable, "-B", "-c", body], **kwargs)
+            processes.append(process)
+            return process
+        return popen(command, **kwargs)
+
+    monkeypatch.setattr(records_diff, "MAX_GIT_BYTES", 128, raising=False)
+    monkeypatch.setattr(records_diff, "GIT_CHUNK_BYTES", 64, raising=False)
+    monkeypatch.setattr(records_diff, "DEADLINE_SECONDS", 20)
+    monkeypatch.setattr(records_diff.subprocess, "Popen", writer)
+    started = records_diff.time.monotonic()
+    if extra:
+        with pytest.raises(records.ciwf.ReadError, match=r"^git diff: stderr byte budget 128 exceeded$"):
+            records_diff.git(tmp_path, "diff")
+        assert records_diff.time.monotonic() - started < 10
+    else:
+        with pytest.raises(records.ciwf.ReadError, match=r"^git diff: e{128}$"):
+            records_diff.git(tmp_path, "diff")
     assert processes and all(process.returncode is not None for process in processes)
 
 
@@ -160,5 +193,23 @@ def test_record_attributes_checked_once_before_diff(tree, monkeypatch):
     monkeypatch.setattr(records_diff, "git", traced)
     records_diff.changed_records(repo.root, "main")
     attributes = [call for call in calls if call[0] == "check-attr"]
-    assert attributes == [("check-attr", "-z", "filter", "working-tree-encoding", "--", OLD, NEW)]
-    assert calls.index(attributes[0]) < next(i for i, call in enumerate(calls) if "--text" in call)
+    assert len(attributes) == 1
+    assert attributes[0][:5] == ("check-attr", "-z", "filter", "working-tree-encoding", "--")
+    assert {OLD, NEW} <= set(attributes[0][5:])
+    diffs = [i for i, call in enumerate(calls) if call[0] == "diff"]
+    assert diffs and calls.index(attributes[0]) < min(diffs)
+
+
+def test_planted_clean_filter_hiding_an_edit_still_fails_closed(tree):
+    """A clean filter that drops the edited lines hides the record from git diff."""
+    repo = base_repo(tree)
+    repo.git("config", "filter.strip.clean", "sed 1,2d")
+    repo.write({".gitattributes": "docs/adr/*.md filter=strip\n"})
+    repo.git("add", "--renormalize", ".")
+    repo.git("add", ".gitattributes")
+    repo.git("commit", "-q", "-m", "filtered base")
+    lines = OLD_RECORD.splitlines(keepends=True)
+    repo.write({OLD: "edited\n" + "".join(lines[1:])})
+    assert repo.git("diff", "--name-only", "main", "--", "docs/adr").strip() == ""
+    with pytest.raises(records.ciwf.ReadError, match=f"{OLD}.*filter"):
+        records.check_records(repo.root, "main")
