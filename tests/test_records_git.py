@@ -78,9 +78,9 @@ def test_planted_git_stderr_budget_holds_while_child_runs(tmp_path, monkeypatch,
     popen = records_diff.subprocess.Popen
     size = 128 + extra
     body = (
-        "import sys,time; sys.stderr.buffer.write(b'e' * {size}); sys.stderr.buffer.flush(); "
-        "time.sleep(30 if {extra} else 0); sys.exit(1)"
-    ).format(size=size, extra=extra)
+        f"import sys,time; sys.stderr.buffer.write(b'e' * {size}); sys.stderr.buffer.flush(); "
+        f"time.sleep(30 if {extra} else 0); sys.exit(1)"
+    )
 
     def writer(command, **kwargs):
         if command[:3] == ["git", "-C", str(tmp_path)]:
@@ -95,7 +95,8 @@ def test_planted_git_stderr_budget_holds_while_child_runs(tmp_path, monkeypatch,
     monkeypatch.setattr(records_diff.subprocess, "Popen", writer)
     started = records_diff.time.monotonic()
     if extra:
-        with pytest.raises(records.ciwf.ReadError, match=r"^git diff: stderr byte budget 128 exceeded$"):
+        budget = r"^git diff: stderr byte budget 128 exceeded$"
+        with pytest.raises(records.ciwf.ReadError, match=budget):
             records_diff.git(tmp_path, "diff")
         assert records_diff.time.monotonic() - started < 10
     else:

@@ -88,7 +88,7 @@ def _settled(outputs: tuple[GitOutput, GitOutput]) -> bool:
 
 
 def _wait_readers(outputs: tuple[GitOutput, GitOutput], changed: threading.Event, deadline: float):
-    """Wait for both readers under one deadline; each reader signals once, so three waits bound it."""
+    """Wait for both readers under one deadline; each signals once, so three waits bound it."""
     for _ in range(len(outputs) + 1):
         if _settled(outputs):
             return
