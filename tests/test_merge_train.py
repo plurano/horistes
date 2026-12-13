@@ -477,6 +477,7 @@ GRAPHQL_MUTATIONS = {
 GRAPHQL_STATUS_SELECTION = dict.fromkeys(
     (
         *GRAPHQL_MUTATIONS,
+        "ArmHistory",
         "Commits",
         "FileModes",
         "LanderLease",
@@ -13808,6 +13809,8 @@ FAULT_SCENARIOS = {
     **dict.fromkeys(
         ("FileModes", "RetryHistory", COMPARE_ROUTE), functools.partial(retry_forge, "BEHIND")
     ),
+    # A bot force push took auto-merge off #1; the clean sweep re-arms it.
+    "ArmHistory": lambda: forced_forge(),
     **dict.fromkeys(
         (
             ARTIFACTS_ROUTE,
@@ -14059,6 +14062,7 @@ FAULT_NOTES = {
     "LanderLease": ("CLEAN", "lander lease unreadable: RefusedError: "),
     "ReviewBodies": ("CLEAN", "review body: cannot read: "),
     "RetryHistory": ("BEHIND", "held for retry: history unreadable: "),
+    "ArmHistory": ("BLOCKED", "not re-armed: arm history unreadable: "),
     "FileModes": ("BEHIND", "held for retry: history unreadable: "),
     COMPARE_ROUTE: ("BEHIND", "held for retry: history unreadable: "),
     PERMISSION_ROUTE: ("CLEAN", "review body: cannot read the right of maintainer: "),
