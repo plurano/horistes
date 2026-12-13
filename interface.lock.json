@@ -19,6 +19,19 @@
         "path"
       ]
     },
+    "actions/rust-mutation/action.yml": {
+      "inputs": {
+        "base-sha": {
+          "default": null,
+          "required": true
+        },
+        "head-sha": {
+          "default": null,
+          "required": true
+        }
+      },
+      "outputs": []
+    },
     "actions/verified-download/action.yml": {
       "inputs": {
         "max-bytes": {
@@ -199,8 +212,18 @@
           "required": false,
           "type": "string"
         },
+        "ready_batch": {
+          "default": "1",
+          "required": false,
+          "type": "string"
+        },
         "regenerate_label": {
           "default": "rebase",
+          "required": false,
+          "type": "string"
+        },
+        "release_age_repositories": {
+          "default": "",
           "required": false,
           "type": "string"
         },
@@ -275,6 +298,11 @@
           "required": false,
           "type": "string"
         },
+        "issues_permission": {
+          "default": "write",
+          "required": false,
+          "type": "string"
+        },
         "manifest_file": {
           "default": ".release-please-manifest.json",
           "required": false,
@@ -289,7 +317,9 @@
       "jobs": {
         "release-please": "Release please"
       },
-      "outputs": [],
+      "outputs": [
+        "prs_created"
+      ],
       "secrets": {
         "app_private_key": {
           "required": true
