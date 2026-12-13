@@ -11962,13 +11962,17 @@ def test_behind_pr_not_armed_or_updated_when_required_status_absent(tmp_path):
 
 
 def test_check_required_status_validates_and_strips(tmp_path):
-    """Empty and bare policies yield the default, with context names limited to 100 characters."""
+    """Empty, bare and repository policies accept 100-character context and repository names."""
     rules = load_rules(tmp_path)
     assert rules.check_required_status("") == ("", {})
     assert rules.check_required_status("   ") == ("", {})
     assert rules.check_required_status("lanes/booked") == ("lanes/booked", {})
     assert rules.check_required_status("  lanes/booked  ") == ("lanes/booked", {})
     assert rules.check_required_status("x" * 100) == ("x" * 100, {})
+    assert rules.check_required_status("fleet/" + "a" * 100 + "=ctx") == (
+        "",
+        {"fleet/" + "a" * 100: "ctx"},
+    )
     with pytest.raises(ValueError, match="not a status context name"):
         rules.check_required_status("pipe|inside")
     with pytest.raises(ValueError, match="not a status context name"):
@@ -11987,6 +11991,7 @@ def test_check_required_status_validates_and_strips(tmp_path):
         pytest.param("fleet/=ctx", "is not owner/repo", id="missing-repo"),
         pytest.param("fleet/app/extra=ctx", "is not owner/repo", id="extra-slash"),
         pytest.param("fleet/a?b=ctx", "is not owner/repo", id="invalid-repo"),
+        pytest.param("fleet/" + "a" * 101 + "=ctx", "is not owner/repo", id="repo-over-100"),
         pytest.param("fleet/app=", "is not a status context name", id="empty-context"),
         pytest.param("fleet/app=pipe|inside", "is not a status context name", id="invalid-context"),
     ],
