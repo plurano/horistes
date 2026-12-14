@@ -598,6 +598,7 @@ class Forge:
         self.retry_refusals: dict[int, str] = {}
         self.retry_calls: list[int] = []
         self.arm_histories: dict[int, dict] = {}
+        self.arm_raw: dict[int, object] = {}
         self.arm_refusals: dict[int, str] = {}
         self.arm_history_calls: list[int] = []
         self.posted_comments: list[tuple[int, str]] = []
@@ -888,6 +889,8 @@ class Forge:
         self.arm_history_calls.append(number)
         if number in self.arm_refusals:
             return {"errors": [{"message": self.arm_refusals[number]}]}
+        if number in self.arm_raw:
+            return self.arm_raw[number]
         detail = self.arm_histories.get(number, arm_history(number, items=[]))
         return {"data": {"repository": {"pullRequest": detail}}}
 
@@ -1254,7 +1257,7 @@ class Forge:
 
     def issue_write(self, header: str, full: str, write: tuple) -> tuple[int, dict]:
         token_repo, rights = self.repo_of(header)
-        if write[0] == "comment" and rights in (WRITE, {**WRITE, **STATUSES}):
+        if write[0] == "comment" and rights in WRITE_TOKEN_RIGHTS:
             assert token_repo == full
             if self.comment_refusal:
                 return 403, {"message": "Comment refused"}
@@ -8671,16 +8674,14 @@ def test_unsigned_person_retitled_armed_pull_request_is_disarmed_and_refused(tmp
 def test_planted_re_arm_drifted_without_unsigned_bot_error_refuses_bot(tmp_path):
     """Planted mutant: unhandled UnsignedBotError in re_arm_after_review refuses the run."""
     target = (
-        "    try:\n"
-        "        arm(env, conf, pull)\n"
         "    except UnsignedBotError as err:\n"
+        '        graphql(env, DISARM, {"id": pull["id"]})\n'
         '        notes[pull["number"]] = err.note\n'
         "        return f\"disarmed #{pull['number']}: its commits carry no Signed-off-by\""
     )
     mutant = (
-        "    try:\n"
-        "        arm(env, conf, pull)\n"
         "    except KeyError as err:\n"
+        '        graphql(env, DISARM, {"id": pull["id"]})\n'
         '        notes[pull["number"]] = err.note\n'
         "        return f\"disarmed #{pull['number']}: its commits carry no Signed-off-by\""
     )
@@ -15631,7 +15632,7 @@ def arm_event(kind, actor=None, after=f"{1:040x}"):
     return item
 
 
-def arm_history(number=1, *, items=None, comments=()):
+def arm_history(number=1, *, items=None, comments=(), labels=()):
     """An enabled head followed by a bot force push and a forge auto-merge drop."""
     if items is None:
         items = [
@@ -15643,6 +15644,7 @@ def arm_history(number=1, *, items=None, comments=()):
         "headRefOid": f"{number:040x}",
         "timelineItems": {"nodes": items},
         "comments": {"nodes": [{"body": body} for body in comments]},
+        "labels": {"totalCount": len(labels), "nodes": [{"name": name} for name in labels]},
     }
 
 
@@ -18118,3 +18120,85 @@ def test_landing_commit_read_on_another_head_waits(tmp_path):
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == []
     assert "not landed: head moved since the page read: the next run serves it" in summary
+
+
+@pytest.mark.parametrize(
+    "shape",
+    ["list-body", "empty-node", "no-labels", "named-actor-text", "after-text"],
+)
+def test_forced_rearm_malformed_history_shape_is_a_note(tmp_path, shape):
+    """Every field the re-arm step reads is checked where the history is read."""
+    forge = forced_forge()
+    history = forge.arm_histories[1]
+    if shape == "list-body":
+        forge.arm_raw[1] = []
+    elif shape == "empty-node":
+        history["timelineItems"]["nodes"].insert(0, {})
+    elif shape == "no-labels":
+        del history["labels"]
+    elif shape == "named-actor-text":
+        history["timelineItems"]["nodes"][0]["actor"] = "app"
+    else:
+        history["timelineItems"]["nodes"][1]["afterCommit"] = "oid"
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert "not re-armed: arm history unreadable: " in summary
+
+
+@pytest.mark.parametrize("label", ["hold", "superseded", "merge-train: session hold"])
+def test_forced_rearm_label_added_after_the_page_read_stays_off(tmp_path, label):
+    """The history read just before arming sees a hold label the page read missed."""
+    forge = forced_forge()
+    forge.arm_histories[1]["labels"] = {"totalCount": 1, "nodes": [{"name": label}]}
+    done, summary = train(tmp_path, forge, hold_labels="hold")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert f"labelled {label}: re-arm waits" in summary
+
+
+def test_forced_rearm_history_labels_past_the_page_stay_off(tmp_path):
+    forge = forced_forge()
+    forge.arm_histories[1]["labels"] = {"totalCount": 101, "nodes": []}
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert "labels not fully read" in summary
+
+
+def test_forced_rearm_unsigned_commit_on_another_head_is_no_refusal(tmp_path):
+    """A moved head with unsigned commits waits; no refusal is said for the checked head."""
+    bot = {"login": "praetor-ops", "__typename": "Bot"}
+    forge = forced_forge(author=bot, headRefName="fix/x")
+    forge.commits[1] = [("fix: automated update without trailer", 1)]
+    forge.commit_heads[1] = "b" * 40
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert forge.posted_comments == []
+    assert "not re-armed: head moved since the page read" in summary
+
+
+def test_retitled_arm_kept_when_the_commit_read_moved(tmp_path):
+    """A drifted headline on a moved head keeps the current arm instead of disarming."""
+    p = pull(
+        1,
+        "BLOCKED",
+        title="chore(deps): update tool to v2",
+        autoMergeRequest=armed_squash("chore(deps): update tool to v1 (#1)"),
+    )
+    forge = Forge(repository(p))
+    forge.commit_heads[1] = "b" * 40
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert "arm kept, not re-armed: head moved since the page read" in summary
+
+
+def test_forced_rearm_refusal_comment_with_actions_read_token(tmp_path):
+    """An installation without actions: write still posts the refusal comment."""
+    forge = forced_refusal_forge()
+    forge.installations[0]["permissions"] = dict(WRITE_READ_ACTIONS)
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert len(forge.posted_comments) == 1

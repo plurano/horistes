@@ -75,14 +75,27 @@ Recovery waits without reading arm histories while any armed pull request is
 in flight, using the same `in_flight` rule as `serve_pending`
 (`test_forced_rearm_armed_in_flight_stays_off`).
 
-A history head differing from the page head waits for another sweep, and so
-does a history with a timeline or comment node that is not an object: the row
-records `arm history unreadable` and the sweep goes on
-(`test_forced_rearm_malformed_history_node_is_a_note`). Otherwise
+A history head differing from the page head waits for another sweep.
+`arm_history_shape` checks every field the step reads where the history is
+read: the head oid, each timeline node's type, actor and force push
+destination, comment bodies, label names and the label count. `graphql`
+refuses an answer that is not a JSON object. Any other shape records
+`arm history unreadable` on the row and the sweep goes on
+(`test_forced_rearm_malformed_history_node_is_a_note`,
+`test_forced_rearm_malformed_history_shape_is_a_note`).
+The same read returns the pull request's labels, so a hold label added after
+the page read stops the arm (`test_forced_rearm_label_added_after_the_page_read_stays_off`,
+`test_forced_rearm_history_labels_past_the_page_stay_off`). The arm mutation
+takes no label condition: a label added between this read and the arm is seen
+by the next sweep, which disarms the pull request as for any other hold. Otherwise
 `arm` sends the page's head oid as the expected head and rebuilds the signed
 merge message using the existing implementation. The commit read that builds
-the message must report the page head; otherwise `HeadMovedError` leaves the
-row for the next run, here and on the landing and update paths
+the message must report the page head, checked before the commit count or the
+sign-offs are judged; otherwise `HeadMovedError` leaves the row for the next
+run without a refusal comment, here and on the landing, queue and update paths
+(`test_forced_rearm_unsigned_commit_on_another_head_is_no_refusal`). A
+retitled arm reads its commits before it disarms, so a moved head keeps the
+current arm (`test_retitled_arm_kept_when_the_commit_read_moved`)
 (`test_forced_rearm_commit_read_on_another_head_waits`,
 `test_landing_commit_read_on_another_head_waits`). The summary records recovery
 or the bounded refusal reason. A refusal posts a plain issue comment starting
