@@ -105,11 +105,16 @@ vulnerability block and release-age exceptions.
   proposals. Own releases and vulnerability fixes have no weekly waiting
   window; forks still wait for the three-day release age.
 - When an open batch branch falls behind the default branch between Monday
-  windows, the merge train brings it up to date through the forge update-branch
-  merge (`update()` in [tools/merge_train.py](../../tools/merge_train.py));
-  Renovate itself changes that branch only inside the window or after a
-  requested rebase. The train does not refresh it when the default branch
-  requires linear history, or when the pull request is unarmed and the
-  repository disallows auto-merge (`updatable()` in
-  [merge-train.yml](../../.github/workflows/merge-train.yml) notes the skip);
-  there, request a Renovate rebase or rebase the branch by hand.
+  windows, the merge train can bring it up to date through the forge
+  update-branch merge (`update()` in
+  [tools/merge_train.py](../../tools/merge_train.py)); Renovate itself changes
+  that branch only inside the window or after a requested rebase. The train
+  refreshes only a batch it would otherwise serve. It holds a batch younger
+  than its minimum age (`min_age_days`, three days by default; `too_young()`
+  in [merge-train.yml](../../.github/workflows/merge-train.yml),
+  [ADR-0046](0046-the-merge-train-counts-the-minimum-age-from-the-pull-request.md)),
+  so a Monday batch that falls behind on Tuesday stays behind until Thursday.
+  It also skips the refresh when the default branch requires linear history,
+  or when the pull request is unarmed and the repository disallows auto-merge
+  (`updatable()` notes the skip). In those cases, request a Renovate rebase or
+  rebase the branch by hand.
