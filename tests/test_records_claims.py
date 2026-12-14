@@ -205,7 +205,11 @@ def test_adr_0066_as_landed_replays_red(tree):
 
 
 def test_planted_adr_0066_replay_ignores_live_tree(tree, monkeypatch, tmp_path_factory):
-    """A later source refactor cannot change the historical replay's inputs."""
+    """A later source refactor cannot change the historical replay's inputs.
+
+    The checker starts inside a refactored checkout that no longer holds the quoted
+    span, so a read outside --root would lose the restated-code finding.
+    """
     refactored = Tree(tmp_path_factory.mktemp("refactored-live-tree"))
     refactored.write(
         {
@@ -214,8 +218,31 @@ def test_planted_adr_0066_replay_ignores_live_tree(tree, monkeypatch, tmp_path_f
             ADR_0066: (RECORD_FIXTURES / "0066-as-landed.md.txt").read_text(encoding="utf-8"),
         }
     )
-    monkeypatch.setitem(globals(), "ROOT", refactored.root)
+    monkeypatch.chdir(refactored.root)
     test_adr_0066_as_landed_replays_red(tree)
+
+
+def test_planted_escaped_backtick_is_no_pointer(tree):
+    repo = base_repo(tree)
+    text = NEW_RECORD.replace(POINTED, UNPOINTED + " \\`tools/app.py`")
+    done = change(repo, {NEW: text})
+    assert done.returncode == 1, done.stdout
+    assert failures(done) == [f"FAIL: {NEW}:12: claim under 'Decision' {NO_POINTER}"]
+
+
+def test_double_backslash_keeps_the_code_span_pointer(tree):
+    repo = base_repo(tree)
+    text = NEW_RECORD.replace(POINTED, UNPOINTED + " \\\\`tools/app.py`")
+    done = change(repo, {NEW: text})
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_heading_inside_an_item_keeps_its_pointer(tree):
+    repo = base_repo(tree)
+    item = "- The app retries.\n  ### Detail\n  See `tools/app.py`.\n"
+    text = NEW_RECORD.replace(POINTED, item)
+    done = change(repo, {NEW: text})
+    assert done.returncode == 0, done.stdout + done.stderr
 
 
 def test_planted_hidden_pointer_does_not_support_visible_claim(tree):

@@ -115,12 +115,20 @@ def test_list_item_blank_before_unindented_claim_starts_new_block(tree):
     assert failures(done) == [f"FAIL: {NEW}:14: claim under 'Decision' {NO_POINTER}"]
 
 
-@pytest.mark.parametrize("next_line", ["plain", "- next", "## Context", "  ## Context", "  ```"])
+@pytest.mark.parametrize("next_line", ["plain", "- next", "## Context", "  ```"])
 def test_list_item_does_not_hold_trailing_blanks(next_line):
     found = records.blocks("## Decision\n\n- item\n\n\n" + next_line + "\n")
     assert found[0].lines == ["- item"]
     assert found[0].end == 3
     assert found[1].start == 6 if len(found) > 1 else next_line.lstrip().startswith("##")
+
+
+def test_heading_at_the_content_column_stays_in_its_item():
+    """CommonMark nests a heading indented to the item's content column; the section stays."""
+    found = records.blocks("## Decision\n\n- item\n\n\n  ## Context\n  See it.\n")
+    assert len(found) == 1
+    assert found[0].section == "Decision"
+    assert found[0].lines == ["- item", "", "", "  ## Context", "  See it."]
 
 
 def test_paragraph_blank_still_starts_new_block():

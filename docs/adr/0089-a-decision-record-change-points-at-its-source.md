@@ -40,6 +40,9 @@ the containing item's content column stay nested.
 `test_planted_indented_top_items_cannot_share_a_pointer` and
 `test_planted_nested_item_keeps_its_parents_pointer` in `tests/test_records_blocks.py`
 verify that siblings need separate pointers while nested items share their parent's block.
+A heading at or past the item's content column also stays inside the item,
+while an outer heading ends it (`test_heading_inside_an_item_keeps_its_pointer`
+in `tests/test_records_claims.py`).
 A changed line binds its
 whole block; untouched blocks stay unjudged, as
 `test_untouched_blocks_of_an_accepted_record_stay_unjudged` verifies.
@@ -121,6 +124,9 @@ numbers, code spans and link destinations do not count as numeric prose.
 a `make` or `praetorctl` command, a defined test function, or an inline link
 to a tracked file or an HTTP page. `test_pointer_kinds_pass` and
 `test_pointers_to_nothing_fail` in `tests/test_records_claims.py` cover these boundaries.
+A backtick escaped by an odd run of backslashes is literal text and opens no
+code span (`test_planted_escaped_backtick_is_no_pointer`,
+`test_double_backslash_keeps_the_code_span_pointer`).
 Test pointers come from parsed function definitions rather than strings or
 comments; invalid syntax and an exceeded AST node bound are input errors.
 `test_planted_test_pointer_requires_ast_definition`,

@@ -205,11 +205,16 @@ def _item_indent(line: str) -> int:
     return marker + (padding if tail.strip() and 1 <= padding <= 4 else 1)
 
 
+def _nested(line: str, current: Block | None) -> bool:
+    """A line at or past the current item's content column belongs to that item."""
+    return bool(current and current.content_indent and _indent(line) >= current.content_indent)
+
+
 def _breaks_block(line: str, current: Block | None, number: int) -> bool:
-    """Headings and items start blocks; after blanks only indented item lines continue."""
+    """Outer headings and items start blocks; after blanks only indented item lines continue."""
     content_indent = current.content_indent if current else 0
     item = _item_indent(line) and (not content_indent or _indent(line) < content_indent)
-    if HEADING.match(line) or item:
+    if (HEADING.match(line) and not _nested(line, current)) or item:
         return True
     if current is None or number == current.end + 1:
         return False
@@ -276,8 +281,23 @@ def _section(line: str, section: str, content_indent: int) -> str:
     return section
 
 
+def _escaped(text: str, pos: int) -> bool:
+    """Whether an odd run of backslashes ends just before pos, making that character literal."""
+    run = 0
+    for index in range(pos - 1, -1, -1):
+        if text[index] != "\\":
+            break
+        run += 1
+    return run % 2 == 1
+
+
 def code_span_at(text: str, pos: int) -> re.Match[str] | None:
-    """Match one inline code span at pos, bounded before the next paragraph break."""
+    """Match one inline code span at pos, bounded before the next paragraph break.
+
+    A backslash-escaped opening backtick is literal text, so its run opens no span.
+    """
+    if _escaped(text, pos):
+        return None
     paragraph_end = PARAGRAPH_BREAK.search(text, pos)
     end = paragraph_end.start() if paragraph_end is not None else len(text)
     return CODE_SPAN.match(text, pos, end)
@@ -349,7 +369,7 @@ def _plain_line(
 ) -> Block | None:
     """Collect one non-fenced line, preserving blanks only inside a continued item."""
     line = lines[number - 1]
-    if HEADING.match(line):
+    if HEADING.match(line) and not _nested(line, current):
         return None
     if not line.strip():
         return current
