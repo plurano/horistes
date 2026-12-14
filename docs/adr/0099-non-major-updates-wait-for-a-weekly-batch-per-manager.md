@@ -32,7 +32,7 @@ updates in `default.json`, before the own-release rules:
 
 ```json
 {
-  "description": "Non-major updates wait for one weekly batch per manager; a major update stays its own proposal; pin updates share their manager's batch branch; a repository rule that names its own group keeps its own branch (a templated group name needs its own groupSlug); Renovate changes an open batch branch only inside the window or on a requested rebase; the merge train may still merge the default branch into it.",
+  "description": "Non-major updates wait for one weekly batch per manager; a major update stays its own proposal; pin updates share their manager's batch branch; a repository rule that names its own group keeps its own branch (a templated group name needs its own groupSlug); outside the window Renovate changes an open batch branch only after a requested rebase or when the branch is selected, on the Dependency Dashboard or in the global checkedBranches option; the merge train may still merge the default branch into it.",
   "matchUpdateTypes": ["minor", "patch", "digest", "pin", "pinDigest"],
   "groupName": "{{manager}} non-major",
   "groupSlug": "{{{groupName}}}",
@@ -60,7 +60,13 @@ that merge. `templated_group_slug_problems` and `consumer_group_problems` in
 `updateNotScheduled` defaults to `true`
 (`lib/config/options/index.ts`). With `updateNotScheduled: false`, Renovate
 skips changing an existing batch branch outside the cron window unless a rebase
-was requested (`lib/workers/repository/update/branch/index.ts`).
+was requested or the branch is selected. A branch is selected by any checked box
+for it on the Dependency Dashboard (`unpend`, for example) or by the global
+`checkedBranches` option (`readDashboardBody` in
+`lib/workers/repository/dependency-dashboard.ts`). Those two inputs are the whole
+condition of the schedule guard in
+`lib/workers/repository/update/branch/index.ts` (read in Renovate 45.32.2, built
+file lines 203-211).
 
 The template uses Renovate's allowed `manager` field, so each manager has one
 group. The cron window is Monday 00:00-03:59 UTC. Majors do not match this rule
@@ -107,8 +113,10 @@ vulnerability block and release-age exceptions.
 - When an open batch branch falls behind the default branch between Monday
   windows, the merge train can bring it up to date through the forge
   update-branch merge (`update()` in
-  [tools/merge_train.py](../../tools/merge_train.py)); Renovate itself changes
-  that branch only inside the window or after a requested rebase. The train
+  [tools/merge_train.py](../../tools/merge_train.py)); outside the window
+  Renovate itself changes that branch only after a requested rebase or when the
+  branch is selected, on the Dependency Dashboard or in the global
+  `checkedBranches` option. The train
   refreshes only a batch it would otherwise serve. It holds a batch younger
   than its minimum age (`min_age_days`, three days by default; `too_young()`
   in [merge-train.yml](../../.github/workflows/merge-train.yml),
