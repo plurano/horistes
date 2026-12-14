@@ -1,5 +1,14 @@
 {
   "actions": {
+    "actions/docker-hub-mirror/action.yml": {
+      "inputs": {
+        "mirror": {
+          "default": "",
+          "required": false
+        }
+      },
+      "outputs": []
+    },
     "actions/install-gitleaks/action.yml": {
       "inputs": {
         "install-dir": {
