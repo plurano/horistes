@@ -345,12 +345,16 @@ def iter_code_spans(text: str) -> Iterator[re.Match[str]]:
 
 
 def strip_code_spans(text: str, mark: str = "") -> str:
-    """Return text with every inline code span removed, or replaced by mark if it holds text."""
+    """Return text with every inline code span removed, or replaced by mark if it holds text.
+
+    With a mark, a blank span leaves one space, so it never joins the texts beside it.
+    """
     parts: list[str] = []
     pos = 0
+    blank = " " if mark else ""
     for match in iter_code_spans(text):
         parts.append(text[pos : match.start()])
-        parts.append(mark if match.group("code").strip() else "")
+        parts.append(mark if match.group("code").strip() else blank)
         pos = match.end()
     parts.append(text[pos:])
     return "".join(parts)

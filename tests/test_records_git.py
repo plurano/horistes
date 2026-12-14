@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import re
 import sys
+import time
 
 import pytest
 import records
@@ -43,12 +44,25 @@ def test_planted_git_output_byte_budget_reaps_child(tmp_path, monkeypatch, extra
         assert all(process.returncode != 0 for process in processes)
 
 
+def _wait_for_marker(process, marker):
+    """Hold the child back until it closed its outputs, so the deadline starts after that."""
+    for _ in range(400):
+        if marker.exists():
+            return
+        time.sleep(0.05)
+    process.kill()
+    process.wait(timeout=10)
+    pytest.fail(f"child never closed its outputs: {marker} missing after 20 s")
+
+
 @pytest.mark.parametrize("close_stdout", [False, True], ids=["open-output", "closed-output"])
 def test_planted_git_deadline_kills_and_reaps_child(tmp_path, monkeypatch, close_stdout):
     processes = []
     popen = records_diff.subprocess.Popen
+    marker = tmp_path / "outputs-closed"
     body = (
-        "import os,time; os.close(1); os.close(2); time.sleep(5)"
+        f"import os,time; os.close(1); os.close(2); open({str(marker)!r}, 'w').close(); "
+        "time.sleep(5)"
         if close_stdout
         else "import time; time.sleep(5)"
     )
@@ -57,6 +71,8 @@ def test_planted_git_deadline_kills_and_reaps_child(tmp_path, monkeypatch, close
         if command[:3] == ["git", "-C", str(tmp_path)]:
             process = popen([sys.executable, "-B", "-c", body], **kwargs)
             processes.append(process)
+            if close_stdout:
+                _wait_for_marker(process, marker)
             return process
         return popen(command, **kwargs)
 

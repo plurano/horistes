@@ -398,6 +398,39 @@ def test_planted_code_span_makes_no_pointer(tree, text):
     assert failures(done) == [f"FAIL: {NEW}:12: claim under 'Decision' {NO_POINTER}"]
 
 
+SPAN_SHAPES = [
+    pytest.param("`x`", True, id="text"),
+    pytest.param("` `", False, id="one-space"),
+    pytest.param("`  `", False, id="two-spaces"),
+    pytest.param("`` ` ``", True, id="doubled-backtick-text"),
+    pytest.param("``  ``", False, id="doubled-blank"),
+    pytest.param("`\n`", False, id="newline"),
+    pytest.param("`\t`", False, id="tab"),
+    pytest.param("`](`", True, id="link-punctuation"),
+]
+NO_TREE = records.Tree(frozenset(), "", frozenset())
+
+
+@pytest.mark.parametrize(("span", "holds_text"), SPAN_SHAPES)
+def test_span_between_label_and_destination_makes_no_pointer(span, holds_text):
+    """Removing any span shape must not join `[source]` and its destination into a link."""
+    block = records.Block("Decision", 1, [f"[source]{span}(https://example.invalid)"])
+    assert records.points_somewhere(block, NEW, NO_TREE) is False
+
+
+@pytest.mark.parametrize(("span", "holds_text"), SPAN_SHAPES)
+def test_span_between_label_and_parenthesis_keeps_the_number(span, holds_text):
+    """Removing any span shape must not turn `(42 times)` into a link destination."""
+    block = records.Block("Context", 1, [f"[reads]{span}(42 times)"])
+    assert records.states_number(block) is True
+
+
+@pytest.mark.parametrize(("span", "holds_text"), SPAN_SHAPES)
+def test_span_as_the_whole_web_link_label_points_only_when_it_holds_text(span, holds_text):
+    block = records.Block("Decision", 1, [f"[{span}](https://example.invalid)"])
+    assert records.points_somewhere(block, NEW, NO_TREE) is holds_text
+
+
 class _CountingBreak:
     """A paragraph-break pattern that counts its searches."""
 
