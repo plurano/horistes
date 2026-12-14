@@ -1135,12 +1135,10 @@ def dry_note_unsigned_dependencies(env, conf, repo, rows, notes):
 def signed_message(env, conf, pull):
     """The headline and body for a signed pull request at the page head; raises when unsigned.
 
-    A dependency head keeps its own moved-head skip notes, so its head is compared after
-    the sign-off check; any other head is compared before anything is judged.
+    Every head, a dependency head included, is compared before any sign-off is judged, so
+    a moved head raises HeadMovedError and no refusal or skip note names a stale head.
     """
-    dependency = pull["headRefName"].startswith(conf["dependency"])
-    expected = None if dependency else pull["headRefOid"]
-    read_head, messages = pull_commits(env, pull["number"], expected)
+    read_head, messages = pull_commits(env, pull["number"], pull["headRefOid"])
     try:
         message = squash_message(pull["title"], pull["number"], messages)
     except NoSignOffError as err:
@@ -1152,8 +1150,6 @@ def signed_message(env, conf, pull):
         raise RefusedError(f"#{pull['number']}: {err}") from err
     except ValueError as err:
         raise RefusedError(f"#{pull['number']}: {err}") from err
-    if read_head != pull["headRefOid"]:
-        raise HeadMovedError(f"#{pull['number']}: {HeadMovedError.note}")
     return message
 
 
@@ -2062,6 +2058,11 @@ def re_arm_after_review(env, conf, pull, notes):
     return f"re-armed #{pull['number']}"
 
 
+def arm_hold_labels(conf):
+    """The labels that keep a pull request unarmed: configured holds, train holds, superseded."""
+    return conf["hold"] | HOLD_LABELS | {"superseded"}
+
+
 def auto_merge_hold(pull, reason, conf):
     """Return the auto-merge hold reason, including for an incomplete label read."""
     if needs_publication(pull, conf):
@@ -2069,7 +2070,7 @@ def auto_merge_hold(pull, reason, conf):
     cause = (reason if reason.startswith(REVIEW_BODY) else None) or required_status_hold(pull, conf)
     if cause:
         return cause
-    label = min(label_names(pull) & (conf["hold"] | HOLD_LABELS), default=None)
+    label = min(label_names(pull) & arm_hold_labels(conf), default=None)
     if label is not None:
         return f"labelled {label}"
     return None if labels_complete(pull) else HOLD_LABELS_INCOMPLETE
@@ -2104,10 +2105,12 @@ def re_arm_drifted(env, conf, served, held, notes):
 
 def bot_force_pusher(pull, actor, conf):
     """A bot actor, including a dependency author pushing with a person's token."""
-    if actor.get("__typename") == "Bot":
+    if actor is None:
+        return False
+    if actor.kind == "Bot":
         return True
     author = pull.get("author") or {}
-    login = (actor.get("login") or "").removesuffix("[bot]")
+    login = actor.login.removesuffix("[bot]")
     return (
         bool(login)
         and is_bot_dependency(pull, conf)
@@ -2117,14 +2120,14 @@ def bot_force_pusher(pull, actor, conf):
 
 def force_disabler_allowed(actor, pusher, conf):
     """A forge or bot drop is recoverable; the train and other people deliberately hold."""
-    if not actor:
+    if actor is None:
         return True
-    if (actor.get("login") or "").removesuffix("[bot]") == bot_slug(conf):
+    if actor.login.removesuffix("[bot]") == bot_slug(conf):
         return False
-    return actor.get("login") == pusher.get("login") or actor.get("__typename") == "Bot"
+    return actor.login == pusher.login or actor.kind == "Bot"
 
 
-def forced_push_head(pull, items, conf):
+def forced_push_head(pull, events, conf):
     """The head a qualifying bot force push left after an arm was lost, or None.
 
     A bot force push counts while auto-merge is on, or after an earlier qualifying
@@ -2133,26 +2136,24 @@ def forced_push_head(pull, items, conf):
     enabled = False
     pusher = None
     head = None
-    for item in items[:20]:
-        kind = item["__typename"]
-        actor = item.get("actor") or {}
-        if kind in ARM_ENABLE_EVENTS:
+    for event in events[:20]:
+        if event.kind in ARM_ENABLE_EVENTS:
             enabled, pusher, head = True, None, None
-        elif kind == "HeadRefForcePushedEvent":
-            if not bot_force_pusher(pull, actor, conf):
+        elif event.kind == "HeadRefForcePushedEvent":
+            if not bot_force_pusher(pull, event.actor, conf):
                 pusher, head = None, None
             elif enabled or pusher:
-                pusher, head = actor, (item.get("afterCommit") or {}).get("oid")
-        elif kind == "AutoMergeDisabledEvent":
+                pusher, head = event.actor, event.after
+        elif event.kind == "AutoMergeDisabledEvent":
             enabled = False
-            if pusher and not force_disabler_allowed(actor, pusher, conf):
+            if pusher and not force_disabler_allowed(event.actor, pusher, conf):
                 pusher, head = None, None
     return head if pusher is not None else None
 
 
-def forced_disarm(pull, items, conf):
+def forced_disarm(pull, events, conf):
     """Whether the timeline proves an arm lost after a bot force push to the current head."""
-    head = forced_push_head(pull, items, conf)
+    head = forced_push_head(pull, events, conf)
     return head is not None and head == pull["headRefOid"]
 
 
@@ -2167,40 +2168,101 @@ def history_nodes(detail, key, limit):
     return nodes
 
 
-def arm_history_shape(detail):
-    """Refuse an arm history whose fields the re-arm step reads are missing or mistyped."""
-    if not isinstance(detail, dict) or not isinstance(detail.get("headRefOid"), str):
-        raise ValueError("the history is not an object with a head oid")
-    for node in history_nodes(detail, "timelineItems", 20):
+@dataclass(frozen=True)
+class Actor:
+    """A timeline actor: its GraphQL type name and login."""
+
+    kind: str
+    login: str
+
+
+@dataclass(frozen=True)
+class TimelineEvent:
+    """One arm timeline event: its type, actor (None for the forge) and force-push destination."""
+
+    kind: str
+    actor: Actor | None
+    after: str | None
+
+
+@dataclass(frozen=True)
+class ArmHistory:
+    """One arm history, typed once at the read boundary; the re-arm step reads nothing else."""
+
+    head: str
+    events: tuple[TimelineEvent, ...]
+    comments: tuple[str, ...]
+    labels: frozenset[str]
+    labels_complete: bool
+
+
+def history_text(value, what):
+    """A field the re-arm step reads as text; anything else makes the history unreadable."""
+    if not isinstance(value, str):
+        raise ValueError(f"{what} is not text")
+    return value
+
+
+def parse_actor(value):
+    """A typed timeline actor, or None when the forge acted."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("a timeline actor is not an object")
+    return Actor(
+        history_text(value.get("__typename"), "an actor type name"),
+        history_text(value.get("login"), "an actor login"),
+    )
+
+
+def parse_timeline(nodes):
+    """Typed arm timeline events from at most 20 nodes."""
+    events = []
+    for node in nodes[:20]:
+        if not isinstance(node, dict):
+            raise ValueError("a timelineItems node is not an object")
         after = node.get("afterCommit")
-        if not isinstance(node.get("__typename"), str):
-            raise ValueError("a timeline node has no type name")
-        if not isinstance(node.get("actor") or {}, dict):
-            raise ValueError("a timeline actor is not an object")
-        if after is not None and not isinstance(after, dict):
-            raise ValueError("a force push destination is not an object")
-    for node in history_nodes(detail, "comments", 20):
-        if not isinstance(node.get("body") or "", str):
-            raise ValueError("a comment body is not text")
-    for node in history_nodes(detail, "labels", 100):
-        if not isinstance(node.get("name"), str):
-            raise ValueError("a label has no name")
-    if not isinstance(detail["labels"].get("totalCount"), int):
+        if after is not None:
+            if not isinstance(after, dict):
+                raise ValueError("a force push destination is not an object")
+            after = history_text(after.get("oid"), "a force push destination oid")
+        kind = history_text(node.get("__typename"), "a timeline type name")
+        events.append(TimelineEvent(kind, parse_actor(node.get("actor")), after))
+    return tuple(events)
+
+
+def parse_arm_history(detail):
+    """Parse one arm history; a missing or mistyped field any reader uses raises ValueError."""
+    if not isinstance(detail, dict):
+        raise ValueError("the history is not an object")
+    head = history_text(detail.get("headRefOid"), "the history head oid")
+    labels = detail.get("labels")
+    count = labels.get("totalCount") if isinstance(labels, dict) else None
+    if not isinstance(count, int) or isinstance(count, bool):
         raise ValueError("the label count is not a number")
+    label_nodes = history_nodes(detail, "labels", 100)
+    return ArmHistory(
+        head=head,
+        events=parse_timeline(history_nodes(detail, "timelineItems", 20)),
+        comments=tuple(
+            history_text(node.get("body"), "a comment body")
+            for node in history_nodes(detail, "comments", 20)
+        ),
+        labels=frozenset(history_text(node.get("name"), "a label name") for node in label_nodes),
+        labels_complete=count <= len(label_nodes),
+    )
 
 
-def fresh_hold(pull, detail, conf, notes):
+def fresh_hold(pull, history, conf, notes):
     """Read hold labels again from the history read just before arming.
 
     The arm mutation takes no label condition, so a label added after this read
     and before the arm is seen by the next sweep only.
     """
-    labels = detail["labels"]
-    if labels["totalCount"] > len(labels["nodes"]):
+    if not history.labels_complete:
         notes[pull["number"]] = HOLD_LABELS_INCOMPLETE
         return True
-    names = {node["name"] for node in labels["nodes"]}
-    held = sorted(names & (conf["hold"] | HOLD_LABELS | {"superseded"}))
+    held = sorted(history.labels & arm_hold_labels(conf))
     if held:
         notes[pull["number"]] = f"labelled {held[0]}: re-arm waits"
     return bool(held)
@@ -2213,12 +2275,11 @@ def forced_arm_history(env, pull, notes):
         data = read_graphql(
             env, ARM_HISTORY, {"owner": owner, "name": name, "number": pull["number"]}
         )
-        detail = data["repository"]["pullRequest"]
-        if detail["headRefOid"] != pull["headRefOid"]:
+        history = parse_arm_history(data["repository"]["pullRequest"])
+        if history.head != pull["headRefOid"]:
             notes[pull["number"]] = "head moved since the page read: re-arm waits"
             return None
-        arm_history_shape(detail)
-        return detail
+        return history
     except (RefusedError, KeyError, TypeError, ValueError) as err:
         notes[pull["number"]] = f"not re-armed: arm history unreadable: {err}"[:200]
         return None
@@ -2229,7 +2290,7 @@ def forced_arm_failure_marker(oid):
     return f"<!-- merge-train:re-arm-failed {oid} -->"
 
 
-def forced_arm_failure(env, pull, detail, err, notes):
+def forced_arm_failure(env, pull, history, err, notes):
     """Say an arm refusal once per head; a refused comment remains a bounded summary note."""
     number = pull["number"]
     reason = str(err).replace("\n", " ")[:200]
@@ -2237,8 +2298,7 @@ def forced_arm_failure(env, pull, detail, err, notes):
     if isinstance(err, UnsignedBotError):
         note = err.note
     marker = forced_arm_failure_marker(pull["headRefOid"])
-    comments = (detail.get("comments") or {}).get("nodes") or []
-    if not any(marker in (comment.get("body") or "") for comment in comments[:20]):
+    if not any(marker in body for body in history.comments):
         text = (
             f"{marker}\nThe train could not re-arm auto-merge on this head after a bot force "
             f"push because {reason}; a person must arm it or push again."
@@ -2284,18 +2344,17 @@ def forced_rearm_target(env, conf, window, count, notes):
     """Prefer unrefused qualifying heads, rotating marked heads with a fresh hold read."""
     marked = []
     for pull in window[:REARM_READS]:
-        detail = forced_arm_history(env, pull, notes)
-        if not detail or not forced_disarm(pull, detail["timelineItems"]["nodes"], conf):
+        history = forced_arm_history(env, pull, notes)
+        if not history or not forced_disarm(pull, history.events, conf):
             continue
-        if fresh_hold(pull, detail, conf, notes):
+        if fresh_hold(pull, history, conf, notes):
             continue
         if late_review_hold(env, conf, pull, notes):
             continue
         marker = forced_arm_failure_marker(pull["headRefOid"])
-        comments = (detail.get("comments") or {}).get("nodes") or []
-        if not any(marker in (comment.get("body") or "") for comment in comments[:20]):
-            return pull, detail
-        marked.append((pull, detail))
+        if not any(marker in body for body in history.comments):
+            return pull, history
+        marked.append((pull, history))
         notes[pull["number"]] = "re-arm refused on this head before: unrefused candidates go first"
     if not marked:
         return None
@@ -2333,17 +2392,17 @@ def re_arm_forced(env, conf, repo, served, held, notes):
     target = forced_rearm_target(env, conf, rearm_window(env, candidates), len(candidates), notes)
     if target is None:
         return None
-    pull, detail = target
+    pull, history = target
     try:
         arm(env, conf, pull)
     except HeadMovedError:
         notes[pull["number"]] = f"not re-armed: {HeadMovedError.note}"
         return None
     except UnsignedBotError as err:
-        forced_arm_failure(env, pull, detail, err, notes)
+        forced_arm_failure(env, pull, history, err, notes)
         return None
     except RefusedError as err:
-        return forced_arm_failure(env, pull, detail, err, notes)
+        return forced_arm_failure(env, pull, history, err, notes)
     notes[pull["number"]] = "re-armed: auto-merge came off after a bot force push"
     return f"re-armed #{pull['number']} after a bot force push"
 

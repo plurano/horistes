@@ -6952,7 +6952,11 @@ def test_unsigned_dependency_update_head_moved_skips_recreate_ask(tmp_path, swit
     done, summary = train(tmp_path, forge, min_age_days="0", switch=switch)
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == []
-    assert f"| #1 | CLEAN | {HEAD_MOVED_NOTE} |" in summary
+    # Landing compares the head before sign-offs; the dry note keeps its own moved-head note.
+    if switch == "on":
+        assert "| #1 | CLEAN | not landed: head moved since the page read" in summary
+    else:
+        assert f"| #1 | CLEAN | {HEAD_MOVED_NOTE} |" in summary
     assert ASKED_NOTE not in summary
     assert WOULD_ASK_NOTE not in summary
 
@@ -6966,7 +6970,8 @@ def test_unsigned_dependency_update_incomplete_labels_precede_head_moved(tmp_pat
     forge.commits[1] = [("chore(deps): update foo to v2", 1)]
     if moved:
         forge.commit_heads[1] = "b" * 40
-    done, summary = train(tmp_path, forge, min_age_days="0")
+    # The dry note reads sign-offs on any head, so its note order is checked there.
+    done, summary = train(tmp_path, forge, min_age_days="0", switch="off")
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == []
     assert f"| #1 | CLEAN | {LABELS_INCOMPLETE_NOTE} |" in summary
@@ -7004,9 +7009,12 @@ def test_planted_unsigned_head_moved_without_head_check_labels(tmp_path):
     forge = Forge(repository(unsigned_dep_pull(1, "CLEAN")))
     forge.commits[1] = [("chore(deps): update foo to v2", 1)]
     forge.commit_heads[1] = "b" * 40
-    done, _ = train(tmp_path, forge, flow, min_age_days="0")
+    # Landing compares the head first, so the dry note is where this check still decides.
+    done, summary = train(tmp_path, forge, flow, min_age_days="0", switch="off")
     assert done.returncode == 0, done.stdout + done.stderr
-    assert forge.writes == [("label", 1, "rebase", REGENERATION_LABEL)]
+    assert forge.writes == []
+    assert f"| #1 | CLEAN | {WOULD_ASK_NOTE} |" in summary
+    assert HEAD_MOVED_NOTE not in summary
 
 
 def test_planted_dry_unsigned_behind_without_arming_skip_reports_would_ask(tmp_path):
@@ -15871,7 +15879,9 @@ def test_forced_disarm_enable_methods_and_bot_disablers(tmp_path, monkeypatch, e
         arm_event("HeadRefForcePushedEvent", APP),
         arm_event("AutoMergeDisabledEvent", disabler),
     ]
-    assert mod.forced_disarm(pull(1, "BLOCKED"), items, {"bot_login": BOT, "dependency": ()})
+    assert mod.forced_disarm(
+        pull(1, "BLOCKED"), mod.parse_timeline(items), {"bot_login": BOT, "dependency": ()}
+    )
 
 
 def test_forced_disarm_person_disarm_before_push_stays_off(tmp_path, monkeypatch):
@@ -15881,7 +15891,9 @@ def test_forced_disarm_person_disarm_before_push_stays_off(tmp_path, monkeypatch
         arm_event("AutoMergeDisabledEvent", {"login": "maintainer-1", "__typename": "User"}),
         arm_event("HeadRefForcePushedEvent", APP),
     ]
-    assert not mod.forced_disarm(pull(1, "BLOCKED"), items, {"bot_login": BOT, "dependency": ()})
+    assert not mod.forced_disarm(
+        pull(1, "BLOCKED"), mod.parse_timeline(items), {"bot_login": BOT, "dependency": ()}
+    )
 
 
 @pytest.mark.parametrize(
@@ -15906,7 +15918,9 @@ def test_forced_disarm_later_force_push(tmp_path, monkeypatch, events, expected)
         *(arm_event(kind, person if actor == "person" else actor) for kind, actor in events),
     ]
     assert (
-        mod.forced_disarm(pull(1, "BLOCKED"), items, {"bot_login": BOT, "dependency": ()})
+        mod.forced_disarm(
+            pull(1, "BLOCKED"), mod.parse_timeline(items), {"bot_login": BOT, "dependency": ()}
+        )
         is expected
     )
 
@@ -18124,7 +18138,16 @@ def test_landing_commit_read_on_another_head_waits(tmp_path):
 
 @pytest.mark.parametrize(
     "shape",
-    ["list-body", "empty-node", "no-labels", "named-actor-text", "after-text"],
+    [
+        "list-body",
+        "empty-node",
+        "no-labels",
+        "named-actor-text",
+        "after-text",
+        "pusher-login-number",
+        "disabler-login-number",
+        "after-oid-number",
+    ],
 )
 def test_forced_rearm_malformed_history_shape_is_a_note(tmp_path, shape):
     """Every field the re-arm step reads is checked where the history is read."""
@@ -18138,6 +18161,12 @@ def test_forced_rearm_malformed_history_shape_is_a_note(tmp_path, shape):
         del history["labels"]
     elif shape == "named-actor-text":
         history["timelineItems"]["nodes"][0]["actor"] = "app"
+    elif shape == "pusher-login-number":
+        history["timelineItems"]["nodes"][1]["actor"] = {"__typename": "User", "login": 1}
+    elif shape == "disabler-login-number":
+        history["timelineItems"]["nodes"][2]["actor"] = {"__typename": "User", "login": 1}
+    elif shape == "after-oid-number":
+        history["timelineItems"]["nodes"][1]["afterCommit"] = {"oid": 1}
     else:
         history["timelineItems"]["nodes"][1]["afterCommit"] = "oid"
     done, summary = train(tmp_path, forge)
@@ -18177,6 +18206,47 @@ def test_forced_rearm_unsigned_commit_on_another_head_is_no_refusal(tmp_path):
     assert forge.writes == []
     assert forge.posted_comments == []
     assert "not re-armed: head moved since the page read" in summary
+
+
+def test_forced_rearm_unsigned_dependency_on_another_head_is_no_refusal(tmp_path):
+    """A moved dependency head is compared before sign-offs: no refusal names the stale head."""
+    forge = forced_forge(author=RENOVATE_BOT, headRefName="renovate/foo-2.x")
+    forge.commits[1] = [("chore(deps): update foo to v2", 1)]
+    forge.commit_heads[1] = "b" * 40
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert forge.posted_comments == []
+    assert "not re-armed: head moved since the page read" in summary
+
+
+def test_retitled_unsigned_dependency_arm_kept_when_the_commit_read_moved(tmp_path):
+    """A drifted dependency headline on a moved head keeps its arm; sign-offs wait for the head."""
+    p = unsigned_dep_pull(
+        1,
+        "BLOCKED",
+        title="chore(deps): update foo to v2",
+        autoMergeRequest=armed_squash("chore(deps): update foo to v1 (#1)"),
+    )
+    forge = Forge(repository(p))
+    forge.commits[1] = [("chore(deps): update foo to v2", 1)]
+    forge.commit_heads[1] = "b" * 40
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert "arm kept, not re-armed: head moved since the page read" in summary
+
+
+def test_armed_superseded_pull_is_disarmed(tmp_path):
+    """A superseded label disarms like a hold label, so a recovery arm cannot land it."""
+    held = pull(
+        1, "BLOCKED", labels=("superseded",), autoMergeRequest=armed_squash("change 1 (#1)")
+    )
+    forge = Forge(repository(held))
+    done, summary = train(tmp_path, forge, required_status="", review_bots="")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert disarmed(1) in forge.writes
+    assert "disarmed: labelled superseded |" in summary
 
 
 def test_retitled_arm_kept_when_the_commit_read_moved(tmp_path):
