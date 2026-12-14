@@ -329,3 +329,67 @@ def test_existing_untracked_file_is_no_pointer(tree):
     done = repo.tool("records.py", "check", "--base-ref", "main")
     assert done.returncode == 1, done.stdout
     assert failures(done) == [f"FAIL: {NEW}:12: claim under 'Decision' {NO_POINTER}"]
+
+
+def test_planted_dedent_after_nested_item_returns_to_parent_column(tree):
+    """A parent-level fence after a nested item keeps the parent column, so it ends at a dedent."""
+    repo = base_repo(tree)
+    item = "- See `tools/app.py`.\n  - nested item\n  ```text\n  original explanation\n"
+    text = NEW_RECORD.replace(POINTED, item + UNPOINTED)
+    done = change(repo, {NEW: text})
+    assert done.returncode == 1, done.stdout
+    assert failures(done) == [f"FAIL: {NEW}:16: claim under 'Decision' {NO_POINTER}"]
+
+
+def test_planted_escaped_link_opener_is_no_pointer(tree):
+    repo = base_repo(tree)
+    text = NEW_RECORD.replace(POINTED, UNPOINTED + " \\[source](https://example.invalid)")
+    done = change(repo, {NEW: text})
+    assert done.returncode == 1, done.stdout
+    assert failures(done) == [f"FAIL: {NEW}:12: claim under 'Decision' {NO_POINTER}"]
+
+
+def test_double_backslash_keeps_the_link_pointer(tree):
+    repo = base_repo(tree)
+    text = NEW_RECORD.replace(POINTED, UNPOINTED + " \\\\[source](https://example.invalid)")
+    done = change(repo, {NEW: text})
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+@pytest.mark.parametrize("label", ["", " "])
+def test_planted_unlabelled_link_is_no_pointer(tree, label):
+    repo = base_repo(tree)
+    text = NEW_RECORD.replace(POINTED, UNPOINTED + f" [{label}](https://example.invalid)")
+    done = change(repo, {NEW: text})
+    assert done.returncode == 1, done.stdout
+    assert failures(done) == [f"FAIL: {NEW}:12: claim under 'Decision' {NO_POINTER}"]
+
+
+def test_labelled_web_link_still_points(tree):
+    repo = base_repo(tree)
+    text = NEW_RECORD.replace(POINTED, UNPOINTED + " [source](https://example.invalid)")
+    done = change(repo, {NEW: text})
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+class _CountingBreak:
+    """A paragraph-break pattern that counts its searches."""
+
+    def __init__(self, pattern):
+        self.pattern, self.searches = pattern, 0
+
+    def search(self, *args):
+        self.searches += 1
+        return self.pattern.search(*args)
+
+
+def test_planted_paragraph_break_is_searched_once_per_paragraph(monkeypatch):
+    """Many spans in one paragraph search for its end a bounded number of times."""
+    counting = _CountingBreak(records.PARAGRAPH_BREAK)
+    monkeypatch.setattr(records, "PARAGRAPH_BREAK", counting)
+    text = " ".join(["`a`"] * 2000) + "\n\nnext paragraph `b`\n"
+    assert len(records.code_spans(text)) == 2001
+    assert counting.searches <= 3
+    counting.searches = 0
+    records.visible_text(text)
+    assert counting.searches <= 3

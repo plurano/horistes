@@ -40,6 +40,9 @@ the containing item's content column stay nested.
 `test_planted_indented_top_items_cannot_share_a_pointer` and
 `test_planted_nested_item_keeps_its_parents_pointer` in `tests/test_records_blocks.py`
 verify that siblings need separate pointers while nested items share their parent's block.
+The open items' content columns form a stack: a dedent after a nested item
+returns to its enclosing item's column, so a fence there ends at the next
+unindented line (`test_planted_dedent_after_nested_item_returns_to_parent_column`).
 A heading at or past the item's content column also stays inside the item,
 while an outer heading ends it (`test_heading_inside_an_item_keeps_its_pointer`
 in `tests/test_records_claims.py`).
@@ -126,7 +129,12 @@ to a tracked file or an HTTP page. `test_pointer_kinds_pass` and
 `test_pointers_to_nothing_fail` in `tests/test_records_claims.py` cover these boundaries.
 A backtick escaped by an odd run of backslashes is literal text and opens no
 code span (`test_planted_escaped_backtick_is_no_pointer`,
-`test_double_backslash_keeps_the_code_span_pointer`).
+`test_double_backslash_keeps_the_code_span_pointer`); an escaped `[` opens no
+link, and a link needs a nonblank label
+(`test_planted_escaped_link_opener_is_no_pointer`,
+`test_planted_unlabelled_link_is_no_pointer`). A scan searches each paragraph
+end once, however many spans the paragraph holds
+(`test_planted_paragraph_break_is_searched_once_per_paragraph`).
 Test pointers come from parsed function definitions rather than strings or
 comments; invalid syntax and an exceeded AST node bound are input errors.
 `test_planted_test_pointer_requires_ast_definition`,

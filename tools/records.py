@@ -238,6 +238,7 @@ class FenceState:
     marker: str = ""
     indent: int = 0
     item_indent: int = 0
+    items: list[int] = field(default_factory=list)
 
 
 def _find_fence(line: str, content_indent: int) -> tuple[re.Match[str] | None, int]:
@@ -251,6 +252,18 @@ def _outside_item(line: str, content_indent: int) -> bool:
     return bool(line.strip()) and _indent(line) < content_indent
 
 
+def _track_items(line: str, state: FenceState) -> None:
+    """Keep the content columns of the open items; a dedent returns to its enclosing item."""
+    if line.strip():
+        for _ in range(len(state.items)):
+            if _indent(line) >= state.items[-1]:
+                break
+            state.items.pop()
+    if item_indent := _item_indent(line):
+        state.items.append(item_indent)
+    state.item_indent = state.items[-1] if state.items else 0
+
+
 def _fence_step(line: str, state: FenceState) -> str:
     """Open, continue or close a fence; a nested fence also closes with its container."""
     if state.marker and _outside_item(line, state.indent):
@@ -260,10 +273,7 @@ def _fence_step(line: str, state: FenceState) -> str:
             state.marker = ""
             return "close"
         return "body"
-    if item_indent := _item_indent(line):
-        state.item_indent = item_indent
-    elif _outside_item(line, state.item_indent):
-        state.item_indent = 0
+    _track_items(line, state)
     opened, indent = _find_fence(line, state.item_indent)
     if opened:
         state.marker, state.indent = opened.group(1), indent
@@ -291,26 +301,42 @@ def _escaped(text: str, pos: int) -> bool:
     return run % 2 == 1
 
 
-def code_span_at(text: str, pos: int) -> re.Match[str] | None:
+@dataclass
+class ParagraphEnds:
+    """The next paragraph break of one text, searched again only once a position passes it."""
+
+    text: str
+    found: re.Match[str] | None = None
+    searched: int = -1
+
+    def at(self, pos: int) -> int:
+        """Where the paragraph holding pos ends."""
+        stale = self.found is not None and self.found.start() < pos
+        if self.searched < 0 or pos < self.searched or stale:
+            self.found, self.searched = PARAGRAPH_BREAK.search(self.text, pos), pos
+        return self.found.start() if self.found is not None else len(self.text)
+
+
+def code_span_at(text: str, pos: int, ends: ParagraphEnds | None = None) -> re.Match[str] | None:
     """Match one inline code span at pos, bounded before the next paragraph break.
 
     A backslash-escaped opening backtick is literal text, so its run opens no span.
+    Callers scanning one text pass one ParagraphEnds, so each break is searched once.
     """
     if _escaped(text, pos):
         return None
-    paragraph_end = PARAGRAPH_BREAK.search(text, pos)
-    end = paragraph_end.start() if paragraph_end is not None else len(text)
+    end = (ends or ParagraphEnds(text)).at(pos)
     return CODE_SPAN.match(text, pos, end)
 
 
 def iter_code_spans(text: str) -> Iterator[re.Match[str]]:
     """Yield inline code spans left to right, advancing past each match or failed opener run."""
-    pos = 0
+    pos, ends = 0, ParagraphEnds(text)
     for _ in range(len(text)):
         opener = CODE_SPAN_OPEN.search(text, pos)
         if opener is None:
             break
-        match = code_span_at(text, opener.start())
+        match = code_span_at(text, opener.start(), ends)
         if match is not None:
             yield match
             pos = match.end()
@@ -329,7 +355,7 @@ def strip_code_spans(text: str) -> str:
     return "".join(parts)
 
 
-def _mask_tokens(text: str, masked: list[str], position: int, end: int) -> int:
+def _mask_tokens(text: str, masked: list[str], position: int, end: int, ends: ParagraphEnds) -> int:
     """Mask comments starting on this line; spans and comments may finish on later lines."""
     for _ in range(end - position + 1):
         token = MARKDOWN_TOKEN.search(text, position, end)
@@ -342,7 +368,7 @@ def _mask_tokens(text: str, masked: list[str], position: int, end: int) -> int:
             start = token.start()
             masked[start:position] = ["\n" if c == "\n" else " " for c in text[start:position]]
         else:
-            span = code_span_at(text, token.start())
+            span = code_span_at(text, token.start(), ends)
             if span is not None:
                 position = span.end()
     return position
@@ -351,7 +377,7 @@ def _mask_tokens(text: str, masked: list[str], position: int, end: int) -> int:
 def visible_text(text: str) -> str:
     """Mask HTML comments, preserving positions and literal markers in spans and fences."""
     masked, offset, literal_until = list(text), 0, 0
-    state = FenceState()
+    state, ends = FenceState(), ParagraphEnds(text)
     for line in limited(git_lines(text, keepends=True), MAX_LINES, "record line limit"):
         end = offset + len(line)
         if offset >= literal_until and _fence_step(
@@ -359,7 +385,7 @@ def visible_text(text: str) -> str:
         ):
             literal_until = end
         else:
-            literal_until = _mask_tokens(text, masked, max(offset, literal_until), end)
+            literal_until = _mask_tokens(text, masked, max(offset, literal_until), end, ends)
         offset = end
     return "".join(masked)
 
@@ -447,7 +473,11 @@ def points_somewhere(block: Block, record: str, tree: Tree) -> bool:
     """The block names a tracked file, a command, a test function, or links a file or page."""
     if any(_span_pointer(span, tree) for span in code_spans(block.text)):
         return True
-    for link in INLINE_LINK.finditer(strip_code_spans(block.text)):
+    prose = strip_code_spans(block.text)
+    for link in INLINE_LINK.finditer(prose):
+        label = link.group().split("](", 1)[0][1:]
+        if _escaped(prose, link.start()) or not label.strip():
+            continue
         destination = link.group(1) or link.group(2)
         if destination.startswith(("https://", "http://")):
             return True
