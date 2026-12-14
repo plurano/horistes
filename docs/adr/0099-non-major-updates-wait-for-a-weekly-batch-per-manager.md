@@ -121,7 +121,14 @@ vulnerability block and release-age exceptions.
   than its minimum age (`min_age_days`, three days by default; `too_young()`
   in [merge-train.yml](../../.github/workflows/merge-train.yml),
   [ADR-0046](0046-the-merge-train-counts-the-minimum-age-from-the-pull-request.md)),
-  so a Monday batch that falls behind on Tuesday stays behind until Thursday.
+  so where the age counts from the pull request, a Monday batch that falls
+  behind on Tuesday stays behind until Thursday. In a repository listed in
+  `release_age_repositories` the age counts from the newest crates.io
+  publication among the versions the batch changes in the root `Cargo.lock`
+  (`dependency_publication_hold()` in
+  [tools/merge_train.py](../../tools/merge_train.py)), so a batch of older
+  releases can be refreshed on Tuesday. A batch that changes any other file,
+  or whose publication dates cannot be read, stays held there.
   It also skips the refresh when the default branch requires linear history,
   or when the pull request is unarmed and the repository disallows auto-merge
   (`updatable()` notes the skip). In those cases, request a Renovate rebase or
