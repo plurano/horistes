@@ -15623,9 +15623,12 @@ def test_incomplete_review_priority_and_connection_guard(tmp_path, monkeypatch):
     )
 
 
-def arm_event(kind, actor=None):
-    """An arm timeline item; fixtures list events in chronological order."""
-    return {"__typename": kind, "createdAt": OLD, "actor": actor}
+def arm_event(kind, actor=None, after=f"{1:040x}"):
+    """An arm timeline item; a force push lands on pull request 1's head unless told otherwise."""
+    item = {"__typename": kind, "createdAt": OLD, "actor": actor}
+    if kind == "HeadRefForcePushedEvent":
+        item["afterCommit"] = {"oid": after}
+    return item
 
 
 def arm_history(number=1, *, items=None, comments=()):
@@ -15633,7 +15636,7 @@ def arm_history(number=1, *, items=None, comments=()):
     if items is None:
         items = [
             arm_event("AutoMergeEnabledEvent", APP),
-            arm_event("HeadRefForcePushedEvent", APP),
+            arm_event("HeadRefForcePushedEvent", APP, f"{number:040x}"),
             arm_event("AutoMergeDisabledEvent"),
         ]
     return {
@@ -15767,6 +15770,9 @@ def test_forced_rearm_review_hold_stays_off(tmp_path, incomplete):
         ]
         forge = Forge(repository(p))
         forge.arm_histories[1] = {**arm_history(), "headRefOid": p["headRefOid"]}
+        forge.arm_histories[1]["timelineItems"]["nodes"][1]["afterCommit"] = {
+            "oid": p["headRefOid"]
+        }
     else:
         detail = _detail(reviews=[_bot_review(101, "coderabbitai", "Nitpick comments: 1")])
     forge.review_details[1] = detail
@@ -18010,3 +18016,105 @@ def test_cancel_run_checks_the_budget_before_its_status_read(tmp_path, monkeypat
     outcome = mod.cancel_run(CANCEL_ENV, 77, 0.0)
     assert outcome == ("stopped" if spent else "cancelled")
     assert [call[1] for call in calls] == sent
+
+
+def test_forced_rearm_force_push_to_another_head_stays_off(tmp_path):
+    """A later ordinary push moved the head off the bot force push's destination."""
+    forge = forced_forge()
+    forge.arm_histories[1]["timelineItems"]["nodes"][1]["afterCommit"] = {"oid": "e" * 40}
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.arm_history_calls == [1]
+    assert forge.writes == []
+
+
+def test_forced_rearm_consecutive_bot_force_pushes_follow_the_last(tmp_path):
+    """A second bot force push after the drop moves the destination to the current head."""
+    forge = forced_forge()
+    forge.arm_histories[1] = arm_history(
+        items=[
+            arm_event("AutoMergeEnabledEvent", APP),
+            arm_event("HeadRefForcePushedEvent", APP, "d" * 40),
+            arm_event("AutoMergeDisabledEvent"),
+            arm_event("HeadRefForcePushedEvent", APP),
+        ]
+    )
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [armed(1)]
+
+
+@pytest.mark.parametrize("part", ["timelineItems", "comments"])
+def test_forced_rearm_malformed_history_node_is_a_note(tmp_path, part):
+    """A null node is an unreadable history for this row, never a stopped sweep."""
+    forge = forced_forge()
+    forge.arm_histories[1][part]["nodes"].insert(0, None)
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert "not re-armed: arm history unreadable: " in summary
+
+
+def test_forced_rearm_incomplete_labels_stay_off(tmp_path, monkeypatch):
+    """A hold label past the first label page must not be re-armed."""
+    mod = load_train(tmp_path, monkeypatch)
+    labels = tuple(f"other-label-{i}" for i in range(50))
+    node = pull(1, "BLOCKED", suites=[None], labels=labels)
+    node["labels"]["totalCount"] = 51
+    seen, notes = [], {}
+    monkeypatch.setattr(mod, "forced_rearm_target", lambda *args: seen.append(args[2]))
+    conf = {"dependency": (), "security": set(), "min_age": timedelta(0)}
+    served = [(node, "merge state BLOCKED")]
+    assert mod.re_arm_forced({}, conf, repository(node), served, set(), notes) is None
+    assert seen == [[]]
+    assert notes == {1: mod.HOLD_LABELS_INCOMPLETE}
+
+
+def test_forced_rearm_publication_gated_update_stays_on_direct_path(tmp_path, monkeypatch):
+    """A dependency head checked by release evidence is landed directly, never armed."""
+    mod = load_train(tmp_path, monkeypatch)
+    node = pull(1, "BLOCKED", suites=[None], headRefName="renovate/crates")
+    seen = []
+    monkeypatch.setattr(mod, "forced_rearm_target", lambda *args: seen.append(args[2]))
+    conf = {
+        "dependency": ("renovate/",),
+        "security": set(),
+        "min_age": timedelta(days=3),
+        "publication_hold": lambda *_: None,
+    }
+    served = [(node, "merge state BLOCKED")]
+    assert mod.re_arm_forced({}, conf, repository(node), served, set(), {}) is None
+    assert seen == [[]]
+
+
+def test_forced_rearm_unsigned_bot_stays_listed_when_comment_fails(tmp_path):
+    """A refused comment adds its reason to the row; the unsigned bot list still names it."""
+    bot = {"login": "praetor-ops", "__typename": "Bot"}
+    forge = forced_forge(author=bot, headRefName="fix/x")
+    forge.commits[1] = [("fix: automated update without trailer", 1)]
+    forge.rest_faults[fault_request_key(ISSUE_COMMENT_ROUTE)] = [403]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert "; comment not posted: " in summary
+    assert "- fleet/app #1" in summary.splitlines()
+
+
+def test_forced_rearm_commit_read_on_another_head_waits(tmp_path):
+    """The squash message must describe the head the page read checked."""
+    forge = forced_forge()
+    forge.commit_heads[1] = "b" * 40
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert "not re-armed: head moved since the page read: the next run serves it" in summary
+
+
+def test_landing_commit_read_on_another_head_waits(tmp_path):
+    """A clean head whose commit read saw another head is not merged with that message."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    forge.commit_heads[1] = "b" * 40
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert "not landed: head moved since the page read: the next run serves it" in summary

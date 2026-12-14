@@ -168,7 +168,9 @@ query ArmHistory($owner: String!, $name: String!, $number: Int!) {
           ... on AutoSquashEnabledEvent { createdAt actor { __typename login } }
           ... on AutoRebaseEnabledEvent { createdAt actor { __typename login } }
           ... on AutoMergeDisabledEvent { createdAt actor { __typename login } }
-          ... on HeadRefForcePushedEvent { createdAt actor { __typename login } }
+          ... on HeadRefForcePushedEvent {
+            createdAt actor { __typename login } afterCommit { oid }
+          }
         }
       }
       comments(last: 20) { nodes { body } }
@@ -436,6 +438,12 @@ class UnsignedBotError(RefusedError):
         """Record the refusal message and the user-facing skip note."""
         super().__init__(message)
         self.note = note
+
+
+class HeadMovedError(RefusedError):
+    """The commit read saw another head than the page read; the next run serves it."""
+
+    note = "head moved since the page read: the next run serves it"
 
 
 class MergeInProgressError(RefusedError):
@@ -1117,10 +1125,10 @@ def dry_note_unsigned_dependencies(env, conf, repo, rows, notes):
 
 
 def signed_message(env, conf, pull):
-    """The headline and body for a signed pull request; raises when unsigned or invalid."""
+    """The headline, body and read head for a signed pull request; raises when unsigned."""
     read_head, messages = pull_commits(env, pull["number"])
     try:
-        return squash_message(pull["title"], pull["number"], messages)
+        return (*squash_message(pull["title"], pull["number"], messages), read_head)
     except NoSignOffError as err:
         if pull["headRefName"].startswith(conf["dependency"]):
             note = unsigned_update_note(env, conf, pull, read_head)
@@ -1134,7 +1142,10 @@ def signed_message(env, conf, pull):
 
 def commit_variables(env, conf, pull):
     """Variables for MERGE and ARM; headline and body when squashing."""
-    headline, body = signed_message(env, conf, pull)
+    headline, body, read_head = signed_message(env, conf, pull)
+    if read_head != pull["headRefOid"]:
+        # The message must describe the head the page read checked; a moved head waits.
+        raise HeadMovedError(f"#{pull['number']}: {HeadMovedError.note}")
     base = {"id": pull["id"], "oid": pull["headRefOid"], "method": conf["method"]}
     if conf["method"] != "SQUASH":
         return base
@@ -1179,6 +1190,8 @@ def land(env, conf, pull, queue):
     except MergeInProgressError:
         # The forge is already merging it; the next run reads the result.
         return "merge in flight"
+    except HeadMovedError:
+        return f"not landed: {HeadMovedError.note}"
     except RefusedError as err:
         moved = moved_state(env, conf, pull, err)
         if moved:
@@ -1223,6 +1236,9 @@ def prepare_update(env, conf, pull, notes, arming):
             arm(env, conf, pull)
         except UnsignedBotError as err:
             notes[pull["number"]] = err.note
+            return False
+        except HeadMovedError:
+            notes[pull["number"]] = f"not armed: {HeadMovedError.note}"
             return False
         notes[pull["number"]] = "armed, updated from the default branch"
     elif needs_publication(pull, conf):
@@ -2015,6 +2031,9 @@ def re_arm_after_review(env, conf, pull, notes):
     except UnsignedBotError as err:
         notes[pull["number"]] = err.note
         return f"disarmed #{pull['number']}: its commits carry no Signed-off-by"
+    except HeadMovedError:
+        notes[pull["number"]] = f"disarmed, not re-armed: {HeadMovedError.note}"
+        return f"disarmed #{pull['number']}: head moved"
     notes[pull["number"]] = "re-armed: title changed after arming"
     return f"re-armed #{pull['number']}"
 
@@ -2081,25 +2100,36 @@ def force_disabler_allowed(actor, pusher, conf):
     return actor.get("login") == pusher.get("login") or actor.get("__typename") == "Bot"
 
 
-def forced_disarm(pull, items, conf):
-    """Whether a bounded chronological timeline proves an arm lost after a bot force push."""
+def forced_push_head(pull, items, conf):
+    """The head a qualifying bot force push left after an arm was lost, or None.
+
+    A bot force push counts while auto-merge is on, or after an earlier qualifying
+    bot force push already dropped it; each moves the recorded destination.
+    """
     enabled = False
     pusher = None
+    head = None
     for item in items[:20]:
         kind = item["__typename"]
         actor = item.get("actor") or {}
         if kind in ARM_ENABLE_EVENTS:
-            enabled, pusher = True, None
+            enabled, pusher, head = True, None, None
         elif kind == "HeadRefForcePushedEvent":
             if not bot_force_pusher(pull, actor, conf):
-                pusher = None
-            elif enabled:
-                pusher = actor
+                pusher, head = None, None
+            elif enabled or pusher:
+                pusher, head = actor, (item.get("afterCommit") or {}).get("oid")
         elif kind == "AutoMergeDisabledEvent":
             enabled = False
             if pusher and not force_disabler_allowed(actor, pusher, conf):
-                pusher = None
-    return pusher is not None
+                pusher, head = None, None
+    return head if pusher is not None else None
+
+
+def forced_disarm(pull, items, conf):
+    """Whether the timeline proves an arm lost after a bot force push to the current head."""
+    head = forced_push_head(pull, items, conf)
+    return head is not None and head == pull["headRefOid"]
 
 
 def forced_arm_history(env, pull, notes):
@@ -2113,6 +2143,9 @@ def forced_arm_history(env, pull, notes):
         if detail["headRefOid"] != pull["headRefOid"]:
             notes[pull["number"]] = "head moved since the page read: re-arm waits"
             return None
+        nodes = [*detail["timelineItems"]["nodes"], *(detail.get("comments") or {})["nodes"]]
+        if not all(isinstance(node, dict) for node in nodes):
+            raise TypeError("a timeline or comment node is not an object")
         return detail
     except (RefusedError, KeyError, TypeError) as err:
         notes[pull["number"]] = f"not re-armed: arm history unreadable: {err}"[:200]
@@ -2198,6 +2231,14 @@ def forced_rearm_target(env, conf, window, count, notes):
     return pick
 
 
+def rearm_labels_read(pull, notes):
+    """A candidate needs every label read; a hold label past the page must not be armed."""
+    if labels_complete(pull):
+        return True
+    notes[pull["number"]] = HOLD_LABELS_INCOMPLETE
+    return False
+
+
 def re_arm_forced(env, conf, repo, served, held, notes):
     """Recover one unheld auto-merge request dropped after a bot force push."""
     if conf.get("required_status") or conf.get("review_bots") or not repo["autoMergeAllowed"]:
@@ -2212,6 +2253,8 @@ def re_arm_forced(env, conf, repo, served, held, notes):
         and reason in ("merge state BLOCKED", "merge state UNSTABLE")
         and not is_red(pull)
         and not has_red_code_scanning(pull)
+        and not needs_publication(pull, conf)
+        and rearm_labels_read(pull, notes)
     ]
     target = forced_rearm_target(env, conf, rearm_window(env, candidates), len(candidates), notes)
     if target is None:
@@ -2219,6 +2262,9 @@ def re_arm_forced(env, conf, repo, served, held, notes):
     pull, detail = target
     try:
         arm(env, conf, pull)
+    except HeadMovedError:
+        notes[pull["number"]] = f"not re-armed: {HeadMovedError.note}"
+        return None
     except UnsignedBotError as err:
         forced_arm_failure(env, pull, detail, err, notes)
         return None
@@ -3153,7 +3199,9 @@ def close_issues(env, conf, installation, target, now):
 def unsigned_bot_entries(target, notes):
     """The formatted unsigned bot pull requests skipped during this repository run."""
     return [
-        f"{target['full_name']} #{num}" for num, note in notes.items() if note == SKIP_UNSIGNED_BOT
+        f"{target['full_name']} #{num}"
+        for num, note in notes.items()
+        if note == SKIP_UNSIGNED_BOT or note.startswith(f"{SKIP_UNSIGNED_BOT}; ")
     ]
 
 

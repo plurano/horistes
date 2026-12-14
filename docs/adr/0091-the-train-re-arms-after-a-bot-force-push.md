@@ -40,8 +40,13 @@ A person's disable followed by a bot push therefore stays off: that push needs
 a new enable event to qualify. A forge or bot disable after the qualifying
 push preserves recovery evidence. A later force push by a person clears that
 evidence, whether auto-merge is still enabled or already off. A later bot force
-push while auto-merge is off preserves the evidence of the earlier qualifying push
-(`test_forced_disarm_person_disarm_before_push_stays_off`,
+push while auto-merge is off after a qualifying push also qualifies and becomes
+the recorded push. `forced_push_head` keeps the destination (`afterCommit`) of
+the recorded push, and recovery runs only when that destination is the current
+head: an ordinary push after it moves the head off the evidence
+(`test_forced_rearm_force_push_to_another_head_stays_off`,
+`test_forced_rearm_consecutive_bot_force_pushes_follow_the_last`,
+`test_forced_disarm_person_disarm_before_push_stays_off`,
 `test_forced_rearm_person_disarm_before_push_stays_off`,
 `test_forced_disarm_enable_methods_and_bot_disablers`,
 `test_forced_disarm_later_force_push[person-push-after-forge-disable]`,
@@ -53,7 +58,11 @@ push while auto-merge is off preserves the evidence of the earlier qualifying pu
 keeping a clean landing ahead of a recovery arm. Candidates retain serving
 order: unarmed rows outside `held`, with exactly `merge state BLOCKED` or
 `merge state UNSTABLE`, no red checks and no red code scanning. Existing hold
-reasons are ineligible. The recovery path must also honor unanswered review
+reasons are ineligible. A row whose labels were not all read is recorded as
+`labels not fully read` and skipped, since a hold label may sit past the page
+(`test_forced_rearm_incomplete_labels_stay_off`). A dependency head that needs
+release evidence stays on the direct landing path and is never armed
+(`test_forced_rearm_publication_gated_update_stays_on_direct_path`). The recovery path must also honor unanswered review
 bodies and incomplete reviews under
 [ADR-0090](0090-the-train-holds-on-an-incomplete-review.md).
 The step reads review bodies just before arming and holds as landing does
@@ -66,14 +75,23 @@ Recovery waits without reading arm histories while any armed pull request is
 in flight, using the same `in_flight` rule as `serve_pending`
 (`test_forced_rearm_armed_in_flight_stays_off`).
 
-A history head differing from the page head waits for another sweep. Otherwise
+A history head differing from the page head waits for another sweep, and so
+does a history with a timeline or comment node that is not an object: the row
+records `arm history unreadable` and the sweep goes on
+(`test_forced_rearm_malformed_history_node_is_a_note`). Otherwise
 `arm` sends the page's head oid as the expected head and rebuilds the signed
-merge message using the existing implementation. The summary records recovery
+merge message using the existing implementation. The commit read that builds
+the message must report the page head; otherwise `HeadMovedError` leaves the
+row for the next run, here and on the landing and update paths
+(`test_forced_rearm_commit_read_on_another_head_waits`,
+`test_landing_commit_read_on_another_head_waits`). The summary records recovery
 or the bounded refusal reason. A refusal posts a plain issue comment starting
 with `<!-- merge-train:re-arm-failed <headRefOid> -->`; a marker already present
 in the queried comments suppresses another post for that head. A refused
 comment becomes a summary note and does not escape the step. Unsigned bot
 refusals retain their existing skip note and the same comment deduplication,
+stay in the summary's unsigned bot list when the comment is refused
+(`test_forced_rearm_unsigned_bot_stays_listed_when_comment_fails`),
 then leave pending branch updates eligible
 (`test_forced_rearm_unsigned_bot_keeps_note`,
 `test_forced_rearm_unsigned_bot_leaves_pending_updates`). Other refusals end
