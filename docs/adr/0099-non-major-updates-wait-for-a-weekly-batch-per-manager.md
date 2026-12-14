@@ -32,7 +32,7 @@ updates in `default.json`, before the own-release rules:
 
 ```json
 {
-  "description": "Non-major updates wait for one weekly batch per manager; a major update stays its own proposal; pin updates share their manager's batch branch; a repository rule that names its own group keeps its own branch (a templated group name needs its own groupSlug); an open batch branch changes only inside the window or on a requested rebase.",
+  "description": "Non-major updates wait for one weekly batch per manager; a major update stays its own proposal; pin updates share their manager's batch branch; a repository rule that names its own group keeps its own branch (a templated group name needs its own groupSlug); Renovate changes an open batch branch only inside the window or on a requested rebase; the merge train may still merge the default branch into it.",
   "matchUpdateTypes": ["minor", "patch", "digest", "pin", "pinDigest"],
   "groupName": "{{manager}} non-major",
   "groupSlug": "{{{groupName}}}",
