@@ -344,12 +344,13 @@ def iter_code_spans(text: str) -> Iterator[re.Match[str]]:
             pos = opener.start() + len(opener.group("ticks"))
 
 
-def strip_code_spans(text: str) -> str:
-    """Return text with every inline code span removed."""
+def strip_code_spans(text: str, mark: str = "") -> str:
+    """Return text with every inline code span removed, or replaced by mark if it holds text."""
     parts: list[str] = []
     pos = 0
     for match in iter_code_spans(text):
         parts.append(text[pos : match.start()])
+        parts.append(mark if match.group("code").strip() else "")
         pos = match.end()
     parts.append(text[pos:])
     return "".join(parts)
@@ -473,7 +474,7 @@ def points_somewhere(block: Block, record: str, tree: Tree) -> bool:
     """The block names a tracked file, a command, a test function, or links a file or page."""
     if any(_span_pointer(span, tree) for span in code_spans(block.text)):
         return True
-    prose = strip_code_spans(block.text)
+    prose = strip_code_spans(block.text, "`")
     for link in INLINE_LINK.finditer(prose):
         label = link.group().split("](", 1)[0][1:]
         if _escaped(prose, link.start()) or not label.strip():
@@ -494,7 +495,7 @@ def _link_label(match: re.Match[str]) -> str:
 
 def states_number(block: Block) -> bool:
     """A digit outside code spans and links, once dates, record names and list numbers are out."""
-    prose = INLINE_LINK.sub(_link_label, strip_code_spans(block.text))
+    prose = INLINE_LINK.sub(_link_label, strip_code_spans(block.text, "`"))
     return bool(DIGIT.search(UNCOUNTED_NUMBERS.sub("", prose)))
 
 

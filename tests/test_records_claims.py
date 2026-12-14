@@ -277,8 +277,9 @@ def test_doubled_backtick_span_restating_source_fails(tree):
     [
         ("[42 reads](https://example.invalid/reads)", True),
         ("[reads](https://example.invalid/42)", False),
+        ("[reads]`x`(42 times)", True),
     ],
-    ids=["label-counts", "url-does-not"],
+    ids=["label-counts", "url-does-not", "code-between-is-no-link"],
 )
 def test_boundary_numbers_in_link_labels_and_destinations(text, number):
     assert records.states_number(records.Block("Context", 1, [text])) is number
@@ -370,6 +371,31 @@ def test_labelled_web_link_still_points(tree):
     text = NEW_RECORD.replace(POINTED, UNPOINTED + " [source](https://example.invalid)")
     done = change(repo, {NEW: text})
     assert done.returncode == 0, done.stdout + done.stderr
+
+
+@pytest.mark.parametrize(
+    "link",
+    ["[`source`](https://example.invalid)", "[`app`](../../tools/app.py)"],
+    ids=["web", "tracked-file"],
+)
+def test_planted_code_label_link_still_points(tree, link):
+    """A label written as a code span is a label, so the link stays a pointer."""
+    repo = base_repo(tree)
+    done = change(repo, {NEW: NEW_RECORD.replace(POINTED, f"{UNPOINTED} {link}")})
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["[` `](https://example.invalid)", "[source]`x`(https://example.invalid)"],
+    ids=["blank-code-label", "code-between-label-and-destination"],
+)
+def test_planted_code_span_makes_no_pointer(tree, text):
+    """A blank code label is no label, and removing a span must not join two texts to a link."""
+    repo = base_repo(tree)
+    done = change(repo, {NEW: NEW_RECORD.replace(POINTED, f"{UNPOINTED} {text}")})
+    assert done.returncode == 1, done.stdout
+    assert failures(done) == [f"FAIL: {NEW}:12: claim under 'Decision' {NO_POINTER}"]
 
 
 class _CountingBreak:

@@ -132,7 +132,9 @@ code span (`test_planted_escaped_backtick_is_no_pointer`,
 `test_double_backslash_keeps_the_code_span_pointer`); an escaped `[` opens no
 link, and a link needs a nonblank label
 (`test_planted_escaped_link_opener_is_no_pointer`,
-`test_planted_unlabelled_link_is_no_pointer`). A scan searches each paragraph
+`test_planted_unlabelled_link_is_no_pointer`). A code span with text is such a
+label (`test_planted_code_label_link_still_points`), while a code span between
+`]` and `(` makes no link (`test_planted_code_span_makes_no_pointer`). A scan searches each paragraph
 end once, however many spans the paragraph holds
 (`test_planted_paragraph_break_is_searched_once_per_paragraph`).
 Test pointers come from parsed function definitions rather than strings or
