@@ -2223,3 +2223,86 @@ def test_preset_at_both_50_bounds_is_read_to_its_end():
         planted, "github-actions", "github-digest", "digest", "plurano/horistes", "workflow"
     )
     assert found == [last]
+
+
+PRESET_KEYS = json.loads((ROOT / ".config/preset-keys.json").read_text(encoding="utf-8"))
+
+
+def preset_key_paths(preset: dict) -> dict[str, set[str]]:
+    """Every object of the preset by its path (list items as [*]), with the keys it holds."""
+    paths: dict[str, set[str]] = {}
+    stack: list[tuple[str, object]] = [("", preset)]
+    for _ in range(10_000):
+        if not stack:
+            return paths
+        path, node = stack.pop()
+        if isinstance(node, dict):
+            paths.setdefault(path, set()).update(node)
+            stack.extend((f"{path}.{key}" if path else key, value) for key, value in node.items())
+        elif isinstance(node, list):
+            stack.extend((f"{path}[*]", value) for value in node)
+    raise AssertionError("preset holds more than 10000 values")
+
+
+def unlisted_preset_keys(preset: dict, listed: dict[str, list[str]]) -> list[str]:
+    """Key paths of the preset that the recorded key list does not hold."""
+    found = preset_key_paths(preset)
+    return sorted(
+        f"{path}.{key}" if path else key
+        for path, keys in found.items()
+        for key in keys - set(listed.get(path, []))
+    )
+
+
+def preset_key_failure(unlisted: list[str]) -> str:
+    """The failure text: which keys, which consumers refuse them, and what the change owes."""
+    consumers = "; ".join(
+        f"{c['repository']} {c['path']} ({c['checks']})" for c in PRESET_KEYS["consumers"]
+    )
+    return (
+        f"default.json holds keys .config/preset-keys.json does not list: {', '.join(unlisted)}. "
+        f"These consumers refuse keys they do not know: {consumers}. Add each key to the list in "
+        "this change and add a line to the change text that tells those consumers."
+    )
+
+
+def test_every_preset_key_is_listed_for_the_consumers_that_validate_keys():
+    unlisted = unlisted_preset_keys(PRESET, PRESET_KEYS["keys"])
+    assert not unlisted, preset_key_failure(unlisted)
+
+
+@pytest.mark.parametrize(
+    ("where", "key", "found"),
+    [
+        ("packageRules[*]", "plantedKey", ["packageRules[*].plantedKey"]),
+        ("", "plantedTopKey", ["plantedTopKey"]),
+        ("vulnerabilityAlerts", "plantedAlertKey", ["vulnerabilityAlerts.plantedAlertKey"]),
+        ("packageRules[*]", "schedule", []),
+        ("", "automerge", []),
+    ],
+    ids=[
+        "unlisted-rule-key",
+        "unlisted-top-key",
+        "unlisted-nested-key",
+        "listed-rule-key",
+        "listed-top-key",
+    ],
+)
+def test_planted_preset_key_fails_unless_listed(where, key, found):
+    planted = copy.deepcopy(PRESET)
+    target = {"": planted, "vulnerabilityAlerts": planted["vulnerabilityAlerts"]}.get(
+        where, planted["packageRules"][0]
+    )
+    target[key] = True
+    assert unlisted_preset_keys(planted, PRESET_KEYS["keys"]) == found
+
+
+def test_planted_list_without_the_a54cadd_key_names_it_and_its_consumers():
+    """The key list as it stood before a54cadd: updateNotScheduled is named with SnatchArr."""
+    listed = copy.deepcopy(PRESET_KEYS["keys"])
+    listed["packageRules[*]"].remove("updateNotScheduled")
+    unlisted = unlisted_preset_keys(PRESET, listed)
+    assert unlisted == ["packageRules[*].updateNotScheduled"]
+    text = preset_key_failure(unlisted)
+    assert "lusoris/SnatchArr tools/ci/renovate_presets_judge.py" in text
+    assert "plurano/golusoris scripts/ci/renovate-policy-test.py" in text
