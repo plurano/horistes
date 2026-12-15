@@ -34,9 +34,9 @@ LIMIT_NOTICE_RE = re.compile(
     r"|(?P<paused>reviews[ \t]+paused)"
     r"|(?P<allowance>(?:Included review availability:[^\r\n]*;[ \t]*)?"
     r"0[ \t]+remain[ \t]+after[ \t]+this[ \t]+review)"
-    r"|Copilot was unable to review this pull request because the user "
+    r"|(?P<quota>Copilot was unable to review this pull request because the user "
     r"who requested the review has "
-    r"insufficient remaining quota)"
+    r"insufficient remaining quota))"
     r"(?:\*\*)?(?:[.!:](?:[ \t]|\r?$)|[ \t]*\r?$)"
 )
 PAUSED_START = "<!-- This is an auto-generated comment: review paused by coderabbit.ai -->"
@@ -466,6 +466,31 @@ def _sourcery_budget_exempt(comment: dict, head: str, evidence: list, node: dict
     return bool(coderabbit and _sourcery_budget_skip_on_head(head_checks))
 
 
+def _copilot_quota_exempt(comment: dict, head: str, evidence: list, node: dict) -> bool:
+    """Clear only Copilot's quota message when another reviewer completed the exact head."""
+    login = _login(comment).lower().removesuffix("[bot]")
+    if login != "copilot-pull-request-reviewer":
+        return False
+    # review_incomplete normalizes the head for other notice types.
+    if node.get("headRefOid") != head or not re.fullmatch(r"[0-9a-f]{40}", head):
+        return False
+    body = str(comment.get("body") or "").strip()
+    notice = LIMIT_NOTICE_RE.match(body)
+    if not notice or not notice.group("quota"):
+        return False
+    sentence = notice.group("quota") + "."
+    if body not in (sentence, sentence + " Try requesting a review at a lower effort level."):
+        return False
+    for who, when, on_head in evidence[: MAX_COMMENTS + MAX_REVIEWS]:
+        if who not in (login, "copilot") and when is not None and on_head:
+            return True
+    head_checks = node.get("headChecks")
+    commit = _head_checks_commit(head_checks)
+    if commit is None or commit.get("oid") != head:
+        return False
+    return _coderabbit_check_on_head(head_checks)
+
+
 def _notice_holds(
     comment: dict, head: str, last_commit, evidence: list, node: dict | None = None
 ) -> bool:
@@ -490,7 +515,10 @@ def _notice_holds(
         return False
     holds = allowance or paused or names_head or when >= last_commit
     pr = node if isinstance(node, dict) else {}
-    if holds and _sourcery_budget_exempt(comment, head, evidence, pr):
+    if holds and (
+        _sourcery_budget_exempt(comment, head, evidence, pr)
+        or _copilot_quota_exempt(comment, head, evidence, pr)
+    ):
         return False
     return holds
 
