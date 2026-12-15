@@ -16,6 +16,7 @@ import base64
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -247,7 +248,15 @@ class Forge:
             }
 
         opened = [node(p) for p in self.pulls if p.get("state") == "open"]
-        closed = [node(p) for p in self.pulls if p.get("state") != "open"]
+        # The closed read as the query asks for it: its label filter and its count, newest first.
+        args = re.search(r"closed: pullRequests\(([^)]*)\)", request["query"]).group(1)
+        first = int(re.search(r"first: (\d+)", args).group(1))
+        closed_pulls = [p for p in self.pulls if p.get("state") != "open"]
+        if f'labels: ["{PENDING}"]' in args:
+            closed_pulls = [
+                p for p in closed_pulls if PENDING in {lbl["name"] for lbl in p.get("labels", [])}
+            ]
+        closed = [node(p) for p in closed_pulls[:first]]
         repo = {"closed": {"nodes": closed}, "open": {"nodes": opened}}
         body = json.dumps({"data": {"repository": repo}}).encode()
         return 200, body[: self.cut.pop(0)] if self.cut else body
@@ -567,9 +576,40 @@ def test_label_waits_for_the_tag_on_the_merge_commit(tmp_path, forge, mutated):
         assert source != module()
     forge.tags = {"v1.0.0": (COMMIT_B, "commit")}
     done = after(tmp_path, forge, "true", "skipped", source=source)
-    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.returncode == (0 if mutated else 1), done.stdout + done.stderr
     assert forge.writes == (MOVED if mutated else [])
-    assert ("stays pending" in done.stdout) is not mutated
+    assert ("keeps autorelease: pending" in done.stdout) is not mutated
+
+
+KEPT_TEXT = "release-please aborts until the label moves"
+
+
+@pytest.mark.parametrize(
+    ("tags", "where"),
+    [({}, "is missing"), ({"v1.0.0": (COMMIT_B, "commit")}, f"is on {COMMIT_B}")],
+    ids=["tag-missing", "tag-off-merge-commit"],
+)
+def test_planted_kept_pending_label_fails_the_job_by_name(tmp_path, forge, tags, where):
+    """The plugin-lastfm case: the label stays, so release-please would abort; the job says so."""
+    forge.tags = tags
+    done = after(tmp_path, forge, "true", "skipped")
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.writes == []
+    expected = (
+        f"::error::pull #10 keeps {PENDING}: tag v1.0.0 {where}, "
+        f"not on merge commit {COMMIT_A}; {KEPT_TEXT}"
+    )
+    assert expected in done.stdout, done.stdout
+
+
+def test_planted_pending_pull_older_than_twenty_closed_is_read(tmp_path, forge):
+    """A pending release pull request behind 25 newer merged ones is still found and listed."""
+    forge.config = {}
+    newer = [release_pull(100 + n, labels=(TAGGED,)) for n in range(25)]
+    forge.pulls = [*newer, release_pull()]
+    done, outputs = settings(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert outputs == f"skip=false\npending={ONE}\nfrozen=false\n", outputs
 
 
 @pytest.mark.parametrize(("kind", "moved"), [("commit", MOVED), ("tree", [])])
@@ -577,7 +617,7 @@ def test_annotated_tag_is_followed_to_a_commit_only(tmp_path, forge, kind, moved
     forge.tags = {"v1.0.0": (TAG_OBJECT, "tag")}
     forge.tag_objects = {TAG_OBJECT: (COMMIT_A, kind)}
     done = after(tmp_path, forge, "true", "skipped")
-    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.returncode == (0 if moved else 1), done.stdout + done.stderr
     assert forge.writes == moved
 
 

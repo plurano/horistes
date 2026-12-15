@@ -32,7 +32,7 @@ PULLS_QUERY = """
 query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
     closed: pullRequests(
-      states: [CLOSED, MERGED], first: 20, orderBy: {field: CREATED_AT, direction: DESC}
+      states: [MERGED], labels: ["autorelease: pending"], first: 100
     ) { nodes { ...release } }
     open: pullRequests(
       states: [OPEN], first: 100, orderBy: {field: CREATED_AT, direction: DESC}
@@ -295,7 +295,7 @@ def as_rest_pull(node):
 
 
 def read_pulls(graphql_url, repo, token):
-    """The 20 newest closed and the 100 newest open pull requests, needed fields only."""
+    """Merged pulls labelled pending, of any age, and the 100 newest open pulls."""
     owner, _, name = repo.partition("/")
     body = {"query": PULLS_QUERY, "variables": {"owner": owner, "name": name}}
     _, answer = call(graphql_url, token, method="POST", body=body, read_only=True)
@@ -305,7 +305,7 @@ def read_pulls(graphql_url, repo, token):
         errors = answer.get("errors") if isinstance(answer, dict) else answer
         raise CallError(f"POST {graphql_url}: pull request read failed: {json.dumps(errors)[:500]}")
     lists = {}
-    for key, limit in (("closed", 20), ("open", 100)):
+    for key, limit in (("closed", 100), ("open", 100)):
         nodes = (found.get(key) or {}).get("nodes")
         if not isinstance(nodes, list):
             raise CallError(f"POST {graphql_url}: expected list of {key} pulls")
@@ -316,7 +316,7 @@ def read_pulls(graphql_url, repo, token):
 def read_pending(pulls, config):
     """List merged release pull requests still carrying autorelease: pending."""
     pending = []
-    for pull in pulls[:20]:
+    for pull in pulls[:100]:
         item = parse_release_pull(pull, config)
         if item is not None:
             pending.append(item)
@@ -412,7 +412,8 @@ def get_tag_commit(api_url, repo, token, tag):
 
 
 def move_pending_labels(api_url, repo, token, pending):
-    """For each pending item with tag on commit: add tagged label, then delete pending."""
+    """Move each label whose tag is on the merge commit; fail by name for each label kept."""
+    kept = 0
     for item in pending[:100]:
         commit = get_tag_commit(api_url, repo, token, item["tag"])
         if commit == item["sha"]:
@@ -423,10 +424,13 @@ def move_pending_labels(api_url, repo, token, pending):
             del_url = f"{api_url}/repos/{repo}/issues/{num}/labels/{del_quoted}"
             call(del_url, token, method="DELETE")
         else:
+            where = "is missing" if commit is None else f"is on {commit}"
             sys.stdout.write(
-                f"::notice::pull #{item['number']} stays pending (tag not yet on merge commit)\n"
+                f"::error::pull #{item['number']} keeps {PENDING_LABEL}: tag {item['tag']} {where},"
+                f" not on merge commit {item['sha']}; release-please aborts until the label moves\n"
             )
-    return 0
+            kept = 1
+    return kept
 
 
 def judge_failed_release(api_url, repo, token, pending):
