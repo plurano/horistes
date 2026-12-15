@@ -26,10 +26,12 @@ COPILOT_QUOTA = (
 COPILOT_RETRY = "Try requesting a review at a lower effort level."
 COPILOT_QUOTA_EXPLANATIONS = (
     COPILOT_RETRY,
-    "An organization owner can choose the repository organization as the billing source "
-    "for reviews requested by members with a paid Copilot license. "
-    "[Learn about Copilot code review billing]"
-    "(https://docs.github.com/en/copilot/concepts/agents/code-review#code-review-usage).",
+    (
+        "An organization owner can choose the repository organization as the billing source "
+        "for reviews requested by members with a paid Copilot license. "
+        "[Learn about Copilot code review billing]"
+        "(https://docs.github.com/en/copilot/concepts/agents/code-review#code-review-usage)."
+    ),
 )
 
 PRE_MERGE_MARKER = re.compile(r"pre[-_ ]merge[-_ ]checks", re.I)
