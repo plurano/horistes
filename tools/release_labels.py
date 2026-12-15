@@ -385,7 +385,7 @@ def matching_tag_entry(entries, tag):
 
 
 def get_tag_commit(api_url, repo, token, tag):
-    """Resolve the commit SHA for a tag ref, unwrapping annotated tags once."""
+    """Commit SHA of a tag, annotated tags unwrapped once; "<type> <sha>" for another target."""
     tag_quoted = urllib.parse.quote(tag, safe="")
     url = f"{api_url}/repos/{repo}/git/matching-refs/tags/{tag_quoted}"
     try:
@@ -400,15 +400,12 @@ def get_tag_commit(api_url, repo, token, tag):
     obj = entry.get("object", {})
     obj_type = obj.get("type")
     sha = obj.get("sha")
-    if obj_type == "commit":
-        return sha
     if obj_type == "tag" and sha:
         tag_url = f"{api_url}/repos/{repo}/git/tags/{sha}"
         _, tag_data = call(tag_url, token, method="GET")
         target_obj = tag_data.get("object", {})
-        if target_obj.get("type") == "commit":
-            return target_obj.get("sha")
-    return None
+        obj_type, sha = target_obj.get("type"), target_obj.get("sha")
+    return sha if obj_type == "commit" else f"{obj_type} {sha}"
 
 
 def move_pending_labels(api_url, repo, token, pending):

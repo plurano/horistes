@@ -586,12 +586,21 @@ KEPT_TEXT = "release-please aborts until the label moves"
 
 @pytest.mark.parametrize(
     ("tags", "where"),
-    [({}, "is missing"), ({"v1.0.0": (COMMIT_B, "commit")}, f"is on {COMMIT_B}")],
-    ids=["tag-missing", "tag-off-merge-commit"],
+    [
+        ({}, "is missing"),
+        ({"v1.0.0": (COMMIT_B, "commit")}, f"is on {COMMIT_B}"),
+        ({"v1.0.0": (TAG_OBJECT, "tag")}, f"is on tree {COMMIT_A}"),
+        ({"v1.0.0": (COMMIT_A, "blob")}, f"is on blob {COMMIT_A}"),
+    ],
+    ids=["tag-missing", "tag-off-merge-commit", "annotated-tag-on-a-tree", "tag-on-a-blob"],
 )
 def test_planted_kept_pending_label_fails_the_job_by_name(tmp_path, forge, tags, where):
-    """The plugin-lastfm case: the label stays, so release-please would abort; the job says so."""
+    """The plugin-lastfm case: the label stays, so release-please would abort; the job says so.
+
+    A tag that exists but names no commit is reported with the type and sha it names.
+    """
     forge.tags = tags
+    forge.tag_objects = {TAG_OBJECT: (COMMIT_A, "tree")}
     done = after(tmp_path, forge, "true", "skipped")
     assert done.returncode == 1, done.stdout + done.stderr
     assert forge.writes == []
