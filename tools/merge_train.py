@@ -848,7 +848,13 @@ def graphql(env, query, variables):
     except RefusedError as err:
         err.args = (prefix + str(err),)
         raise
+    if not isinstance(answer, dict):
+        raise RefusedError(f"{prefix}GraphQL: the answer is not a JSON object")
     errors = answer.get("errors")
+    if errors is not None and (
+        not isinstance(errors, list) or not all(isinstance(error, dict) for error in errors)
+    ):
+        raise RefusedError(f"{prefix}GraphQL: malformed error list: {json.dumps(errors)[:500]}")
     if errors and all(
         error.get("type") == "UNPROCESSABLE" and error.get("message") == MERGE_IN_PROGRESS
         for error in errors

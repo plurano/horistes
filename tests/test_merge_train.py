@@ -587,7 +587,7 @@ class Forge:
         # One detail per number, or a list read in turn (the last repeats); None reads as
         # a pull request the forge no longer returns.
         self.review_details: dict[int, dict | list[dict | None] | None] = {}
-        self.review_refusals: dict[int, str] = {}
+        self.review_refusals: dict[int, str | dict] = {}
         self.review_body_calls: list[int] = []
         self.rights: dict[str, str] = {}
         self.right_refusals: dict[str, int] = {}
@@ -896,7 +896,8 @@ class Forge:
         assert variables == {"owner": owner, "name": name, "number": number}, variables
         self.review_body_calls.append(number)
         if number in self.review_refusals:
-            return {"errors": [{"message": self.review_refusals[number]}]}
+            refusal = self.review_refusals[number]
+            return refusal if isinstance(refusal, dict) else {"errors": [{"message": refusal}]}
         empty = {"totalCount": 0, "nodes": []}
         detail = self.review_details.get(number, {})
         if isinstance(detail, list):
@@ -2334,6 +2335,52 @@ def _raising_opener(err: urllib.error.HTTPError):
             raise err
 
     return StubOpener()
+
+
+GRAPHQL_ENV = {"GITHUB_GRAPHQL_URL": "https://api.github.test/graphql", "TRAIN_TOKEN": "stand-in"}
+
+
+def _graphql_answer(tmp_path, monkeypatch, answer):
+    """The train's graphql() over one stand-in answer of the forge."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(merge_train, "call", lambda *args, **kwargs: answer)
+    return merge_train, partial(
+        merge_train.graphql, GRAPHQL_ENV, "query Probe { viewer { login } }", {}
+    )
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param({"errors": [None]}, id="null-entry"),
+        pytest.param({"errors": ["refused"]}, id="text-entry"),
+        pytest.param({"errors": [1]}, id="number-entry"),
+        pytest.param({"errors": [MERGE_IN_PROGRESS, None]}, id="merge-in-progress-then-null"),
+        pytest.param({"errors": "refused"}, id="errors-text"),
+        pytest.param({"errors": 5}, id="errors-number"),
+        pytest.param({"errors": {"message": "refused"}}, id="errors-object"),
+        pytest.param([{"errors": []}], id="answer-list"),
+        pytest.param({"errors": [{"type": "FORBIDDEN"}]}, id="entry-without-message"),
+    ],
+)
+def test_planted_malformed_graphql_answer_is_refused(tmp_path, monkeypatch, answer):
+    """A malformed answer is a refused read, never a crash that ends the sweep (issue 299)."""
+    merge_train, read = _graphql_answer(tmp_path, monkeypatch, answer)
+    with pytest.raises(merge_train.RefusedError) as raised:
+        read()
+    assert type(raised.value) is merge_train.RefusedError
+    assert str(raised.value).startswith("graphql Probe: GraphQL: ")
+
+
+def test_graphql_answer_without_errors_returns_data(tmp_path, monkeypatch):
+    _, read = _graphql_answer(tmp_path, monkeypatch, {"errors": None, "data": {"ok": 1}})
+    assert read() == {"ok": 1}
+
+
+def test_graphql_merge_in_progress_keeps_its_error(tmp_path, monkeypatch):
+    merge_train, read = _graphql_answer(tmp_path, monkeypatch, {"errors": [MERGE_IN_PROGRESS]})
+    with pytest.raises(merge_train.MergeInProgressError):
+        read()
 
 
 def test_call_http_error_message_closed(tmp_path, monkeypatch):
@@ -11438,8 +11485,12 @@ def test_bot_body_scans_stay_linear(tmp_path, monkeypatch, scan, body):
         ("refused", "review body: cannot read: graphql ReviewBodies: GraphQL: "),
         ("gone", "review body: cannot read: the forge returned no pull request"),
         ("oversize", "review body: cannot read: graphql ReviewBodies: POST "),
+        (
+            "malformed",
+            "review body: cannot read: graphql ReviewBodies: GraphQL: malformed error list: [null]",
+        ),
     ],
-    ids=["refused", "gone", "oversize"],
+    ids=["refused", "gone", "oversize", "malformed"],
 )
 def test_unreadable_review_bodies_hold_that_pull_request_alone(tmp_path, unreadable, reason):
     """A refused, missing or oversize read holds its pull request; the run lands the next one."""
@@ -11451,6 +11502,8 @@ def test_unreadable_review_bodies_hold_that_pull_request_alone(tmp_path, unreada
     )
     if unreadable == "refused":
         forge.review_refusals[1] = "stand-in refuses the read"
+    elif unreadable == "malformed":
+        forge.review_refusals[1] = {"errors": [None]}
     elif unreadable == "gone":
         forge.review_details[1] = None
     else:
