@@ -1174,6 +1174,13 @@ COPILOT_QUOTA = (
     "who requested the review has insufficient remaining quota."
 )
 COPILOT_RETRY = " Try requesting a review at a lower effort level."
+COPILOT_BILLING = (
+    "An organization owner can choose the repository organization as the billing source "
+    "for reviews requested by members with a paid Copilot license. "
+    "[Learn about Copilot code review billing]"
+    "(https://docs.github.com/en/copilot/concepts/agents/code-review#code-review-usage)."
+)
+COPILOT_LIVE_QUOTA = COPILOT_QUOTA + "\n\n" + COPILOT_BILLING
 
 
 @pytest.mark.parametrize("suffix", ["", COPILOT_RETRY])
@@ -1184,13 +1191,61 @@ def test_copilot_quota_head_check_releases(suffix):
     assert adr92_reader().review_incomplete(pr) == ""
 
 
-@pytest.mark.parametrize("login", ["coderabbitai[bot]", "sourcery-ai[bot]"])
-def test_copilot_quota_head_review_releases(login):
-    """Another bot's completed head review suffices without any check runs."""
+def test_copilot_quota_head_review_releases():
+    """CodeRabbit's completed head review suffices without any check runs."""
     notice = adr92_comment(COPILOT_QUOTA, login=COPILOT_REVIEWER)
     review = adr114_coderabbit_head_review()
-    review["author"]["login"] = login
     assert adr92_reader().review_incomplete(adr92_pull(notice, reviews=[review])) == ""
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        COPILOT_LIVE_QUOTA,
+        COPILOT_QUOTA + "\r\n" + COPILOT_RETRY + "  \r\n \r\n  " + COPILOT_BILLING,
+    ],
+    ids=["live-review-6349961352", "both-explanations"],
+)
+def test_copilot_quota_billing_head_check_releases(body):
+    """A CodeRabbit head check clears the billing notice, including a separate retry line."""
+    notice = adr92_comment(body, login=COPILOT_REVIEWER, state="COMMENTED")
+    pr = adr114_budget_pull(reviews=[notice], head_checks=adr114_head_checks(sourcery_runs=[]))
+    assert adr92_reader().review_incomplete(pr) == ""
+
+
+@pytest.mark.parametrize(
+    "body, login",
+    [
+        (COPILOT_QUOTA, ADR114_SOURCERY_LOGIN),
+        (COPILOT_QUOTA, "reviewer"),
+        (COPILOT_LIVE_QUOTA, "reviewer"),
+    ],
+    ids=["sourcery", "person", "person-live-notice"],
+)
+def test_copilot_quota_non_coderabbit_head_review_holds(body, login):
+    """A completed head review by a person or Sourcery cannot replace CodeRabbit."""
+    notice = adr92_comment(body, login=COPILOT_REVIEWER, state="COMMENTED")
+    review = adr114_coderabbit_head_review()
+    review["author"]["login"] = login
+    assert adr92_reader().review_incomplete(adr92_pull(reviews=[notice, review])) != ""
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        COPILOT_LIVE_QUOTA + "\nFound a bug in line 3.",
+        COPILOT_LIVE_QUOTA.replace("#code-review-usage", "#other"),
+        COPILOT_LIVE_QUOTA + "\u2028" + COPILOT_RETRY,
+        COPILOT_QUOTA.lower(),
+        COPILOT_LIVE_QUOTA + "\n" * MAX_LINES + "Found a bug in line 3.",
+    ],
+    ids=["extra-finding", "changed-link", "unicode-separator", "wrong-case", "late-finding"],
+)
+def test_copilot_quota_unrecognized_lines_hold(body):
+    """Only exact explanation lines may follow the quota sentence."""
+    notice = adr92_comment(body, login=COPILOT_REVIEWER, state="COMMENTED")
+    pr = adr114_budget_pull(reviews=[notice], head_checks=adr114_head_checks(sourcery_runs=[]))
+    assert adr92_reader().review_incomplete(pr) != ""
 
 
 def test_copilot_quota_without_evidence_holds():
