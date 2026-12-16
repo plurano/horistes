@@ -33,12 +33,15 @@ before trusting the caller's inputs.
   also checks that a dated exception clears the advisory and that the
   checker refuses an undated entry.
 - The caller can provide an OSV-Scanner TOML file containing
-  `[[IgnoredVulns]]` entries. Each entry names one advisory ID, an inclusive
-  TOML local date, and a reason prefixed with a MEL category. The checker
-  enforces the category's expiry limit and refuses duplicate IDs. The tool
+  `[[IgnoredVulns]]` entries. Each entry names one advisory ID, the first
+  inactive day as a TOML local date, and a reason prefixed with a MEL category.
+  The checker enforces the category's expiry limit and refuses duplicate IDs. The tool
   supplies the validated TOML explicitly so that a config beside a lock
   file cannot take precedence. An absent config produces an empty TOML.
   [ADR-0010](0010-one-longest-time-for-every-exception.md)
+- Before scanning, the tool compares `lockfiles` with the Git index and
+  fails with the paths of any omitted supported locks or pinned requirements,
+  including vendored files.
 - The scan runs with `--offline` and checks the scanner's JSON to verify
   that every requested file contributed at least one package. Unexcepted
   vulnerabilities, missing results, and scanner errors fail the check.
@@ -50,7 +53,8 @@ The [repository caller](../../.github/workflows/osv-scan-check.yml) scans
 both pinned Python requirements files on pull requests, pushes to main,
 a daily schedule, and manual dispatch. Consumers can render the
 [caller template](../../templates/callers/osv-scan.yml.tmpl) and supply their
-own lock files and ecosystem list.
+own lock files and ecosystem list. Both callers also run on `merge_group`
+and report the required `OSV scan` status through the result job.
 
 An OSV exception can cover the whole advisory alias group. An expired
 exception fails before the caller's scan and must be removed or renewed

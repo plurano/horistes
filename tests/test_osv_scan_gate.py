@@ -6,9 +6,11 @@ from __future__ import annotations
 
 import json
 import re
+from pathlib import Path
 
 import ciwf
 import interface
+import pytest
 import render
 import yaml
 from conftest import ROOT
@@ -103,15 +105,49 @@ def test_databases_and_self_test_precede_config_check_and_offline_scan() -> None
     assert '"$RUNNER_TEMP/osv-scan-db"' in steps["Scan lock files offline"]["run"]
 
 
-def test_caller_and_template_request_osv_data_and_cover_the_two_lock_files() -> None:
+def rendered_caller() -> dict:
+    """Render the consumer workflow and validate its reusable call and result job."""
     source = TEMPLATE.read_text(encoding="utf-8")
     rendered = render.render(source, render.SAMPLE, str(TEMPLATE))
     assert render.caller_problems(rendered, ROOT) == []
+    return yaml.load(rendered, Loader=ciwf.StrictLoader)
+
+
+def reports_merge_group(workflow: dict) -> bool:
+    """Require the unfiltered merge trigger and a result even on failure or skip."""
+    call = workflow["jobs"]["osv-scan"]
+    result = workflow["jobs"]["result"]
+    return (
+        ciwf.triggers(workflow).get("merge_group") == {}
+        and call.get("if") == render.DRAFT_IF
+        and call["name"] == result["name"] == "OSV scan"
+        and result["needs"] == "osv-scan"
+        and result["if"] == "always()"
+    )
+
+
+@pytest.mark.parametrize("path", [CALLER, TEMPLATE], ids=["repository", "consumer"])
+def test_merge_group_reports_required_status(path: Path) -> None:
+    """Dropping the trigger from either caller must break merge queue coverage."""
+    workflow = ciwf.load(path) if path == CALLER else rendered_caller()
+    assert reports_merge_group(workflow)
+    planted = {**workflow, "on": dict(workflow["on"])}
+    del planted["on"]["merge_group"]
+    assert not reports_merge_group(planted)
+
+
+def test_caller_and_template_request_osv_data_and_cover_the_two_lock_files() -> None:
+    """Keep all triggers and both lock-file inputs aligned in the two callers."""
     caller = ciwf.load(CALLER)
-    doc = yaml.load(rendered, Loader=ciwf.StrictLoader)
+    doc = rendered_caller()
     assert ciwf.triggers(doc) == ciwf.triggers(caller)
-    assert set(ciwf.triggers(caller)) == {"pull_request", "push", "schedule", "workflow_dispatch"}
-    assert doc["jobs"]["result"]["name"] == "OSV scan"
+    assert set(ciwf.triggers(caller)) == {
+        "pull_request",
+        "push",
+        "merge_group",
+        "schedule",
+        "workflow_dispatch",
+    }
     for workflow in (caller, doc):
         inputs = workflow["jobs"]["osv-scan"]["with"]
         assert inputs["outside_hosts"] is True

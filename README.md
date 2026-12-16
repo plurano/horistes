@@ -100,6 +100,11 @@ at least one package. For Python requirements and lock files (`Pipfile.lock`,
 against that file's results. It counts conditional pins on every platform and
 rejects syntax it cannot read.
 
+The caller reports the required `OSV scan` check on merge-group commits too.
+Before scanning, the job fails and lists any tracked files missing from
+`lockfiles` that match the formats above, `pylock.*.toml`, `requirements*.txt`
+or `.txt` files under a `requirements/` directory, including vendored files.
+
 Add a temporary exception to `osv-scanner.toml` using an
 `[[IgnoredVulns]]` table with one advisory `id`, an unquoted TOML local date in
 `ignoreUntil` and a `reason` of the form `category B: <reason>`. The exception

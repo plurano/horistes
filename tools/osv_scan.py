@@ -48,6 +48,8 @@ MAX_CONFIG_BYTES = 1024 * 1024
 MAX_REPORT_BYTES = 64 * 1024 * 1024
 SCAN_SECONDS = 300
 LOCAL_IO_SECONDS = 30
+MAX_TRACKED_FILES = 20_000
+MAX_TRACKED_BYTES = 16 * 1024 * 1024
 MAX_LOCKFILES = 1024
 MAX_LOCK_BYTES = 64 * 1024 * 1024
 EXCEPTION_KEYS = frozenset({"id", "ignoreUntil", "reason"})
@@ -71,6 +73,7 @@ JSON_LOCKS = {
     "npm-shrinkwrap.json",
     "packages.lock.json",
 }
+SUPPORTED_LOCKS = PYTHON_LOCKS | JSON_LOCKS | {"Cargo.lock"}
 PACKAGE_NAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
 PIN = r"==[ \t]*[A-Za-z0-9][A-Za-z0-9._!+-]*"
 REQUIREMENT = re.compile(
@@ -417,6 +420,51 @@ def lock_format(lock: Lockfile) -> str:
     return name
 
 
+def tracked_files() -> list[bytes]:
+    """Read the caller's NUL-delimited Git index under the enclosing scan deadline."""
+    try:
+        with tempfile.TemporaryFile() as listing:
+            subprocess.run(
+                ["git", "ls-files", "-z"],
+                stdout=listing,
+                check=True,
+                timeout=LOCAL_IO_SECONDS,
+            )
+            listing.seek(0)
+            data = listing.read(MAX_TRACKED_BYTES + 1)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise ScanError(f"git ls-files failed: {exc}") from exc
+    if len(data) > MAX_TRACKED_BYTES:
+        raise ScanError(f"git ls-files output exceeds {MAX_TRACKED_BYTES} bytes")
+    paths = data.split(b"\0", MAX_TRACKED_FILES + 1)
+    if not paths[-1]:
+        paths.pop()
+    if len(paths) > MAX_TRACKED_FILES:
+        count = data.count(b"\0")
+        raise ScanError(f"{count} tracked files exceed cap of {MAX_TRACKED_FILES}")
+    return paths
+
+
+def is_lockfile(path: Path) -> bool:
+    """Select standard locks and pinned requirements, including nested requirements trees."""
+    if path.name.endswith(".txt"):
+        return path.name.startswith("requirements") or "requirements" in path.parts[:-1]
+    return lock_format(Lockfile(path)) in SUPPORTED_LOCKS
+
+
+def require_listed_locks(locks: list[Lockfile]) -> None:
+    """Refuse all omitted tracked locks before running the caller's scanner."""
+    root = Path.cwd()
+    listed = {lock.path for lock in locks}
+    missing = []
+    for raw in tracked_files():
+        path = Path(os.fsdecode(raw))
+        if is_lockfile(path) and root / path not in listed:
+            missing.append(str(path))
+    if missing:
+        raise ScanError(f"unlisted tracked lock files: {missing!r}")
+
+
 def requirement_names(content: str, path: Path) -> set[str]:
     """Read each pin independently, including conditional pins on other platforms."""
     names = set()
@@ -496,7 +544,7 @@ def json_lock_names(content: str, kind: str) -> set[str]:
 
 def declared_names(path: Path, kind: str) -> set[str]:
     """Read bounded lock data under the enclosing scan deadline."""
-    if kind not in PYTHON_LOCKS | JSON_LOCKS | {"Cargo.lock"}:
+    if kind not in SUPPORTED_LOCKS:
         return set()
     try:
         content = read_bounded(path, MAX_LOCK_BYTES).decode("utf-8-sig")
@@ -549,9 +597,13 @@ def report_findings(results: dict[Path, list[Package]]) -> bool:
 def scan(
     scanner: Path, cache: Path, config: Path, lockfiles: list[str], today: datetime.date
 ) -> int:
-    if not 1 <= len(lockfiles) <= MAX_LOCKFILES:
+    """Check checkout coverage and exceptions before scanning the listed lock files."""
+    if len(lockfiles) > MAX_LOCKFILES:
         raise ScanError(f"expected 1 to {MAX_LOCKFILES} lock files")
     locks = [Lockfile.parse(item) for item in lockfiles]
+    require_listed_locks(locks)
+    if not locks:
+        raise ScanError(f"expected 1 to {MAX_LOCKFILES} lock files")
     checked_config = check_config(config, today)
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)

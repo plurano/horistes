@@ -105,6 +105,23 @@ def test_sign_off_caller_reports_required_check_even_on_draft():
     assert result["steps"][1]["run"].strip().endswith("exit 1")
 
 
+def test_osv_caller_reports_skipped_drafts_and_failed_scans() -> None:
+    """Skip only draft pull requests and fail the required check on every non-success."""
+    doc = ciwf.load(ROOT / ".github/workflows/osv-scan-check.yml")
+    assert "merge_group" in doc["on"]
+    assert {"ready_for_review", "converted_to_draft"} <= set(doc["on"]["pull_request"]["types"])
+    call = doc["jobs"]["osv-scan"]
+    assert call["uses"] == "./.github/workflows/osv-scan.yml"
+    assert call["if"] == (
+        "github.event_name != 'pull_request' || github.event.pull_request.draft == false"
+    )
+    draft, failure = doc["jobs"]["result"]["steps"]
+    assert draft["if"] == "needs.osv-scan.result == 'skipped'"
+    assert "::error title=Gate not run on a draft::" in draft["run"]
+    assert failure["if"] == "needs.osv-scan.result != 'success'"
+    assert all(step["run"].strip().endswith("exit 1") for step in (draft, failure))
+
+
 def _draft_steps(job: object, where: str) -> list[dict]:
     """Every draft stop step in a job, preserving duplicate copies."""
     if not isinstance(job, dict):

@@ -9,6 +9,7 @@ on:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   push:
     branches: [main]
+  merge_group:
   schedule:
     - cron: "37 4 * * *"
   workflow_dispatch:
@@ -22,6 +23,9 @@ concurrency:
 jobs:
   osv-scan:
     name: OSV scan
+    if: >-
+      github.event_name != 'pull_request'
+      || github.event.pull_request.draft == false
     permissions:
       contents: read
     uses: ./.github/workflows/osv-scan.yml
@@ -38,6 +42,15 @@ jobs:
     timeout-minutes: 5
     permissions: {}
     steps:
+      - name: Report the draft
+        if: needs.osv-scan.result == 'skipped'
+        shell: bash
+        run: >
+          echo "::error title=Gate not run on a draft::The gate did not run
+          because the pull request is a draft.
+          It runs when the pull request is marked ready for review."
+
+          exit 1
       - name: Fail unless the OSV scan passed
         if: needs.osv-scan.result != 'success'
         shell: bash

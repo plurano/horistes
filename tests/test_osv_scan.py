@@ -13,12 +13,13 @@ import shutil
 import signal
 import sys
 import zipfile
+from contextlib import chdir
 from email.message import Message
 from pathlib import Path
 
 import osv_scan
 import pytest
-from conftest import ROOT
+from conftest import ROOT, Tree
 
 TODAY = datetime.date(2026, 11, 23)
 ENTRY = """\
@@ -138,9 +139,108 @@ def lock(tmp_path: Path, name: str, version: str = "") -> Path:
 
 
 def scan(scanner: Path, config: Path, *locks: Path) -> int:
-    return osv_scan.scan(
-        scanner, scanner.parent, config, [f"requirements.txt:{path}" for path in locks], TODAY
+    """Run stub scans inside an isolated checkout, independent of the host index."""
+    Tree(scanner.parent).git("init")
+    with chdir(scanner.parent):
+        return osv_scan.scan(
+            scanner, scanner.parent, config, [f"requirements.txt:{path}" for path in locks], TODAY
+        )
+
+
+@pytest.fixture
+def checkout(tree: Tree, monkeypatch: pytest.MonkeyPatch) -> Tree:
+    """Start with one tracked requirements file in the caller's working directory."""
+    tree.git("init")
+    tree.write({"requirements/tools.txt": "certifi==2026.10.19\n"})
+    tree.git("add", "requirements/tools.txt")
+    monkeypatch.chdir(tree.root)
+    return tree
+
+
+def test_unlisted_poetry_lock_blocks_scan(checkout: Tree) -> None:
+    """Refuse an omitted tracked lock before invoking the scanner, then accept both."""
+    checkout.write({"poetry.lock": '[[package]]\nname="certifi"\nversion="2026.10.19"\n'})
+    checkout.git("add", "poetry.lock")
+    locks = ["requirements.txt:./requirements/tools.txt"]
+    config = Path("absent.toml")
+    with pytest.raises(osv_scan.ScanError, match=r"unlisted.*poetry\.lock"):
+        osv_scan.scan(Path("missing-scanner"), checkout.root, config, locks, TODAY)
+    locks.append("poetry.lock")
+    assert osv_scan.scan(stub(checkout.root), checkout.root, config, locks, TODAY) == 0
+
+
+def test_empty_list_names_omitted_locks(checkout: Tree) -> None:
+    """Name omissions even when the caller supplied an empty array."""
+    with pytest.raises(osv_scan.ScanError, match=r"unlisted.*requirements/tools\.txt"):
+        osv_scan.scan(stub(checkout.root), checkout.root, Path("absent.toml"), [], TODAY)
+
+
+def test_empty_list_without_tracked_locks(tree: Tree, monkeypatch: pytest.MonkeyPatch) -> None:
+    """An empty checkout still needs at least one explicit scan target."""
+    tree.git("init")
+    monkeypatch.chdir(tree.root)
+    with pytest.raises(osv_scan.ScanError, match="expected 1 to"):
+        osv_scan.scan(stub(tree.root), tree.root, Path("absent.toml"), [], TODAY)
+
+
+def test_tracked_lock_names_and_vendored_paths(checkout: Tree) -> None:
+    """Report every omission, keeping embedded newlines inside a single Git path."""
+    paths = (
+        "vendor/lib/Cargo.lock",
+        "third_party/app/package-lock.json",
+        "nested/Pipfile.lock",
+        "composer.lock",
+        "npm-shrinkwrap.json",
+        "packages.lock.json",
+        "uv.lock",
+        "pdm.lock",
+        "pylock.toml",
+        "pylock.dev.toml",
+        "app/requirements.txt",
+        "app/requirements-dev.txt",
+        "app/requirements/test group/linux.txt",
+        "line\nbreak/poetry.lock",
     )
+    checkout.write(dict.fromkeys(paths, "planted"))
+    checkout.git("add", "--", *paths)
+    locks = ["requirements.txt:requirements/tools.txt"]
+    with pytest.raises(osv_scan.ScanError, match="unlisted") as caught:
+        osv_scan.scan(stub(checkout.root), checkout.root, Path("absent.toml"), locks, TODAY)
+    for path in paths:
+        assert repr(path) in str(caught.value)
+
+
+def test_tracked_file_limit_and_non_locks(checkout: Tree, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Count all tracked paths, excluding untracked locks and unpinned inputs from coverage."""
+    checkout.write({"requirements/tools.in": "certifi", "notes.txt": "", "poetry.lock": ""})
+    checkout.git("add", "requirements/tools.in", "notes.txt")
+    scanner = stub(checkout.root)
+    locks = ["requirements.txt:requirements/tools.txt"]
+    monkeypatch.setattr(osv_scan, "MAX_TRACKED_FILES", 3, raising=False)
+    assert osv_scan.scan(scanner, checkout.root, Path("absent.toml"), locks, TODAY) == 0
+    monkeypatch.setattr(osv_scan, "MAX_TRACKED_FILES", 2)
+    with pytest.raises(osv_scan.ScanError, match="3 tracked files.*2"):
+        osv_scan.scan(scanner, checkout.root, Path("absent.toml"), locks, TODAY)
+
+
+def test_git_listing_size_limit(checkout: Tree, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Include the NUL terminator in the byte budget and never accept a truncated list."""
+    size = len(b"requirements/tools.txt\0")
+    scanner = stub(checkout.root)
+    locks = ["requirements.txt:requirements/tools.txt"]
+    monkeypatch.setattr(osv_scan, "MAX_TRACKED_BYTES", size, raising=False)
+    assert osv_scan.scan(scanner, checkout.root, Path("absent.toml"), locks, TODAY) == 0
+    monkeypatch.setattr(osv_scan, "MAX_TRACKED_BYTES", size - 1)
+    with pytest.raises(osv_scan.ScanError, match="git ls-files.*bytes"):
+        osv_scan.scan(scanner, checkout.root, Path("absent.toml"), locks, TODAY)
+
+
+def test_missing_repository_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Failure to enumerate the checkout cannot yield a passing scan."""
+    monkeypatch.chdir(tmp_path)
+    lock(tmp_path, "requirements.txt", "2026.10.19")
+    with pytest.raises(osv_scan.ScanError, match="git ls-files"):
+        osv_scan.scan(stub(tmp_path), tmp_path, Path("absent.toml"), ["requirements.txt"], TODAY)
 
 
 def test_all_listed_files_are_scanned(tmp_path: Path) -> None:
