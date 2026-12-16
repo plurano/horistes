@@ -2763,6 +2763,33 @@ def unread_line(stdout, summary):
     return entry
 
 
+def oversized_signatures(source):
+    """Name functions with more than eight parameters, counting every kind of argument."""
+    found = {}
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            count = sum(isinstance(arg, ast.arg) for arg in ast.iter_child_nodes(node.args))
+            if count > 8:
+                found[getattr(node, "name", "<lambda>")] = count
+    return found
+
+
+def test_merge_train_functions_take_at_most_eight_parameters():
+    """Enforce the parameter limit across the entire train, including nested functions."""
+    assert oversized_signatures(script()) == {}
+
+
+def test_planted_ninth_summary_parameter_is_named():
+    """Exercise all argument kinds at the limit and one beyond it."""
+    source = script()
+    eight = "def summary(env, /, result, a, b, *args, c, d, **kwargs):"
+    boundary, changes = re.subn(r"^def summary\(.*\):$", eight, source, flags=re.MULTILINE)
+    assert changes == 1
+    assert oversized_signatures(boundary) == {}
+    planted = boundary.replace(eight, eight.replace("**kwargs", "ninth, **kwargs"))
+    assert oversized_signatures(planted) == {"summary": 9}
+
+
 def two_repository_forge():
     """Serve two clean pulls in the same installation, in sweep order."""
     forge = Forge(repository(pull(1, "CLEAN")))
@@ -2828,6 +2855,53 @@ def test_exhausted_repositories_read_names_account_as_not_read(tmp_path):
     assert "::error" not in done.stdout
 
 
+def test_exhausted_identity_read_still_fails(tmp_path):
+    """A missing app identity blocks every account that needs it."""
+    forge = pull_fault_forge()
+    forge.rest_faults["GET /app"] = [502] * 4
+    done, summary = train(tmp_path, forge)
+
+    assert forge.rest_faults["GET /app"] == [502]
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "| fleet | refused | | | |" in summary
+    assert "Refused:\n\n- fleet: GET " in summary
+    assert re.search(
+        r"::error title=Merge train refused::fleet: GET \S+/app: HTTP 502", done.stdout
+    )
+    assert "| fleet | not read |" not in summary
+    assert UNREAD_HEADING not in summary
+
+
+def test_exhausted_close_issues_read_after_landing_still_fails(tmp_path):
+    """A failed issue scan can follow a successful merge in the same repository."""
+    forge = pull_fault_forge()
+    forge.rest_faults["Merged"] = [504] * 4
+    done, summary = train(tmp_path, forge, switch="on")
+
+    assert forge.where == [("fleet/app", landed(1))]
+    assert forge.rest_faults["Merged"] == [504]
+    assert done.returncode == 1, done.stdout + done.stderr
+    entry = pull_refusal_line(done.stdout, summary)
+    assert re.search(r"fleet/app: graphql Merged: .*HTTP 504", entry)
+    assert UNREAD_HEADING not in summary
+    assert "::warning title=Merge train not read::" not in done.stdout
+
+
+def test_exhausted_read_inside_run_stays_a_refusal(tmp_path):
+    """A commit read during landing keeps the earlier pull-page split in its refusal."""
+    forge = pull_fault_forge()
+    forge.read_statuses["fleet/app"] = [504]
+    forge.rest_faults["Commits"] = [502] * 4
+    done, summary = train(tmp_path, forge)
+
+    assert forge.rest_faults["Commits"] == [502]
+    assert done.returncode == 1, done.stdout + done.stderr
+    entry = pull_refusal_line(done.stdout, summary)
+    assert entry.startswith("fleet/app: graphql Commits: Split open pull request page to 12")
+    assert "HTTP 502" in entry
+    assert UNREAD_HEADING not in summary
+
+
 @pytest.mark.parametrize("graphql", [False, True], ids=["get", "graphql"])
 @pytest.mark.parametrize("status", [502, 500])
 def test_unread_error_keeps_transient_cause(tmp_path, monkeypatch, graphql, status):
@@ -2854,6 +2928,17 @@ def test_unread_error_keeps_transient_cause(tmp_path, monkeypatch, graphql, stat
     assert caught.value.__cause__ is errors[-1]
     assert mod.transient(caught.value) is (status == 502)
     assert caught.type is (mod.UnreadError if status == 502 else mod.RefusedError)
+
+
+def test_refuse_unread_preserves_message_and_transport_cause(tmp_path, monkeypatch):
+    """Converting an exhausted read must leave the transport failure directly accessible."""
+    mod = load_train(tmp_path, monkeypatch)
+    cause = ConnectionResetError("disconnected")
+    with pytest.raises(mod.RefusedError) as caught, mod.refuse_unread():
+        raise mod.UnreadError("failed read") from cause
+    assert caught.type is mod.RefusedError
+    assert str(caught.value) == "failed read"
+    assert caught.value.__cause__ is cause
 
 
 def pull_refusal_line(stdout, summary):
@@ -7166,7 +7251,7 @@ def test_after_an_unsigned_bot_pull_request_the_next_clean_pull_lands(tmp_path):
     assert forge.writes == [landed(2)]
 
 
-def unsigned_bot_before_failure(unread):
+def unsigned_bot_before_failure(late_read):
     """Skip an unsigned bot before a refused merge or an exhausted follow-up read."""
     bot = {"login": "praetor-ops", "__typename": "Bot"}
     forge = Forge(
@@ -7176,35 +7261,35 @@ def unsigned_bot_before_failure(unread):
         )
     )
     forge.commits[1] = [("fix: automated update without trailer", 1)]
-    if unread:
+    if late_read:
         forge.rest_faults["Merged"] = [502] * 3
     else:
         forge.refuse_merge = "refused here"
     return forge
 
 
-@pytest.mark.parametrize("unread", [False, True], ids=["refused", "unread"])
-def test_unsigned_bot_listed_in_summary_after_later_failure(tmp_path, unread):
+@pytest.mark.parametrize("late_read", [False, True], ids=["merge", "issue-scan"])
+def test_unsigned_bot_listed_in_summary_when_later_pull_is_refused(tmp_path, late_read):
     """Keep the skipped bot in the summary even if the repository cannot finish."""
-    forge = unsigned_bot_before_failure(unread)
+    forge = unsigned_bot_before_failure(late_read)
     done, summary = train(tmp_path, forge)
-    assert done.returncode == (0 if unread else 1), done.stdout + done.stderr
-    assert (UNREAD_HEADING if unread else "Refused:") in summary
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "Refused:" in summary
     assert "Bot pull requests without Signed-off-by, their producers sign them:" in summary
     assert "- fleet/app #1" in summary.splitlines()
 
 
-@pytest.mark.parametrize("unread", [False, True], ids=["refused", "unread"])
-def test_planted_sweep_without_unsigned_bots_extend_drops_skipped_bot(tmp_path, unread):
+@pytest.mark.parametrize("late_read", [False, True], ids=["merge", "issue-scan"])
+def test_planted_sweep_without_unsigned_bots_extend_drops_skipped_bot(tmp_path, late_read):
     """Remove both repository handlers' collection of skipped bots and check the loss."""
     target = "                unsigned_bots.extend(err.unsigned_bots)"
     assert script().count(target) == 2
     flow = script().replace(target, "                pass")
     assert flow != script()
-    forge = unsigned_bot_before_failure(unread)
+    forge = unsigned_bot_before_failure(late_read)
     done, summary = train(tmp_path, forge, flow)
-    assert done.returncode == (0 if unread else 1), done.stdout + done.stderr
-    assert (UNREAD_HEADING if unread else "Refused:") in summary
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "Refused:" in summary
     assert "- fleet/app #1" not in summary.splitlines()
 
 
@@ -12482,13 +12567,13 @@ def test_transient_rest_read_is_tried_again(tmp_path, fault):
 
 
 @pytest.mark.parametrize("fault", [502, DROP])
-def test_exhausted_rest_read_retries_leave_the_repository_unread(tmp_path, fault):
+def test_exhausted_rest_read_retries_refuse_the_repository(tmp_path, fault):
     """Gateway failures and dropped GETs both stop before the refresh write."""
     forge = stopped_forge()
     forge.rest_faults[JOBS_ROUTE] = [fault] * 4
     done, summary = train(tmp_path, forge)
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert unread_line(done.stdout, summary).startswith("fleet/app: GET ")
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert pull_refusal_line(done.stdout, summary).startswith("fleet/app: GET ")
     assert "Traceback" not in done.stderr
     assert forge.rest_faults[JOBS_ROUTE] == [fault]
     assert forge.writes == []
@@ -12523,7 +12608,7 @@ def test_rest_read_500_is_not_tried_again(tmp_path):
     assert forge.rest_faults[JOBS_ROUTE] == [500]
 
 
-def test_without_the_read_retry_a_gateway_error_leaves_the_repository_unread(tmp_path):
+def test_without_the_read_retry_a_gateway_error_refuses(tmp_path):
     """Removing retries loses the refresh on the first gateway failure."""
     text = script()
     old = 'retries = READ_ATTEMPTS - 1 if method == "GET" else 0'
@@ -12531,8 +12616,8 @@ def test_without_the_read_retry_a_gateway_error_leaves_the_repository_unread(tmp
     forge = stopped_forge()
     forge.rest_faults[JOBS_ROUTE] = [502]
     done, summary = train(tmp_path, forge, text.replace(old, "retries = 0"))
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert "HTTP 502" in unread_line(done.stdout, summary)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "HTTP 502" in pull_refusal_line(done.stdout, summary)
     assert forge.writes == []
 
 
@@ -12915,16 +13000,16 @@ def test_moved_state_read_is_tried_again(tmp_path, fault):
     assert "### fleet/app: not landed: the merge state moved to BEHIND #1" in summary
 
 
-def test_exhausted_moved_state_reads_leave_the_repository_unread(tmp_path):
-    """Three failed state reads leave the repository unread without a fourth request."""
+def test_exhausted_moved_state_reads_refuse_the_repository(tmp_path):
+    """Three failed state reads refuse the repository without a fourth request."""
     forge = Forge(repository(pull(1, "CLEAN")))
     forge.merge_errors = [NOT_MERGEABLE]
     forge.merge_states[1] = "BEHIND"
     forge.merge_state_statuses = [502] * 4
     done, summary = train(tmp_path, forge)
-    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.returncode == 1, done.stdout + done.stderr
     assert re.search(
-        r"fleet/app: graphql MergeState: .*HTTP 502", unread_line(done.stdout, summary)
+        r"fleet/app: graphql MergeState: .*HTTP 502", pull_refusal_line(done.stdout, summary)
     )
     assert forge.merge_state_statuses == [502]
     assert "not landed: the merge state moved" not in summary
@@ -14074,7 +14159,7 @@ def observe_sweep_refusals(train_mod, patch):
     def observed(*args):
         """Forward the sweep result and record the entries it passes to the renderer."""
         result = sweep(*args)
-        refusals.extend(result[2])
+        refusals.extend(result.refusals)
         return result
 
     patch.setattr(train_mod, "sweep", observed)
@@ -14256,10 +14341,7 @@ def assert_fault_disposition(case, forge, code, refusals, output, origin):
         else:
             assert_fault_warning(case, forge, reason, output)
     else:
-        unread = case != LIST_INSTALLATIONS_ROUTE and (
-            route.startswith("GET ")
-            or (case in GRAPHQL_STATUS_SELECTION and case not in GRAPHQL_MUTATIONS)
-        )
+        unread = case in {INSTALLATION_REPOSITORIES_ROUTE, "PullPage", "PullPageWithStatus"}
         assert code == (0 if unread else 1), output
         assert_reported_fault(case, reason, refusals, output, unread=unread)
     if case != LIST_INSTALLATIONS_ROUTE:
@@ -14360,7 +14442,7 @@ def test_emit_writes_each_record_on_one_line(tmp_path, monkeypatch, capfd):
         "active|account": {"repositories": 4, "landed": 3, "updated": 2, "refused": 1},
         "stopped|account": "suspended\r\nsecond cell |",
     }
-    records = mod.summary(env, accounts, [], [], [], [], [], [])
+    records = mod.summary(env, mod.SweepResult(accounts, [], [], [], [], [], [], []))
     mod.emit(env, [*records, "note: first line\r\nsecond line", ""])
     stdout, stderr = capfd.readouterr()
     assert stderr == ""
@@ -16261,7 +16343,7 @@ def test_adr92_empty_review_bots_summary(tmp_path, monkeypatch, capfd):
         "GITHUB_OUTPUT": str(tmp_path / "output"),
     }
     watch_report_files(env)
-    records = mod.summary(env, {}, [], [], [], [], [], [])
+    records = mod.summary(env, mod.SweepResult({}, [], [], [], [], [], [], []))
     if records is not None:
         mod.emit(env, records)
     assert capfd.readouterr().out.count("review bots: none set, zero-review hold off") == 1
@@ -16434,7 +16516,8 @@ def test_summary_release_file_matches_output(tmp_path, monkeypatch, write_file):
         env["TRAIN_RELEASE_FILE"] = str(path)
     watch_report_files(env)
     releases = [{"owner": "a", "name": f"r{i}"} for i in range(mod.MAX_RELEASES + 1)]
-    mod.emit(env, mod.summary(env, {}, [], [], [], releases, [], []))
+    result = mod.SweepResult({}, [], [], [], releases, [], [], [])
+    mod.emit(env, mod.summary(env, result))
     mod.write_release_outputs(env, releases)
     assert len(releases) == mod.MAX_RELEASES
     expected = json.dumps(releases, separators=(",", ":"))

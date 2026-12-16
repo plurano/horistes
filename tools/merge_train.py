@@ -30,6 +30,7 @@ import zipfile
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from typing import NamedTuple
 
 sys.path.insert(0, os.environ["RUNNER_TEMP"])
 from cargo_release_age import git_blob_id, newest_publication, published
@@ -2915,6 +2916,15 @@ def release_off_ids(env, conf, installation, token, listed, started):
     return frozenset(resolved), []
 
 
+@contextlib.contextmanager
+def refuse_unread():
+    """Keep the original read failure fatal for shared or write-capable steps."""
+    try:
+        yield
+    except UnreadError as err:
+        raise RefusedError(str(err)) from err.__cause__
+
+
 def repositories(env, conf, installation, identity, started):
     """Served repositories, resolved release-off IDs and warnings, read with a read-only token.
 
@@ -2923,7 +2933,8 @@ def repositories(env, conf, installation, identity, started):
     token = mint(env, conf, installation, LIST_RIGHTS)
     try:
         if not identity:
-            identity["bot_login"], identity["bot_id"] = bot_identity(env, conf, token)
+            with refuse_unread():
+                identity["bot_login"], identity["bot_id"] = bot_identity(env, conf, token)
         listed = pages(env, token, "/installation/repositories", "repositories")
         resolved, warnings = release_off_ids(env, conf, installation, token, listed, started)
     finally:
@@ -3006,9 +3017,10 @@ def one(env, conf, installation, target, now, started):
     reader = PullPageReader(started)
     try:
         repo = fetch(local, conf, reader)
-        rows, notes, outcome = run(local, conf, repo, now, notes)
-        if conf["switch"] == "on":
-            section_notes.extend(close_issues(local, conf, installation, target, now))
+        with refuse_unread():
+            rows, notes, outcome = run(local, conf, repo, now, notes)
+            if conf["switch"] == "on":
+                section_notes.extend(close_issues(local, conf, installation, target, now))
     except RefusedError as err:
         if split_note := reader.split_note():
             add_refusal_context(err, split_note)
@@ -3055,8 +3067,21 @@ def release_is_off(target, conf, resolved):
     return target["full_name"].casefold() in conf["release_off"] or target["id"] in resolved
 
 
+class SweepResult(NamedTuple):
+    """Account tallies, report entries and release selections for one sweep."""
+
+    accounts: dict[str, str | dict[str, int]]
+    sections: list[str]
+    refusals: list[str]
+    skipped: list[str]
+    releases: list[dict[str, str]]
+    off: list[str]
+    unsigned_bots: list[str]
+    unread: list[str]
+
+
 def sweep(env, conf, started):
-    """Sweep installed repositories and report exhausted reads separately from refusals."""
+    """Sweep installed repositories and distinguish unread listings and pulls from refusals."""
     accounts, sections, refusals, skipped, releases, off, identity = {}, [], [], [], [], [], {}
     unsigned_bots, unread = [], []
     for installation in pages(env, app_jwt(env, conf), "/app/installations"):
@@ -3114,7 +3139,7 @@ def sweep(env, conf, started):
                     off.append(target["full_name"])
                 else:
                     releases.append({"owner": account, "name": target["name"]})
-    return accounts, sections, refusals, skipped, releases, off, unsigned_bots, unread
+    return SweepResult(accounts, sections, refusals, skipped, releases, off, unsigned_bots, unread)
 
 
 def write_records(records, *, path=None, replace=False):
@@ -3154,7 +3179,7 @@ def release_summary(releases, off):
     return lines
 
 
-def summary(env, accounts, sections, refusals, skipped, releases, off, unsigned_bots, unread=()):
+def summary(env, result):
     """Return the sweep's report records and cap the release matrix."""
     lines = [
         "## Merge train sweep",
@@ -3164,7 +3189,7 @@ def summary(env, accounts, sections, refusals, skipped, releases, off, unsigned_
         "| Account | Repositories | Landed | Updated | Refused |",
         "|---|---|---|---|---|",
     ]
-    for account, tally in sorted(accounts.items(), key=lambda item: item[0].lower()):
+    for account, tally in sorted(result.accounts.items(), key=lambda item: item[0].lower()):
         if isinstance(tally, str):
             lines.append(f"| {note_cell(account)} | {note_cell(tally)} | | | |")
         else:
@@ -3173,25 +3198,25 @@ def summary(env, accounts, sections, refusals, skipped, releases, off, unsigned_
                 f"| {note_cell(tally['landed'])} | {note_cell(tally['updated'])} "
                 f"| {note_cell(tally['refused'])} |"
             )
-    if refusals:
-        lines += ["", "Refused:", ""] + [f"- {refusal_line(line)}" for line in refusals]
-    if unread:
+    if result.refusals:
+        lines += ["", "Refused:", ""] + [f"- {refusal_line(line)}" for line in result.refusals]
+    if result.unread:
         lines += [
             "",
             f"Not read after {READ_ATTEMPTS} tries, the next run reads them again:",
             "",
-            *(f"- {refusal_line(line)}" for line in unread),
+            *(f"- {refusal_line(line)}" for line in result.unread),
         ]
-    if unsigned_bots:
+    if result.unsigned_bots:
         lines += [
             "",
             "Bot pull requests without Signed-off-by, their producers sign them:",
             "",
-            *(f"- {entry}" for entry in unsigned_bots),
+            *(f"- {entry}" for entry in result.unsigned_bots),
         ]
-    if skipped:
-        lines += ["", f"Not reached within {SWEEP_SECONDS} s: {', '.join(skipped)}"]
-    return [*lines, *release_summary(releases, off), "", *sections]
+    if result.skipped:
+        lines += ["", f"Not reached within {SWEEP_SECONDS} s: {', '.join(result.skipped)}"]
+    return [*lines, *release_summary(result.releases, result.off), "", *result.sections]
 
 
 class AnnotationRecord(str):
@@ -3260,16 +3285,15 @@ def main(env):
     except RefusedError as err:
         annotate("error", "Merge train refused", err)
         return 1
-    _, _, refusals, skipped, releases, _, _, unread = result
-    emit(env, summary(env, *result))
-    write_release_outputs(env, releases)
-    for line in refusals:
+    emit(env, summary(env, result))
+    write_release_outputs(env, result.releases)
+    for line in result.refusals:
         annotate("error", "Merge train refused", line)
-    for line in unread:
+    for line in result.unread:
         annotate("warning", "Merge train not read", line)
-    if skipped:
-        annotate("warning", "Merge train", f"{len(skipped)} repositories not reached")
-    return 1 if refusals else 0
+    if result.skipped:
+        annotate("warning", "Merge train", f"{len(result.skipped)} repositories not reached")
+    return 1 if result.refusals else 0
 
 
 if __name__ == "__main__":

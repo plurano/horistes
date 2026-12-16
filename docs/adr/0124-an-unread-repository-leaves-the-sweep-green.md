@@ -24,17 +24,23 @@ fails transiently. Keep the transport cause so `transient()` still recognizes
 it. Keep the operation, page size, cursor and any earlier split in the report.
 The page sizes, retry count and backoff stay the same.
 
-When the train cannot finish reading one repository, list it under **Not read**
-after the refusals and continue with the next repository. When it cannot list
-an account's repositories, mark that account `not read` and continue with the
-next account. Preserve any unsigned bot entries already collected. Emit one
-warning per unread entry and leave it out of the refusal count. The next
-sweep reads these entries again.
+Only two operations can leave an entry **Not read** after transient retries
+run out. If the train cannot list an account's repositories, mark the account
+`not read` and continue with the next account. If it cannot fetch a repository's
+open pull requests, list the repository after the refusals and continue with
+the next repository. Emit one warning per unread entry and leave it out of the
+refusal count. The next sweep reads these entries again.
+
+Failure to list installations or look up the app's bot identity remains a
+refusal. Every account depends on those reads, so a failed lookup could leave
+the entire fleet unserved. Once the train starts processing the fetched pulls,
+it can write to the repository. Treat an exhausted read that escapes `run()`
+or `close_issues()` as a refusal because a merge may already have landed.
+Keep the original cause, any page split and any unsigned bot entries.
 
 A sweep with no refusals exits 0. A refusal still produces an error and exit 1.
 Permanent failures and pull-page budget exhaustion remain refusals. Writes
-still run once. Failure to read `/app/installations` still ends the run with
-an error and exit 1 because the train cannot start a sweep.
+still run once.
 
 ## Alternatives
 
@@ -44,7 +50,8 @@ an error and exit 1 because the train cannot start a sweep.
 
 ## Verification
 
-[The merge train tests](../../tests/test_merge_train.py) cover four cases.
+[The merge train tests](../../tests/test_merge_train.py) check both sides of
+the boundary.
 
 - `test_planted_unread_repository_does_not_fail_the_fleet` lands the next pull
   after repeated HTTP 502 responses or cut bodies.
@@ -52,5 +59,12 @@ an error and exit 1 because the train cannot start a sweep.
   and exit 1 when another repository returns HTTP 500.
 - `test_exhausted_repositories_read_names_account_as_not_read` checks the
   account row and warning after repeated HTTP 504 responses.
+- `test_exhausted_installation_read_refusal_stays_on_one_line` and
+  `test_exhausted_identity_read_still_fails` check exit 1 when a shared
+  prerequisite fails.
+- `test_exhausted_read_inside_run_stays_a_refusal` checks that the refusal
+  names the failed commit read and the earlier page split.
+- `test_exhausted_close_issues_read_after_landing_still_fails` checks that
+  the forge recorded the merge and the subsequent issue scan fails the sweep.
 - `test_unread_error_keeps_transient_cause` checks the final HTTP cause and
   distinguishes a transient failure from HTTP 500 for both read paths.
