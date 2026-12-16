@@ -19,12 +19,13 @@ A change in the hosted app can leave those tests passing with stale defaults.
 ## Decision
 
 The emulation reads each default from [one fixture](../../tests/fixtures/update-bot/renovate-defaults.json)
-with the release tag, source file and line. The [weekly workflow](../../.github/workflows/renovate-defaults.yml)
-runs [the checker](../../tools/renovate_defaults.py) on the latest release's
-option declarations. It compares values by option and field so line moves alone pass.
-Only object literals directly in the single top-level `const options` array
-count as declarations. The checker rejects duplicate recorded names and
-spreads or computed keys that could override a recorded option.
+that records the npm package, version, file and JSON path for each value.
+The [weekly workflow](../../.github/workflows/renovate-defaults.yml) extracts
+`renovate-schema.json` from the latest `renovate` npm package.
+Renovate [generates this schema](https://github.com/renovatebot/renovate/blob/45.39.0/tools/docs/schema.ts)
+from its option declarations. This lets [the checker](../../tools/renovate_defaults.py)
+read `definitions.<option>.default` or a direct field of that default without
+parsing TypeScript.
 
 ## Consequences
 

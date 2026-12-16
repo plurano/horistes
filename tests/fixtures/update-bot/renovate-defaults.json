@@ -1,11 +1,12 @@
 {
   "version": "45.39.0",
-  "file": "lib/config/options/index.ts",
+  "package": "renovate",
+  "file": "renovate-schema.json",
   "facts": {
-    "updateNotScheduled": {"line": 1257, "value": true},
-    "pin.groupName": {"line": 2318, "value": "Pin Dependencies"},
-    "pin.groupSlug": {"line": 2319, "value": "pin-dependencies"},
-    "pinDigest.groupName": {"line": 2352, "value": "Pin Dependencies"},
-    "pinDigest.groupSlug": {"line": 2353, "value": "pin-dependencies"}
+    "updateNotScheduled": {"path": "definitions.updateNotScheduled.default", "value": true},
+    "pin.groupName": {"path": "definitions.pin.default.groupName", "value": "Pin Dependencies"},
+    "pin.groupSlug": {"path": "definitions.pin.default.groupSlug", "value": "pin-dependencies"},
+    "pinDigest.groupName": {"path": "definitions.pinDigest.default.groupName", "value": "Pin Dependencies"},
+    "pinDigest.groupSlug": {"path": "definitions.pinDigest.default.groupSlug", "value": "pin-dependencies"}
   }
 }

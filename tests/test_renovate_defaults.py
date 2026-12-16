@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
-"""Exercise the Renovate drift check against synthetic option declarations."""
+"""Exercise the Renovate drift check against synthetic package schemas."""
 
 from __future__ import annotations
 
@@ -11,31 +11,33 @@ from pathlib import Path
 
 import pytest
 from conftest import ROOT
+from renovate_defaults import MAX_BYTES, MAX_FACTS
 
 FIXTURE = ROOT / "tests/fixtures/update-bot/renovate-defaults.json"
 TOOL = ROOT / "tools/renovate_defaults.py"
-OPTIONS = """\
-const options = [
-  { name: "updateNotScheduled", description: "ignore } and default: false", default: true },
-  { name: 'pin', default: {
-      groupName: 'Pin Dependencies', groupSlug: 'pin-dependencies',
-      example: { groupSlug: 'ignore' },
-    } },
-  { name: 'pinDigest', /* default: {} */ default: {
-      groupSlug: 'pin-dependencies',
-      groupName: 'Pin Dependencies',
-    } },
-  { name: 'unrelated', default: true },
-];
-"""
+
+
+@pytest.fixture
+def schema():
+    """Give each test independent defaults, including an unrelated matching example."""
+    return {
+        "definitions": {
+            "updateNotScheduled": {"default": True},
+            "pin": {"default": {"groupName": "Pin Dependencies", "groupSlug": "pin-dependencies"}},
+            "pinDigest": {
+                "default": {"groupName": "Pin Dependencies", "groupSlug": "pin-dependencies"}
+            },
+        },
+        "properties": {"updateNotScheduled": {"default": True}},
+    }
 
 
 def check(tmp_path: Path, source: str, fixture: Path = FIXTURE) -> subprocess.CompletedProcess[str]:
-    """Invoke the public command with a local, synthetic index.ts."""
-    index = tmp_path / "index.ts"
-    index.write_text(source, encoding="utf-8")
+    """Invoke the public command with a local, synthetic schema."""
+    schema_file = tmp_path / "renovate-schema.json"
+    schema_file.write_text(source, encoding="utf-8")
     return subprocess.run(
-        [sys.executable, "-B", TOOL, "check", fixture, index],
+        [sys.executable, "-B", TOOL, "check", fixture, schema_file],
         capture_output=True,
         text=True,
         check=False,
@@ -43,165 +45,157 @@ def check(tmp_path: Path, source: str, fixture: Path = FIXTURE) -> subprocess.Co
     )
 
 
-def test_matching_defaults_ignore_line_moves(tmp_path):
-    """Source lines locate the original facts but may move in another release."""
-    result = check(tmp_path, OPTIONS)
+def check_fixture(tmp_path, schema, data):
+    """Run a planted fixture against a synthetic schema."""
+    planted = tmp_path / "defaults.json"
+    planted.write_text(json.dumps(data), encoding="utf-8")
+    return check(tmp_path, json.dumps(schema), planted)
+
+
+def test_matching_defaults(tmp_path, schema):
+    """All five recorded defaults match their own paths."""
+    result = check(tmp_path, json.dumps(schema))
     assert result.returncode == 0, result.stderr
 
 
-@pytest.mark.parametrize("field", ["version", "file", "line"])
-def test_missing_provenance_fails_even_when_values_match(tmp_path, field):
-    """Keep the original source traceable after a fixture edit."""
-    data = json.loads(FIXTURE.read_text(encoding="utf-8"))
-    record = data["facts"]["pinDigest.groupSlug"] if field == "line" else data
-    del record[field]
-    planted = tmp_path / "defaults.json"
-    planted.write_text(json.dumps(data), encoding="utf-8")
-    result = check(tmp_path, OPTIONS, planted)
-    assert result.returncode == 2
-    assert field in result.stderr
+@pytest.mark.parametrize("value", [False, 1, "true", None, {"default": True}, [True]])
+def test_changed_or_nonliteral_default(tmp_path, schema, value):
+    """Even the number 1 must not match the boolean true."""
+    schema["definitions"]["updateNotScheduled"]["default"] = value
+    result = check(tmp_path, json.dumps(schema))
+    assert result.returncode == 1, result.stderr
+    assert "updateNotScheduled:" in result.stderr
+    assert "definitions.updateNotScheduled.default" in result.stderr
+
+
+@pytest.mark.parametrize("option", ["pin", "pinDigest"])
+@pytest.mark.parametrize("field", ["groupName", "groupSlug"])
+def test_changed_group_field(tmp_path, schema, option, field):
+    """A change to either update type names only the affected fact."""
+    schema["definitions"][option]["default"][field] = "changed"
+    result = check(tmp_path, json.dumps(schema))
+    assert result.returncode == 1, result.stderr
+    assert f"{option}.{field}:" in result.stderr
+    assert f"definitions.{option}.default.{field}" in result.stderr
+    assert len(result.stderr.splitlines()) == 1
 
 
 @pytest.mark.parametrize(
-    ("before", "after", "fact"),
+    "replacement",
     [
-        ("default: true", "default: false", "updateNotScheduled"),
-        ('"updateNotScheduled"', '"other"', "updateNotScheduled"),
-        ("default: true", "other: true", "updateNotScheduled"),
-        ("default: true", "default: 'true'", "updateNotScheduled"),
-        ("default: true", "default: true && flag", "updateNotScheduled"),
-        ("groupName: 'Pin Dependencies'", "groupName: 'New'", "pin.groupName"),
-        ("groupSlug: 'pin-dependencies'", "groupSlug: 'new'", "pin.groupSlug"),
-        (
-            "groupSlug: 'pin-dependencies'",
-            "other: { groupSlug: 'pin-dependencies' }",
-            "pin.groupSlug",
-        ),
-        ("default: true", "default: true, default: false", "updateNotScheduled"),
-        ("'pinDigest'", "'other'", "pinDigest.groupName"),
+        None,
+        {},
+        {"default": []},
+        {"default": {"nested": {"groupName": "Pin Dependencies", "groupSlug": "pin-dependencies"}}},
     ],
 )
-def test_planted_change_or_missing_default(tmp_path, before, after, fact):
-    """Reject missing, nonliteral and changed defaults without borrowing a nearby value."""
-    result = check(tmp_path, OPTIONS.replace(before, after, 1))
+def test_missing_group_fields(tmp_path, schema, replacement):
+    """Report both missing fields even if a nested object contains matching values."""
+    schema["definitions"]["pin"] = replacement
+    result = check(tmp_path, json.dumps(schema))
     assert result.returncode == 1, result.stderr
-    assert fact in result.stderr
+    for field in ("groupName", "groupSlug"):
+        assert f"pin.{field}:" in result.stderr
+        assert f"definitions.pin.default.{field}" in result.stderr
 
 
-def test_all_drifting_facts_are_named(tmp_path):
-    """Both update types have independent defaults, even when their values agree."""
-    source = OPTIONS.replace("Pin Dependencies", "New").replace("pin-dependencies", "new")
-    result = check(tmp_path, source)
+def test_missing_definition(tmp_path, schema):
+    """A matching value under properties cannot supply a missing definition."""
+    del schema["definitions"]["updateNotScheduled"]
+    result = check(tmp_path, json.dumps(schema))
     assert result.returncode == 1, result.stderr
-    for kind in ("pin", "pinDigest"):
-        for key in ("groupName", "groupSlug"):
-            assert f"{kind}.{key}" in result.stderr
+    assert "updateNotScheduled:" in result.stderr
+    assert "definitions.updateNotScheduled.default" in result.stderr
 
 
-@pytest.mark.parametrize("decoy", ["const examples = [OBJECT];", "const base = OBJECT;"])
-def test_decoy_cannot_supply_missing_option(tmp_path, decoy):
-    """Only direct elements of options can supply a recorded default."""
-    other = decoy.replace("OBJECT", "{ name: 'updateNotScheduled', default: true }")
-    result = check(tmp_path, other + OPTIONS.replace("updateNotScheduled", "other"))
-    assert result.returncode == 1, result.stderr
-    assert "updateNotScheduled" in result.stderr
-    assert "missing" in result.stderr
-
-
-def test_typed_options_ignore_unrelated_objects(tmp_path):
-    """Ignore other declarations, nested examples and unrecorded options with spreads."""
-    typed = OPTIONS.replace("options =", "options: Readonly<RenovateOptions>[] =")
-    other = "{ name: 'pin', default: false }"
-    source = f"const examples = [{other}]; const base = {other};" + typed.replace(
-        "'unrelated'", f"'unrelated', ...extra, example: {other}"
-    )
-    assert check(tmp_path, source).returncode == 0
-
-
-@pytest.mark.parametrize(
-    "source",
-    [
-        OPTIONS.replace("const options", "const examples"),
-        "function local() {" + OPTIONS + "}",
-        OPTIONS + "const options = [];",
-        "const options = makeOptions();" + OPTIONS.replace("const options", "const examples"),
-        OPTIONS.replace("];", "].concat(extra);"),
-    ],
-    ids=["missing", "nested", "repeated", "call", "chained"],
-)
-def test_require_one_top_level_options_array(tmp_path, source):
-    """Reject missing, nested, repeated and indirect array initializers."""
+@pytest.mark.parametrize("source", ["[]", "{}", '{"definitions":null}', '{"definitions":[]}'])
+def test_missing_definitions_object(tmp_path, source):
+    """Distinguish an unusable schema from drift within a definitions object."""
     result = check(tmp_path, source)
     assert result.returncode == 2, result.stderr
-    assert "const options" in result.stderr
+    assert "definitions" in result.stderr
 
 
-@pytest.mark.parametrize("element", ["...more", "base", "makeOption()", "{},, {}", "{} || base"])
-def test_non_object_element(tmp_path, element):
-    """Every element must be a complete object literal."""
-    result = check(tmp_path, OPTIONS.replace("];", f"{element}];"))
+@pytest.mark.parametrize("source", ['{"definitions":', "[" * 2000])
+def test_malformed_schema(tmp_path, source):
+    """Reject truncated and excessively nested JSON."""
+    result = check(tmp_path, source)
     assert result.returncode == 2, result.stderr
-    assert "non-object" in result.stderr
+    assert "Traceback" not in result.stderr
 
 
-@pytest.mark.parametrize("override", ["...overrides", "[field]: false"])
-def test_recorded_option_override(tmp_path, override):
-    """A dynamic property could replace a recorded literal."""
-    result = check(tmp_path, OPTIONS.replace("default: true", f"default: true, {override}", 1))
+@pytest.mark.parametrize("extra", ['"x":NaN', '"definitions":{}'])
+def test_invalid_json_cannot_hide_behind_matching_defaults(tmp_path, schema, extra):
+    """Reject nonstandard numbers and duplicate keys even if the last values match."""
+    source = "{" + extra + "," + json.dumps(schema)[1:]
+    result = check(tmp_path, source)
     assert result.returncode == 2, result.stderr
-    assert "updateNotScheduled" in result.stderr
-    assert "spread or computed" in result.stderr
+    assert "JSON" in result.stderr
 
 
-@pytest.mark.parametrize("entry", ["...base, ...{ default: false }", "[field]: 'pin'"])
-def test_unknown_option_override(tmp_path, entry):
-    """A shared object outside the array cannot establish a dynamic element's value."""
-    base = "const base = { name: 'updateNotScheduled', default: true };"
-    source = OPTIONS.replace("updateNotScheduled", "other").replace("];", f"{{ {entry} }}];")
-    result = check(tmp_path, base + source)
-    assert result.returncode == 2, result.stderr
-    assert "spread or computed" in result.stderr
-
-
-@pytest.mark.parametrize("name", ["updateNotScheduled", "pin"])
-def test_duplicate_recorded_option(tmp_path, name):
-    """Even identical recorded declarations are ambiguous."""
-    duplicate = f"{{ name: '{name}', default: true }}"
-    result = check(tmp_path, OPTIONS.replace("];", duplicate + "];"))
-    assert result.returncode == 1, result.stderr
-    assert "duplicate" in result.stderr
-    assert name in result.stderr
-    assert "missing" not in result.stderr
-
-
-@pytest.mark.parametrize(
-    ("suffix", "kind"),
-    [
-        ("const extra = [ /* ]", "block comment"),
-        ("const extra = 'unfinished", "string"),
-        ('const extra = "unfinished', "string"),
-        ("const extra = `unfinished", "template literal"),
-    ],
-)
-def test_unterminated_token(tmp_path, suffix, kind):
-    """Reject incomplete tokens even after a complete declaration."""
-    result = check(tmp_path, OPTIONS + suffix)
-    assert result.returncode == 2, result.stderr
-    assert f"unterminated {kind}" in result.stderr
-
-
-@pytest.mark.parametrize("suffix", ["}", "[", "(]"])
-def test_malformed_source_cannot_pass(tmp_path, suffix):
-    """Do not accept an incomplete download despite matching declarations."""
-    result = check(tmp_path, OPTIONS + suffix)
-    assert result.returncode == 2
-    assert "TypeScript" in result.stderr
-
-
-def test_source_size_limit(tmp_path):
-    """Accept exactly the byte limit and reject a valid-looking prefix past it."""
-    source = OPTIONS.ljust(1_048_576)
+def test_schema_size_limit(tmp_path, schema):
+    """Accept exactly the byte limit and reject even one extra whitespace byte."""
+    source = json.dumps(schema).ljust(MAX_BYTES)
     assert check(tmp_path, source).returncode == 0
     result = check(tmp_path, source + " ")
     assert result.returncode == 2
     assert "exceeds" in result.stderr
+
+
+@pytest.mark.parametrize("field", ["version", "package", "file", "path"])
+def test_missing_provenance(tmp_path, schema, field):
+    """Keep the original package and each fact traceable after a fixture edit."""
+    data = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    record = data["facts"]["pinDigest.groupSlug"] if field == "path" else data
+    del record[field]
+    result = check_fixture(tmp_path, schema, data)
+    assert result.returncode == 2
+    assert field in result.stderr
+
+
+def test_misdirected_path(tmp_path, schema):
+    """Identical values at sibling paths cannot mask a mislabelled fact."""
+    data = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    data["facts"]["pin.groupName"]["path"] = "definitions.pinDigest.default.groupName"
+    result = check_fixture(tmp_path, schema, data)
+    assert result.returncode == 2
+    assert "pin.groupName" in result.stderr
+
+
+@pytest.mark.parametrize("name", ["", "pin.", ".groupName", "pin.group.name"])
+def test_invalid_fact_name(tmp_path, schema, name):
+    """Only an option and at most one direct field can identify a fact."""
+    data = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    data["facts"][name] = data["facts"].pop("pin.groupName")
+    result = check_fixture(tmp_path, schema, data)
+    assert result.returncode == 2
+    assert "fact name" in result.stderr
+
+
+@pytest.mark.parametrize("fact", [None, {"value": 1}, {"value": []}])
+def test_invalid_fact_value(tmp_path, schema, fact):
+    """A malformed fixture cannot redefine the types compared by the checker."""
+    data = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    data["facts"]["updateNotScheduled"] = fact
+    result = check_fixture(tmp_path, schema, data)
+    assert result.returncode == 2
+    assert "value" in result.stderr
+
+
+@pytest.mark.parametrize("count", [0, MAX_FACTS, MAX_FACTS + 1])
+def test_fact_limit(tmp_path, schema, count):
+    """Reject empty and oversized fact sets without silently skipping a fact."""
+    data = json.loads(FIXTURE.read_text(encoding="utf-8"))
+    data["facts"] = {
+        f"key{i}": {"value": True, "path": f"definitions.key{i}.default"} for i in range(count)
+    }
+    schema["definitions"] = {key: {"default": True} for key in data["facts"]}
+    result = check_fixture(tmp_path, schema, data)
+    assert result.returncode == (0 if count == MAX_FACTS else 2), result.stderr
+
+
+def test_unreadable_fixture(tmp_path, schema):
+    """An absent input is a command error."""
+    result = check(tmp_path, json.dumps(schema), tmp_path / "absent.json")
+    assert result.returncode == 2
+    assert "absent.json" in result.stderr

@@ -48,22 +48,18 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Compare defaults with the latest Renovate release
+      - name: Compare defaults with the latest Renovate npm package
         shell: bash
         env:
-          RELEASE_URL: https://api.github.com/repos/renovatebot/renovate/releases/latest
-          SOURCE_URL: https://raw.githubusercontent.com/renovatebot/renovate
           FIXTURE: tests/fixtures/update-bot/renovate-defaults.json
-          # Read-only job token: the anonymous API limit is shared per runner address.
-          GH_TOKEN: ${{ github.token }}
         run: |
-          auth="Authorization: Bearer $GH_TOKEN"
-          tag="$(curl -qfsS --max-time 30 --max-filesize 1048576 -H "$auth" "$RELEASE_URL" | jq -er '.tag_name')"
-          if [[ ! "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-            echo "Unexpected Renovate release tag" >&2
+          version="$(timeout 30s npm view renovate version)"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Unexpected Renovate package version" >&2
             exit 1
           fi
-          file="$(jq -er '.file' "$FIXTURE")"
-          echo "Checking Renovate $tag"
-          curl -qfsS --max-time 30 --max-filesize 1048576 "$SOURCE_URL/$tag/$file" -o "$RUNNER_TEMP/index.ts"
-          python3 -B tools/renovate_defaults.py check "$FIXTURE" "$RUNNER_TEMP/index.ts"
+          echo "Checking Renovate $version"
+          timeout 30s npm pack "renovate@$version" --ignore-scripts --quiet --pack-destination "$RUNNER_TEMP"
+          schema="$RUNNER_TEMP/renovate-schema.json"
+          tar -xOzf "$RUNNER_TEMP/renovate-$version.tgz" package/renovate-schema.json > "$schema"
+          python3 -B tools/renovate_defaults.py check "$FIXTURE" "$schema"
