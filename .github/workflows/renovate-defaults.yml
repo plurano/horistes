@@ -1,0 +1,69 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+---
+name: Renovate defaults
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - tools/renovate_defaults.py
+      - .github/workflows/renovate-defaults.yml
+      - tests/fixtures/update-bot/renovate-defaults.json
+      - tests/test_renovate_defaults.py
+      - tests/test_update_bot.py
+  schedule:
+    - cron: "29 4 * * 1"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: renovate-defaults-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  renovate-defaults:
+    name: Renovate defaults
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Stop on a draft pull request
+        if: github.event.pull_request.draft == true
+        shell: bash
+        env:
+          TITLE: Gate not run on a draft
+          MESSAGE: >-
+            The gate did not run because the pull request is a draft.
+            It runs when the pull request is marked ready for review.
+        run: |
+          echo "::error title=$TITLE::$MESSAGE"
+          echo "$MESSAGE" >> "$GITHUB_STEP_SUMMARY"
+          exit 1
+
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Compare defaults with the latest Renovate release
+        shell: bash
+        env:
+          RELEASE_URL: https://api.github.com/repos/renovatebot/renovate/releases/latest
+          SOURCE_URL: https://raw.githubusercontent.com/renovatebot/renovate
+          FIXTURE: tests/fixtures/update-bot/renovate-defaults.json
+          # Read-only job token: the anonymous API limit is shared per runner address.
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          auth="Authorization: Bearer $GH_TOKEN"
+          tag="$(curl -qfsS --max-time 30 --max-filesize 1048576 -H "$auth" "$RELEASE_URL" | jq -er '.tag_name')"
+          if [[ ! "$tag" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Unexpected Renovate release tag" >&2
+            exit 1
+          fi
+          file="$(jq -er '.file' "$FIXTURE")"
+          echo "Checking Renovate $tag"
+          curl -qfsS --max-time 30 --max-filesize 1048576 "$SOURCE_URL/$tag/$file" -o "$RUNNER_TEMP/index.ts"
+          python3 -B tools/renovate_defaults.py check "$FIXTURE" "$RUNNER_TEMP/index.ts"
