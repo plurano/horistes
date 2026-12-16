@@ -115,3 +115,4 @@ record that supersedes it.
 | [0121](0121-the-shared-update-header-names-no-command.md) | 2026-11-23 | The shared update header names no command | Accepted |
 | [0122](0122-the-train-disarms-an-armed-pull-request-a-hold-label-covers.md) | 2026-12-10 | The train disarms an armed pull request a hold label covers | Accepted |
 | [0123](0123-a-release-please-caller-sets-the-issues-scope-and-reads-prs-created.md) | 2026-12-12 | A release-please caller sets the issues scope and reads prs_created | Accepted |
+| [0124](0124-an-unread-repository-leaves-the-sweep-green.md) | 2026-12-16 | An unread repository leaves the sweep green | Accepted |

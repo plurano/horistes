@@ -404,6 +404,10 @@ class RefusedError(Exception):
     unsigned_bots = ()
 
 
+class UnreadError(RefusedError):
+    """A transient forge read failure that persisted through the last attempt."""
+
+
 class UnsignedBotError(RefusedError):
     """A pull request whose commits carry no sign-off; the train skips it."""
 
@@ -786,7 +790,12 @@ def call(url, token=None, method="POST", body=None, raw=False, redirect=True):
             if not transient(err):
                 raise
         time.sleep(READ_BACKOFF_SECONDS)
-    return request_once(url, token, method, body, raw, redirect)
+    try:
+        return request_once(url, token, method, body, raw, redirect)
+    except RefusedError as err:
+        if method == "GET" and transient(err):
+            raise UnreadError(str(err)) from err.__cause__
+        raise
 
 
 def request_once(url, token, method, body, raw, redirect):
@@ -880,8 +889,10 @@ def read_graphql(env, query, variables, *, started=None):
         try:
             return graphql(env, query, variables)
         except RefusedError as err:
-            if not transient(err) or attempt == READ_ATTEMPTS:
+            if not transient(err):
                 raise
+            if attempt == READ_ATTEMPTS:
+                raise UnreadError(str(err)) from err.__cause__
             time.sleep(READ_BACKOFF_SECONDS)
             if started is not None and over_budget(started):
                 raise RefusedError(f"{pull_page_budget_message(query)} after {err}") from err
@@ -3045,9 +3056,9 @@ def release_is_off(target, conf, resolved):
 
 
 def sweep(env, conf, started):
-    """Run the train in every repository; the per-account tally, the sections, the refusals."""
+    """Sweep installed repositories and report exhausted reads separately from refusals."""
     accounts, sections, refusals, skipped, releases, off, identity = {}, [], [], [], [], [], {}
-    unsigned_bots = []
+    unsigned_bots, unread = [], []
     for installation in pages(env, app_jwt(env, conf), "/app/installations"):
         account = installation["account"]["login"]
         if installation.get("suspended_at"):
@@ -3055,22 +3066,25 @@ def sweep(env, conf, started):
             continue
         try:
             targets, resolved, warnings = repositories(env, conf, installation, identity, started)
+        except UnreadError as err:
+            unread.append(f"{account}: {refusal_line(err)}")
+            unsigned_bots.extend(err.unsigned_bots)
+            accounts[account] = "not read"
+            continue
         except RefusedError as err:
             refusals.append(f"{account}: {refusal_line(err)}")
             accounts[account] = "refused"
             continue
         sections.extend(warnings)
-        tally = {"repositories": 0, "landed": 0, "updated": 0, "refused": 0}
-        accounts[account] = tally
+        accounts[account] = tally = {"repositories": 0, "landed": 0, "updated": 0, "refused": 0}
         for index, target in enumerate(targets):
             if over_budget(started):
                 skipped.append(target["full_name"])
                 continue
             tally["repositories"] += 1
             try:
-                now = datetime.now(UTC)
                 outcome, section, moved, release, unsigned = one(
-                    env, {**conf, **identity}, installation, target, now, started
+                    env, {**conf, **identity}, installation, target, datetime.now(UTC), started
                 )
             except UngrantedError as err:
                 rest = len(targets) - index
@@ -3081,6 +3095,10 @@ def sweep(env, conf, started):
                     f"the train asks for; {rest} repositories skipped: {refusal_line(err)}"
                 )
                 break
+            except UnreadError as err:
+                unread.append(f"{target['full_name']}: {refusal_line(err)}")
+                unsigned_bots.extend(err.unsigned_bots)
+                continue
             except RefusedError as err:
                 tally["refused"] += 1
                 refusals.append(f"{target['full_name']}: {refusal_line(err)}")
@@ -3096,7 +3114,7 @@ def sweep(env, conf, started):
                     off.append(target["full_name"])
                 else:
                     releases.append({"owner": account, "name": target["name"]})
-    return accounts, sections, refusals, skipped, releases, off, unsigned_bots
+    return accounts, sections, refusals, skipped, releases, off, unsigned_bots, unread
 
 
 def write_records(records, *, path=None, replace=False):
@@ -3136,7 +3154,7 @@ def release_summary(releases, off):
     return lines
 
 
-def summary(env, accounts, sections, refusals, skipped, releases, off, unsigned_bots):
+def summary(env, accounts, sections, refusals, skipped, releases, off, unsigned_bots, unread=()):
     """Return the sweep's report records and cap the release matrix."""
     lines = [
         "## Merge train sweep",
@@ -3157,6 +3175,13 @@ def summary(env, accounts, sections, refusals, skipped, releases, off, unsigned_
             )
     if refusals:
         lines += ["", "Refused:", ""] + [f"- {refusal_line(line)}" for line in refusals]
+    if unread:
+        lines += [
+            "",
+            f"Not read after {READ_ATTEMPTS} tries, the next run reads them again:",
+            "",
+            *(f"- {refusal_line(line)}" for line in unread),
+        ]
     if unsigned_bots:
         lines += [
             "",
@@ -3231,16 +3256,17 @@ def main(env):
         annotate("error", "Merge train setting", err)
         return 3
     try:
-        accounts, sections, refusals, skipped, releases, off, unsigned_bots = sweep(
-            env, conf, time.monotonic()
-        )
+        result = sweep(env, conf, time.monotonic())
     except RefusedError as err:
         annotate("error", "Merge train refused", err)
         return 1
-    emit(env, summary(env, accounts, sections, refusals, skipped, releases, off, unsigned_bots))
+    _, _, refusals, skipped, releases, _, _, unread = result
+    emit(env, summary(env, *result))
     write_release_outputs(env, releases)
     for line in refusals:
         annotate("error", "Merge train refused", line)
+    for line in unread:
+        annotate("warning", "Merge train not read", line)
     if skipped:
         annotate("warning", "Merge train", f"{len(skipped)} repositories not reached")
     return 1 if refusals else 0
