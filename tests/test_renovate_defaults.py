@@ -4,17 +4,18 @@
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
-import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 from conftest import ROOT
-from renovate_defaults import MAX_BYTES, MAX_FACTS
+from renovate_defaults import MAX_BYTES, MAX_FACTS, main
 
 FIXTURE = ROOT / "tests/fixtures/update-bot/renovate-defaults.json"
-TOOL = ROOT / "tools/renovate_defaults.py"
 
 
 @pytest.fixture
@@ -32,17 +33,19 @@ def schema():
     }
 
 
-def check(tmp_path: Path, source: str, fixture: Path = FIXTURE) -> subprocess.CompletedProcess[str]:
-    """Invoke the public command with a local, synthetic schema."""
+def check(tmp_path: Path, source: str, fixture: Path = FIXTURE) -> SimpleNamespace:
+    """Run the public command in process with a local, synthetic schema."""
     schema_file = tmp_path / "renovate-schema.json"
     schema_file.write_text(source, encoding="utf-8")
-    return subprocess.run(
-        [sys.executable, "-B", TOOL, "check", fixture, schema_file],
-        capture_output=True,
-        text=True,
-        check=False,
-        timeout=10,
-    )
+    stderr = io.StringIO()
+    argv = ["renovate_defaults.py", "check", str(fixture), str(schema_file)]
+    with contextlib.redirect_stderr(stderr), pytest.MonkeyPatch.context() as patch:
+        patch.setattr(sys, "argv", argv)
+        try:
+            code = main()
+        except SystemExit as stop:
+            code = stop.code
+    return SimpleNamespace(returncode=code, stderr=stderr.getvalue())
 
 
 def check_fixture(tmp_path, schema, data):
