@@ -26,6 +26,7 @@ from pathlib import Path
 
 import pytest
 from conftest import ROOT, TRAIN_BOT
+from renovate_defaults import MAX_FACTS
 
 CONFIG = json.loads((ROOT / "renovate.json").read_text(encoding="utf-8"))
 PRESET = json.loads((ROOT / "default.json").read_text(encoding="utf-8"))
@@ -447,11 +448,13 @@ def batch_problems(preset: dict) -> list[str]:
 
 def _branch_defaults(update_type: str) -> dict:
     """Apply global facts and only the defaults for this update type."""
+    if len(RENOVATE_FACTS) > MAX_FACTS:
+        raise ValueError(f"expected at most {MAX_FACTS} facts")
     defaults = {}
-    for path, fact in RENOVATE_FACTS.items():
+    for path in list(RENOVATE_FACTS)[:MAX_FACTS]:
         kind, _, key = path.rpartition(".")
         if not kind or kind == update_type:
-            defaults[key] = fact["value"]
+            defaults[key] = RENOVATE_FACTS[path]["value"]
     return defaults
 
 
@@ -1701,6 +1704,16 @@ def _inline_defaults(source: str) -> set[str]:
                 pending.add(node.id)
             found.update(_literal_entries(node))
     return keys & found
+
+
+def test_branch_defaults_fact_limit(monkeypatch):
+    """Read the last allowed fact and reject overflow instead of truncating it."""
+    facts = {f"fact{i}": {"value": True} for i in range(MAX_FACTS)}
+    monkeypatch.setitem(globals(), "RENOVATE_FACTS", facts)
+    assert len(_branch_defaults("pin")) == MAX_FACTS
+    facts["overflow"] = {"value": False}
+    with pytest.raises(ValueError, match="facts"):
+        _branch_defaults("pin")
 
 
 def test_batch_branch_defaults_come_from_fixture():

@@ -77,7 +77,6 @@ def test_missing_provenance_fails_even_when_values_match(tmp_path, field):
             "other: { groupSlug: 'pin-dependencies' }",
             "pin.groupSlug",
         ),
-        ("default: true", "default: true, ...overrides", "updateNotScheduled"),
         ("default: true", "default: true, default: false", "updateNotScheduled"),
         ("'pinDigest'", "'other'", "pinDigest.groupName"),
     ],
@@ -97,6 +96,98 @@ def test_all_drifting_facts_are_named(tmp_path):
     for kind in ("pin", "pinDigest"):
         for key in ("groupName", "groupSlug"):
             assert f"{kind}.{key}" in result.stderr
+
+
+@pytest.mark.parametrize("decoy", ["const examples = [OBJECT];", "const base = OBJECT;"])
+def test_decoy_cannot_supply_missing_option(tmp_path, decoy):
+    """Only direct elements of options can supply a recorded default."""
+    other = decoy.replace("OBJECT", "{ name: 'updateNotScheduled', default: true }")
+    result = check(tmp_path, other + OPTIONS.replace("updateNotScheduled", "other"))
+    assert result.returncode == 1, result.stderr
+    assert "updateNotScheduled" in result.stderr
+    assert "missing" in result.stderr
+
+
+def test_typed_options_ignore_unrelated_objects(tmp_path):
+    """Ignore other declarations, nested examples and unrecorded options with spreads."""
+    typed = OPTIONS.replace("options =", "options: Readonly<RenovateOptions>[] =")
+    other = "{ name: 'pin', default: false }"
+    source = f"const examples = [{other}]; const base = {other};" + typed.replace(
+        "'unrelated'", f"'unrelated', ...extra, example: {other}"
+    )
+    assert check(tmp_path, source).returncode == 0
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        OPTIONS.replace("const options", "const examples"),
+        "function local() {" + OPTIONS + "}",
+        OPTIONS + "const options = [];",
+        "const options = makeOptions();" + OPTIONS.replace("const options", "const examples"),
+        OPTIONS.replace("];", "].concat(extra);"),
+    ],
+    ids=["missing", "nested", "repeated", "call", "chained"],
+)
+def test_require_one_top_level_options_array(tmp_path, source):
+    """Reject missing, nested, repeated and indirect array initializers."""
+    result = check(tmp_path, source)
+    assert result.returncode == 2, result.stderr
+    assert "const options" in result.stderr
+
+
+@pytest.mark.parametrize("element", ["...more", "base", "makeOption()", "{},, {}", "{} || base"])
+def test_non_object_element(tmp_path, element):
+    """Every element must be a complete object literal."""
+    result = check(tmp_path, OPTIONS.replace("];", f"{element}];"))
+    assert result.returncode == 2, result.stderr
+    assert "non-object" in result.stderr
+
+
+@pytest.mark.parametrize("override", ["...overrides", "[field]: false"])
+def test_recorded_option_override(tmp_path, override):
+    """A dynamic property could replace a recorded literal."""
+    result = check(tmp_path, OPTIONS.replace("default: true", f"default: true, {override}", 1))
+    assert result.returncode == 2, result.stderr
+    assert "updateNotScheduled" in result.stderr
+    assert "spread or computed" in result.stderr
+
+
+@pytest.mark.parametrize("entry", ["...base, ...{ default: false }", "[field]: 'pin'"])
+def test_unknown_option_override(tmp_path, entry):
+    """A shared object outside the array cannot establish a dynamic element's value."""
+    base = "const base = { name: 'updateNotScheduled', default: true };"
+    source = OPTIONS.replace("updateNotScheduled", "other").replace("];", f"{{ {entry} }}];")
+    result = check(tmp_path, base + source)
+    assert result.returncode == 2, result.stderr
+    assert "spread or computed" in result.stderr
+
+
+@pytest.mark.parametrize("name", ["updateNotScheduled", "pin"])
+def test_duplicate_recorded_option(tmp_path, name):
+    """Even identical recorded declarations are ambiguous."""
+    duplicate = f"{{ name: '{name}', default: true }}"
+    result = check(tmp_path, OPTIONS.replace("];", duplicate + "];"))
+    assert result.returncode == 1, result.stderr
+    assert "duplicate" in result.stderr
+    assert name in result.stderr
+    assert "missing" not in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("suffix", "kind"),
+    [
+        ("const extra = [ /* ]", "block comment"),
+        ("const extra = 'unfinished", "string"),
+        ('const extra = "unfinished', "string"),
+        ("const extra = `unfinished", "template literal"),
+    ],
+)
+def test_unterminated_token(tmp_path, suffix, kind):
+    """Reject incomplete tokens even after a complete declaration."""
+    result = check(tmp_path, OPTIONS + suffix)
+    assert result.returncode == 2, result.stderr
+    assert f"unterminated {kind}" in result.stderr
 
 
 @pytest.mark.parametrize("suffix", ["}", "[", "(]"])

@@ -22,6 +22,9 @@ The emulation reads each default from [one fixture](../../tests/fixtures/update-
 with the release tag, source file and line. The [weekly workflow](../../.github/workflows/renovate-defaults.yml)
 runs [the checker](../../tools/renovate_defaults.py) on the latest release's
 option declarations. It compares values by option and field so line moves alone pass.
+Only object literals directly in the single top-level `const options` array
+count as declarations. The checker rejects duplicate recorded names and
+spreads or computed keys that could override a recorded option.
 
 ## Consequences
 
