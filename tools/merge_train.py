@@ -2812,14 +2812,15 @@ def app_jwt(env, conf):
 
 
 def pages(env, token, path, key=None):
-    """Every item of a paginated list, at most MAX_PAGES pages of 100."""
-    items = []
+    """Return every distinct item, first entry per id, in listing order."""
+    by_id = {}
     for page in range(1, MAX_PAGES + 1):
         answer = call(f"{env['GITHUB_API_URL']}{path}?per_page=100&page={page}", token, "GET")
         batch = answer[key] if key else answer
-        items += batch
+        for item in batch:
+            by_id.setdefault(item["id"], item)
         if len(batch) < 100:
-            return items
+            return list(by_id.values())
     raise RefusedError(f"GET {path}: more than {MAX_PAGES * 100} entries")
 
 
@@ -2929,17 +2930,13 @@ def repositories(env, conf, installation, identity, started):
     """Served repositories, resolved release-off IDs and warnings, read with a read-only token.
 
     The first call fills identity with the bot login and id, using that token.
-    Keep the first entry for each repository ID across pages before filtering.
     """
     token = mint(env, conf, installation, LIST_RIGHTS)
     try:
         if not identity:
             with refuse_unread():
                 identity["bot_login"], identity["bot_id"] = bot_identity(env, conf, token)
-        by_id = {}
-        for repo in pages(env, token, "/installation/repositories", "repositories"):
-            by_id.setdefault(repo["id"], repo)
-        listed = list(by_id.values())
+        listed = pages(env, token, "/installation/repositories", "repositories")
         resolved, warnings = release_off_ids(env, conf, installation, token, listed, started)
     finally:
         revoke(env, token)

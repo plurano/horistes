@@ -1238,8 +1238,9 @@ class Forge:
         self.write(full, write)
         return 200, {}
 
-    def installation_list(self) -> list[dict]:
-        return [
+    def installation_list(self, query: dict[str, list[str]]) -> list[dict]:
+        """Page the listing independently of the unique installations that mint tokens."""
+        listing = [
             {
                 "id": i["id"],
                 "account": {"login": i["account"]},
@@ -1248,12 +1249,17 @@ class Forge:
             }
             for i in self.installations
         ]
+        repeats = [i for i, inst in enumerate(self.installations) if inst.get("repeat")]
+        return listing_page(listing, repeats, query)
 
-    def repositories(self, header: str, query: dict[str, list[str]]) -> dict:
+    def repositories(self, header: str, query: dict[str, list[str]]) -> tuple[int, dict]:
         """Serve one installation page, including any repeated entries in the listing."""
         kind = self.tokens[header.removeprefix("Bearer ")]
         assert kind[0] == "list", kind
         (inst,) = [i for i in self.installations if i["id"] == kind[1]]
+        inst["listing_reads"] = inst.get("listing_reads", 0) + 1
+        if status := inst.get("listing_status"):
+            return status, {"message": "stand-in forge: repository listing unavailable"}
         repos = [
             {
                 "id": inst["id"] * 1000 + index,
@@ -1264,10 +1270,8 @@ class Forge:
             }
             for index, name in enumerate(inst["repos"])
         ]
-        listing = repos + [repos[i] for i in inst.get("repeat_indices", [])]
-        size = int(query["per_page"][0])
-        start = (int(query["page"][0]) - 1) * size
-        return {"total_count": len(repos), "repositories": listing[start : start + size]}
+        page = listing_page(repos, inst.get("repeat_indices", []), query)
+        return 200, {"total_count": len(repos), "repositories": page}
 
     def repository_read(self, header: str, path: str) -> tuple[int, object]:
         """Metadata lookups use the live list token, including a moved repository's new path."""
@@ -1288,6 +1292,14 @@ class Forge:
                 if path.casefold() in (f"/repos/{full}".casefold(), f"/repositories/{repo_id}"):
                     return 200, {"id": repo_id, "full_name": full}
         return 404, {"message": "Not Found"}
+
+
+def listing_page(items, repeats, query):
+    """Append repeated entries before slicing the requested forge page."""
+    listing = items + [items[i] for i in repeats]
+    size = int(query["per_page"][0])
+    start = (int(query["page"][0]) - 1) * size
+    return listing[start : start + size]
 
 
 ARTIFACTS_ROUTE = "GET /repos/{owner}/{repo}/actions/artifacts"
@@ -1733,11 +1745,12 @@ class Handler(BaseHTTPRequestHandler):
             return True
         if path == "/app/installations":
             if not self.app_call():
-                self.answer(200, self.server.forge.installation_list())
+                query = parse_qs(urlsplit(self.path).query)
+                self.answer(200, self.server.forge.installation_list(query))
             return True
         if path == "/installation/repositories":
             query = parse_qs(urlsplit(self.path).query)
-            self.answer(200, self.server.forge.repositories(self.headers["Authorization"], query))
+            self.answer(*self.server.forge.repositories(self.headers["Authorization"], query))
             return True
         if self.route in {RELEASE_NAME_ROUTE, RELEASE_ID_ROUTE}:
             self._get_repository(path)
@@ -2848,6 +2861,94 @@ def test_mostly_unread_with_refusal(tmp_path, monkeypatch, unread):
         accounts["other"] = "not read"
     result = mod.SweepResult(accounts, [], ["fleet/third: refused"], [], [], [], [], unread)
     assert mod.mostly_unread(result) is None
+
+
+def assert_id_bearing_pages(source):
+    """Require a known ID-bearing path at every pages call, including keyword calls."""
+    allowed = {"/installation/repositories", "/app/installations"}
+    for _, _, ref, node in transport_calls(ast.parse(source)):
+        if ref == "pages":
+            path = call_argument(node, *TRANSPORT_URL[ref])
+            assert isinstance(path, ast.Constant) and path.value in allowed, (
+                f"{SCRIPT}:{node.lineno}: unverified pages endpoint: {ast.unparse(node)}"
+            )
+
+
+def test_pages_only_lists_id_bearing_endpoints():
+    """All paginated train listings must provide an ID for each entry."""
+    assert_id_bearing_pages(script())
+
+
+@pytest.mark.parametrize("argument", ['"/other"', 'path="/other"', "path=unknown"])
+def test_pages_rejects_unverified_endpoint(argument):
+    """Catch a new unlisted or dynamic endpoint alongside the allowed calls."""
+    planted = f"{script()}\npages(env, token, {argument})\n"
+    with pytest.raises(AssertionError, match="unverified pages endpoint"):
+        assert_id_bearing_pages(planted)
+
+
+def test_pages_keeps_first_entry_per_id_across_full_page(tmp_path, monkeypatch):
+    """A duplicate within 100 raw items must not hide the next page or replace an entry."""
+    mod = load_train(tmp_path, monkeypatch)
+    first = [{"id": i} for i in reversed(range(99))]
+    second = {"id": 99}
+    batches = {
+        "/app/installations?per_page=100&page=1": [*first, {"id": 98, "later": True}],
+        "/app/installations?per_page=100&page=2": [{"id": 0, "later": True}, second],
+    }
+    monkeypatch.setattr(mod, "call", lambda url, token, method: batches.pop(url))
+    listed = mod.pages({"GITHUB_API_URL": ""}, "token", "/app/installations")
+    assert listed == [*first, second]
+
+
+def repeat_installation_on_second_page(forge):
+    """Fill page one with suspended accounts and repeat the fleet installation on page two."""
+    for index in range(len(forge.installations), 100):
+        forge.install(1000 + index, f"paused-{index}", suspended=True)
+    forge.installations[0]["repeat"] = True
+
+
+def test_duplicate_installation_page_entry_is_swept_once(tmp_path):
+    """One installation on two pages gets one repository listing and one account row."""
+    forge = Forge(repository())
+    repeat_installation_on_second_page(forge)
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.installations[0]["listing_reads"] == 1
+    assert summary.count("| fleet | 1 | 0 | 0 | 0 |") == 1
+
+
+def test_duplicate_unread_installation_counts_once(tmp_path):
+    """One unread listing and one readable repository leave exactly half unread."""
+    forge = Forge(repository())
+    forge.installations[0]["listing_status"] = 502
+    forge.install(8, "other", second=[repository()])
+    repeat_installation_on_second_page(forge)
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.installations[0]["listing_reads"] == 3
+    assert unread_line(done.stdout, summary).startswith("fleet: GET ")
+    assert "| other | 1 | 0 | 0 | 0 |" in summary
+    assert "Alert:" not in summary
+    assert "::error" not in done.stdout
+
+
+def test_duplicate_installation_keeps_its_landing(tmp_path):
+    """Revisiting the now-empty repository would erase the only landing from the tally."""
+    forge = Forge(repository(pull(1, "CLEAN")), repository())
+    forge.install(8, "other", second=[repository()], third=[repository()])
+    forge.read_statuses = {"other/second": [502] * 5, "other/third": [502] * 5}
+    repeat_installation_on_second_page(forge)
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.where == [("fleet/app", landed(1))]
+    assert "| fleet | 1 | 1 | 0 | 0 |" in summary
+    assert done.stdout.count("::warning title=Merge train not read::") == 2
+    assert "Alert:" not in summary
+    assert "::error" not in done.stdout
 
 
 def repeat_on_second_page(forge, name):

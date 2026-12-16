@@ -38,11 +38,11 @@ it can write to the repository. Treat an exhausted read that escapes `run()`
 or `close_issues()` as a refusal because a merge may already have landed.
 Keep the original cause, any page split and any unsigned bot entries.
 
-Across the pages of each installation's repository listing, keep the first
-entry for each repository ID in listing order. Then exclude archived and
-disabled repositories. A repeated ID can neither cause a second visit nor
-inflate the number of attempts. Count each attempted repository once, including
-unread ones. A transiently unread account listing counts as one attempt.
+When paging through the forge's installations or an installation's repositories,
+keep the first entry for each ID in listing order because serving a repeated
+entry twice can skew the majority alert. Then exclude archived and disabled
+repositories. Count each attempted repository once, including unread ones.
+A transiently unread account listing counts as one attempt.
 
 A refusal can prevent a repository from reporting a merge that already
 landed. In that case the tally may be incomplete, so report the refusal and
@@ -107,6 +107,18 @@ the boundary.
   read and one table count for a repository listed on two pages.
 - `test_duplicate_repository_does_not_hide_the_alert` checks that repeating
   the readable repository still triggers the alert for two unread out of three.
+- `test_duplicate_installation_page_entry_is_swept_once` checks one repository
+  listing and one account row for an installation on two pages.
+- `test_duplicate_unread_installation_counts_once` checks that a repeated
+  unread installation leaves one of two entries unread without an alert.
+- `test_duplicate_installation_keeps_its_landing` checks that a second listing
+  cannot erase a landing and trigger an alert for two unread repositories.
+- `test_pages_keeps_first_entry_per_id_across_full_page` checks that a full
+  page with a duplicate still leads to the next page and preserves the first
+  entry for each ID.
+- `test_pages_only_lists_id_bearing_endpoints` and
+  `test_pages_rejects_unverified_endpoint` check the train's pagination calls
+  and reject unlisted or dynamic paths.
 - `test_exhausted_installation_read_refusal_stays_on_one_line` and
   `test_exhausted_identity_read_still_fails` check exit 1 when a shared
   prerequisite fails.
