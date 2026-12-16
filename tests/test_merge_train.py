@@ -1930,6 +1930,7 @@ REPORT_HEADINGS = {
 UNREAD_HEADING = "Not read after 3 tries, the next run reads them again:"
 REPORT_LINES = re.compile(
     r"## Merge train sweep|### \S+: .*|review bots: .*|Refused:|"
+    r"Alert: the train landed nothing and could not read \d+ of \d+ entries\.|"
     rf"{re.escape(UNREAD_HEADING)}|"
     r"Bot pull requests without Signed-off-by, their producers sign them:|"
     r"- .+|Not reached within .*|No release run, the job matrix holds .*|"
@@ -2798,6 +2799,99 @@ def two_repository_forge():
     return forge
 
 
+def assert_unread_alert(stdout, summary, unread, attempted):
+    """Require one summary alert and exactly one matching error annotation."""
+    text = f"landed nothing and could not read {unread} of {attempted} entries"
+    alerts = [line for line in summary.splitlines() if line.startswith("Alert:")]
+    assert alerts == [f"Alert: the train {text}."]
+    prefix = "::error title=Merge train mostly not read::"
+    assert [line for line in stdout.splitlines() if line.startswith(prefix)] == [prefix + text]
+
+
+@pytest.mark.parametrize(
+    ("repositories", "unread", "expected"),
+    [
+        (0, [], None),
+        (3, ["other", "fleet/app"], None),
+        (
+            3,
+            ["other", "fleet/app", "fleet/second"],
+            "landed nothing and could not read 3 of 4 entries",
+        ),
+    ],
+    ids=["empty", "exact-half", "one-above-half"],
+)
+def test_mostly_unread_threshold(tmp_path, monkeypatch, repositories, unread, expected):
+    """Count each attempted repository and each unread account once."""
+    mod = load_train(tmp_path, monkeypatch)
+    accounts = {"paused": "suspended", "blocked": "refused"}
+    if repositories:
+        accounts["fleet"] = {"repositories": repositories, "landed": 0}
+        accounts["other"] = "not read"
+    result = mod.SweepResult(accounts, [], [], [], [], [], [], unread)
+    assert mod.mostly_unread(result) == expected
+
+
+def test_mostly_unread_sweep_fails_with_alert(tmp_path):
+    """Two exhausted pull reads fail the sweep without a refusal."""
+    forge = two_repository_forge()
+    forge.read_statuses = {"fleet/app": [502] * 5, "fleet/second": [502] * 5}
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == []
+    assert_unread_alert(done.stdout, summary, 2, 2)
+    assert "| fleet | 2 | 0 | 0 | 0 |\n\nAlert: " in summary
+    assert "Refused:" not in summary
+    prefix = "::warning title=Merge train not read::"
+    entries = [
+        line.removeprefix(prefix) for line in done.stdout.splitlines() if line.startswith(prefix)
+    ]
+    for repo, entry in zip(("fleet/app", "fleet/second"), entries, strict=True):
+        assert entry.startswith(f"{repo}: graphql PullPage:") and "HTTP 502" in entry
+    assert f"{UNREAD_HEADING}\n\n- {entries[0]}\n- {entries[1]}\n" in summary
+
+
+def test_half_unread_sweep_stays_green(tmp_path):
+    """One unread and one empty repository leave the sweep green."""
+    forge = two_repository_forge()
+    forge.read_statuses["fleet/app"] = [502] * 5
+    forge.reads["fleet/second"] = [repository()]
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "| fleet | 2 | 0 | 0 | 0 |" in summary
+    assert unread_line(done.stdout, summary).startswith("fleet/app: graphql PullPage:")
+    assert "Alert:" not in summary
+    assert "::error" not in done.stdout
+
+
+def test_unread_majority_with_a_landing_stays_green(tmp_path):
+    """A landing in another account prevents the majority alert."""
+    forge = two_repository_forge()
+    forge.read_statuses = {"fleet/app": [502] * 5, "fleet/second": [502] * 5}
+    forge.install(8, "other", third=[repository(pull(3, "CLEAN"))])
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.where == [("other/third", landed(3))]
+    assert done.stdout.count("::warning title=Merge train not read::") == 2
+    assert "Alert:" not in summary
+    assert "::error" not in done.stdout
+
+
+def test_unread_account_counts_toward_alert(tmp_path):
+    """The lone unread listing counts as one attempt even without a repository tally."""
+    forge = Forge(repository())
+    forge.rest_faults[INSTALLATION_REPOSITORIES_ROUTE] = [502] * 3
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "| fleet | not read | | | |\n\nAlert: " in summary
+    assert_unread_alert(done.stdout, summary, 1, 1)
+    assert unread_line(done.stdout, summary).startswith("fleet: GET ")
+
+
 @pytest.mark.parametrize("fault", ["HTTP 502", "body cut:"])
 def test_planted_unread_repository_does_not_fail_the_fleet(tmp_path, fault):
     """Exhaust both page splits and all three floor attempts, then land the next pull."""
@@ -2835,13 +2929,14 @@ def test_unread_and_refused_repository_still_fails(tmp_path):
 
 
 def test_exhausted_repositories_read_names_account_as_not_read(tmp_path):
-    """A failed repository listing leaves the account unread and the sweep green."""
+    """Keep the unread account and its flattened warning alongside the alert."""
     forge = Forge(repository(pull(1, "CLEAN")))
     failure = (504, MULTILINE_READ_ERROR)
     forge.rest_faults[INSTALLATION_REPOSITORIES_ROUTE] = [failure] * 4
     done, summary = train(tmp_path, forge)
 
-    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert_unread_alert(done.stdout, summary, 1, 1)
     assert forge.rest_faults[INSTALLATION_REPOSITORIES_ROUTE] == [failure]
     assert forge.where == []
     assert "| fleet | not read | | | |" in summary
@@ -2852,7 +2947,7 @@ def test_exhausted_repositories_read_names_account_as_not_read(tmp_path):
         entry,
     )
     assert "Refused:" not in summary
-    assert "::error" not in done.stdout
+    assert "::error title=Merge train refused::" not in done.stdout
 
 
 def test_exhausted_identity_read_still_fails(tmp_path):
@@ -2964,7 +3059,8 @@ def test_exhausted_read_retries_leave_the_repository_unread(tmp_path, status):
     else:
         forge.read_statuses["fleet/app"] = [status] * 6
     done, summary = train(tmp_path, forge)
-    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert_unread_alert(done.stdout, summary, 1, 1)
     entry = unread_line(done.stdout, summary)
     assert re.match(r"fleet/app: graphql PullPage: .*page size 6, cursor start:", entry)
     assert entry.endswith(f"HTTP {status} {FLATTENED_READ_ERROR}")
@@ -2980,7 +3076,8 @@ def test_unread_short_final_page_names_cursor(tmp_path):
     forge.pull_page_timeout_above = 12
     forge.read_statuses["fleet/app"] = [200] * 8 + [504] * 3
     done, summary = train(tmp_path, forge, required_status="lanes/booked")
-    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert_unread_alert(done.stdout, summary, 1, 1)
     assert re.search(
         r"fleet/app: graphql PullPageWithStatus: .*page size 4, cursor cursor-96: .*HTTP 504",
         unread_line(done.stdout, summary),
@@ -14295,6 +14392,7 @@ def assert_reported_fault(case, reason, refusals, destinations, *, unread):
     entry = f"{target}: {reason}"
     if unread:
         assert refusals == []
+        assert_unread_alert(destinations["stdout"], destinations["summary"], 1, 1)
         assert f"{UNREAD_HEADING}\n\n- {entry}\n" in destinations["summary"]
         prefix = "::warning title=Merge train not read::"
     else:
@@ -14342,7 +14440,7 @@ def assert_fault_disposition(case, forge, code, refusals, output, origin):
             assert_fault_warning(case, forge, reason, output)
     else:
         unread = case in {INSTALLATION_REPOSITORIES_ROUTE, "PullPage", "PullPageWithStatus"}
-        assert code == (0 if unread else 1), output
+        assert code == 1, output
         assert_reported_fault(case, reason, refusals, output, unread=unread)
     if case != LIST_INSTALLATIONS_ROUTE:
         (line,) = output["output"].splitlines()

@@ -38,9 +38,15 @@ it can write to the repository. Treat an exhausted read that escapes `run()`
 or `close_issues()` as a refusal because a merge may already have landed.
 Keep the original cause, any page split and any unsigned bot entries.
 
-A sweep with no refusals exits 0. A refusal still produces an error and exit 1.
-Permanent failures and pull-page budget exhaustion remain refusals. Writes
-still run once.
+If the train lands nothing and more than half of the entries it attempts go
+unread, add an alert with both counts below the account table, emit an error
+and exit 1. Count each repository in the table once, including unread ones.
+An account whose repository listing failed transiently counts as one entry.
+The fleet watch detects a failed run, while individual warnings can go unseen.
+
+Otherwise the sweep exits 0 unless there is a refusal. A refusal still produces
+an error and exit 1. Permanent failures and pull-page budget exhaustion remain
+refusals. Writes still run once.
 
 ## Alternatives
 
@@ -59,6 +65,14 @@ the boundary.
   and exit 1 when another repository returns HTTP 500.
 - `test_exhausted_repositories_read_names_account_as_not_read` checks the
   account row and warning after repeated HTTP 504 responses.
+- `test_mostly_unread_sweep_fails_with_alert` and
+  `test_unread_account_counts_toward_alert` check exit 1, the summary alert
+  and the error annotation for two unread repositories or one unread account.
+- `test_half_unread_sweep_stays_green` and
+  `test_unread_majority_with_a_landing_stays_green` check that exactly half
+  unread or a successful landing leaves the sweep green without an alert.
+- `test_mostly_unread_threshold` checks zero attempts, exactly half unread
+  and one entry above half across repositories and an unread account.
 - `test_exhausted_installation_read_refusal_stays_on_one_line` and
   `test_exhausted_identity_read_still_fails` check exit 1 when a shared
   prerequisite fails.

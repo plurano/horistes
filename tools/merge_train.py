@@ -3179,6 +3179,21 @@ def release_summary(releases, off):
     return lines
 
 
+def mostly_unread(result: SweepResult) -> str | None:
+    """Alert when no pull landed and most attempted entries went unread."""
+    attempted = landed = 0
+    for tally in result.accounts.values():
+        if isinstance(tally, dict):
+            attempted += tally["repositories"]
+            landed += tally["landed"]
+        elif tally == "not read":
+            attempted += 1
+    unread = len(result.unread)
+    if attempted and landed == 0 and unread * 2 > attempted:
+        return f"landed nothing and could not read {unread} of {attempted} entries"
+    return None
+
+
 def summary(env, result):
     """Return the sweep's report records and cap the release matrix."""
     lines = [
@@ -3198,6 +3213,8 @@ def summary(env, result):
                 f"| {note_cell(tally['landed'])} | {note_cell(tally['updated'])} "
                 f"| {note_cell(tally['refused'])} |"
             )
+    if alert := mostly_unread(result):
+        lines += ["", f"Alert: the train {refusal_line(alert)}."]
     if result.refusals:
         lines += ["", "Refused:", ""] + [f"- {refusal_line(line)}" for line in result.refusals]
     if result.unread:
@@ -3293,6 +3310,9 @@ def main(env):
         annotate("warning", "Merge train not read", line)
     if result.skipped:
         annotate("warning", "Merge train", f"{len(result.skipped)} repositories not reached")
+    if alert := mostly_unread(result):
+        annotate("error", "Merge train mostly not read", alert)
+        return 1
     return 1 if result.refusals else 0
 
 
