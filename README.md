@@ -91,14 +91,21 @@ Render `templates/callers/osv-scan.yml.tmpl` and set `lockfiles` and
 `requirements.txt:requirements/tools.txt` when a Python requirements filename
 needs an explicit parser. The job fetches whole databases for PyPI and any
 requested ecosystems from the allow-list: PyPI, npm, Go, crates.io, Maven,
-NuGet, Packagist and RubyGems. The scan reads the lock files offline and fails
-if any listed file contributes no packages.
+NuGet, Packagist and RubyGems. The job verifies the download checksums and
+reads every advisory before scanning offline. Each listed file must contribute
+at least one package. For Python requirements and lock files (`Pipfile.lock`,
+`poetry.lock`, `pdm.lock`, `uv.lock`, `pylock.toml`), `Cargo.lock`,
+`composer.lock`, `package-lock.json`, `npm-shrinkwrap.json` and
+`packages.lock.json`, the job also checks every package the file names
+against that file's results. It counts conditional pins on every platform and
+rejects syntax it cannot read.
 
 Add a temporary exception to `osv-scanner.toml` using an
 `[[IgnoredVulns]]` table with one advisory `id`, an unquoted TOML local date in
-`ignoreUntil` and a `reason` of the form `category B: <reason>`. The date is
-inclusive and must fit the selected MEL category. An absent config is treated
-as an empty list of exceptions.
+`ignoreUntil` and a `reason` of the form `category B: <reason>`. The exception
+must end after today and within the selected MEL category's limit. The
+scanner treats it as expired on the date in `ignoreUntil`. An absent config
+is treated as an empty list of exceptions.
 [ADR-0118](docs/adr/0118-a-shared-osv-scan-reads-lock-files-offline-with-dated-exceptions.md)
 
 The scorecard job passes whatever it finds and takes no secret. The caller

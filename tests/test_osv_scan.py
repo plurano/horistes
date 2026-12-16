@@ -4,15 +4,21 @@
 
 from __future__ import annotations
 
+import base64
 import datetime
+import hashlib
 import io
+import json
+import shutil
 import signal
 import sys
 import zipfile
+from email.message import Message
 from pathlib import Path
 
 import osv_scan
 import pytest
+from conftest import ROOT
 
 TODAY = datetime.date(2026, 11, 23)
 ENTRY = """\
@@ -57,9 +63,27 @@ sys.exit(rc)
 
 
 def test_valid_config_and_boundaries() -> None:
-    for day in ("2026-11-23", "2026-11-24", "2026-11-26"):
+    """Tomorrow and the category limit are both valid."""
+    for day in ("2026-11-24", "2026-11-26"):
         osv_scan.validate_config(ENTRY.replace("2026-11-24", day).encode(), TODAY)
+    osv_scan.validate_config(
+        ENTRY.replace("PYSEC-2026-4320", "GHSA-6q48-6c7w-9gw2").encode(), TODAY
+    )
     osv_scan.validate_config(b"", TODAY)
+
+
+@pytest.mark.parametrize("day", ["2026-11-22", "2026-11-23"])
+def test_scanner_expiry(day: str) -> None:
+    """The first inactive day cannot be today or earlier."""
+    with pytest.raises(osv_scan.ScanError, match=f"scanner.*expired.*{day}"):
+        osv_scan.validate_config(ENTRY.replace("2026-11-24", day).encode(), TODAY)
+
+
+@pytest.mark.parametrize("ident", ["", "PYSEC-1,GHSA-2", "PYSEC-1 GHSA-2", "bad", "GHSA-"])
+def test_one_advisory_per_exception(ident: str) -> None:
+    """Reject missing, malformed and bundled advisory identifiers."""
+    with pytest.raises(osv_scan.ScanError, match="id must be"):
+        osv_scan.validate_config(ENTRY.replace("PYSEC-2026-4320", ident).encode(), TODAY)
 
 
 @pytest.mark.parametrize(
@@ -125,6 +149,121 @@ def test_all_listed_files_are_scanned(tmp_path: Path) -> None:
     assert scan(stub(tmp_path), tmp_path / "absent.toml", first, second) == 0
 
 
+@pytest.mark.parametrize(
+    ("name", "parser"), [("dev-requirements.txt", ""), ("custom.lock", "requirements.txt")]
+)
+def test_mixed_requirements_missing_package(tmp_path: Path, name: str, parser: str) -> None:
+    """A clean pin and a certifi result in another file cannot hide a skipped pin."""
+    mixed = tmp_path / name
+    mixed.write_text("clean==1\ncertifi (==2026.7.22)\n", encoding="utf-8")
+    other = lock(tmp_path, "requirements.txt", "2026.10.19")
+    results = {
+        mixed: [osv_scan.Package("clean", "1", ())],
+        other: [osv_scan.Package("certifi", "2026.10.19", ())],
+    }
+    with pytest.raises(osv_scan.ScanError, match=rf"{name}.*certifi"):
+        locks = [osv_scan.Lockfile(mixed, parser), osv_scan.Lockfile(other)]
+        osv_scan.require_coverage(locks, results)
+
+
+def test_missing_source_names_the_pin(tmp_path: Path) -> None:
+    """Include the missing declaration even for a wholly absent result."""
+    path = lock(tmp_path, "requirements.txt", "2026.7.22")
+    with pytest.raises(osv_scan.ScanError, match="requirements.txt.*certifi"):
+        osv_scan.require_coverage([osv_scan.Lockfile(path)], {})
+
+
+def test_requirements_normalization(tmp_path: Path) -> None:
+    """Match normalized names, extras, comments and uv's continued hashes."""
+    path = tmp_path / "requirements.txt"
+    path.write_text(
+        "\n  # comment\n--require-hashes\nFoo._-Bar[extra]==1 \\\n"
+        "    --hash=sha256:abcd\nother == 2  # via foo\n",
+        encoding="utf-8",
+    )
+    packages = [osv_scan.Package("foo-bar", "1", ()), osv_scan.Package("OTHER", "2", ())]
+    osv_scan.require_coverage([osv_scan.Lockfile(path)], {path: packages})
+
+
+def test_conditional_pin_is_required(tmp_path: Path) -> None:
+    """The repository's Windows-only dependency needs coverage on Linux too."""
+    path = tmp_path / "requirements.txt"
+    path.write_text("clean==1\ncolorama==0.4.6 ; sys_platform == 'win32'\n", encoding="utf-8")
+    results = {path: [osv_scan.Package("clean", "1", ())]}
+    with pytest.raises(osv_scan.ScanError, match="requirements.txt.*colorama"):
+        osv_scan.require_coverage([osv_scan.Lockfile(path)], results)
+    results[path].append(osv_scan.Package("colorama", "0.4.6", ()))
+    osv_scan.require_coverage([osv_scan.Lockfile(path)], results)
+
+
+@pytest.mark.parametrize(
+    "line", ["./local", "foo @ https://example.invalid", "foo==1 ; broken marker", "foo==1 ???"]
+)
+def test_unreadable_requirement_refused(tmp_path: Path, line: str) -> None:
+    """Unrecognized syntax must fail even when the name was reported."""
+    path = tmp_path / "requirements.txt"
+    path.write_text(f"foo==1\n{line}\n", encoding="utf-8")
+    with pytest.raises(osv_scan.ScanError, match="requirements.txt:2"):
+        results = {path: [osv_scan.Package("foo", "1", ())]}
+        osv_scan.require_coverage([osv_scan.Lockfile(path)], results)
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        ("uv.lock", '[[package]]\nname="missed"'),
+        ("Cargo.lock", '[[package]]\nname="missed"'),
+        ("poetry.lock", '[[package]]\nname="missed"'),
+        ("pdm.lock", '[[package]]\nname="missed"'),
+        ("pylock.dev.toml", '[[packages]]\nname="missed"'),
+        ("Pipfile.lock", '{"default": {}, "develop": {"missed": {"version":"==1"}}}'),
+        ("composer.lock", '{"packages": [], "packages-dev": [{"name": "vendor/missed"}]}'),
+        ("package-lock.json", '{"packages":{"":{}, "node_modules/@scope/missed":{"version":"1"}}}'),
+        ("npm-shrinkwrap.json", '{"packages":{"node_modules/alias":{"name":"missed"}}}'),
+        ("packages.lock.json", '{"dependencies":{"net8.0":{"missed":{"resolved":"1"}}}}'),
+        ("package-lock.json", '{"dependencies":{"foo":{"dependencies":{"missed":{}}}}}'),
+    ],
+)
+def test_structured_lock_missing_package(tmp_path: Path, name: str, content: str) -> None:
+    """Read package names independently from standard TOML and JSON lock tables."""
+    path = tmp_path / name
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(osv_scan.ScanError, match=rf"{name}.*missed"):
+        results = {path: [osv_scan.Package("foo", "1", ())]}
+        osv_scan.require_coverage([osv_scan.Lockfile(path)], results)
+
+
+def test_lock_parser_override_and_virtual_root(tmp_path: Path) -> None:
+    """Honor explicit parser names and exclude uv's virtual project root."""
+    path = tmp_path / "requirements.txt"
+    path.write_text(
+        '[[package]]\nname="root"\nsource={virtual="."}\n[[package]]\nname="foo_bar"\n',
+        encoding="utf-8",
+    )
+    results = {path: [osv_scan.Package("foo-bar", "1", ())]}
+    osv_scan.require_coverage([osv_scan.Lockfile(path, "uv.lock")], results)
+    osv_scan.require_coverage([osv_scan.Lockfile(path, "yarn.lock")], results)
+
+
+@pytest.mark.parametrize("name", ["poetry.lock", "composer.lock"])
+def test_malformed_lock_refused(tmp_path: Path, name: str) -> None:
+    """An unreadable package table cannot fall back to per-file coverage."""
+    path = tmp_path / name
+    path.write_text("[", encoding="utf-8")
+    with pytest.raises(osv_scan.ScanError, match=name):
+        results = {path: [osv_scan.Package("foo", "1", ())]}
+        osv_scan.require_coverage([osv_scan.Lockfile(path)], results)
+
+
+def test_oversized_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Refuse an over-limit lock instead of checking a prefix."""
+    path = lock(tmp_path, "requirements.txt", "1")
+    monkeypatch.setattr(osv_scan, "MAX_LOCK_BYTES", 1, raising=False)
+    results = {path: [osv_scan.Package("certifi", "1", ())]}
+    with pytest.raises(osv_scan.ScanError, match="requirements.txt.*bytes"):
+        osv_scan.require_coverage([osv_scan.Lockfile(path)], results)
+
+
 def test_rc_zero_cannot_hide_a_missing_lock(tmp_path: Path) -> None:
     first = lock(tmp_path, "green.txt", "2026.10.19")
     second = lock(tmp_path, "empty.txt")
@@ -177,21 +316,35 @@ def test_dangling_config_is_refused(tmp_path: Path) -> None:
         osv_scan.check_config(config, TODAY)
 
 
-def archive(member: bool = True) -> bytes:
+def archive(member: bool = True, *, extra: bytes | None = None) -> bytes:
+    """Make a stable ZIP with an optional second advisory."""
     data = io.BytesIO()
     with zipfile.ZipFile(data, "w") as zipped:
         if member:
-            zipped.writestr("OSV.json", "{}")
+            info = zipfile.ZipInfo("OSV.json")
+            info.create_system = 3
+            zipped.writestr(info, '{"id":"OSV-1"}')
+        if extra is not None:
+            zipped.writestr("extra.json", extra)
     return data.getvalue()
 
 
-def fetch(cache: Path, data: bytes, url: str = URL) -> list[str]:
+def fetch(
+    cache: Path, data: bytes, url: str = URL, *, hashes: tuple[str, ...] | None = None
+) -> list[str]:
+    """Serve local bytes and HTTP response headers without network access."""
     calls = []
 
     def open_database(address: str, *, timeout: float) -> io.BytesIO:
+        """Return the requested integrity headers or a correct MD5 by default."""
         assert timeout == 300
         calls.append(address)
-        return io.BytesIO(data)
+        response = io.BytesIO(data)
+        response.headers = Message()
+        md5 = base64.b64encode(hashlib.md5(data, usedforsecurity=False).digest()).decode()
+        for value in hashes if hashes is not None else (f"md5={md5}",):
+            response.headers["X-Goog-Hash"] = value
+        return response
 
     osv_scan.fetch(url, ["npm"], cache, opener=open_database)
     return calls
@@ -202,6 +355,134 @@ def test_download_adds_pypi_and_places_readable_zip(tmp_path: Path) -> None:
     assert fetch(tmp_path, data) == [f"{URL}/PyPI/all.zip", f"{URL}/npm/all.zip"]
     for ecosystem in ("PyPI", "npm"):
         assert (tmp_path / "osv-scalibr" / ecosystem / "all.zip").read_bytes() == data
+
+
+@pytest.mark.parametrize(
+    "hashes",
+    [
+        ("crc32c=fkoItg==",),
+        ("crc32c=fkoItg==", "md5=nc3zg0YWuLGLKJZ0lZ6QXQ=="),
+        ("crc32c=fkoItg==, md5=nc3zg0YWuLGLKJZ0lZ6QXQ==",),
+    ],
+)
+def test_storage_hash_forms(tmp_path: Path, hashes: tuple[str, ...]) -> None:
+    """Check CRC32C independently computed with crcmod on the fixed ZIP fixture."""
+    fetch(tmp_path, archive(), hashes=hashes)
+
+
+@pytest.mark.parametrize(
+    "hashes",
+    [
+        (),
+        ("unknown=x",),
+        ("md5=AAAAAAAAAAAAAAAAAAAAAA==",),
+        ("crc32c=AAAAAA==", "md5=nc3zg0YWuLGLKJZ0lZ6QXQ=="),
+        ("crc32c=fkoItg==, md5=bad",),
+    ],
+)
+def test_bad_storage_hash(tmp_path: Path, hashes: tuple[str, ...]) -> None:
+    """Missing or mismatched checksums must stop publication."""
+    with pytest.raises(osv_scan.ScanError, match="PyPI.*x-goog-hash"):
+        fetch(tmp_path, archive(), hashes=hashes)
+    assert not (tmp_path / "osv-scalibr" / "PyPI" / "all.zip").exists()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        b"{",
+        b"[]",
+        b"{}",
+        b'{"id":""}',
+        b'{"id":" "}',
+        b'{"id":3}',
+        b'{"id":"x","v":NaN}',
+        b'{"id":"x","id":"y"}',
+    ],
+)
+def test_bad_second_advisory(tmp_path: Path, bad: bytes) -> None:
+    """A usable first advisory must not conceal a malformed second one."""
+    fetch(tmp_path, archive())
+    with pytest.raises(osv_scan.ScanError, match="PyPI.*extra.json"):
+        fetch(tmp_path, archive(extra=bad))
+    assert (tmp_path / "osv-scalibr" / "PyPI" / "all.zip").read_bytes() == archive()
+
+
+def test_corrupt_member(tmp_path: Path) -> None:
+    """Recompute the download checksum but leave the second ZIP member's CRC stale."""
+    broken = archive(extra=b'{"id":"OSV-2"}').replace(b"OSV-2", b"OSV-3")
+    with pytest.raises(osv_scan.ScanError, match="PyPI.*extra.json"):
+        fetch(tmp_path, broken)
+
+
+def test_member_count(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Accept one member at the limit and refuse a second one."""
+    monkeypatch.setattr(osv_scan, "MAX_MEMBERS", 1, raising=False)
+    fetch(tmp_path, archive())
+    with pytest.raises(osv_scan.ScanError, match="members"):
+        fetch(tmp_path, archive(extra=b'{"id":"OSV-2"}'))
+
+
+def test_member_size(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Accept an exact size and reject a member above the uncompressed limit."""
+    monkeypatch.setattr(osv_scan, "MAX_MEMBER_BYTES", len(b'{"id":"OSV-1"}'), raising=False)
+    fetch(tmp_path, archive())
+    monkeypatch.setattr(osv_scan, "MAX_MEMBER_BYTES", 1)
+    with pytest.raises(osv_scan.ScanError, match="OSV.json.*bytes"):
+        fetch(tmp_path, archive())
+
+
+def test_unusable_database_ecosystem(tmp_path: Path) -> None:
+    """A direct database fetch must reject an unsafe cache path before opening it."""
+    with pytest.raises(osv_scan.ScanError, match="ecosystem"):
+        osv_scan.fetch_database(URL, "../escape", tmp_path, lambda *a, **kw: io.BytesIO(archive()))
+    assert not (tmp_path / "escape").exists()
+
+
+def test_member_invisible_to_scanner(tmp_path: Path) -> None:
+    """OSV's local reader skips members without a .json suffix."""
+    data = archive().replace(b"OSV.json", b"OSV.text")
+    with pytest.raises(osv_scan.ScanError, match="OSV.text"):
+        fetch(tmp_path, data)
+
+
+def test_compression_unreadable_by_scanner(tmp_path: Path) -> None:
+    """Python reads bzip2 ZIP members that the scanner's Go reader skips."""
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w", compression=zipfile.ZIP_BZIP2) as zipped:
+        zipped.writestr("OSV.json", '{"id":"OSV-1"}')
+    with pytest.raises(osv_scan.ScanError, match="OSV.json.*compression"):
+        fetch(tmp_path, data.getvalue())
+
+
+@pytest.fixture
+def offline_scanner(tmp_path: Path) -> Path:
+    """Use a local scanner with a synthetic database and no downloads."""
+    binary = shutil.which("osv-scanner")
+    if binary is None:
+        pytest.skip("local OSV-Scanner unavailable")
+    affected = {"package": {"name": "certifi", "ecosystem": "PyPI"}, "versions": ["2026.7.22"]}
+    advisory = {"id": "PYSEC-2026-4320", "affected": [affected]}
+    fetch(tmp_path, archive(extra=json.dumps(advisory).encode()))
+    return Path(binary)
+
+
+def test_offline_scanner_expiry(tmp_path: Path, offline_scanner: Path) -> None:
+    """Exercise both dates with a local scanner and a synthetic offline advisory."""
+    today = datetime.date.today()
+    for offset, expected in ((0, 1), (1, 0)):
+        day = today + datetime.timedelta(days=offset)
+        config = osv_scan.planted_exception(day, dated=True)
+        rc, _ = osv_scan.planted_scan(
+            offline_scanner, tmp_path, tmp_path, f"day{offset}", osv_scan.RED_VERSION, config
+        )
+        assert rc == expected
+
+
+def test_offline_caller_locks(tmp_path: Path, offline_scanner: Path) -> None:
+    """Check that the pinned scanner accounts for the caller's universal lock files."""
+    locks = [f"requirements.txt:{ROOT}/requirements/{name}" for name in ("tools.txt", "fuzz.txt")]
+    assert osv_scan.scan(offline_scanner, tmp_path, tmp_path / "absent.toml", locks, TODAY) == 0
 
 
 def test_download_requires_https(tmp_path: Path) -> None:

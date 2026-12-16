@@ -9,7 +9,9 @@ the scanner on planted requirements before checking the caller's lock files.
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime
+import hashlib
 import http.client
 import json
 import os
@@ -25,6 +27,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+import zlib
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -37,6 +40,8 @@ ECOSYSTEMS = frozenset(
     {"PyPI", "npm", "Go", "crates.io", "Maven", "NuGet", "Packagist", "RubyGems"}
 )
 MAX_DATABASE_BYTES = 268435456
+MAX_MEMBERS = 500_000
+MAX_MEMBER_BYTES = 16 * 1024 * 1024
 DOWNLOAD_SECONDS = 300
 CHUNK_BYTES = 65536
 MAX_CONFIG_BYTES = 1024 * 1024
@@ -44,11 +49,37 @@ MAX_REPORT_BYTES = 64 * 1024 * 1024
 SCAN_SECONDS = 300
 LOCAL_IO_SECONDS = 30
 MAX_LOCKFILES = 1024
+MAX_LOCK_BYTES = 64 * 1024 * 1024
 EXCEPTION_KEYS = frozenset({"id", "ignoreUntil", "reason"})
+ADVISORY_ID = re.compile(r"[A-Z][A-Z0-9]*(?:-[A-Za-z0-9]+)+")
 CATEGORY_REASON = re.compile(r"category ([ABCD]): (\S.*)")
 PLANTED_IDS = frozenset({"PYSEC-2026-4320", "GHSA-6q48-6c7w-9gw2"})
 RED_VERSION = "2026.7.22"
 GREEN_VERSION = "2026.10.19"
+PYTHON_LOCKS = {
+    "requirements.txt",
+    "Pipfile.lock",
+    "poetry.lock",
+    "pdm.lock",
+    "uv.lock",
+    "pylock.toml",
+}
+JSON_LOCKS = {
+    "Pipfile.lock",
+    "composer.lock",
+    "package-lock.json",
+    "npm-shrinkwrap.json",
+    "packages.lock.json",
+}
+PACKAGE_NAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
+PIN = r"==[ \t]*[A-Za-z0-9][A-Za-z0-9._!+-]*"
+REQUIREMENT = re.compile(
+    rf"({PACKAGE_NAME})(?:\[{PACKAGE_NAME}(?:,[ \t]*{PACKAGE_NAME})*\])?[ \t]*"
+    rf"(?:{PIN}|\([ \t]*{PIN}[ \t]*\))"
+    r"(?:[ \t]*;[ \t]*(?:sys_platform|python_version|python_full_version|os_name|platform_system)"
+    r"""[ \t]*(?:==|!=|<=|>=|<|>)[ \t]*(?:'[^']+'|"[^"]+"))?"""
+    r"(?:[ \t]+--hash=[A-Za-z0-9]+:[A-Fa-f0-9]+)*"
+)
 
 
 class ScanError(ValueError):
@@ -79,8 +110,37 @@ def io_deadline(seconds: int, operation: str) -> Iterator[float]:
         signal.signal(signal.SIGALRM, previous)
 
 
+def crc32c_table() -> tuple[int, ...]:
+    """Build the reflected Castagnoli table. ZIP's zlib CRC uses another polynomial."""
+    table = []
+    for byte in range(256):
+        value = byte
+        for _ in range(8):
+            value = (value >> 1) ^ (0x82F63B78 if value & 1 else 0)
+        table.append(value)
+    return tuple(table)
+
+
+def verify_hashes(headers: list[str], md5: bytes, crc32c: int) -> None:
+    """Check every Google Storage checksum, including repeated or combined headers."""
+    actual = {
+        "md5": base64.b64encode(md5).decode("ascii"),
+        "crc32c": base64.b64encode(crc32c.to_bytes(4, "big")).decode("ascii"),
+    }
+    if not headers:
+        raise ScanError("missing x-goog-hash")
+    for field in ",".join(headers).split(","):
+        algorithm, _, expected = field.strip().partition("=")
+        if actual.get(algorithm) != expected:
+            raise ScanError(f"x-goog-hash mismatch or unsupported algorithm: {algorithm!r}")
+
+
 def copy_database(response, target, deadline: float) -> None:
+    """Stream a size-limited database and verify the checksums before opening it."""
     remaining = MAX_DATABASE_BYTES
+    md5 = hashlib.md5(usedforsecurity=False)
+    table = crc32c_table()
+    crc = 0xFFFFFFFF
     # read1 may return a short chunk before EOF. A byte per iteration is the lower bound.
     for _ in range(MAX_DATABASE_BYTES + 1):
         if time.monotonic() >= deadline:
@@ -89,13 +149,58 @@ def copy_database(response, target, deadline: float) -> None:
         if len(chunk) > remaining:
             raise ScanError(f"database exceeds {MAX_DATABASE_BYTES} bytes")
         if not chunk:
+            verify_hashes(
+                response.headers.get_all("x-goog-hash", []), md5.digest(), crc ^ 0xFFFFFFFF
+            )
             return
+        md5.update(chunk)
+        for byte in chunk:
+            crc = table[(crc ^ byte) & 0xFF] ^ (crc >> 8)
         target.write(chunk)
         remaining -= len(chunk)
     raise ScanError("database did not reach EOF within the download bound")
 
 
+def invalid_constant(value: str) -> None:
+    """Reject the non-JSON NaN and infinity extensions of Python's decoder."""
+    raise ValueError(f"invalid JSON number {value}")
+
+
+def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """Reject duplicate fields, which make the scanner's protobuf decoder skip an advisory."""
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("duplicate JSON field")
+    return fields
+
+
+def check_advisory(archive: zipfile.ZipFile, member: zipfile.ZipInfo) -> None:
+    """Read through the ZIP CRC and check the advisory before the offline reader sees it."""
+    if not member.filename.endswith(".json"):
+        raise ScanError(f"{member.filename!r}: scanner requires a .json member")
+    if member.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+        raise ScanError(f"{member.filename!r}: unsupported ZIP compression")
+    if member.file_size > MAX_MEMBER_BYTES:
+        raise ScanError(f"{member.filename!r}: exceeds {MAX_MEMBER_BYTES} bytes")
+    try:
+        with archive.open(member) as stream:
+            data = stream.read(MAX_MEMBER_BYTES + 1)
+        if len(data) != member.file_size:
+            raise ValueError("incorrect uncompressed size")
+        advisory = json.loads(
+            data.decode("utf-8"), parse_constant=invalid_constant, object_pairs_hook=unique_fields
+        )
+        ident = advisory.get("id") if isinstance(advisory, dict) else None
+        if not isinstance(ident, str) or not ident.strip():
+            raise ValueError("expected an advisory object with a non-empty string id")
+    except (OSError, EOFError, RuntimeError, ValueError, zipfile.BadZipFile, zlib.error) as exc:
+        raise ScanError(f"unreadable ZIP member {member.filename!r}: {exc}") from exc
+
+
 def fetch_database(base: str, ecosystem: str, cache: Path, opener: Callable) -> None:
+    """Publish a database atomically only after every advisory passes validation."""
+    if ecosystem not in ECOSYSTEMS:
+        raise ScanError(f"unsupported ecosystem: {ecosystem!r}")
     target = cache / "osv-scalibr" / ecosystem / "all.zip"
     url = f"{base}/{ecosystem}/all.zip"
     try:
@@ -106,8 +211,11 @@ def fetch_database(base: str, ecosystem: str, cache: Path, opener: Callable) -> 
                 with opener(url, timeout=DOWNLOAD_SECONDS) as response, staged.open("wb") as out:
                     copy_database(response, out, deadline)
                 with zipfile.ZipFile(staged) as archive:
-                    if not archive.infolist():
-                        raise ScanError("ZIP archive has no members")
+                    members = archive.infolist()
+                    if not 1 <= len(members) <= MAX_MEMBERS:
+                        raise ScanError(f"ZIP archive must have 1 to {MAX_MEMBERS} members")
+                    for member in members:
+                        check_advisory(archive, member)
                 staged.replace(target)
     except zipfile.BadZipFile as exc:
         raise ScanError(f"{ecosystem}: unreadable ZIP archive: {exc}") from exc
@@ -133,6 +241,7 @@ def fetch(base: str, ecosystems: list[str], cache: Path, *, opener: Callable | N
 
 
 def exception_id(entry: object, index: int, today: datetime.date) -> str:
+    """Require one advisory and an exception still active under the scanner's cutoff."""
     if not isinstance(entry, dict):
         raise ScanError(f"entry {index} (id unavailable): expected a table")
     ident = entry.get("id")
@@ -140,11 +249,13 @@ def exception_id(entry: object, index: int, today: datetime.date) -> str:
     if set(entry) != EXCEPTION_KEYS:
         fields = ", ".join(sorted(set(entry) ^ EXCEPTION_KEYS))
         raise ScanError(f"{label}: missing or unsupported keys: {fields}")
-    if not isinstance(ident, str) or not ident.strip():
-        raise ScanError(f"{label}: id must be a non-empty string")
+    if not isinstance(ident, str) or not ADVISORY_ID.fullmatch(ident):
+        raise ScanError(f"{label}: id must be a single non-empty advisory identifier")
     day = entry["ignoreUntil"]
     if type(day) is not datetime.date:
         raise ScanError(f"{label}: ignoreUntil must be a TOML local date")
+    if day <= today:
+        raise ScanError(f"{label}: scanner treats this exception as expired on {day}")
     reason = entry["reason"]
     match = CATEGORY_REASON.fullmatch(reason) if isinstance(reason, str) else None
     if match is None:
@@ -294,10 +405,134 @@ def run_scanner(
     return run.returncode, read_report(output)
 
 
+def lock_format(lock: Lockfile) -> str:
+    """Follow the pinned scanner's explicit parser override and filename patterns."""
+    if lock.parser:
+        return lock.parser
+    name = lock.path.name
+    if "requirements" in name and name.endswith(".txt"):
+        return "requirements.txt"
+    if name.startswith("pylock.") and name.endswith(".toml"):
+        return "pylock.toml"
+    return name
+
+
+def requirement_names(content: str, path: Path) -> set[str]:
+    """Read each pin independently, including conditional pins on other platforms."""
+    names = set()
+    for number, raw in enumerate(content.split("\n"), 1):
+        line = raw.strip(" \t\r")
+        if not line or line.startswith(("#", "-")):
+            continue
+        line = re.split(r"[ \t]#", line, maxsplit=1)[0].removesuffix("\\").rstrip(" \t")
+        match = REQUIREMENT.fullmatch(line)
+        if not match:
+            raise ScanError(f"{path}:{number}: unsupported requirement syntax")
+        names.add(match[1])
+    return names
+
+
+def toml_names(content: str, kind: str) -> set[str]:
+    """Read package arrays, excluding virtual project roots that have no release."""
+    key = "packages" if kind == "pylock.toml" else "package"
+    names = set()
+    for entry in json_array(tomllib.loads(content)[key]):
+        if kind == "uv.lock" and entry.get("source", {}).get("virtual") == ".":
+            continue
+        if (
+            kind == "pylock.toml"
+            and not entry.get("version")
+            and entry.get("directory", {}).get("path") == "."
+        ):
+            continue
+        names.add(text_field(entry["name"]))
+    return names
+
+
+def npm_names(packages: dict) -> set[str]:
+    """Read npm's flat package map, preserving scopes and resolving aliases."""
+    names = set()
+    for location, entry in packages.items():
+        if not location or entry.get("link"):
+            continue
+        path = Path(location)
+        scope = path.parent.name
+        inferred = f"{scope}/{path.name}" if scope.startswith("@") else path.name
+        names.add(text_field(entry.get("name") or inferred))
+    return names
+
+
+def legacy_npm_names(dependencies: dict) -> set[str]:
+    """Walk nested npm v1 dependency maps without recursion, bounded by the input size."""
+    names = set()
+    pending = [dependencies]
+    for _ in range(MAX_LOCK_BYTES):
+        if not pending:
+            return names
+        for name, entry in pending.pop().items():
+            version = entry.get("version", "")
+            if version.startswith("npm:"):
+                name = version[4:].rpartition("@")[0]
+            names.add(text_field(name))
+            if "dependencies" in entry:
+                pending.append(entry["dependencies"])
+    raise ScanError("too many npm dependency maps")
+
+
+def json_lock_names(content: str, kind: str) -> set[str]:
+    """Read the dependency groups for each supported JSON lock schema."""
+    data = json.loads(content, object_pairs_hook=unique_fields, parse_constant=invalid_constant)
+    if kind == "Pipfile.lock":
+        return set(data.get("default", {}).keys()) | set(data.get("develop", {}).keys())
+    if kind == "composer.lock":
+        entries = json_array(data["packages"]) + json_array(data.get("packages-dev", []))
+        return {text_field(entry["name"]) for entry in entries}
+    if kind == "packages.lock.json":
+        return {name for group in data["dependencies"].values() for name in group}
+    if "packages" in data:
+        return npm_names(data["packages"])
+    return legacy_npm_names(data["dependencies"])
+
+
+def declared_names(path: Path, kind: str) -> set[str]:
+    """Read bounded lock data under the enclosing scan deadline."""
+    if kind not in PYTHON_LOCKS | JSON_LOCKS | {"Cargo.lock"}:
+        return set()
+    try:
+        content = read_bounded(path, MAX_LOCK_BYTES).decode("utf-8-sig")
+        if kind == "requirements.txt":
+            return requirement_names(content, path)
+        if kind in JSON_LOCKS:
+            return json_lock_names(content, kind)
+        return toml_names(content, kind)
+    except ScanError:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
+        raise ScanError(f"{path}: unreadable {kind}: {exc}") from exc
+
+
+def package_key(name: str, kind: str) -> str:
+    """Use PEP 503 normalization only for Python distributions."""
+    if kind in PYTHON_LOCKS:
+        return re.sub(r"[-_.]+", "-", name).lower()
+    if kind == "packages.lock.json":
+        return name.lower()
+    return name
+
+
 def require_coverage(locks: list[Lockfile], results: dict[Path, list[Package]]) -> None:
-    missing = [str(lock.path) for lock in locks if not results.get(lock.path)]
-    if missing:
-        raise ScanError(f"listed lock files with no packages in scanner output: {missing!r}")
+    """Require a result per file and account for every independently readable package."""
+    failures = []
+    for lock in locks:
+        kind = lock_format(lock)
+        reported = {package_key(pkg.name, kind) for pkg in results.get(lock.path, [])}
+        expected = {package_key(name, kind) for name in declared_names(lock.path, kind)}
+        if not reported:
+            failures.append(f"no packages in scanner output for {lock.path}")
+        if missing := expected - reported:
+            failures.append(f"{lock.path}: missing packages in scanner output: {sorted(missing)!r}")
+    if failures:
+        raise ScanError("; ".join(failures))
 
 
 def report_findings(results: dict[Path, list[Package]]) -> bool:
