@@ -1249,7 +1249,8 @@ class Forge:
             for i in self.installations
         ]
 
-    def repositories(self, header: str) -> dict:
+    def repositories(self, header: str, query: dict[str, list[str]]) -> dict:
+        """Serve one installation page, including any repeated entries in the listing."""
         kind = self.tokens[header.removeprefix("Bearer ")]
         assert kind[0] == "list", kind
         (inst,) = [i for i in self.installations if i["id"] == kind[1]]
@@ -1263,7 +1264,10 @@ class Forge:
             }
             for index, name in enumerate(inst["repos"])
         ]
-        return {"total_count": len(repos), "repositories": repos}
+        listing = repos + [repos[i] for i in inst.get("repeat_indices", [])]
+        size = int(query["per_page"][0])
+        start = (int(query["page"][0]) - 1) * size
+        return {"total_count": len(repos), "repositories": listing[start : start + size]}
 
     def repository_read(self, header: str, path: str) -> tuple[int, object]:
         """Metadata lookups use the live list token, including a moved repository's new path."""
@@ -1710,6 +1714,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_body(data)
 
     def _dispatch_app(self, path: str) -> bool:
+        """Serve app metadata, installations and repository pages."""
         if path == "/app":
             if not self.app_call():
                 self.answer(200, {"slug": "merge-train-app"})
@@ -1731,7 +1736,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.answer(200, self.server.forge.installation_list())
             return True
         if path == "/installation/repositories":
-            self.answer(200, self.server.forge.repositories(self.headers["Authorization"]))
+            query = parse_qs(urlsplit(self.path).query)
+            self.answer(200, self.server.forge.repositories(self.headers["Authorization"], query))
             return True
         if self.route in {RELEASE_NAME_ROUTE, RELEASE_ID_ROUTE}:
             self._get_repository(path)
@@ -2832,6 +2838,53 @@ def test_mostly_unread_threshold(tmp_path, monkeypatch, repositories, unread, ex
     assert mod.mostly_unread(result) == expected
 
 
+@pytest.mark.parametrize("unread", [["fleet/app", "fleet/second"], ["other", "fleet/app"]])
+def test_mostly_unread_with_refusal(tmp_path, monkeypatch, unread):
+    """A refusal makes the landing count unreliable for either kind of unread entry."""
+    mod = load_train(tmp_path, monkeypatch)
+    accounts = {"fleet": {"repositories": 3, "landed": 0, "refused": 1}}
+    if "other" in unread:
+        accounts["fleet"]["repositories"] = 2
+        accounts["other"] = "not read"
+    result = mod.SweepResult(accounts, [], ["fleet/third: refused"], [], [], [], [], unread)
+    assert mod.mostly_unread(result) is None
+
+
+def repeat_on_second_page(forge, name):
+    """Fill the first page with archived repositories and repeat one live ID on page two."""
+    installation = forge.installations[0]
+    names = installation["repos"]
+    for index in range(len(names), 100):
+        names.append(f"archived-{index}")
+        forge.archived.add(f"fleet/archived-{index}")
+    installation["repeat_indices"] = [names.index(name)]
+
+
+def test_duplicate_repository_page_entry_is_served_once(tmp_path):
+    """An ID on two installation pages gets one pull read and one table entry."""
+    forge = Forge(repository())
+    repeat_on_second_page(forge, "app")
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [(repo, v["after"]) for repo, v in forge.read_calls] == [("fleet/app", None)]
+    assert "| fleet | 1 | 0 | 0 | 0 |" in summary
+
+
+def test_duplicate_repository_does_not_hide_the_alert(tmp_path):
+    """Repeating the only readable repository cannot turn a majority into a tie."""
+    forge = two_repository_forge()
+    forge.read_statuses = {"fleet/app": [502] * 5, "fleet/second": [502] * 5}
+    forge.installations[0]["repos"].append("third")
+    forge.reads["fleet/third"] = [repository()]
+    repeat_on_second_page(forge, "third")
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "| fleet | 3 | 0 | 0 | 0 |" in summary
+    assert_unread_alert(done.stdout, summary, 2, 3)
+
+
 def test_mostly_unread_sweep_fails_with_alert(tmp_path):
     """Two exhausted pull reads fail the sweep without a refusal."""
     forge = two_repository_forge()
@@ -2878,6 +2931,26 @@ def test_unread_majority_with_a_landing_stays_green(tmp_path):
     assert done.stdout.count("::warning title=Merge train not read::") == 2
     assert "Alert:" not in summary
     assert "::error" not in done.stdout
+
+
+def test_landing_then_refusal_with_unread_majority_shows_no_false_alert(tmp_path):
+    """An exhausted issue scan after a merge must not imply that nothing landed."""
+    forge = two_repository_forge()
+    forge.read_statuses = {"fleet/app": [502] * 5, "fleet/second": [502] * 5}
+    forge.install(8, "other", third=[repository(pull(3, "CLEAN"))])
+    forge.rest_faults["Merged"] = [504] * 4
+    done, summary = train(tmp_path, forge, switch="on")
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("other/third", landed(3))]
+    assert forge.rest_faults["Merged"] == [504]
+    assert done.stdout.count("::warning title=Merge train not read::") == 2
+    assert "Refused:\n\n- other/third: graphql Merged:" in summary
+    assert re.search(
+        r"::error title=Merge train refused::other/third: graphql Merged: .*HTTP 504", done.stdout
+    )
+    assert "Alert:" not in summary
+    assert "Merge train mostly not read" not in done.stdout
 
 
 def test_unread_account_counts_toward_alert(tmp_path):

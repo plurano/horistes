@@ -2929,13 +2929,17 @@ def repositories(env, conf, installation, identity, started):
     """Served repositories, resolved release-off IDs and warnings, read with a read-only token.
 
     The first call fills identity with the bot login and id, using that token.
+    Keep the first entry for each repository ID across pages before filtering.
     """
     token = mint(env, conf, installation, LIST_RIGHTS)
     try:
         if not identity:
             with refuse_unread():
                 identity["bot_login"], identity["bot_id"] = bot_identity(env, conf, token)
-        listed = pages(env, token, "/installation/repositories", "repositories")
+        by_id = {}
+        for repo in pages(env, token, "/installation/repositories", "repositories"):
+            by_id.setdefault(repo["id"], repo)
+        listed = list(by_id.values())
         resolved, warnings = release_off_ids(env, conf, installation, token, listed, started)
     finally:
         revoke(env, token)
@@ -3180,7 +3184,12 @@ def release_summary(releases, off):
 
 
 def mostly_unread(result: SweepResult) -> str | None:
-    """Alert when no pull landed and most attempted entries went unread."""
+    """Alert when most attempts went unread and a complete tally shows no landings.
+
+    A refusal can occur after a merge but before its landing reaches the tally.
+    """
+    if result.refusals:
+        return None
     attempted = landed = 0
     for tally in result.accounts.values():
         if isinstance(tally, dict):

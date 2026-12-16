@@ -38,15 +38,40 @@ it can write to the repository. Treat an exhausted read that escapes `run()`
 or `close_issues()` as a refusal because a merge may already have landed.
 Keep the original cause, any page split and any unsigned bot entries.
 
-If the train lands nothing and more than half of the entries it attempts go
-unread, add an alert with both counts below the account table, emit an error
-and exit 1. Count each repository in the table once, including unread ones.
-An account whose repository listing failed transiently counts as one entry.
-The fleet watch detects a failed run, while individual warnings can go unseen.
+Across the pages of each installation's repository listing, keep the first
+entry for each repository ID in listing order. Then exclude archived and
+disabled repositories. A repeated ID can neither cause a second visit nor
+inflate the number of attempts. Count each attempted repository once, including
+unread ones. A transiently unread account listing counts as one attempt.
 
-Otherwise the sweep exits 0 unless there is a refusal. A refusal still produces
-an error and exit 1. Permanent failures and pull-page budget exhaustion remain
-refusals. Writes still run once.
+A refusal can prevent a repository from reporting a merge that already
+landed. In that case the tally may be incomplete, so report the refusal and
+exit 1 without a majority alert. Permanent failures and pull-page budget
+exhaustion remain refusals. Writes still run once.
+
+With no refusals, alert only if the train lands nothing and more than half
+of the attempted entries go unread. Show the unread and attempted counts
+below the account table, emit an error and exit 1. Otherwise exit 0.
+
+## Consequences
+
+The train does no work in an unread repository until a sweep can read it
+again. The previous behavior skipped the same work and failed the sweep.
+
+- An armed pull request can remain armed even when a
+  [code-scanning hold](0068-the-train-holds-on-failed-code-scanning.md)
+  calls for disarming it. If the forge requires the failing scan, it still
+  blocks the merge. If the scan is advisory, the pull request can land before
+  the train reads it again.
+- [Issue closing under ADR-0039](0039-the-merge-train-closes-the-issues-its-merges-name.md)
+  also waits, even for merges already made. The train can catch up only for
+  merges from the last seven days that are still among the ten most recently
+  updated merged pull requests. Issues outside either bound need manual
+  reconciliation.
+
+Each unread entry produces a warning annotation. The majority alert is a
+second defence when individual warnings go unseen. It fails the sweep so
+the fleet watch can detect it.
 
 ## Alternatives
 
@@ -73,6 +98,15 @@ the boundary.
   unread or a successful landing leaves the sweep green without an alert.
 - `test_mostly_unread_threshold` checks zero attempts, exactly half unread
   and one entry above half across repositories and an unread account.
+- `test_mostly_unread_with_refusal` checks that a refusal suppresses the
+  alert for unread repositories and for a mix of repository and account reads.
+- `test_landing_then_refusal_with_unread_majority_shows_no_false_alert`
+  checks that the forge records the merge and the failed issue scan produces
+  a refusal and exit 1 without a summary alert or error about zero landings.
+- `test_duplicate_repository_page_entry_is_served_once` checks one pull
+  read and one table count for a repository listed on two pages.
+- `test_duplicate_repository_does_not_hide_the_alert` checks that repeating
+  the readable repository still triggers the alert for two unread out of three.
 - `test_exhausted_installation_read_refusal_stays_on_one_line` and
   `test_exhausted_identity_read_still_fails` check exit 1 when a shared
   prerequisite fails.
