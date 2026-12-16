@@ -19,6 +19,21 @@ MAX_CELLS = 32
 MAX_SNIPPET = 160
 COMPLETED_STATES = frozenset({"COMMENTED", "APPROVED", "CHANGES_REQUESTED"})
 
+COPILOT_QUOTA = (
+    "Copilot was unable to review this pull request because the user "
+    "who requested the review has insufficient remaining quota"
+)
+COPILOT_RETRY = "Try requesting a review at a lower effort level."
+COPILOT_QUOTA_EXPLANATIONS = (
+    COPILOT_RETRY,
+    (
+        "An organization owner can choose the repository organization as the billing source "
+        "for reviews requested by members with a paid Copilot license. "
+        "[Learn about Copilot code review billing]"
+        "(https://docs.github.com/en/copilot/concepts/agents/code-review#code-review-usage)."
+    ),
+)
+
 PRE_MERGE_MARKER = re.compile(r"pre[-_ ]merge[-_ ]checks", re.I)
 STATUS_CELL_RE = re.compile(
     r"pre-merge-checks-(passed|warning|failed)\.svg|!\[(passed|warning|failed)\]",
@@ -34,9 +49,7 @@ LIMIT_NOTICE_RE = re.compile(
     r"|(?P<paused>reviews[ \t]+paused)"
     r"|(?P<allowance>(?:Included review availability:[^\r\n]*;[ \t]*)?"
     r"0[ \t]+remain[ \t]+after[ \t]+this[ \t]+review)"
-    r"|Copilot was unable to review this pull request because the user "
-    r"who requested the review has "
-    r"insufficient remaining quota)"
+    rf"|(?P<quota>{re.escape(COPILOT_QUOTA)}))"
     r"(?:\*\*)?(?:[.!:](?:[ \t]|\r?$)|[ \t]*\r?$)"
 )
 PAUSED_START = "<!-- This is an auto-generated comment: review paused by coderabbit.ai -->"
@@ -466,6 +479,41 @@ def _sourcery_budget_exempt(comment: dict, head: str, evidence: list, node: dict
     return bool(coderabbit and _sourcery_budget_skip_on_head(head_checks))
 
 
+def _copilot_quota_notice_only(body: str) -> bool:
+    """Accept the original one-line retry or a quota sentence with known explanation lines."""
+    body = body.strip()
+    sentence = COPILOT_QUOTA + "."
+    if body == f"{sentence} {COPILOT_RETRY}":
+        return True
+    lines = body.split("\n", MAX_LINES)
+    if len(lines) > MAX_LINES or lines[0].strip() != sentence:
+        return False
+    for line in lines[1:MAX_LINES]:
+        text = line.strip()
+        if text and text not in COPILOT_QUOTA_EXPLANATIONS:
+            return False
+    return True
+
+
+def _copilot_quota_exempt(comment: dict, head: str, evidence: list, node: dict) -> bool:
+    """Clear Copilot's quota notice only when CodeRabbit completed the exact head."""
+    login = _login(comment).lower().removesuffix("[bot]")
+    if login != "copilot-pull-request-reviewer":
+        return False
+    # review_incomplete normalizes the head for other notice types.
+    if node.get("headRefOid") != head or not re.fullmatch(r"[0-9a-f]{40}", head):
+        return False
+    if not _copilot_quota_notice_only(str(comment.get("body") or "")):
+        return False
+    if _coderabbit_evidence_on_head(evidence):
+        return True
+    head_checks = node.get("headChecks")
+    commit = _head_checks_commit(head_checks)
+    if commit is None or commit.get("oid") != head:
+        return False
+    return _coderabbit_check_on_head(head_checks)
+
+
 def _notice_holds(
     comment: dict, head: str, last_commit, evidence: list, node: dict | None = None
 ) -> bool:
@@ -490,7 +538,10 @@ def _notice_holds(
         return False
     holds = allowance or paused or names_head or when >= last_commit
     pr = node if isinstance(node, dict) else {}
-    if holds and _sourcery_budget_exempt(comment, head, evidence, pr):
+    if holds and (
+        _sourcery_budget_exempt(comment, head, evidence, pr)
+        or _copilot_quota_exempt(comment, head, evidence, pr)
+    ):
         return False
     return holds
 

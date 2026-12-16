@@ -72,9 +72,9 @@ pins a full commit of the default branch
 | `.github/workflows/workflow-check.yml` | lint of the caller's workflows with actionlint and pin check of outside actions and called workflows with zizmor ([ADR-0057](docs/adr/0057-a-shared-workflow-check.md)) | `runner` (label, default `ubuntu-26.04`, the newest working image) | `<calling job> / Workflow check` | `pypi.org`, `files.pythonhosted.org` until 2027-01-20 ([ADR-0005](docs/adr/0005-host-exception-with-an-end.md), [ADR-0057](docs/adr/0057-a-shared-workflow-check.md)); the zizmor and PyYAML wheels are hash-pinned |
 | `.github/workflows/scorecard.yml` | the supply-chain checks of the OpenSSF Scorecard action, reported to code scanning and kept as the artifact `scorecard-result` | `outside_hosts` (boolean, default false: the run fails, [ADR-0026](docs/adr/0026-a-call-that-analyses-nothing-fails.md)); `publish` (boolean, default false). The repository's own caller and the consumer template enable both inputs for public repositories, publishing the result under the caller's name ([ADR-0115](docs/adr/0115-scorecard-callers-publish-by-visibility.md)) | `<calling job> / Public repository`, `<calling job> / Analysis`; with `outside_hosts` false, `Analysis` is the failed refusal and the analysis job reports as `Analysis (not started)` | with `outside_hosts`: `www.bestpractices.dev`, `api.deps.dev`, `api.osv.dev`, `oss-fuzz-build-logs.storage.googleapis.com`; with `publish`: `api.scorecard.dev`, `fulcio.sigstore.dev`, `rekor.sigstore.dev`, `tuf-repo-cdn.sigstore.dev` ([ADR-0013](docs/adr/0013-scorecard-behind-a-switch.md)) |
 | `.github/workflows/draft-release.yml` | creates a draft release for a pushed tag from an artifact holding the release files | `runner` (label, default `ubuntu-26.04`); `artifact` (name of the artifact holding the files, default `release-files`) | `<calling job> / Store the files in a draft release` | none |
-| `.github/workflows/release-please.yml` | proposes release pull requests and creates forge releases from Conventional Commits through a GitHub App token ([ADR-0056](docs/adr/0056-release-please-and-the-commit-hook-are-shared.md)); the release commit is written by the app, so the caller's config sets a top-level `signoff` to the app bot's commit address (`<app-slug>[bot] <<user id>+<app-slug>[bot]@users.noreply.github.com>`), else a commit-message check that requires `Signed-off-by` refuses the release pull request | `runner` (label, default `ubuntu-26.04`); `app_client_id` (required); `config_file` (default `release-please-config.json`); `manifest_file` (default `.release-please-manifest.json`); secret `app_private_key` (required) | `<calling job> / Release please`, never a check of a pull request | none |
+| `.github/workflows/release-please.yml` | proposes release pull requests and creates forge releases from Conventional Commits through a GitHub App token ([ADR-0056](docs/adr/0056-release-please-and-the-commit-hook-are-shared.md)); the release commit is written by the app, so the caller's config sets a top-level `signoff` to the app bot's commit address (`<app-slug>[bot] <<user id>+<app-slug>[bot]@users.noreply.github.com>`), else a commit-message check that requires `Signed-off-by` refuses the release pull request; the workflow output `prs_created` is "true" when a release pull request was opened or updated | `runner` (label, default `ubuntu-26.04`); `app_client_id` (required); `config_file` (default `release-please-config.json`); `manifest_file` (default `.release-please-manifest.json`); `issues_permission` (default `write`; an empty string asks for no issues scope, for a release app installed without it, [ADR-0123](docs/adr/0123-a-release-please-caller-sets-the-issues-scope-and-reads-prs-created.md)); secret `app_private_key` (required) | `<calling job> / Release please`, never a check of a pull request | none |
 | `.github/workflows/hook-copy.yml` | verifies that the caller's copy of the commit-msg hook files matches the repository source at the pinned commit and passes its test suite ([ADR-0056](docs/adr/0056-release-please-and-the-commit-hook-are-shared.md)) | `runner` (label, default `ubuntu-26.04`); `hooks_path` (default `.config/hooks`) | `<calling job> / Hook copy` | none |
-| `.github/workflows/merge-train.yml` | in every repository the merge-train app is installed on, lands one clean pull request (through the merge queue where the default branch has one) or updates the next one by merge ([ADR-0029](docs/adr/0029-a-forge-app-drives-the-merge-train.md), [ADR-0034](docs/adr/0034-the-merge-train-queues-where-the-branch-has-a-merge-queue.md), [ADR-0037](docs/adr/0037-the-merge-train-writes-the-squash-message.md), [ADR-0039](docs/adr/0039-the-merge-train-closes-the-issues-its-merges-name.md), [ADR-0040](docs/adr/0040-the-merge-train-leaves-a-release-to-its-writer.md), [ADR-0041](docs/adr/0041-the-merge-train-refreshes-a-draft-stopped-pull-request.md), [ADR-0062](docs/adr/0062-dependency-updates-wait-while-a-security-update-is-open.md), [ADR-0067](docs/adr/0067-the-train-settles-reviews-before-landing.md), [ADR-0068](docs/adr/0068-the-train-holds-on-failed-code-scanning.md), [ADR-0070](docs/adr/0070-the-train-holds-on-unanswered-review-bodies.md), [ADR-0076](docs/adr/0076-train-holds-on-a-required-status.md), [ADR-0079](docs/adr/0079-dependency-updates-wait-while-a-session-pull-request-lands.md), [ADR-0080](docs/adr/0080-the-train-outlasts-transient-forge-errors.md), [ADR-0090](docs/adr/0090-the-train-holds-on-an-incomplete-review.md), [ADR-0092](docs/adr/0092-the-train-requires-a-completed-review-on-the-head.md), [ADR-0093](docs/adr/0093-a-person-commit-ends-the-dependency-exemption.md), [ADR-0094](docs/adr/0094-the-review-settle-rule-leaves-the-rules-step.md), [ADR-0096](docs/adr/0096-the-release-labels-module-leaves-the-release-step.md)) | `app_client_id` (required); `runner` (required, needs python3 and openssl); `switch` (default `on`); `merge_method` (default `SQUASH`); `accept_states` (default empty); `min_age_days` (default 3); `hold_labels` (default `hold,do-not-merge,planted`, one line of at most 4096 characters); `dependency_branches` (default `renovate/ dependabot/`); `regenerate_label` (default `rebase`, empty turns the recreate request off); `onboarding_branches` (default `renovate/configure`, exact head names; an unsigned head of these is never asked to be recreated); `person_branches` (default `release-please--`); `release_off` (default empty); `release_workflow` (default `merge-train-release.yml`); `security_labels` (default `security`); `required_status`, `review_bots`, `session_authors` (default empty); `session_hold_hours` (default 4, whole hours 1–48); secret `app_private_key` | `<calling job> / Merge train`, never a check of a pull request | none |
+| `.github/workflows/merge-train.yml` | in every repository the merge-train app is installed on, lands one clean pull request (through the merge queue where the default branch has one) or updates the next one by merge ([ADR-0029](docs/adr/0029-a-forge-app-drives-the-merge-train.md), [ADR-0034](docs/adr/0034-the-merge-train-queues-where-the-branch-has-a-merge-queue.md), [ADR-0037](docs/adr/0037-the-merge-train-writes-the-squash-message.md), [ADR-0039](docs/adr/0039-the-merge-train-closes-the-issues-its-merges-name.md), [ADR-0040](docs/adr/0040-the-merge-train-leaves-a-release-to-its-writer.md), [ADR-0041](docs/adr/0041-the-merge-train-refreshes-a-draft-stopped-pull-request.md), [ADR-0062](docs/adr/0062-dependency-updates-wait-while-a-security-update-is-open.md), [ADR-0067](docs/adr/0067-the-train-settles-reviews-before-landing.md), [ADR-0068](docs/adr/0068-the-train-holds-on-failed-code-scanning.md), [ADR-0070](docs/adr/0070-the-train-holds-on-unanswered-review-bodies.md), [ADR-0076](docs/adr/0076-train-holds-on-a-required-status.md), [ADR-0079](docs/adr/0079-dependency-updates-wait-while-a-session-pull-request-lands.md), [ADR-0080](docs/adr/0080-the-train-outlasts-transient-forge-errors.md), [ADR-0090](docs/adr/0090-the-train-holds-on-an-incomplete-review.md), [ADR-0092](docs/adr/0092-the-train-requires-a-completed-review-on-the-head.md), [ADR-0093](docs/adr/0093-a-person-commit-ends-the-dependency-exemption.md), [ADR-0094](docs/adr/0094-the-review-settle-rule-leaves-the-rules-step.md), [ADR-0096](docs/adr/0096-the-release-labels-module-leaves-the-release-step.md)) | `app_client_id` (required); `runner` (required, needs python3 and openssl); `switch` (default `on`); `merge_method` (default `SQUASH`); `accept_states` (default empty); `min_age_days` (default 3); `release_age_repositories` (default empty); `hold_labels` (default `hold,do-not-merge,planted`, one line of at most 4096 characters); `dependency_branches` (default `renovate/ dependabot/`); `regenerate_label` (default `rebase`, empty turns the recreate request off); `onboarding_branches` (default `renovate/configure`, exact head names; an unsigned head of these is never asked to be recreated); `person_branches` (default `release-please--`); `ready_batch` (default 1, whole number 1–100, held drafts marked ready per sweep); `release_off` (default empty); `release_workflow` (default `merge-train-release.yml`); `security_labels` (default `security`); `required_status`, `review_bots`, `session_authors` (default empty); `session_hold_hours` (default 4, whole hours 1–48); secret `app_private_key` | `<calling job> / Merge train`, never a check of a pull request | none |
 | `.github/workflows/merge-train-release.yml` | release fan-out in a separate run dispatched by the train job after uploading a nonempty release list, while the train run may still be in progress ([ADR-0098](docs/adr/0098-the-release-fan-out-runs-in-its-own-workflow-run.md)) | `train_run_id`, `runner` and `app_client_id` (required); `train_workflow` (default `merge-train.yml`); `artifact_id` (default empty, set by the train); `release_max_parallel` (default 3, whole number 1–3); secret `app_private_key` | `<calling job> / Release pull request and release`, never a check of a pull request | none |
 
 The licence job reads the contents and takes no secret; the caller grants
@@ -151,9 +151,15 @@ and the train refuses a shorter one before any call. `check_app_key` in
 tools/merge_train.py enforces this and refuses a non-RSA key too, verified by
 the key tests in tests/test_merge_train.py. For each repository the
 job mints a token limited to that repository, with `contents: write`,
-`pull_requests: write`, `workflows: write` and `checks: read`, and revokes
+`pull_requests: write`, `workflows: write`, `actions: write` where granted
+(else `actions: read`) and `checks: read`, and revokes
 it when the repository is done; only when an issue is to be closed, a
 second token for that repository carries `issues: write` alone.
+When a hold releases drafts, `ready_batch` (default 1, whole number 1–100)
+caps the `READY` writes in a repository per sweep to `ready_batch` minus the
+repository's queued workflow runs, and the train cancels not-started workflow
+runs on held drafts
+([ADR-0106](docs/adr/0106-the-train-cancels-queued-runs-on-a-held-draft.md)).
 GITHUB_TOKEN gets `actions: write` only, to dispatch the release caller from the
 train job that already holds the app key. A run lands at most one pull request per
 repository: the oldest the forge reports CLEAN, through the merge call with
@@ -192,6 +198,14 @@ uses `workflow_dispatch` with a required string `train_run_id` input and grants
 `actions: read` to read the train run and artifact; a person with write access may
 dispatch it by hand with a train run id, and its release legs use the app token
 limited to each repository.
+Set `release_age_repositories` to a space-separated list of repositories to
+measure dependency age from the proposed releases. The train reads the root
+`Cargo.lock` at the merge base and proposed head and verifies the name, version,
+checksum and publication time of each changed crate against crates.io. A mixed
+or unsupported change, yanked crate, unavailable record or fresh release holds
+the update. The train checks the exact head again after it changes. Other
+repositories keep their current age policy.
+
 The `release_off` input accepts at most 50 space-separated `owner/name` entries.
 Opt-outs follow repository transfers and renames through forge metadata; the
 summary names each opted-out repository by its current full name. Once another
@@ -227,6 +241,31 @@ pushes until the same reviewer covers the head with a completed formal review of
 the head, a reviewed range ending at the head, or a later pause summary naming
 the full head as last reviewed commit
 ([ADR-0093](docs/adr/0093-a-person-commit-ends-the-dependency-exemption.md)).
+
+Review settling holds a pull request while a `COMMENTED` or `CHANGES_REQUESTED`
+head review that is not a response is at or after the last push or response
+([ADR-0067](docs/adr/0067-the-train-settles-reviews-before-landing.md)).
+On a person's pull request, reviews by the author are responses and reviews by
+anyone else can hold. On an app pull request, only a person's approval, or a
+person's `COMMENTED` review with an empty body whose comments are all fetched
+thread replies, is a response; any other review can hold
+([ADR-0081](docs/adr/0081-a-person-review-answers-an-app-pull-request.md)).
+Every such review counts, including a bot follow-up that only replies inside a
+thread the author already resolved and raises nothing new. The train query
+reads no thread state, and the forge's GraphQL API gives no time at which a
+thread was resolved, so the train cannot tell such a follow-up from a new
+finding. The sweep summary then shows `review settle: review at <time> on head,
+last response at <time>`. To clear it, on a person's pull request the author
+posts one closing reply in that thread on the same head, with no new claim,
+question or mention, so the bot has nothing to answer; on an app pull request a
+person posts that reply with the same constraints, and it must arrive as a
+`COMMENTED` review with an empty body whose comments are all thread replies the
+train query fetched in full (`_thread_replies_only` in `tools/review_state.py`).
+The reply moves the last response past the follow-up; a
+further bot review on the head holds again.
+`test_planted_review_settle_holds_unaddressed_review` and
+`test_planted_review_settle_allows_after_reply` in `tests/test_merge_train.py`
+cover both sides.
 
 Review settling and the dependency exemption live in `tools/review_state.py`;
 the generated rules import them to keep the workflow step below its script cap.
@@ -296,6 +335,8 @@ the landing, and the queue holds each pull request on its own only with its
 | :--- | :--- | :--- | :--- | :--- |
 | `actions/verified-download/action.yml` | bounded, digest-verified release download over HTTPS; a failed `github.com` release download falls back to `gh release download` ([ADR-0058](docs/adr/0058-shared-installer-actions.md), [ADR-0071](docs/adr/0071-a-failed-release-download-falls-back-to-the-forge-api.md)) | `url` (required); `sha256` (required); `output` (required); `max-bytes` (default `33554432`); `timeout-seconds` (default `120`) | `lib` (absolute path of `verified-download.sh`) | host of `url` (HTTPS only); `api.github.com` on the fallback |
 | `actions/install-gitleaks/action.yml` | installs pinned Gitleaks release binary after SHA-256 verification on Linux/x86_64 ([ADR-0058](docs/adr/0058-shared-installer-actions.md), [ADR-0071](docs/adr/0071-a-failed-release-download-falls-back-to-the-forge-api.md)) | `version` (required, no leading `v`); `sha256` (required); `install-dir` (required) | `path` (absolute path of installed `gitleaks` binary) | `github.com`; `api.github.com` on the fallback |
+| `actions/rust-mutation/action.yml` | runs the installed `cargo-mutants` on changed Rust lines and writes the counts and missed mutants to the step summary | `base-sha` and `head-sha` (required; both commits and their merge base must be available in the checkout) | none | Cargo dependency sources used by the consumer build |
+| `actions/docker-hub-mirror/action.yml` | merges a pull-through mirror into `/etc/docker/daemon.json` and restarts Docker so `docker.io` pulls go through the mirror, preserving existing daemon settings | `mirror` (default empty: the script's default `https://mirror.gcr.io`) | none | host of `mirror` and the runner's Docker daemon (`sudo`, Linux only; skips on other runners or without `docker`) |
 
 ## Layout
 
@@ -403,6 +444,7 @@ The rendered licence caller skips its job on a draft and reports the draft.
 
 ```toml
 RunnerTag = "ubuntu-26.04"
+DefaultBranch = "main"
 
 [Shared]
 Repository = "owner/name"
@@ -413,6 +455,8 @@ Version = "<the version that commit carries, written as a comment>"
 CopyrightText = "2026 Owner <owner@example.org>"
 Identifier = "EUPL-1.2"
 ```
+
+The licence caller uses `DefaultBranch` as its literal push branch. Existing contexts that omit it continue to use `main`.
 
 Every rendered caller starts with the consumer's own licence header, written
 from `.Licence`, so the consumer's licence check accepts the file
@@ -734,9 +778,10 @@ and reports to the forge's code scanning ([ADR-0043](docs/adr/0043-codeql-report
 | base | `config:recommended` |
 | commits of the bot | carry the sign-off line (`:gitSignOff`) |
 | waiting time after a release | three days; none for a fix of a known vulnerability, own releases or container image digest updates; forks of outside projects keep three days |
+| update batching | non-major updates (including pin updates) share one weekly batch per manager (Monday before 04:00 UTC); outside that window Renovate changes an open batch branch only after a requested rebase or when the branch is selected, on the Dependency Dashboard or in the global `checkedBranches` option, while the merge train may still merge the default branch into it; a repository rule that names its own group keeps its own branch; a rule with a templated group name such as `{{manager}} tooling` sets its own `groupSlug`. A major update and an own release stay their own proposals; a vulnerability fix stays its own proposal (`batch_problems`, `consumer_group_problems`, `templated_group_slug_problems`, `test_planted_batch_f_vulnerability_group_is_refused`, and `test_a_vulnerability_fix_skips_the_waiting_time` in `tests/test_update_bot.py`; [ADR-0099](docs/adr/0099-non-major-updates-wait-for-a-weekly-batch-per-manager.md)). |
 | merge by the bot | never |
 | after a Go module update | `go mod tidy` (`gomodTidy`) |
-| pull request body | `prHeader` adds the description and verification checklist; every box stays unticked, and every heading carries text beyond blanks and HTML comments (`pr_header_problems` in `tests/test_update_bot.py`). The header matches the template that `praetorctl adopt` ships. A repository with a different template sets its own `prHeader` in its `renovate.json`. |
+| pull request body | Shared preset: `prHeader` adds a neutral description and checklist that names no command (`neutral_header_problems` in `tests/test_update_bot.py`; [ADR-0121](docs/adr/0121-the-shared-update-header-names-no-command.md)). This repository sets its own `prHeader` in `renovate.json` so the header matches `.github/pull_request_template.md` (`pr_header_problems`). Every box stays unticked; every heading carries text beyond blanks and HTML comments. |
 | the machine a job runs on | not proposed |
 
 Own releases skip the waiting time; forks of outside projects keep three days
@@ -745,6 +790,11 @@ update of a container image skips the waiting time too, because a re-pushed tag
 restarts it; version updates of outside images keep three days, and the last
 package rule keeps fork image digests at three days
 ([ADR-0078](docs/adr/0078-docker-digest-updates-wait-for-no-release-age.md)).
+Version updates of outside images on GHCR, Quay, ECR, or other registries
+other than Docker Hub carry no release timestamp in Renovate; they stay pending
+under the default `timestamp-required` behaviour until a person requests them
+on the Dependency Dashboard ([ADR-0117](docs/adr/0117-undated-images-outside-docker-hub-keep-the-waiting-time.md)).
+Fork image digests still keep three days through the last package rule.
 The digest rule adds a `prBodyNotes` explanation to the proposal.
 
 A fix of a known vulnerability skips the waiting time
@@ -757,6 +807,15 @@ Renovate learns of the vulnerability from the OSV database
 from the forge (`vulnerabilityAlerts`). For the Go standard library it reads the
 `toolchain` line of `go.mod`, not the `go` line: a Go repository without a
 `toolchain` line receives a standard-library fix only after the waiting time.
+For a Go module a fix found in the OSV database may move the required version
+itself (`gomod` `vulnerabilityAlerts.rangeStrategy` `auto`), since `go.mod`
+holds no locked version and the default `update-lockfile` drops a fix of a
+pseudo-version requirement
+([ADR-0120](docs/adr/0120-a-go-vulnerability-fix-may-move-the-required-version.md)).
+A fix from the forge's Dependabot alerts is built from the top-level block:
+the Go setting does not reach it, and it keeps `update-lockfile`. Renovate's
+validator warns about the Go setting; the preset check below takes it out
+first.
 
 After a Go module update Renovate runs `go mod tidy` (`postUpdateOptions`,
 [ADR-0051](docs/adr/0051-a-go-module-update-is-tidied.md)), so the proposal
@@ -826,18 +885,32 @@ Such a repository names both presets:
   would receive no toolchain proposal, and nothing reports that.
 
 Check a changed preset before it is merged, with the validator that ships in
-the Renovate image:
+the Renovate image. The validator warns about the Go block of `default.json`
+that Renovate applies
+([ADR-0120](docs/adr/0120-a-go-vulnerability-fix-may-move-the-required-version.md)),
+and any warning makes it exit 1. The check therefore takes the block out when
+it holds exactly the reviewed value, which `tests/test_update_bot.py` pins,
+and validates the rest:
 
 ```sh
-docker run --rm --network=none -v "$PWD:/data:ro" -w /data \
-  --entrypoint renovate-config-validator renovate/renovate:<release> \
-  --strict --no-global default.json settings-sync.json renovate.json
+d=$(mktemp -d) && chmod 755 "$d" &&
+  jq 'if .gomod.vulnerabilityAlerts == {"rangeStrategy": "auto"}
+      then del(.gomod.vulnerabilityAlerts) else . end' \
+    default.json >"$d/default.json" &&
+  cp settings-sync.json renovate.json "$d/" &&
+  docker run --rm --network=none -v "$d:/data:ro" -w /data \
+    --entrypoint renovate-config-validator renovate/renovate:<release> \
+    --strict --no-global default.json settings-sync.json renovate.json
 ```
 
-`--no-global` makes it read the files as repository configuration. The
-planted files `tests/fixtures/update-bot/planted-preset.json` and
+`--no-global` makes it read the files as repository configuration. Each step
+runs only when the one before succeeded: `jq` writes the first document of a
+file before it fails on trailing text, and the check must not validate that
+part alone. A Go block with any other value reaches the validator and fails
+the check. The planted
+files `tests/fixtures/update-bot/planted-preset.json` and
 `tests/fixtures/update-bot/planted-settings-sync.json` must each fail the
-same command.
+same command in place of the file they plant.
 
 ## Licence
 

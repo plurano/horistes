@@ -55,6 +55,7 @@ SHARED = {
     "minimumReleaseAge",
     "osvVulnerabilityAlerts",
     "vulnerabilityAlerts",
+    "gomod",
     "automerge",
     "gitIgnoredAuthors",
     "postUpdateOptions",
@@ -71,6 +72,11 @@ RULE = {
     "matchPackageNames",
     "minimumReleaseAge",
     "prBodyNotes",
+    # Shared batching and the later own-release exceptions belong in the preset.
+    "groupName",
+    "groupSlug",
+    "schedule",
+    "updateNotScheduled",
 }
 # The fleet organisations whose own releases wait for no release age.
 ORGS = (
@@ -105,6 +111,13 @@ SECURITY_LABEL = "security"
 # train never updates there (ADR-0044), so the fix would wait for a person.
 REBASE = "behind-base-branch"
 VULNERABILITY = {"minimumReleaseAge": None, "addLabels": [SECURITY_LABEL], "rebaseWhen": REBASE}
+# go.mod holds no locked version, so the block's default `update-lockfile` drops
+# a fix of a pseudo-version requirement with the skip reason `invalid-value`;
+# `auto` lets the fix move the requirement (ADR-0120). The only manager key the
+# preset holds: Renovate merges it onto the top-level block for Go modules alone.
+# The validator warns about it in this file, not in a repository that extends the
+# preset; the README preset check takes out exactly this value before validating.
+GO_VULNERABILITY = {"vulnerabilityAlerts": {"rangeStrategy": "auto"}}
 # Renovate 44 runs `go mod tidy` after a gomod update only with this option
 # (lib/modules/manager/gomod/artifacts.ts); without it a go.sum misses the hash
 # of a newly needed module.
@@ -112,6 +125,12 @@ TIDY = "gomodTidy"
 # The keys both files may hold: Renovate appends these lists, the repository's
 # entries behind the preset's.
 APPENDED = {"$schema", "extends", "packageRules"}
+# Keys a repository replaces with its own value; the same value in both files is still refused.
+REPLACED = {"prHeader"}
+COMMAND_CHECKLIST_ITEMS = (
+    "- [ ] Local verification passed: `make verify-all`",
+    "- [ ] Agent contexts in sync: `standardsctl compile-context --verify`",
+)
 # The settings-sync preset: the managers it switches off, and the one block
 # such a manager may hold. Allow-lists again: a misspelt manager is an unknown
 # key here, and a block that does more than switch off is refused.
@@ -194,6 +213,11 @@ def outside_the_preset(preset: dict) -> list[str]:
         out += [f"packageRules[{number}].{key}" for key in sorted(set(rule) - RULE)]
     alerts = preset.get("vulnerabilityAlerts", {})
     out += [f"vulnerabilityAlerts.{key}" for key in sorted(set(alerts) - set(VULNERABILITY))]
+    gomod = preset.get("gomod", {})
+    out += [f"gomod.{key}" for key in sorted(set(gomod) - set(GO_VULNERABILITY))]
+    go_alerts = gomod.get("vulnerabilityAlerts", {})
+    allowed = set(GO_VULNERABILITY["vulnerabilityAlerts"])
+    out += [f"gomod.vulnerabilityAlerts.{key}" for key in sorted(set(go_alerts) - allowed)]
     return out
 
 
@@ -218,6 +242,15 @@ def stale_vulnerability_fix(preset: dict) -> list[str]:
     return [] if rebase == REBASE else ["vulnerabilityAlerts.rebaseWhen"]
 
 
+def skipped_go_vulnerability_fix(preset: dict) -> list[str]:
+    """What leaves a fix of a Go module vulnerability on the lock-file range strategy."""
+    alerts = preset.get("gomod", {}).get("vulnerabilityAlerts", {})
+    wanted = GO_VULNERABILITY["vulnerabilityAlerts"]["rangeStrategy"]
+    if alerts.get("rangeStrategy") == wanted:
+        return []
+    return ["gomod.vulnerabilityAlerts.rangeStrategy"]
+
+
 def untidy_go_update(preset: dict) -> list[str]:
     """What leaves a Go module update without running go mod tidy."""
     options = preset.get("postUpdateOptions")
@@ -228,7 +261,8 @@ def untidy_go_update(preset: dict) -> list[str]:
 
 def said_twice(config: dict, preset: dict) -> list[str]:
     """The keys a repository's own file repeats from the preset it extends."""
-    return sorted((set(config) & set(preset)) - APPENDED)
+    shared = (set(config) & set(preset)) - APPENDED
+    return sorted(key for key in shared if key not in REPLACED or config[key] == preset[key])
 
 
 def outside_settings_sync(preset: dict) -> list[str]:
@@ -239,6 +273,45 @@ def outside_settings_sync(preset: dict) -> list[str]:
 
 MAX_RULES = 50
 MAX_PATTERNS = 50
+
+# Fixed probes cover each manager, all non-major boundaries, and own releases.
+BATCH_SCHEDULE = ["* 0-3 * * 1"]
+BATCH_OUTSIDE = (
+    ("github-actions", "github-tags", "actions/checkout", "digest"),
+    ("pip-compile", "pypi", "ruff", "patch"),
+    ("gomod", "go", "golang.org/x/net", "minor"),
+    ("npm", "npm", "@types/node", "pin"),
+    ("dockerfile", "docker", "docker.io/library/python", "digest"),
+    ("custom.regex", "github-release-attachments", "rhysd/actionlint", "patch"),
+    ("github-actions", "github-tags", "actions/checkout", "pinDigest"),
+)
+# The pinDigest row is a boundary that majors do not repeat.
+BATCH_MAJOR = BATCH_OUTSIDE[:-1]
+BATCH_OWN = (
+    ("github-actions", "github-tags", "plurano/horistes", "digest"),
+    ("gomod", "go", "github.com/golusoris/x", "minor"),
+    ("dockerfile", "docker", "ghcr.io/vmafx/img", "digest"),
+    ("npm", "npm", "@jellysin/pkg", "patch"),
+    ("github-actions", "github-tags", "lusoris/llama-swap", "minor"),
+)
+BATCH_CASES = (
+    *(
+        (
+            f"outside:{manager}:{kind}",
+            (manager, source, package, kind),
+            (f"{manager} non-major", BATCH_SCHEDULE),
+        )
+        for manager, source, package, kind in BATCH_OUTSIDE
+    ),
+    *(
+        (f"major:{manager}", (manager, source, package, "major"), (None, None))
+        for manager, source, package, _ in BATCH_MAJOR
+    ),
+    *(
+        (f"own:{source}:{package}", (manager, source, package, kind), (None, []))
+        for manager, source, package, kind in BATCH_OWN
+    ),
+)
 
 
 def _glob_to_regex(glob: str) -> str:
@@ -319,6 +392,291 @@ def release_age(
         if "minimumReleaseAge" in rule:
             current_age = rule["minimumReleaseAge"]
     return current_age
+
+
+def _batch_rule_matches(
+    rule: dict, manager: str, datasource: str, package: str, update_type: str
+) -> bool:
+    """Match the selectors used by the batching and own-release rules."""
+    fields = (
+        ("matchManagers", manager),
+        ("matchDatasources", datasource),
+        ("matchUpdateTypes", update_type),
+    )
+    return all(value in rule.get(key, [value]) for key, value in fields) and patterns_match(
+        rule.get("matchPackageNames", ["*"]), package
+    )
+
+
+def batch(
+    preset: dict, manager: str, datasource: str, package: str, update_type: str
+) -> tuple[str | None, list | None]:
+    """Emulate later matching rules overriding groupName and schedule.
+
+    Like release_age, skip rules carrying enabled: the preset uses it only
+    to switch updates off.
+    """
+    rules = preset.get("packageRules", [])
+    if len(rules) > MAX_RULES:
+        raise ValueError(f"preset has {len(rules)} packageRules, at most {MAX_RULES} supported")
+    current = {}
+    for rule in rules[:MAX_RULES]:
+        if "enabled" in rule:
+            continue
+        if not _batch_rule_matches(rule, manager, datasource, package, update_type):
+            continue
+        for key in ("groupName", "schedule"):
+            if key in rule:
+                current[key] = rule[key]
+    group = current.get("groupName")
+    if group is not None:
+        group = group.replace("{{manager}}", manager)
+    return group, current.get("schedule")
+
+
+def batch_problems(preset: dict) -> list[str]:
+    """Named dependencies whose batching differs from the fixed probe table."""
+    return [
+        name for name, dependency, expected in BATCH_CASES if batch(preset, *dependency) != expected
+    ]
+
+
+_PIN_TYPE_DEFAULTS = {"groupName": "Pin Dependencies", "groupSlug": "pin-dependencies"}
+
+_SLUGIFY_REMOVE = re.compile(r"[^\w\s$*_+~.()\'\"!\-:@]+")
+_SLUGIFY_MAPPED = frozenset("$%&<>|")
+
+
+def _slugify(text: str) -> str:
+    """Match slugify 1.6.9 with ``lower: true`` on ASCII text it does not map.
+
+    slugify first replaces ``$ % & < > |`` and non-ASCII letters through its
+    charMap (``$`` becomes ``dollar``); such text is refused, not guessed.
+    """
+    if not text.isascii() or _SLUGIFY_MAPPED.intersection(text):
+        raise ValueError(f"slugify maps a character of {text!r}; measure it first")
+    cleaned = _SLUGIFY_REMOVE.sub("", text)
+    return re.sub(r"\s+", "-", cleaned.strip()).lower()
+
+
+def _branch_topic(manager: str, group_name: str | None, group_slug: str | None) -> str | None:
+    """Lower-case branch topic from Renovate groupName / groupSlug template fields."""
+    if group_name is None:
+        return None
+    resolved_name = group_name.replace("{{manager}}", manager)
+    if group_slug is not None:
+        raw = group_slug.replace("{{{groupName}}}", resolved_name).replace("{{manager}}", manager)
+    else:
+        raw = resolved_name
+    return _slugify(raw)
+
+
+def batch_branch(
+    preset: dict, manager: str, datasource: str, package: str, update_type: str
+) -> tuple[str | None, bool]:
+    """Emulate update-type defaults, then later rules, for branch topic and updateNotScheduled."""
+    rules = preset.get("packageRules", [])
+    if len(rules) > MAX_RULES:
+        raise ValueError(f"preset has {len(rules)} packageRules, at most {MAX_RULES} supported")
+    current: dict = {"updateNotScheduled": True}
+    if update_type in ("pin", "pinDigest"):
+        current.update(_PIN_TYPE_DEFAULTS)
+    for rule in rules[:MAX_RULES]:
+        if "enabled" in rule:
+            continue
+        if not _batch_rule_matches(rule, manager, datasource, package, update_type):
+            continue
+        # Slug replace before rule merge (Renovate 44.257.9 index.ts; flatten.ts).
+        replace_slug = (
+            bool(current.get("groupSlug"))
+            and bool(rule.get("groupName"))
+            and not rule.get("groupSlug")
+        )
+        for key in ("groupName", "groupSlug", "updateNotScheduled"):
+            if key in rule:
+                current[key] = rule[key]
+        if replace_slug:
+            current["groupSlug"] = _slugify(str(rule["groupName"]))
+    topic = _branch_topic(manager, current.get("groupName"), current.get("groupSlug"))
+    return topic, bool(current["updateNotScheduled"])
+
+
+BATCH_BRANCH_POSITIVE = (
+    ("pin-npm", ("npm", "npm", "@types/node", "pin"), ("npm-non-major", False)),
+    (
+        "pin-github-actions",
+        ("github-actions", "github-tags", "actions/checkout", "pin"),
+        ("github-actions-non-major", False),
+    ),
+    (
+        "pindigest-github-actions",
+        ("github-actions", "github-tags", "actions/checkout", "pinDigest"),
+        ("github-actions-non-major", False),
+    ),
+    (
+        "patch-pip-compile",
+        ("pip-compile", "pypi", "ruff", "patch"),
+        ("pip-compile-non-major", False),
+    ),
+)
+
+BATCH_BRANCH_OUTSIDE_FLAG = tuple(
+    (
+        f"outside-flag:{manager}:{kind}",
+        (manager, source, package, kind),
+        (f"{manager}-non-major", False),
+    )
+    for manager, source, package, kind in BATCH_OUTSIDE
+)
+
+BATCH_BRANCH_BOUNDARY = (
+    (
+        "major-github-actions",
+        ("github-actions", "github-tags", "actions/checkout", "major"),
+        (None, True),
+    ),
+    ("own-pin-npm", ("npm", "npm", "@jellysin/pkg", "pin"), (None, False)),
+)
+
+BATCH_BRANCH_CASES = (
+    *BATCH_BRANCH_POSITIVE,
+    *BATCH_BRANCH_OUTSIDE_FLAG,
+    *BATCH_BRANCH_BOUNDARY,
+)
+
+
+def batch_branch_problems(preset: dict) -> list[str]:
+    """Named probes whose branch topic or updateNotScheduled differ from the fixed table."""
+    return [
+        name
+        for name, dependency, expected in BATCH_BRANCH_CASES
+        if batch_branch(preset, *dependency) != expected
+    ]
+
+
+def layered(preset: dict, repository_rules: list[dict]) -> dict:
+    """Deep copy of the preset with repository package rules appended after the preset's."""
+    merged = copy.deepcopy(preset)
+    merged["packageRules"] = [*merged.get("packageRules", []), *repository_rules]
+    return merged
+
+
+_OWN_GROUP_RULE = [{"matchPackageNames": ["left-pad"], "groupName": "npm tooling"}]
+_OWN_GROUP_SLUG_RULE = [
+    {"matchPackageNames": ["left-pad"], "groupName": "npm tooling", "groupSlug": "tooling"}
+]
+_OWN_GROUP_NULL_RULE = [{"matchPackageNames": ["left-pad"], "groupName": None}]
+_TEMPLATED_GROUP_RULE = [
+    {
+        "matchPackageNames": ["left-pad", "golang.org/x/text"],
+        "groupName": "{{manager}} tooling",
+    }
+]
+_TEMPLATED_GROUP_SLUG_RULE = [
+    {
+        "matchPackageNames": ["left-pad", "golang.org/x/text"],
+        "groupName": "{{manager}} tooling",
+        "groupSlug": "{{manager}}-tooling",
+    }
+]
+
+CONSUMER_GROUP_CASES = (
+    ("own-group-minor", _OWN_GROUP_RULE, ("npm", "npm", "left-pad", "minor"), "npm-tooling"),
+    ("own-group-pin", _OWN_GROUP_RULE, ("npm", "npm", "left-pad", "pin"), "npm-tooling"),
+    (
+        "other-package-keeps-batch",
+        _OWN_GROUP_RULE,
+        ("npm", "npm", "@types/node", "minor"),
+        "npm-non-major",
+    ),
+    (
+        "own-group-with-own-slug",
+        _OWN_GROUP_SLUG_RULE,
+        ("npm", "npm", "left-pad", "minor"),
+        "tooling",
+    ),
+    ("own-group-null", _OWN_GROUP_NULL_RULE, ("npm", "npm", "left-pad", "minor"), None),
+    (
+        "templated-group-without-slug-npm",
+        _TEMPLATED_GROUP_RULE,
+        ("npm", "npm", "left-pad", "minor"),
+        "manager-tooling",
+    ),
+    (
+        "templated-group-without-slug-gomod",
+        _TEMPLATED_GROUP_RULE,
+        ("gomod", "go", "golang.org/x/text", "minor"),
+        "manager-tooling",
+    ),
+    (
+        "templated-group-with-slug-npm",
+        _TEMPLATED_GROUP_SLUG_RULE,
+        ("npm", "npm", "left-pad", "minor"),
+        "npm-tooling",
+    ),
+    (
+        "templated-group-with-slug-gomod-pin",
+        _TEMPLATED_GROUP_SLUG_RULE,
+        ("gomod", "go", "golang.org/x/text", "pin"),
+        "gomod-tooling",
+    ),
+    (
+        "other-package-pin-keeps-batch",
+        _OWN_GROUP_RULE,
+        ("npm", "npm", "@types/node", "pin"),
+        "npm-non-major",
+    ),
+)
+
+BRANCH_TOPIC_CASES = (
+    ("preset-minor", "{{manager}}-non-major", "{{manager}} non-major", "npm", "npm-non-major"),
+    ("preset-pin", "{{manager}}-non-major", "{{manager}} non-major", "npm", "npm-non-major"),
+    (
+        "manager-slug-consumer-group",
+        "{{manager}}-non-major",
+        "npm tooling",
+        "npm",
+        "npm-non-major",
+    ),
+    ("compiled-slug-minor", "{{{groupName}}}", "{{manager}} non-major", "npm", "npm-non-major"),
+    ("compiled-slug-pin", "{{{groupName}}}", "{{manager}} non-major", "npm", "npm-non-major"),
+    (
+        "compiled-slug-pindigest-gh",
+        "{{{groupName}}}",
+        "{{manager}} non-major",
+        "github-actions",
+        "github-actions-non-major",
+    ),
+    ("consumer-group-minor", "{{{groupName}}}", "npm tooling", "npm", "npm-tooling"),
+    ("consumer-group-pin", "{{{groupName}}}", "npm tooling", "npm", "npm-tooling"),
+    ("pin-type-default-slug", "pin-dependencies", "Pin Dependencies", "npm", "pin-dependencies"),
+    (
+        "consumer-pin-keeps-type-slug",
+        "pin-dependencies",
+        "npm tooling",
+        "npm",
+        "pin-dependencies",
+    ),
+)
+
+
+def consumer_group_problems(preset: dict) -> list[str]:
+    """Layered consumer rules whose batch branch topic differs from the fixed table."""
+    return [
+        name
+        for name, rules, dependency, expected in CONSUMER_GROUP_CASES
+        if batch_branch(layered(preset, rules), *dependency)[0] != expected
+    ]
+
+
+def templated_group_slug_problems(preset: dict) -> list[str]:
+    """Package rules with a templated groupName and no truthy groupSlug."""
+    problems: list[str] = []
+    for index, rule in enumerate(preset.get("packageRules", [])):
+        group_name = rule.get("groupName")
+        if isinstance(group_name, str) and "{{" in group_name and not rule.get("groupSlug"):
+            problems.append(f"packageRules[{index}]")
+    return problems
 
 
 def disabled_package_rules(
@@ -546,6 +904,73 @@ def test_planted_extra_key_in_the_vulnerability_block_is_refused():
     assert outside_the_preset(preset) == ["vulnerabilityAlerts.automerge"]
 
 
+def without_go_block() -> dict:
+    """A copy of the preset without its `gomod` block."""
+    return {key: copy.deepcopy(value) for key, value in PRESET.items() if key != "gomod"}
+
+
+def test_a_go_vulnerability_fix_moves_a_pseudo_version_requirement():
+    assert skipped_go_vulnerability_fix(PRESET) == []
+    assert PRESET["gomod"] == GO_VULNERABILITY
+
+
+@pytest.mark.parametrize(
+    "gomod",
+    [
+        None,
+        {},
+        {"vulnerabilityAlerts": {}},
+        {"vulnerabilityAlerts": {"rangeStrategy": "update-lockfile"}},
+        {"vulnerabilityAlerts": {"rangeStrategy": "replace"}},
+    ],
+    ids=["no-block", "empty-block", "empty-alerts", "update-lockfile", "replace"],
+)
+def test_planted_go_vulnerability_fix_left_on_the_lock_file_is_refused(gomod):
+    preset = without_go_block()
+    if gomod is not None:
+        preset["gomod"] = gomod
+    assert skipped_go_vulnerability_fix(preset) == ["gomod.vulnerabilityAlerts.rangeStrategy"]
+
+
+def test_planted_go_range_on_another_manager_is_refused():
+    preset = {**without_go_block(), "npm": GO_VULNERABILITY}
+    assert skipped_go_vulnerability_fix(preset) == ["gomod.vulnerabilityAlerts.rangeStrategy"]
+    assert outside_the_preset(preset) == ["npm"]
+
+
+def test_planted_go_range_as_a_rule_inside_the_block_is_refused():
+    # Renovate copies the block into the rule it forces on each fix; a rule nested
+    # there never sets the range strategy, and the fix keeps `update-lockfile`.
+    preset = without_go_block()
+    rule = {"matchManagers": ["gomod"], "rangeStrategy": "auto"}
+    preset["vulnerabilityAlerts"]["packageRules"] = [rule]
+    assert skipped_go_vulnerability_fix(preset) == ["gomod.vulnerabilityAlerts.rangeStrategy"]
+    assert outside_the_preset(preset) == ["vulnerabilityAlerts.packageRules"]
+
+
+def test_planted_range_strategy_for_every_manager_is_refused():
+    preset = copy.deepcopy(PRESET)
+    preset["vulnerabilityAlerts"]["rangeStrategy"] = "auto"
+    assert outside_the_preset(preset) == ["vulnerabilityAlerts.rangeStrategy"]
+
+
+@pytest.mark.parametrize(
+    ("planted", "found"),
+    [
+        ({"enabled": True}, "gomod.enabled"),
+        (
+            {"vulnerabilityAlerts": {"rangeStrategy": "auto", "automerge": True}},
+            "gomod.vulnerabilityAlerts.automerge",
+        ),
+    ],
+    ids=["manager-key", "alerts-key"],
+)
+def test_planted_extra_key_in_the_go_block_is_refused(planted, found):
+    preset = copy.deepcopy(PRESET)
+    preset["gomod"] = {**preset["gomod"], **planted}
+    assert outside_the_preset(preset) == [found]
+
+
 def test_commits_of_the_bot_carry_the_sign_off_the_gate_asks_for():
     assert PRESET["extends"] == ["config:recommended", ":gitSignOff"]
 
@@ -607,45 +1032,161 @@ def pr_header_problems(preset: dict) -> list[str]:
     return problems
 
 
-def test_preset_pr_header_carries_the_repository_template():
+# The commands this repository's checklist names, lower-cased: the code spans
+# of the template's checklist items. A preset item naming one is refused with
+# or without backticks.
+TEMPLATE_COMMANDS = tuple(
+    span.lower() for item in PR_CHECKLIST for span in re.findall(r"`([^`]+)`", item)
+)
+HISS_WORDING = re.compile(r"\bhiss\b|\bpower-of-10\b", re.IGNORECASE)
+
+
+def checklist_item_problem(item: str) -> str | None:
+    """Why one whitespace-joined preset checklist item is not neutral, or None.
+
+    A backtick or a template command (any case) names a command; that wins over
+    HISS wording, the word HISS or Power-of-10 (any case).
+    """
+    lowered = item.lower()
+    if "`" in item or any(command in lowered for command in TEMPLATE_COMMANDS):
+        return f"names a command: {item}"
+    if HISS_WORDING.search(item):
+        return f"names HISS wording: {item}"
+    return None
+
+
+def neutral_header_problems(preset: dict) -> list[str]:
+    """Preset header problems: missing or empty sections, a ticked box, or a non-neutral item."""
+    header = preset.get("prHeader")
+    if not isinstance(header, str) or not header.strip():
+        return ["prHeader"]
+    problems = [
+        f"{heading}: missing" for heading in PR_HEADINGS if heading not in header.splitlines()
+    ]
+    problems.extend(empty_sections(header))
+    if re.search(r"\[[xX]\]", header):
+        problems.append("ticked box")
+    for item in PR_CHECKBOX.findall(header):
+        problem = checklist_item_problem(" ".join(item.split()))
+        if problem:
+            problems.append(problem)
+    return problems
+
+
+def test_preset_pr_header_names_no_command():
+    assert neutral_header_problems(PRESET) == []
+
+
+@pytest.mark.parametrize("item", COMMAND_CHECKLIST_ITEMS)
+def test_planted_preset_header_naming_a_command_is_refused(item):
+    header = PRESET["prHeader"] + f"\n{item}\n"
+    problem = f"names a command: {' '.join(item.split())}"
+    assert neutral_header_problems({**PRESET, "prHeader": header}) == [problem]
+
+
+def test_template_commands_are_the_checklist_code_spans():
+    spans = [re.search(r"`([^`]+)`", item).group(1) for item in COMMAND_CHECKLIST_ITEMS]
+    assert tuple(span.lower() for span in spans) == TEMPLATE_COMMANDS
+
+
+@pytest.mark.parametrize("item", COMMAND_CHECKLIST_ITEMS)
+def test_planted_preset_header_naming_a_plain_command_is_refused(item):
+    plain = item.replace("`", "")
+    header = PRESET["prHeader"] + f"\n{plain}\n"
+    problem = f"names a command: {' '.join(plain.split())}"
+    assert neutral_header_problems({**PRESET, "prHeader": header}) == [problem]
+
+
+def test_planted_preset_header_command_on_a_continuation_line_is_refused():
+    item = f"- [ ] Local verification passed:\n  {TEMPLATE_COMMANDS[0]}"
+    header = PRESET["prHeader"] + f"\n{item}\n"
+    problem = f"names a command: {' '.join(item.split())}"
+    assert neutral_header_problems({**PRESET, "prHeader": header}) == [problem]
+
+
+def test_planted_preset_header_upper_case_command_is_refused():
+    item = f"- [ ] Run {TEMPLATE_COMMANDS[0].upper()}"
+    header = PRESET["prHeader"] + f"\n{item}\n"
+    assert neutral_header_problems({**PRESET, "prHeader": header}) == [f"names a command: {item}"]
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        "- [ ] No new HISS infractions",
+        "- [ ] No new NASA Power-of-10 infractions",
+        "- [ ] no new hiss findings",
+    ],
+)
+def test_planted_preset_header_hiss_wording_is_refused(item):
+    header = PRESET["prHeader"] + f"\n{item}\n"
+    problem = f"names HISS wording: {item}"
+    assert neutral_header_problems({**PRESET, "prHeader": header}) == [problem]
+
+
+@pytest.mark.parametrize(
+    "item", ["- [ ] Check this change by hand", "- [ ] No hissing noise in the logs"]
+)
+def test_neutral_item_with_hiss_inside_a_word_is_accepted(item):
+    header = PRESET["prHeader"] + f"\n{item}\n"
+    assert neutral_header_problems({**PRESET, "prHeader": header}) == []
+
+
+@pytest.mark.parametrize("mark", ["x", "X"])
+def test_planted_neutral_header_ticked_box_is_refused(mark):
+    header = PRESET["prHeader"] + f"\n- [{mark}] Verification claimed by the bot\n"
+    assert neutral_header_problems({**PRESET, "prHeader": header}) == ["ticked box"]
+
+
+@pytest.mark.parametrize("missing", PR_HEADINGS)
+def test_planted_neutral_header_missing_heading_is_refused(missing):
+    header = PRESET["prHeader"].replace(missing, "")
+    assert neutral_header_problems({**PRESET, "prHeader": header}) == [f"{missing}: missing"]
+
+
+def test_own_pr_header_carries_the_repository_template():
     assert PR_HEADINGS and PR_CHECKLIST
-    assert pr_header_problems(PRESET) == []
+    assert pr_header_problems(CONFIG) == []
+
+
+def test_planted_same_pr_header_in_both_files_is_refused():
+    assert said_twice({**CONFIG, "prHeader": PRESET["prHeader"]}, PRESET) == ["prHeader"]
 
 
 def test_planted_preset_without_a_pr_header_is_refused():
-    preset = {key: value for key, value in PRESET.items() if key != "prHeader"}
+    preset = {key: value for key, value in CONFIG.items() if key != "prHeader"}
     assert pr_header_problems(preset) == ["prHeader"]
 
 
 @pytest.mark.parametrize("mark", ["x", "X"])
 def test_planted_ticked_pr_header_is_refused(mark):
-    header = PRESET["prHeader"] + f"\n- [{mark}] Verification claimed by the bot\n"
-    assert pr_header_problems({**PRESET, "prHeader": header}) == ["ticked box"]
+    header = CONFIG["prHeader"] + f"\n- [{mark}] Verification claimed by the bot\n"
+    assert pr_header_problems({**CONFIG, "prHeader": header}) == ["ticked box"]
 
 
 @pytest.mark.parametrize("missing", PR_HEADINGS + PR_CHECKLIST)
 def test_planted_incomplete_pr_header_is_refused(missing):
-    header = PRESET["prHeader"].replace(missing, "")
-    assert pr_header_problems({**PRESET, "prHeader": header}) == [missing]
+    header = CONFIG["prHeader"].replace(missing, "")
+    assert pr_header_problems({**CONFIG, "prHeader": header}) == [missing]
 
 
 def test_pr_header_accepts_a_folded_checklist_item():
-    header = re.sub(r"\n[ \t]+", " ", PRESET["prHeader"])
-    assert pr_header_problems({**PRESET, "prHeader": header}) == []
+    header = re.sub(r"\n[ \t]+", " ", CONFIG["prHeader"])
+    assert pr_header_problems({**CONFIG, "prHeader": header}) == []
 
 
 def with_description(text: str) -> dict:
-    """The preset with the text under its Description heading swapped for `text`."""
+    """The repository header with the text under its Description heading swapped for `text`."""
     pattern = re.compile(rf"(?<=^{DESCRIPTION}\n).*?(?=^## )", re.DOTALL | re.MULTILINE)
-    header, count = pattern.subn(lambda _: text, PRESET["prHeader"], count=1)
+    header, count = pattern.subn(lambda _: text, CONFIG["prHeader"], count=1)
     assert count == 1
-    return {**PRESET, "prHeader": header}
+    return {**CONFIG, "prHeader": header}
 
 
 def test_planted_header_copied_from_the_template_is_refused():
     # The template leaves the Description to the author: a comment and no text.
     assert DESCRIPTION in PR_HEADINGS
-    assert pr_header_problems({**PRESET, "prHeader": PR_TEMPLATE}) == [f"{DESCRIPTION}: no text"]
+    assert pr_header_problems({**CONFIG, "prHeader": PR_TEMPLATE}) == [f"{DESCRIPTION}: no text"]
 
 
 @pytest.mark.parametrize(
@@ -1113,6 +1654,206 @@ def test_planted_makefile_tool_pin_is_not_read(old, new):
     assert matches == []
 
 
+def test_preset_batches_non_major_updates_per_manager():
+    assert batch_problems(PRESET) == []
+    assert batch_branch_problems(PRESET) == []
+    assert consumer_group_problems(PRESET) == []
+    assert templated_group_slug_problems(PRESET) == []
+
+
+@pytest.mark.parametrize(
+    ("name", "rules", "dependency", "expected_topic"),
+    CONSUMER_GROUP_CASES,
+    ids=[case[0] for case in CONSUMER_GROUP_CASES],
+)
+def test_consumer_group_positive_negative_and_boundary(name, rules, dependency, expected_topic):
+    assert batch_branch(layered(PRESET, rules), *dependency)[0] == expected_topic, name
+
+
+@pytest.mark.parametrize(
+    ("label", "slug", "group_name", "manager", "expected"),
+    BRANCH_TOPIC_CASES,
+    ids=[case[0] for case in BRANCH_TOPIC_CASES],
+)
+def test_branch_topic_matches_renovate_generate_branch_name(
+    label, slug, group_name, manager, expected
+):
+    assert _branch_topic(manager, group_name, slug) == expected, label
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("{{manager}} tooling", "manager-tooling"),
+        ("{{{groupName}}}", "groupname"),
+        ("  npm  Tooling ", "npm-tooling"),
+    ],
+)
+def test_slugify_matches_measured_slugify_output(text, expected):
+    assert _slugify(text) == expected
+
+
+@pytest.mark.parametrize("text", ["a$b", "a & b", "Ünï tools"])
+def test_slugify_refuses_text_slugify_maps(text):
+    with pytest.raises(ValueError, match="slugify maps"):
+        _slugify(text)
+
+
+def test_manager_non_major_group_slug_matches_the_group_name_slug():
+    planted = copy.deepcopy(PRESET)
+    planted["packageRules"][1]["groupSlug"] = "{{manager}}-non-major"
+    assert consumer_group_problems(planted) == []
+    assert batch_branch_problems(planted) == batch_branch_problems(PRESET)
+
+
+def test_planted_batch_rule_without_group_slug_is_refused():
+    planted = copy.deepcopy(PRESET)
+    planted["packageRules"][1].pop("groupSlug", None)
+    assert consumer_group_problems(planted) == [
+        "templated-group-without-slug-npm",
+        "templated-group-without-slug-gomod",
+        "other-package-pin-keeps-batch",
+    ]
+    assert templated_group_slug_problems(planted) == ["packageRules[1]"]
+
+
+def test_pin_managers_have_distinct_batch_branch_topics():
+    npm_topic = batch_branch(PRESET, "npm", "npm", "@types/node", "pin")
+    gh_topic = batch_branch(PRESET, "github-actions", "github-tags", "actions/checkout", "pin")
+    assert npm_topic[0] == "npm-non-major"
+    assert gh_topic[0] == "github-actions-non-major"
+    assert npm_topic[0] != gh_topic[0]
+
+
+@pytest.mark.parametrize(
+    ("name", "dependency", "expected"),
+    BATCH_BRANCH_CASES,
+    ids=[case[0] for case in BATCH_BRANCH_CASES],
+)
+def test_batch_branch_positive_negative_and_boundary_cases(name, dependency, expected):
+    assert batch_branch(PRESET, *dependency) == expected, name
+
+
+@pytest.mark.parametrize(
+    "dependency",
+    list(BATCH_OWN),
+    ids=[f"own:{manager}:{kind}" for manager, _, _, kind in BATCH_OWN],
+)
+def test_batch_branch_own_release_schedule_empty(dependency):
+    assert batch(PRESET, *dependency)[1] == []
+
+
+@pytest.mark.parametrize(
+    ("case", "field", "problems"),
+    [
+        (
+            "no-group-slug",
+            "groupSlug",
+            [
+                "pin-npm",
+                "pin-github-actions",
+                "pindigest-github-actions",
+                "outside-flag:npm:pin",
+                "outside-flag:github-actions:pinDigest",
+            ],
+        ),
+        (
+            "no-update-not-scheduled",
+            "updateNotScheduled",
+            [
+                *[row[0] for row in BATCH_BRANCH_POSITIVE],
+                *[row[0] for row in BATCH_BRANCH_OUTSIDE_FLAG],
+                "own-pin-npm",
+            ],
+        ),
+    ],
+    ids=["no-group-slug", "no-update-not-scheduled"],
+)
+def test_planted_batch_branch_defect_is_refused(case, field, problems):
+    planted = copy.deepcopy(PRESET)
+    planted["packageRules"][1].pop(field)
+    assert batch_branch_problems(planted) == problems
+
+
+@pytest.mark.parametrize(
+    ("name", "dependency", "expected"), BATCH_CASES, ids=[case[0] for case in BATCH_CASES]
+)
+def test_batch_positive_negative_and_boundary_cases(name, dependency, expected):
+    assert batch(PRESET, *dependency) == expected, name
+
+
+def test_two_managers_have_different_batch_groups():
+    first = batch(PRESET, *BATCH_OUTSIDE[0])
+    second = batch(PRESET, *BATCH_OUTSIDE[1])
+    assert first == ("github-actions non-major", BATCH_SCHEDULE)
+    assert second == ("pip-compile non-major", BATCH_SCHEDULE)
+    assert first[0] != second[0]
+
+
+@pytest.mark.parametrize(
+    ("case", "problems"),
+    [
+        ("a-no-schedule", [row[0] for row in BATCH_CASES[:7]]),
+        ("b-one-group", [row[0] for row in BATCH_CASES[:7]]),
+        ("c-majors-grouped", [row[0] for row in BATCH_CASES[7:13]]),
+        ("d-own-group-inherited", [BATCH_CASES[13][0], BATCH_CASES[17][0]]),
+        ("e-batch-after-own", [row[0] for row in BATCH_CASES[13:18]]),
+        ("g-no-batch", [row[0] for row in BATCH_CASES[:7]]),
+    ],
+    ids=lambda value: value if isinstance(value, str) else None,
+)
+def test_planted_batch_defect_is_refused(case, problems):
+    planted = copy.deepcopy(PRESET)
+    rules = planted["packageRules"]
+    match case:
+        case "a-no-schedule":
+            rules[1].pop("schedule")
+        case "b-one-group":
+            rules[1]["groupName"] = "non-major"
+        case "c-majors-grouped":
+            rules[1]["matchUpdateTypes"].append("major")
+        case "d-own-group-inherited":
+            rules[2].pop("groupName")
+        case "e-batch-after-own":
+            rules.insert(5, rules.pop(1))
+        case "g-no-batch":
+            rules.pop(1)
+        case _:
+            pytest.fail(f"unknown planted case: {case}")
+    assert batch_problems(planted) == problems
+
+
+def test_planted_batch_f_vulnerability_group_is_refused():
+    planted = copy.deepcopy(PRESET)
+    planted["vulnerabilityAlerts"]["groupName"] = "security"
+    assert outside_the_preset(planted) == ["vulnerabilityAlerts.groupName"]
+
+
+@pytest.mark.parametrize(
+    "selector", ["matchManagers", "matchDatasources", "matchUpdateTypes", "matchPackageNames"]
+)
+def test_batch_skips_rules_with_a_nonmatching_selector(selector):
+    planted = {"packageRules": [{selector: ["other"], "groupName": "wrong", "schedule": []}]}
+    assert batch(planted, *BATCH_OUTSIDE[0]) == (None, None)
+
+
+def test_batch_skips_enabled_rules():
+    planted = {"packageRules": [{"enabled": False, "groupName": "wrong", "schedule": []}]}
+    assert batch(planted, *BATCH_OUTSIDE[0]) == (None, None)
+
+
+def test_batch_rule_count_boundaries():
+    assert batch({}, *BATCH_OUTSIDE[0]) == (None, None)
+    rules = [{} for _ in range(MAX_RULES - 1)]
+    rules.append({"groupName": "{{manager}} non-major", "schedule": BATCH_SCHEDULE})
+    assert batch({"packageRules": rules}, *BATCH_OUTSIDE[0]) == (
+        "github-actions non-major",
+        BATCH_SCHEDULE,
+    )
+    with pytest.raises(ValueError, match="preset has 51 packageRules, at most 50 supported"):
+        batch({"packageRules": [*rules, {}]}, *BATCH_OUTSIDE[0])
+
+
 @pytest.mark.parametrize("org", ORGS)
 @pytest.mark.parametrize(
     ("datasource", "template"),
@@ -1307,8 +2048,8 @@ def test_planted_fork_rule_before_own_rules_leaves_fork_unheld():
 
 def test_planted_unanchored_own_rule_is_refused():
     planted = copy.deepcopy(PRESET)
-    patterns = planted["packageRules"][1]["matchPackageNames"]
-    planted["packageRules"][1]["matchPackageNames"] = [p.replace("/^", "/") for p in patterns]
+    patterns = planted["packageRules"][2]["matchPackageNames"]
+    planted["packageRules"][2]["matchPackageNames"] = [p.replace("/^", "/") for p in patterns]
     problems = own_pattern_problems(planted)
     assert "github-tags:evilplurano/x" in problems
     assert release_age(planted, "github-tags", "evilplurano/x") is None
