@@ -28,6 +28,8 @@ every repository runs (build, test, lint, security scans, release, landing) are
 kept once here and called from thin callers, instead of each repository keeping
 its own copy.
 
+**Community:** [Discord](https://discord.gg/xrNmh56vb7)
+
 ## Name
 
 Greek *horistes*, the boundary commissioner who fixes limits. Pronounced

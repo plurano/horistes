@@ -17,13 +17,16 @@ forge or starts the bot; a planted case shows what each check refuses.
 
 from __future__ import annotations
 
+import ast
 import copy
 import json
 import re
 import shlex
+from pathlib import Path
 
 import pytest
 from conftest import ROOT, TRAIN_BOT
+from renovate_defaults import MAX_FACTS
 
 CONFIG = json.loads((ROOT / "renovate.json").read_text(encoding="utf-8"))
 PRESET = json.loads((ROOT / "default.json").read_text(encoding="utf-8"))
@@ -39,6 +42,8 @@ MD_HEADING = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
 # Markdown hides a comment left open to the end of the text as well.
 HTML_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 PLANTED_PRESET = "tests/fixtures/update-bot/planted-preset.json"
+DEFAULTS_FILE = ROOT / "tests/fixtures/update-bot/renovate-defaults.json"
+RENOVATE_FACTS = json.loads(DEFAULTS_FILE.read_text(encoding="utf-8"))["facts"]
 SYNCED = json.loads((ROOT / "settings-sync.json").read_text(encoding="utf-8"))
 PLANTED_SYNCED = "tests/fixtures/update-bot/planted-settings-sync.json"
 # Without a file name Renovate reads `default.json` of the named repository.
@@ -441,7 +446,17 @@ def batch_problems(preset: dict) -> list[str]:
     ]
 
 
-_PIN_TYPE_DEFAULTS = {"groupName": "Pin Dependencies", "groupSlug": "pin-dependencies"}
+def _branch_defaults(update_type: str) -> dict:
+    """Apply global facts and only the defaults for this update type."""
+    if len(RENOVATE_FACTS) > MAX_FACTS:
+        raise ValueError(f"expected at most {MAX_FACTS} facts")
+    defaults = {}
+    for path in list(RENOVATE_FACTS)[:MAX_FACTS]:
+        kind, _, key = path.rpartition(".")
+        if not kind or kind == update_type:
+            defaults[key] = RENOVATE_FACTS[path]["value"]
+    return defaults
+
 
 _SLUGIFY_REMOVE = re.compile(r"[^\w\s$*_+~.()\'\"!\-:@]+")
 _SLUGIFY_MAPPED = frozenset("$%&<>|")
@@ -478,15 +493,13 @@ def batch_branch(
     rules = preset.get("packageRules", [])
     if len(rules) > MAX_RULES:
         raise ValueError(f"preset has {len(rules)} packageRules, at most {MAX_RULES} supported")
-    current: dict = {"updateNotScheduled": True}
-    if update_type in ("pin", "pinDigest"):
-        current.update(_PIN_TYPE_DEFAULTS)
+    current: dict = _branch_defaults(update_type)
     for rule in rules[:MAX_RULES]:
         if "enabled" in rule:
             continue
         if not _batch_rule_matches(rule, manager, datasource, package, update_type):
             continue
-        # Slug replace before rule merge (Renovate 44.257.9 index.ts; flatten.ts).
+        # Replace the slug before merging a matching rule (ADR-0099).
         replace_slug = (
             bool(current.get("groupSlug"))
             and bool(rule.get("groupName"))
@@ -1654,6 +1667,95 @@ def test_planted_makefile_tool_pin_is_not_read(old, new):
     assert matches == []
 
 
+def _literal_entries(node: ast.AST):
+    """Yield option keys assigned literal values or given literal fallbacks."""
+    match node:
+        case ast.Dict(keys=keys, values=values):
+            for key, value in zip(keys, values, strict=True):
+                if isinstance(key, ast.Constant) and isinstance(value, ast.Constant):
+                    yield key.value
+        case ast.keyword(arg=key, value=ast.Constant()):
+            yield key
+        case ast.Assign(
+            targets=[ast.Subscript(slice=ast.Constant(value=key))], value=ast.Constant()
+        ):
+            yield key
+        case ast.Call(
+            func=ast.Attribute(attr="get" | "setdefault"),
+            args=[ast.Constant(value=key), ast.Constant()],
+        ):
+            yield key
+
+
+def _inline_defaults(source: str) -> set[str]:
+    """Follow local helpers and constants reachable from batch_branch, excluding test data."""
+    definitions = {}
+    for statement in ast.parse(source).body:
+        match statement:
+            case ast.FunctionDef(name=name) | ast.Assign(targets=[ast.Name(id=name)]):
+                definitions[name] = statement
+            case ast.AnnAssign(target=ast.Name(id=name)):
+                definitions[name] = statement
+    keys = {path.rsplit(".", 1)[-1] for path in RENOVATE_FACTS}
+    pending = {"batch_branch"}
+    found = set()
+    for _ in range(len(definitions)):
+        if not pending:
+            break
+        definition = definitions.pop(pending.pop())
+        for node in ast.walk(definition):
+            if isinstance(node, ast.Name) and node.id in definitions:
+                pending.add(node.id)
+            found.update(_literal_entries(node))
+    return keys & found
+
+
+def test_branch_defaults_fact_limit(monkeypatch):
+    """Read the last allowed fact and reject overflow instead of truncating it."""
+    facts = {f"fact{i}": {"value": True} for i in range(MAX_FACTS)}
+    monkeypatch.setitem(globals(), "RENOVATE_FACTS", facts)
+    assert len(_branch_defaults("pin")) == MAX_FACTS
+    facts["overflow"] = {"value": False}
+    with pytest.raises(ValueError, match="facts"):
+        _branch_defaults("pin")
+
+
+def test_batch_branch_defaults_come_from_fixture():
+    """No recorded default may be set literally by the emulation."""
+    assert _inline_defaults(Path(__file__).read_text(encoding="utf-8")) == set()
+
+
+def test_planted_inline_branch_default_is_refused():
+    """Replay the former inline schedule default on a copy of this module."""
+    source = Path(__file__).read_text(encoding="utf-8")
+    planted, count = re.subn(
+        r"(?m)^    current: dict = .+$", '    current: dict = {"updateNotScheduled": True}', source
+    )
+    assert count == 1
+    assert "updateNotScheduled" in _inline_defaults(planted)
+
+
+def test_planted_helper_and_constant_defaults_are_refused():
+    """Follow a helper through to its module-level defaults, ignoring unrelated data."""
+    planted = """
+EXAMPLE = {"updateNotScheduled": True}
+PINS = {"groupSlug": "example"}
+def defaults():
+    return dict(PINS, groupName="Example")
+def batch_branch():
+    return defaults()
+"""
+    assert _inline_defaults(planted) == {"groupName", "groupSlug"}
+
+
+@pytest.mark.parametrize("kind", ["pin", "pinDigest"])
+def test_branch_reads_each_update_type_independently(kind, monkeypatch):
+    """A changed fixture affects the named type even when the real defaults coincide."""
+    monkeypatch.setitem(RENOVATE_FACTS[f"{kind}.groupSlug"], "value", "separate")
+    monkeypatch.setitem(RENOVATE_FACTS["updateNotScheduled"], "value", False)
+    assert batch_branch({}, "npm", "npm", "example", kind) == ("separate", False)
+
+
 def test_preset_batches_non_major_updates_per_manager():
     assert batch_problems(PRESET) == []
     assert batch_branch_problems(PRESET) == []
@@ -2227,3 +2329,86 @@ def test_preset_at_both_50_bounds_is_read_to_its_end():
         planted, "github-actions", "github-digest", "digest", "plurano/horistes", "workflow"
     )
     assert found == [last]
+
+
+PRESET_KEYS = json.loads((ROOT / ".config/preset-keys.json").read_text(encoding="utf-8"))
+
+
+def preset_key_paths(preset: dict) -> dict[str, set[str]]:
+    """Every object of the preset by its path (list items as [*]), with the keys it holds."""
+    paths: dict[str, set[str]] = {}
+    stack: list[tuple[str, object]] = [("", preset)]
+    for _ in range(10_000):
+        if not stack:
+            return paths
+        path, node = stack.pop()
+        if isinstance(node, dict):
+            paths.setdefault(path, set()).update(node)
+            stack.extend((f"{path}.{key}" if path else key, value) for key, value in node.items())
+        elif isinstance(node, list):
+            stack.extend((f"{path}[*]", value) for value in node)
+    raise AssertionError("preset holds more than 10000 values")
+
+
+def unlisted_preset_keys(preset: dict, listed: dict[str, list[str]]) -> list[str]:
+    """Key paths of the preset that the recorded key list does not hold."""
+    found = preset_key_paths(preset)
+    return sorted(
+        f"{path}.{key}" if path else key
+        for path, keys in found.items()
+        for key in keys - set(listed.get(path, []))
+    )
+
+
+def preset_key_failure(unlisted: list[str]) -> str:
+    """The failure text: which keys, which consumers refuse them, and what the change owes."""
+    consumers = "; ".join(
+        f"{c['repository']} {c['path']} ({c['checks']})" for c in PRESET_KEYS["consumers"]
+    )
+    return (
+        f"default.json holds keys .config/preset-keys.json does not list: {', '.join(unlisted)}. "
+        f"These consumers refuse keys they do not know: {consumers}. Add each key to the list in "
+        "this change and add a line to the change text that tells those consumers."
+    )
+
+
+def test_every_preset_key_is_listed_for_the_consumers_that_validate_keys():
+    unlisted = unlisted_preset_keys(PRESET, PRESET_KEYS["keys"])
+    assert not unlisted, preset_key_failure(unlisted)
+
+
+@pytest.mark.parametrize(
+    ("where", "key", "found"),
+    [
+        ("packageRules[*]", "plantedKey", ["packageRules[*].plantedKey"]),
+        ("", "plantedTopKey", ["plantedTopKey"]),
+        ("vulnerabilityAlerts", "plantedAlertKey", ["vulnerabilityAlerts.plantedAlertKey"]),
+        ("packageRules[*]", "schedule", []),
+        ("", "automerge", []),
+    ],
+    ids=[
+        "unlisted-rule-key",
+        "unlisted-top-key",
+        "unlisted-nested-key",
+        "listed-rule-key",
+        "listed-top-key",
+    ],
+)
+def test_planted_preset_key_fails_unless_listed(where, key, found):
+    planted = copy.deepcopy(PRESET)
+    target = {"": planted, "vulnerabilityAlerts": planted["vulnerabilityAlerts"]}.get(
+        where, planted["packageRules"][0]
+    )
+    target[key] = True
+    assert unlisted_preset_keys(planted, PRESET_KEYS["keys"]) == found
+
+
+def test_planted_list_without_the_a54cadd_key_names_it_and_its_consumers():
+    """The key list as it stood before a54cadd: updateNotScheduled is named with SnatchArr."""
+    listed = copy.deepcopy(PRESET_KEYS["keys"])
+    listed["packageRules[*]"].remove("updateNotScheduled")
+    unlisted = unlisted_preset_keys(PRESET, listed)
+    assert unlisted == ["packageRules[*].updateNotScheduled"]
+    text = preset_key_failure(unlisted)
+    assert "lusoris/SnatchArr tools/ci/renovate_presets_judge.py" in text
+    assert "plurano/golusoris scripts/ci/renovate-policy-test.py" in text

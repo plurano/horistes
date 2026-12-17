@@ -69,11 +69,11 @@ around `{1}`, so `$(...)` in such a path runs. A job's `env` values take no temp
 - `tests/test_message_hook.py` runs the job in a planted repository with lefthook:
   through `lefthook run commit-msg <file>` and through `git commit`. A clean message
   passes and a planted `Co-authored-by: renovate[bot]` trailer is refused, as are an
-  unquoted `{1}`, a missing file, no `MESSAGE_FILE`, a stale stamp, a sign-off of
+  unquoted file name, a missing file, no `MESSAGE_FILE`, a stale stamp, a sign-off of
   another author, an inherited `PYTEST_ADDOPTS=--collect-only`, and an inherited
   `PYTHONOPTIMIZE=2` in a tree whose `pyproject.toml` turns assertion rewriting off. A
   file named `a'$(touch planted)'b c.txt` is one path to the job and creates nothing,
-  while the planted single-quoted `'{1}'` runs it. `git commit --author` and
+  while a planted job that pastes it inside single quotes runs it. `git commit --author` and
   `--amend` are judged against the author git keeps; `git merge` of a clean merge
   without a sign-off lands, and a merge commit that adds its own content without one
   is refused.

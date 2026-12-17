@@ -1,0 +1,12 @@
+{
+  "version": "45.39.0",
+  "package": "renovate",
+  "file": "renovate-schema.json",
+  "facts": {
+    "updateNotScheduled": {"path": "definitions.updateNotScheduled.default", "value": true},
+    "pin.groupName": {"path": "definitions.pin.default.groupName", "value": "Pin Dependencies"},
+    "pin.groupSlug": {"path": "definitions.pin.default.groupSlug", "value": "pin-dependencies"},
+    "pinDigest.groupName": {"path": "definitions.pinDigest.default.groupName", "value": "Pin Dependencies"},
+    "pinDigest.groupSlug": {"path": "definitions.pinDigest.default.groupSlug", "value": "pin-dependencies"}
+  }
+}

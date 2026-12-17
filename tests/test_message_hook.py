@@ -12,6 +12,7 @@ are links to this checkout. It has no .venv: the hook runs on host python3 alone
 from __future__ import annotations
 
 import os
+import shlex
 import shutil
 import subprocess
 import sys
@@ -39,8 +40,8 @@ PLANTED = f"{CLEAN}{CO_AUTHOR}\n"
 SPACED = "message file.txt"
 # A name that runs `touch planted` when a shell line pastes it inside single quotes.
 HOSTILE = "a'$(touch planted)'b c.txt"
-UNQUOTED = "MESSAGE_FILE={1} make --no-print-directory check-message"
-QUOTED = "MESSAGE_FILE='{1}' make --no-print-directory check-message"
+# The same without a quote or a space outside the command substitution.
+BARE = "a$(touch planted)b"
 OTHER = "Other Person <other@example.org>"
 OTHER_CLEAN = CLEAN.replace(SIGN_OFF, f"Signed-off-by: {OTHER}")
 UNSIGNED = "Merge branch 'side'\n"
@@ -86,6 +87,16 @@ def environment(tree: Tree) -> dict[str, str]:
     return {"PATH": path, "HOME": str(tree.root), "LC_ALL": "C", **PERSON}
 
 
+def pasted(value: str) -> str:
+    """A job that pastes a file name into an inner shell line as it is.
+
+    Lefthook releases differ in how they quote {1}: 2.2.2 pastes it raw, 2.2.4 drops
+    the quotes around it and 2.3.3 escapes it. The controls must not depend on that.
+    """
+    line = f"MESSAGE_FILE={value} make --no-print-directory check-message"
+    return shlex.join(["sh", "-c", line])
+
+
 def hook(
     tree: Tree, message: str, name: str = SPACED, env: dict[str, str] | None = None
 ) -> subprocess.CompletedProcess[str]:
@@ -111,20 +122,24 @@ def test_job_reads_the_message_file_from_a_quoted_here_document():
 
 
 @POSIX_SHELL
-def test_message_file_name_with_shell_syntax_is_one_literal_path(tmp_path):
+@pytest.mark.parametrize("name", [HOSTILE, BARE])
+def test_message_file_name_with_shell_syntax_is_one_literal_path(tmp_path, name):
     """A message file name with shell syntax is read as a literal path without executing code."""
     tree = planted(tmp_path)
-    done = hook(tree, CLEAN, name=HOSTILE)
+    done = hook(tree, CLEAN, name=name)
     output = done.stdout + done.stderr
     assert done.returncode == 0, output
     assert not (tree.root / "planted").exists()
 
 
 @POSIX_SHELL
-def test_planted_single_quoted_file_runs_shell_syntax_in_the_name(tmp_path):
-    """A planted single-quoted hook command runs shell syntax in the file name and is refused."""
-    tree = planted(tmp_path, QUOTED)
-    done = hook(tree, CLEAN, name=HOSTILE)
+@pytest.mark.parametrize(
+    ("name", "value"), [(HOSTILE, f"'{HOSTILE}'"), (BARE, BARE)], ids=["quoted", "bare"]
+)
+def test_planted_pasted_file_runs_shell_syntax_in_the_name(tmp_path, name, value):
+    """A planted job that pastes the name into a shell line runs its syntax and is refused."""
+    tree = planted(tmp_path, pasted(value))
+    done = hook(tree, CLEAN, name=name)
     assert done.returncode != 0, done.stdout + done.stderr
     assert (tree.root / "planted").exists()
 
@@ -191,9 +206,20 @@ def test_sign_off_of_another_author_is_refused(tmp_path):
 
 @POSIX_SHELL
 def test_planted_unquoted_file_splits_at_the_space(tmp_path):
-    """A planted unquoted hook command splits on spaced file names and is refused."""
-    done = hook(planted(tmp_path, UNQUOTED), CLEAN)
+    """A planted unquoted hook command runs the second word of a spaced file name.
+
+    The stub named like that word records what the job set, so a failure for any
+    other reason, a shell syntax error say, does not pass for a split.
+    """
+    tree = planted(tmp_path, pasted(SPACED))
+    first, second = SPACED.split()
+    stub = tmp_path / "bin" / second
+    stub.parent.mkdir()
+    stub.write_text('#!/bin/sh\nprintf %s "$MESSAGE_FILE" > split\nexit 7\n')
+    stub.chmod(0o755)
+    done = hook(tree, CLEAN)
     assert done.returncode != 0, done.stdout + done.stderr
+    assert (tree.root / "split").read_text() == first, done.stdout + done.stderr
 
 
 @POSIX_SHELL
