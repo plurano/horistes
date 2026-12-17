@@ -1947,7 +1947,7 @@ REPORT_HEADINGS = {
     "| Account | Repositories | Landed | Updated | Refused |",
     "| Pull request | Merge state | Train |",
 }
-UNREAD_HEADING = "Not read after 3 tries, the next run reads them again:"
+UNREAD_HEADING = "Not read, the next run reads them again:"
 REPORT_LINES = re.compile(
     r"## Merge train sweep|### \S+: .*|review bots: .*|Refused:|"
     r"Alert: the train landed nothing and could not read \d+ of \d+ entries\.|"
@@ -3613,11 +3613,12 @@ def test_inconsistent_page_refused_before_outage(tmp_path, counts, cursors, mess
     assert message in pull_refusal_line(done.stdout, summary)
 
 
-def test_pull_met_on_two_pages_is_served_once(tmp_path, monkeypatch):
-    """A list that shifts between two reads repeats a pull: keep one row, as last read."""
+@pytest.mark.parametrize("state", ["CLEAN", "BEHIND"], ids=["equal", "different"])
+def test_pull_met_on_two_pages(tmp_path, monkeypatch, state):
+    """A list that shifts between two reads repeats a pull: only an equal row is dropped."""
     mod = load_train(tmp_path, monkeypatch)
     pages = [
-        repository(pull(1, "BEHIND"), pull(2, "BEHIND")),
+        repository(pull(1, "BEHIND"), pull(2, state)),
         repository(pull(2, "CLEAN"), pull(3, "CLEAN")),
     ]
     pages[0]["pullRequests"]["pageInfo"] = {"hasNextPage": True, "endCursor": "A"}
@@ -3625,11 +3626,34 @@ def test_pull_met_on_two_pages_is_served_once(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "graphql", lambda *_: {"repository": next(answers)})
     reader = mod.PullPageReader(mod.time.monotonic())
     fetched = mod.fetch({"GITHUB_REPOSITORY": "fleet/app"}, {}, reader)
+    both = [(2, "BEHIND")] if state == "BEHIND" else []
     assert [(n["number"], n["mergeStateStatus"]) for n in fetched["pullRequests"]["nodes"]] == [
         (1, "BEHIND"),
+        *both,
         (2, "CLEAN"),
         (3, "CLEAN"),
     ]
+
+
+@pytest.mark.parametrize("held_first", [True, False], ids=["hold-first", "hold-last"])
+@pytest.mark.parametrize("body", [_ABSENT, None, ""], ids=["absent", "null", "empty"])
+def test_hold_on_one_of_two_rows_keeps_the_pull_open(tmp_path, held_first, body):
+    """A pull met on two pages stays held when only one of its rows names the successor."""
+    forge = two_repository_forge()
+    other = pull(1, "CLEAN") | {"body": body}
+    if body is _ABSENT:
+        del other["body"]
+    rows = [pull(1, "CLEAN") | {"body": "Superseded by #9."}, other]
+    pages = [repository(row) for row in (rows if held_first else rows[::-1])]
+    pages[0]["pullRequests"]["pageInfo"] = {"hasNextPage": True, "endCursor": "A"}
+    forge.active_reads["fleet/app"] = forge.reads["fleet/app"][0]
+    forge.rest_faults["PullPage"] = [
+        (200, json.dumps({"data": {"repository": page}}).encode()) for page in pages
+    ]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert UNREAD_HEADING not in summary
 
 
 def test_pull_twice_on_one_page_is_refused(tmp_path):

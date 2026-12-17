@@ -60,8 +60,10 @@ contract before its rows are used. The repository is refused unless
 
 A merge state may be any nonempty string: an unknown one is reported for its
 pull request and never lands. A pull request met on two pages is no fault,
-because the list can shift between two reads. It is kept once, as last read,
-and the limit of 100 counts rows as read, so it causes no further request.
+because the list can shift between two reads. An equal row is kept once. Rows
+that differ are all kept, as before this record, so a hold that only one of
+them shows still counts. The limit of 100 counts rows as read, so a repeated
+pull request causes no further request.
 
 Deeper fields and the other readers are not checked here.
 
