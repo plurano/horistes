@@ -25,6 +25,7 @@ import importlib.util
 import io
 import itertools
 import json
+import math
 import os
 import re
 import shutil
@@ -476,6 +477,7 @@ GRAPHQL_MUTATIONS = {
 GRAPHQL_STATUS_SELECTION = dict.fromkeys(
     (
         *GRAPHQL_MUTATIONS,
+        "ArmHistory",
         "Commits",
         "FileModes",
         "LanderLease",
@@ -595,6 +597,12 @@ class Forge:
         self.retry_histories: dict[int, dict] = {}
         self.retry_refusals: dict[int, str] = {}
         self.retry_calls: list[int] = []
+        self.arm_histories: dict[int, dict] = {}
+        self.arm_raw: dict[int, object] = {}
+        self.arm_refusals: dict[int, str] = {}
+        self.arm_history_calls: list[int] = []
+        self.posted_comments: list[tuple[int, str]] = []
+        self.comment_refusal = False
         self.comparisons: dict[str, tuple[int, dict]] = {}
         self.compare_calls: list[str] = []
         self.lease_read: dict = {}
@@ -826,6 +834,8 @@ class Forge:
             return self.lease_read or default
         if operation == "FileModes":
             return self.pull_modes(query, variables)
+        if operation == "ArmHistory":
+            return self.pull_arm_history(full, variables)
         if operation == "RetryHistory":
             return self.pull_retry_history(full, variables)
         if operation == "MergeState":
@@ -870,6 +880,19 @@ class Forge:
         if self.mode_error:
             return {"errors": [{"message": self.mode_error}]}
         return {"data": {"repository": retry_modes(variables, self.modes)}}
+
+    def pull_arm_history(self, full: str, variables: dict) -> dict:
+        """The bounded arm timeline and recent failure comments for one head."""
+        owner, name = full.split("/")
+        number = variables["number"]
+        assert variables == {"owner": owner, "name": name, "number": number}, variables
+        self.arm_history_calls.append(number)
+        if number in self.arm_refusals:
+            return {"errors": [{"message": self.arm_refusals[number]}]}
+        if number in self.arm_raw:
+            return self.arm_raw[number]
+        detail = self.arm_histories.get(number, arm_history(number, items=[]))
+        return {"data": {"repository": {"pullRequest": detail}}}
 
     def pull_retry_history(self, full: str, variables: dict) -> dict:
         """Read one pull's retry attempts, including discarded heads."""
@@ -1234,6 +1257,12 @@ class Forge:
 
     def issue_write(self, header: str, full: str, write: tuple) -> tuple[int, dict]:
         token_repo, rights = self.repo_of(header)
+        if write[0] == "comment" and rights in WRITE_TOKEN_RIGHTS:
+            assert token_repo == full
+            if self.comment_refusal:
+                return 403, {"message": "Comment refused"}
+            self.posted_comments.append((write[1], write[2]))
+            return 201, {}
         assert (token_repo, rights) == (full, ISSUES), (token_repo, rights, full)
         self.write(full, write)
         return 200, {}
@@ -2232,6 +2261,7 @@ def train(
     helper: str | None = None,
     *,
     optimize: bool = False,
+    run_number: str | None = None,
     **settings: str,
 ):
     """Run the step's script against the stand-in forge; the result and the summary written."""
@@ -2251,6 +2281,8 @@ def train(
         command = [sys.executable, *flags, str(path)]
     with train_environment(tmp_path, forge, settings) as env:
         Path(env["GITHUB_OUTPUT"]).unlink(missing_ok=True)  # Each sweep starts a new step.
+        if run_number is not None:
+            env["GITHUB_RUN_NUMBER"] = run_number
         done = run_train_process(command, descriptor="train", env=env, timeout=120)
     summary = tmp_path / "summary.md"
     written = summary.read_text(encoding="utf-8") if summary.exists() else ""
@@ -6920,7 +6952,11 @@ def test_unsigned_dependency_update_head_moved_skips_recreate_ask(tmp_path, swit
     done, summary = train(tmp_path, forge, min_age_days="0", switch=switch)
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == []
-    assert f"| #1 | CLEAN | {HEAD_MOVED_NOTE} |" in summary
+    # Landing compares the head before sign-offs; the dry note keeps its own moved-head note.
+    if switch == "on":
+        assert "| #1 | CLEAN | not landed: head moved since the page read" in summary
+    else:
+        assert f"| #1 | CLEAN | {HEAD_MOVED_NOTE} |" in summary
     assert ASKED_NOTE not in summary
     assert WOULD_ASK_NOTE not in summary
 
@@ -6934,7 +6970,8 @@ def test_unsigned_dependency_update_incomplete_labels_precede_head_moved(tmp_pat
     forge.commits[1] = [("chore(deps): update foo to v2", 1)]
     if moved:
         forge.commit_heads[1] = "b" * 40
-    done, summary = train(tmp_path, forge, min_age_days="0")
+    # The dry note reads sign-offs on any head, so its note order is checked there.
+    done, summary = train(tmp_path, forge, min_age_days="0", switch="off")
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == []
     assert f"| #1 | CLEAN | {LABELS_INCOMPLETE_NOTE} |" in summary
@@ -6972,9 +7009,12 @@ def test_planted_unsigned_head_moved_without_head_check_labels(tmp_path):
     forge = Forge(repository(unsigned_dep_pull(1, "CLEAN")))
     forge.commits[1] = [("chore(deps): update foo to v2", 1)]
     forge.commit_heads[1] = "b" * 40
-    done, _ = train(tmp_path, forge, flow, min_age_days="0")
+    # Landing compares the head first, so the dry note is where this check still decides.
+    done, summary = train(tmp_path, forge, flow, min_age_days="0", switch="off")
     assert done.returncode == 0, done.stdout + done.stderr
-    assert forge.writes == [("label", 1, "rebase", REGENERATION_LABEL)]
+    assert forge.writes == []
+    assert f"| #1 | CLEAN | {WOULD_ASK_NOTE} |" in summary
+    assert HEAD_MOVED_NOTE not in summary
 
 
 def test_planted_dry_unsigned_behind_without_arming_skip_reports_would_ask(tmp_path):
@@ -8642,16 +8682,14 @@ def test_unsigned_person_retitled_armed_pull_request_is_disarmed_and_refused(tmp
 def test_planted_re_arm_drifted_without_unsigned_bot_error_refuses_bot(tmp_path):
     """Planted mutant: unhandled UnsignedBotError in re_arm_after_review refuses the run."""
     target = (
-        "    try:\n"
-        "        arm(env, conf, pull)\n"
         "    except UnsignedBotError as err:\n"
+        '        graphql(env, DISARM, {"id": pull["id"]})\n'
         '        notes[pull["number"]] = err.note\n'
         "        return f\"disarmed #{pull['number']}: its commits carry no Signed-off-by\""
     )
     mutant = (
-        "    try:\n"
-        "        arm(env, conf, pull)\n"
         "    except KeyError as err:\n"
+        '        graphql(env, DISARM, {"id": pull["id"]})\n'
         '        notes[pull["number"]] = err.note\n'
         "        return f\"disarmed #{pull['number']}: its commits carry no Signed-off-by\""
     )
@@ -13171,6 +13209,9 @@ LIST_INSTALLATIONS_ROUTE = "GET /app/installations"
 MINT_ROUTE = "POST /app/installations/{id}/access_tokens"
 ISSUE_COMMENT_ROUTE = "POST /repos/{owner}/{repo}/issues/{id}/comments"
 ISSUE_CLOSE_ROUTE = "PATCH /repos/{owner}/{repo}/issues/{id}"
+# The issue comment route has two callers; each is its own fault case.
+CLOSE_COMMENT_CASE = f"{ISSUE_COMMENT_ROUTE} [close_issues]"
+FORCED_COMMENT_CASE = f"{ISSUE_COMMENT_ROUTE} [forced_arm_failure]"
 ADD_LABEL_ROUTE = "POST /repos/{owner}/{repo}/issues/{id}/labels"
 REMOVE_LABEL_ROUTE = "DELETE /repos/{owner}/{repo}/issues/{id}/labels/{label}"
 RUNS_ROUTE = "GET /repos/{owner}/{repo}/actions/runs"
@@ -13780,6 +13821,8 @@ FAULT_SCENARIOS = {
     **dict.fromkeys(
         ("FileModes", "RetryHistory", COMPARE_ROUTE), functools.partial(retry_forge, "BEHIND")
     ),
+    # A bot force push took auto-merge off #1; the clean sweep re-arms it.
+    "ArmHistory": lambda: forced_forge(),
     **dict.fromkeys(
         (
             ARTIFACTS_ROUTE,
@@ -13800,7 +13843,8 @@ FAULT_SCENARIOS = {
         ),
         stopped_forge,
     ),
-    **dict.fromkeys((ISSUE_COMMENT_ROUTE, ISSUE_CLOSE_ROUTE), issue_fault_forge),
+    **dict.fromkeys((CLOSE_COMMENT_CASE, ISSUE_CLOSE_ROUTE), issue_fault_forge),
+    FORCED_COMMENT_CASE: lambda: forced_refusal_forge(),
     **dict.fromkeys(
         ("Arm", "PUT /repos/{owner}/{repo}/pulls/{id}/update-branch"),
         functools.partial(pull_fault_forge, "BEHIND"),
@@ -14031,6 +14075,7 @@ FAULT_NOTES = {
     "LanderLease": ("CLEAN", "lander lease unreadable: RefusedError: "),
     "ReviewBodies": ("CLEAN", "review body: cannot read: "),
     "RetryHistory": ("BEHIND", "held for retry: history unreadable: "),
+    "ArmHistory": ("BLOCKED", "not re-armed: arm history unreadable: "),
     "FileModes": ("BEHIND", "held for retry: history unreadable: "),
     COMPARE_ROUTE: ("BEHIND", "held for retry: history unreadable: "),
     PERMISSION_ROUTE: ("CLEAN", "review body: cannot read the right of maintainer: "),
@@ -14130,11 +14175,25 @@ def run_fault_scenario(tmp_path, forge, case, train_mod, monkeypatch, capfd, cal
     )
 
 
+def assert_forced_comment_note(reason, destinations):
+    """A refused re-arm comment stays a bounded note on the pull request's row."""
+    assert_one_line_fault_output(destinations["stdout"])
+    rows = [line for line in destinations["summary"].splitlines() if "HTTP 502" in line]
+    assert len(rows) == 1, rows
+    assert rows[0].startswith("| #1 | ") and "not re-armed after a bot force push: " in rows[0]
+    assert rows[0].endswith(f"; comment not posted: {reason[:200]} |"), rows[0]
+    assert_fault_diagnostics(destinations, stdout=rows, summary=rows)
+
+
 def assert_fault_disposition(case, forge, code, refusals, output, origin):
     """Check the scenario's exit, writes, exact diagnostics and release destinations."""
     route = case.partition(" [")[0]
     reason = fault_reason(route, forge, origin)
-    if route in FAULT_NOTES or case in RELEASE_FAULTS or case == REVOKE_ROUTE:
+    if case == FORCED_COMMENT_CASE:
+        assert code == 0 and refusals == [], output
+        assert forge.writes == [armed(1)]
+        assert_forced_comment_note(reason, output)
+    elif route in FAULT_NOTES or case in RELEASE_FAULTS or case == REVOKE_ROUTE:
         assert code == 0 and refusals == [], output
         if route in FAULT_NOTES:
             assert_note_disposition(route, forge, reason, output)
@@ -15571,6 +15630,672 @@ def test_incomplete_review_priority_and_connection_guard(tmp_path, monkeypatch):
     assert merge_train.review_body_hold(p, detail) == (
         merge_train.REVIEW_BODY + "more than 100 reviews, cannot read every answer"
     )
+
+
+def arm_event(kind, actor=None, after=f"{1:040x}"):
+    """An arm timeline item; a force push lands on pull request 1's head unless told otherwise."""
+    item = {"__typename": kind, "createdAt": OLD, "actor": actor}
+    if kind == "HeadRefForcePushedEvent":
+        item["afterCommit"] = {"oid": after}
+    return item
+
+
+def arm_history(number=1, *, items=None, comments=(), labels=()):
+    """An enabled head followed by a bot force push and a forge auto-merge drop."""
+    if items is None:
+        items = [
+            arm_event("AutoMergeEnabledEvent", APP),
+            arm_event("HeadRefForcePushedEvent", APP, f"{number:040x}"),
+            arm_event("AutoMergeDisabledEvent"),
+        ]
+    return {
+        "headRefOid": f"{number:040x}",
+        "timelineItems": {"nodes": items},
+        "comments": {"nodes": [{"body": body} for body in comments]},
+        "labels": {"totalCount": len(labels), "nodes": [{"name": name} for name in labels]},
+    }
+
+
+def forced_forge(state="BLOCKED", **fields):
+    """An unarmed, pending head with a recoverable force-push timeline."""
+    p = pull(1, state, suites=[None], **fields)
+    forge = Forge(repository(p))
+    forge.arm_histories[1] = arm_history()
+    return forge
+
+
+def forced_refusal_forge():
+    """A forced re-arm the forge refuses, so the train posts its refusal comment."""
+    forge = forced_forge()
+    forge.mutation_statuses["enablePullRequestAutoMerge"] = [403]
+    return forge
+
+
+def test_planted_force_push_rearms_new_head(tmp_path):
+    forge = forced_forge()
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [armed(1)], forge.writes
+    assert "re-armed: auto-merge came off after a bot force push" in summary
+    assert "re-armed #1 after a bot force push" in summary
+
+
+@pytest.mark.parametrize("state", ["BLOCKED", "UNSTABLE"])
+def test_forced_rearm_pending_states(tmp_path, state):
+    forge = forced_forge(state)
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [armed(1)]
+
+
+@pytest.mark.parametrize(
+    "actor",
+    [{"login": BOT, "__typename": "Bot"}, {"login": "maintainer", "__typename": "User"}],
+    ids=["train", "person"],
+)
+def test_forced_rearm_deliberate_disarm_stays_off(tmp_path, actor):
+    forge = forced_forge()
+    forge.arm_histories[1]["timelineItems"]["nodes"][-1]["actor"] = actor
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.arm_history_calls == [1]
+    assert forge.writes == []
+
+
+def test_forced_rearm_person_disarm_before_push_stays_off(tmp_path):
+    forge = forced_forge()
+    forge.arm_histories[1] = arm_history(
+        items=[
+            arm_event("AutoMergeEnabledEvent", APP),
+            arm_event("AutoMergeDisabledEvent", {"login": "maintainer-1", "__typename": "User"}),
+            arm_event("HeadRefForcePushedEvent", APP),
+        ]
+    )
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.arm_history_calls == [1]
+    assert forge.writes == []
+
+
+def test_forced_rearm_armed_in_flight_stays_off(tmp_path):
+    flying = pull(1, "BLOCKED", autoMergeRequest={"enabledAt": OLD}, suites=[None])
+    forge = Forge(repository(flying, pull(2, "BLOCKED", suites=[None])))
+    forge.arm_histories[2] = arm_history(2)
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert forge.arm_history_calls == []
+    assert "#1 is armed and in flight" in summary
+
+
+def test_forced_rearm_required_status_stays_off(tmp_path):
+    forge = forced_forge(status=ctx("lanes/booked", "SUCCESS"))
+    done, _ = train(tmp_path, forge, required_status="lanes/booked")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.arm_history_calls == []
+    assert forge.writes == []
+
+
+def test_forced_rearm_review_bots_stays_off(tmp_path):
+    forge = forced_forge()
+    p = forge.reads["fleet/app"][0]["pullRequests"]["nodes"][0]
+    forge.review_details[1] = adr92_head_detail(p)
+    done, _ = train(tmp_path, forge, review_bots="CodeRabbitAI[bot]")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.arm_history_calls == []
+    assert forge.writes == []
+
+
+@pytest.mark.parametrize(
+    "fields", [{"isDraft": True}, {"labels": ("hold",)}], ids=["draft", "hold-label"]
+)
+def test_forced_rearm_verdict_holds_stay_off(tmp_path, fields):
+    forge = forced_forge(**fields)
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.arm_history_calls == []
+    assert forge.writes == []
+
+
+def test_forced_rearm_red_scanning_stays_off(tmp_path):
+    forge = forced_forge()
+    p = forge.reads["fleet/app"][0]["pullRequests"]["nodes"][0]
+    p["latest"]["nodes"][0]["commit"]["checkSuites"] = build_commit_node(
+        1, [suite(1001, "FAILURE", 10, None, "github-code-scanning")]
+    )["checkSuites"]
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.arm_history_calls == []
+    assert forge.writes == []
+
+
+@pytest.mark.parametrize("incomplete", [False, True], ids=["findings", "incomplete"])
+def test_forced_rearm_review_hold_stays_off(tmp_path, incomplete):
+    forge = forced_forge()
+    if incomplete:
+        p, detail = _incomplete_review_pull()
+        p["mergeStateStatus"] = "BLOCKED"
+        p["latest"]["nodes"][0]["commit"]["checkSuites"] = build_commit_node(1, [None])[
+            "checkSuites"
+        ]
+        forge = Forge(repository(p))
+        forge.arm_histories[1] = {**arm_history(), "headRefOid": p["headRefOid"]}
+        forge.arm_histories[1]["timelineItems"]["nodes"][1]["afterCommit"] = {
+            "oid": p["headRefOid"]
+        }
+    else:
+        detail = _detail(reviews=[_bot_review(101, "coderabbitai", "Nitpick comments: 1")])
+    forge.review_details[1] = detail
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert "review body: " in summary
+    if incomplete:
+        assert INCOMPLETE_3507 in summary
+
+
+def test_forced_rearm_review_hold_continues_to_second_candidate(tmp_path):
+    forge = Forge(repository(*(pull(n, "BLOCKED", suites=[None]) for n in range(1, 7))))
+    forge.arm_histories = {n: arm_history(n) for n in range(1, 7)}
+    forge.review_details[1] = _detail(
+        reviews=[_bot_review(101, "coderabbitai", "Nitpick comments: 1")]
+    )
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [armed(2)]
+    assert forge.arm_history_calls == [1, 2]
+    assert forge.review_body_calls == [1, 2]
+    assert "| #1 | BLOCKED | review body: coderabbitai review 101 has findings" in summary
+    assert "| #2 | BLOCKED | re-armed: auto-merge came off after a bot force push" in summary
+
+
+def test_forced_rearm_review_read_failure_holds(tmp_path):
+    forge = forced_forge()
+    forge.review_refusals[1] = "Review unavailable"
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert forge.arm_history_calls == [1]
+    assert forge.review_body_calls == [1]
+    assert "| #1 | BLOCKED | review body: cannot read:" in summary
+    assert "Review unavailable" in summary
+
+
+def test_forced_rearm_review_read_budget(tmp_path):
+    forge = Forge(repository(*(pull(n, "BLOCKED", suites=[None]) for n in range(1, 7))))
+    forge.arm_histories = {n: arm_history(n) for n in range(1, 7)}
+    detail = _detail(reviews=[_bot_review(101, "coderabbitai", "Nitpick comments: 1")])
+    forge.review_details = dict.fromkeys(range(1, 7), detail)
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert forge.arm_history_calls == [1, 2, 3, 4, 5]
+    assert forge.review_body_calls == [1, 2, 3, 4, 5]
+    assert "| #5 | BLOCKED | review body: coderabbitai review 101 has findings" in summary
+    assert "| #6 | BLOCKED | merge state BLOCKED |" in summary
+
+
+@pytest.mark.parametrize(
+    "items",
+    [
+        [arm_event("HeadRefForcePushedEvent", APP)],
+        [arm_event("AutoMergeEnabledEvent", APP)],
+        [arm_event("AutoMergeEnabledEvent"), arm_event("HeadRefForcePushedEvent")],
+        [
+            arm_event("AutoMergeEnabledEvent", APP),
+            arm_event("HeadRefForcePushedEvent", {"login": "author-1", "__typename": "User"}),
+        ],
+        [*arm_history()["timelineItems"]["nodes"], arm_event("AutoSquashEnabledEvent", APP)],
+        [
+            *arm_history()["timelineItems"]["nodes"],
+            arm_event("HeadRefForcePushedEvent", {"login": "author-1", "__typename": "User"}),
+        ],
+    ],
+    ids=[
+        "never-enabled",
+        "never-pushed",
+        "unknown-pusher",
+        "person-push",
+        "enabled-again",
+        "person-push-after-disable",
+    ],
+)
+def test_forced_rearm_without_qualifying_history_stays_off(tmp_path, items):
+    forge = forced_forge()
+    forge.arm_histories[1] = arm_history(items=items)
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+
+
+@pytest.mark.parametrize(
+    "enable", ["AutoMergeEnabledEvent", "AutoSquashEnabledEvent", "AutoRebaseEnabledEvent"]
+)
+@pytest.mark.parametrize("disabler", [None, APP, {"login": "other-app", "__typename": "Bot"}])
+def test_forced_disarm_enable_methods_and_bot_disablers(tmp_path, monkeypatch, enable, disabler):
+    mod = load_train(tmp_path, monkeypatch)
+    items = [
+        arm_event(enable, APP),
+        arm_event("HeadRefForcePushedEvent", APP),
+        arm_event("AutoMergeDisabledEvent", disabler),
+    ]
+    assert mod.forced_disarm(
+        pull(1, "BLOCKED"), mod.parse_timeline(items), {"bot_login": BOT, "dependency": ()}
+    )
+
+
+def test_forced_disarm_person_disarm_before_push_stays_off(tmp_path, monkeypatch):
+    mod = load_train(tmp_path, monkeypatch)
+    items = [
+        arm_event("AutoMergeEnabledEvent", APP),
+        arm_event("AutoMergeDisabledEvent", {"login": "maintainer-1", "__typename": "User"}),
+        arm_event("HeadRefForcePushedEvent", APP),
+    ]
+    assert not mod.forced_disarm(
+        pull(1, "BLOCKED"), mod.parse_timeline(items), {"bot_login": BOT, "dependency": ()}
+    )
+
+
+@pytest.mark.parametrize(
+    ("events", "expected"),
+    [
+        ([("AutoMergeDisabledEvent", None), ("HeadRefForcePushedEvent", "person")], False),
+        ([("HeadRefForcePushedEvent", "person"), ("AutoMergeDisabledEvent", None)], False),
+        ([("AutoMergeDisabledEvent", None), ("HeadRefForcePushedEvent", APP)], True),
+    ],
+    ids=[
+        "person-push-after-forge-disable",
+        "person-push-while-enabled",
+        "bot-push-after-forge-disable",
+    ],
+)
+def test_forced_disarm_later_force_push(tmp_path, monkeypatch, events, expected):
+    mod = load_train(tmp_path, monkeypatch)
+    person = {"login": "author-1", "__typename": "User"}
+    items = [
+        arm_event("AutoMergeEnabledEvent", APP),
+        arm_event("HeadRefForcePushedEvent", APP),
+        *(arm_event(kind, person if actor == "person" else actor) for kind, actor in events),
+    ]
+    assert (
+        mod.forced_disarm(
+            pull(1, "BLOCKED"), mod.parse_timeline(items), {"bot_login": BOT, "dependency": ()}
+        )
+        is expected
+    )
+
+
+def test_forced_rearm_dependency_author_using_person_token(tmp_path):
+    actor = {"login": "renovate", "__typename": "User"}
+    forge = forced_forge(
+        author={"login": "renovate[bot]"},
+        headRefName="renovate/package",
+        commit_authors=["renovate[bot]"],
+    )
+    forge.arm_histories[1] = arm_history(
+        items=[
+            arm_event("AutoMergeEnabledEvent", actor),
+            arm_event("HeadRefForcePushedEvent", actor),
+            arm_event("AutoMergeDisabledEvent", actor),
+        ]
+    )
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [armed(1)]
+
+
+def test_forced_rearm_dependency_author_person_commit_stays_off(tmp_path):
+    actor = {"login": "renovate", "__typename": "User"}
+    forge = forced_forge(
+        author={"login": "renovate[bot]"},
+        headRefName="renovate/package",
+        commit_authors=["renovate[bot]", "a-person"],
+    )
+    forge.arm_histories[1] = arm_history(
+        items=[
+            arm_event("AutoMergeEnabledEvent", actor),
+            arm_event("HeadRefForcePushedEvent", actor),
+            arm_event("AutoMergeDisabledEvent", actor),
+        ]
+    )
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+
+
+def test_forced_rearm_dependency_author_past_commit_read_bound_stays_off(tmp_path):
+    actor = {"login": "renovate", "__typename": "User"}
+    forge = forced_forge(
+        author={"login": "renovate[bot]"},
+        headRefName="renovate/package",
+        commit_authors=["renovate[bot]"] * 51,
+    )
+    forge.arm_histories[1] = arm_history(
+        items=[
+            arm_event("AutoMergeEnabledEvent", actor),
+            arm_event("HeadRefForcePushedEvent", actor),
+            arm_event("AutoMergeDisabledEvent", actor),
+        ]
+    )
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+
+
+def test_forced_rearm_history_read_budget(tmp_path):
+    forge = Forge(repository(*(pull(n, "BLOCKED", suites=[None]) for n in range(1, 7))))
+    forge.arm_histories[6] = arm_history(6)
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.arm_history_calls == [1, 2, 3, 4, 5]
+    assert forge.writes == []
+
+
+def test_forced_rearm_history_window_rotates(tmp_path, monkeypatch):
+    mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setenv("GITHUB_RUN_NUMBER", "1")
+    cases = [
+        ("1", [6, 7, 1, 2, 3]),
+        (None, [1, 2, 3, 4, 5]),
+        ("invalid", [1, 2, 3, 4, 5]),
+        ("-1", [1, 2, 3, 4, 5]),
+        ("0", [1, 2, 3, 4, 5]),
+        ("1", [6, 7, 1, 2, 3]),
+    ]
+    for index, (number, window) in enumerate(cases):
+        workdir = tmp_path / str(index)
+        workdir.mkdir()
+        forge = Forge(repository(*(pull(n, "BLOCKED", suites=[None]) for n in range(1, 8))))
+        forge.arm_histories = {n: arm_history(n, items=[]) for n in range(1, 8)}
+        forge.arm_histories[6] = arm_history(6)
+        done, _ = train(workdir, forge, run_number=number)
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert forge.writes == ([armed(6)] if number == "1" else [])
+        env = {} if number is None else {"GITHUB_RUN_NUMBER": number}
+        assert mod.rearm_window(env, list(range(1, 8))) == window
+        assert forge.arm_history_calls == (window[:1] if number == "1" else window)
+
+
+def test_rearm_window_repeats_on_skipped_run(tmp_path, monkeypatch):
+    mod = load_train(tmp_path, monkeypatch)
+    candidates = list(range(1, 11))
+    run_2 = mod.rearm_window({"GITHUB_RUN_NUMBER": "2"}, candidates)
+    run_4 = mod.rearm_window({"GITHUB_RUN_NUMBER": "4"}, candidates)
+    assert run_2 == run_4 == [1, 2, 3, 4, 5]
+    run_3 = mod.rearm_window({"GITHUB_RUN_NUMBER": "3"}, candidates)
+    assert run_3 == [6, 7, 8, 9, 10]
+    assert run_3 != run_2
+
+
+@pytest.mark.parametrize("count", [0, 1, 5], ids=["empty", "one", "budget"])
+def test_forced_rearm_history_window_preserves_serving_order(tmp_path, monkeypatch, count):
+    mod = load_train(tmp_path, monkeypatch)
+    candidates = list(range(count))
+    assert mod.rearm_window({"GITHUB_RUN_NUMBER": "1"}, candidates) == candidates
+
+
+@pytest.mark.parametrize("count", [25, 10, 7], ids=["n-25", "n-10", "n-7"])
+def test_rearm_turn_covers_marked_windows(tmp_path, monkeypatch, count):
+    mod = load_train(tmp_path, monkeypatch)
+    cycle = count // math.gcd(count, mod.REARM_READS)
+    picked = set()
+    for run in range(cycle * mod.REARM_READS):
+        env = {"GITHUB_RUN_NUMBER": str(run)}
+        window = mod.rearm_window(env, list(range(count)))
+        picked.add(window[mod.rearm_turn(env, count) % mod.REARM_READS])
+    assert picked == set(range(count))
+
+
+@pytest.mark.parametrize("count", [0, 1, 5], ids=["empty", "one", "budget"])
+def test_rearm_turn_small_lists_use_run_number(tmp_path, monkeypatch, count):
+    mod = load_train(tmp_path, monkeypatch)
+    for number in (None, "invalid", "-1", "0", "1", "7"):
+        env = {} if number is None else {"GITHUB_RUN_NUMBER": number}
+        assert mod.rearm_turn(env, count) == mod.rearm_run_number(env)
+
+
+def test_forced_rearm_clean_landing_has_priority(tmp_path):
+    forge = Forge(repository(pull(1, "BLOCKED", suites=[None]), pull(2, "CLEAN")))
+    forge.arm_histories[1] = arm_history()
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [landed(2)]
+    assert forge.arm_history_calls == []
+
+
+def test_forced_rearm_moved_head_waits(tmp_path):
+    forge = forced_forge()
+    forge.arm_histories[1]["headRefOid"] = "f" * 40
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert "head moved since the page read: re-arm waits" in summary
+
+
+@pytest.mark.parametrize("dedupe", [False, True], ids=["first-failure", "already-said"])
+def test_forced_rearm_refusal_comment_once(tmp_path, dedupe):
+    forge = forced_forge()
+    marker = f"<!-- merge-train:re-arm-failed {1:040x} -->"
+    if dedupe:
+        forge.arm_histories[1]["comments"]["nodes"] = [{"body": marker + "\nAlready said."}]
+    forge.mutation_statuses["enablePullRequestAutoMerge"] = [403]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [armed(1)]
+    assert "not re-armed after a bot force push:" in summary
+    assert "re-arm failed #1:" in summary
+    assert len(forge.posted_comments) == (0 if dedupe else 1)
+    if not dedupe:
+        number, body = forge.posted_comments[0]
+        assert number == 1
+        assert body.startswith(marker + "\n")
+        assert "HTTP 403" in body
+        assert "a person" in body and "push" in body
+
+
+@pytest.mark.parametrize("run_number", ["0", "2"], ids=["run-0", "run-2"])
+def test_forced_rearm_refused_head_yields_to_unmarked(tmp_path, run_number):
+    forge = Forge(repository(*(pull(n, "BLOCKED", suites=[None]) for n in range(1, 11))))
+    forge.arm_histories[1] = arm_history(1, items=[])
+    marker = f"<!-- merge-train:re-arm-failed {2:040x} -->"
+    forge.arm_histories[2] = arm_history(2, comments=[marker])
+    forge.arm_histories[3] = arm_history(3)
+    done, summary = train(tmp_path, forge, run_number=run_number)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [armed(3)]
+    assert forge.arm_history_calls == [1, 2, 3]
+    assert forge.review_body_calls == [2, 3]
+    assert "re-armed #3 after a bot force push" in summary
+    assert (
+        "| #2 | BLOCKED | re-arm refused on this head before: unrefused candidates go first |"
+        in summary
+    )
+
+
+@pytest.mark.parametrize("run_number", ["0", "1"], ids=["run-0", "run-1"])
+def test_forced_rearm_marked_heads_rotate(tmp_path, run_number):
+    forge = Forge(repository(*(pull(n, "BLOCKED", suites=[None]) for n in range(1, 4))))
+    forge.arm_histories = {
+        n: arm_history(n, comments=[f"<!-- merge-train:re-arm-failed {n:040x} -->"])
+        for n in range(1, 3)
+    }
+    forge.arm_histories[3] = arm_history(3, items=[])
+    done, summary = train(tmp_path, forge, run_number=run_number)
+    assert done.returncode == 0, done.stdout + done.stderr
+    picked = int(run_number) + 1
+    assert forge.writes == [armed(picked)]
+    assert forge.arm_history_calls == [1, 2, 3]
+    assert (
+        f"| #{3 - picked} | BLOCKED | re-arm refused on this head before: "
+        "unrefused candidates go first |" in summary
+    )
+
+
+@pytest.mark.parametrize(
+    ("run_number", "picked"),
+    [("0", 1), ("2", 2), ("4", 1), ("6", 2), ("1", None)],
+    ids=["run-0", "run-2", "run-4", "run-6", "run-1"],
+)
+def test_forced_rearm_marked_heads_rotate_across_windows(tmp_path, run_number, picked):
+    forge = Forge(repository(*(pull(n, "BLOCKED", suites=[None]) for n in range(1, 11))))
+    forge.arm_histories = {
+        n: arm_history(n, comments=[f"<!-- merge-train:re-arm-failed {n:040x} -->"])
+        for n in range(1, 3)
+    }
+    done, _ = train(tmp_path, forge, run_number=run_number)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == ([] if picked is None else [armed(picked)])
+    assert forge.arm_history_calls == (list(range(6, 11)) if picked is None else list(range(1, 6)))
+    assert forge.review_body_calls == ([] if picked is None else [1, 2, picked])
+
+
+def test_forced_rearm_marked_head_late_review_hold(tmp_path):
+    forge = Forge(repository(*(pull(n, "BLOCKED", suites=[None]) for n in range(1, 4))))
+    forge.arm_histories = {n: arm_history(n, items=[]) for n in range(1, 4)}
+    marker = f"<!-- merge-train:re-arm-failed {2:040x} -->"
+    forge.arm_histories[2] = arm_history(2, comments=[marker])
+    forge.review_details[2] = [_detail(), _finding(1201)]
+    done, summary = train(tmp_path, forge, run_number="0")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert forge.review_body_calls == [2, 2]
+    assert "| #2 | BLOCKED | review body: coderabbitai review 1201 has findings" in summary
+
+
+def test_forced_rearm_marked_head_retries_refusal(tmp_path):
+    forge = Forge(repository(*(pull(n, "BLOCKED", suites=[None]) for n in range(1, 11))))
+    marker = f"<!-- merge-train:re-arm-failed {2:040x} -->"
+    forge.arm_histories[2] = arm_history(2, comments=[marker])
+    forge.mutation_statuses["enablePullRequestAutoMerge"] = [403]
+    done, summary = train(tmp_path, forge, run_number="0")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [armed(2)]
+    assert forge.review_body_calls == [2, 2]
+    assert forge.posted_comments == []
+    assert "re-arm failed #2:" in summary
+
+
+def test_forced_rearm_marked_head_heals(tmp_path):
+    forge = Forge(repository(*(pull(n, "BLOCKED", suites=[None]) for n in range(1, 11))))
+    marker = f"<!-- merge-train:re-arm-failed {2:040x} -->"
+    forge.arm_histories[2] = arm_history(2, comments=[marker])
+    done, summary = train(tmp_path, forge, run_number="0")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [armed(2)]
+    assert forge.review_body_calls == [2, 2]
+    assert forge.posted_comments == []
+    assert "re-armed #2 after a bot force push" in summary
+    assert "re-arm refused on this head before" not in summary
+
+
+def test_forced_rearm_other_head_marker_does_not_defer(tmp_path):
+    forge = Forge(repository(*(pull(n, "BLOCKED", suites=[None]) for n in range(1, 11))))
+    forge.arm_histories[1] = arm_history(1, items=[])
+    marker = f"<!-- merge-train:re-arm-failed {9:040x} -->"
+    forge.arm_histories[2] = arm_history(2, comments=[marker])
+    forge.arm_histories[3] = arm_history(3)
+    done, summary = train(tmp_path, forge, run_number="0")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [armed(2)]
+    assert forge.arm_history_calls == [1, 2]
+    assert forge.review_body_calls == [2]
+    assert "re-armed #2 after a bot force push" in summary
+
+
+def test_forced_rearm_comment_refusal_is_a_note(tmp_path):
+    forge = forced_forge()
+    forge.mutation_statuses["enablePullRequestAutoMerge"] = [403]
+    forge.comment_refusal = True
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "; comment not posted:" in summary
+    assert "re-arm failed #1:" in summary
+    assert forge.posted_comments == []
+
+
+def test_forced_rearm_unsigned_bot_keeps_note(tmp_path):
+    forge = forced_forge(author=APP)
+    forge.commits[1] = [("unsigned change", 1)]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert "skipped: bot pull request without Signed-off-by, its producer signs it" in summary
+
+
+def test_forced_rearm_unsigned_bot_leaves_pending_updates(tmp_path):
+    forge = forced_forge(author=APP)
+    forge.commits[1] = [("unsigned change", 1)]
+    forge.reads["fleet/app"][0]["pullRequests"]["nodes"].append(pull(2, "BEHIND"))
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [armed(2), updated(2)]
+    assert "skipped: bot pull request without Signed-off-by, its producer signs it" in summary
+    assert len(forge.posted_comments) == 1
+    number, body = forge.posted_comments[0]
+    assert number == 1
+    assert body.startswith(f"<!-- merge-train:re-arm-failed {1:040x} -->\n")
+
+
+@pytest.mark.parametrize("auto_merge,switch", [(False, "on"), (True, "off")])
+def test_forced_rearm_disabled_modes_read_nothing(tmp_path, auto_merge, switch):
+    forge = forced_forge()
+    forge.reads["fleet/app"][0]["autoMergeAllowed"] = auto_merge
+    done, _ = train(tmp_path, forge, switch=switch)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.arm_history_calls == []
+    assert forge.writes == []
+
+
+def test_forced_rearm_history_unreadable_is_a_note(tmp_path):
+    forge = forced_forge()
+    forge.arm_refusals[1] = "History unavailable"
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert "arm history unreadable:" in summary
+    assert "History unavailable" in summary
+
+
+def test_arm_history_query_shape(tmp_path, monkeypatch):
+    mod = load_train(tmp_path, monkeypatch)
+    for event in (
+        "AUTO_MERGE_ENABLED_EVENT",
+        "AUTO_SQUASH_ENABLED_EVENT",
+        "AUTO_REBASE_ENABLED_EVENT",
+        "AUTO_MERGE_DISABLED_EVENT",
+        "HEAD_REF_FORCE_PUSHED_EVENT",
+    ):
+        assert event in mod.ARM_HISTORY
+    assert "timelineItems(last: 20" in mod.ARM_HISTORY
+    assert "comments(last: 20) { nodes { body } }" in mod.ARM_HISTORY
+    assert "headRefOid" in mod.ARM_HISTORY
+    assert mod.ARM_HISTORY.count("actor { __typename login }") == 5
+
+
+@pytest.mark.parametrize(
+    "reason,held,fields",
+    [
+        ("review body: unanswered findings", {}, {}),
+        ("review body: review incomplete: limit reached", {}, {}),
+        ("merge state BLOCKED", {1: "hold"}, {}),
+        ("merge state BLOCKED", {}, {"autoMergeRequest": {"enabledAt": OLD}}),
+        ("merge state BLOCKED", {}, {"suites": ["FAILURE"]}),
+    ],
+    ids=["review-body", "review-incomplete", "held-number", "already-armed", "red-checks"],
+)
+def test_forced_rearm_candidate_filter_needs_no_io(tmp_path, monkeypatch, reason, held, fields):
+    mod = load_train(tmp_path, monkeypatch)
+    p = pull(1, "BLOCKED", **fields)
+    assert mod.re_arm_forced({}, {}, repository(p), [(p, reason)], held, {}) is None
+
+
+def test_forced_rearm_one_arm_per_sweep(tmp_path):
+    forge = Forge(repository(*(pull(n, "BLOCKED", suites=[None]) for n in (1, 2))))
+    forge.arm_histories.update({n: arm_history(n) for n in (1, 2)})
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [armed(1)]
+    assert forge.arm_history_calls == [1]
 
 
 def adr92_train(tmp_path, monkeypatch):
@@ -17307,3 +18032,243 @@ def test_cancel_run_checks_the_budget_before_its_status_read(tmp_path, monkeypat
     outcome = mod.cancel_run(CANCEL_ENV, 77, 0.0)
     assert outcome == ("stopped" if spent else "cancelled")
     assert [call[1] for call in calls] == sent
+
+
+def test_forced_rearm_force_push_to_another_head_stays_off(tmp_path):
+    """A later ordinary push moved the head off the bot force push's destination."""
+    forge = forced_forge()
+    forge.arm_histories[1]["timelineItems"]["nodes"][1]["afterCommit"] = {"oid": "e" * 40}
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.arm_history_calls == [1]
+    assert forge.writes == []
+
+
+def test_forced_rearm_consecutive_bot_force_pushes_follow_the_last(tmp_path):
+    """A second bot force push after the drop moves the destination to the current head."""
+    forge = forced_forge()
+    forge.arm_histories[1] = arm_history(
+        items=[
+            arm_event("AutoMergeEnabledEvent", APP),
+            arm_event("HeadRefForcePushedEvent", APP, "d" * 40),
+            arm_event("AutoMergeDisabledEvent"),
+            arm_event("HeadRefForcePushedEvent", APP),
+        ]
+    )
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [armed(1)]
+
+
+@pytest.mark.parametrize("part", ["timelineItems", "comments"])
+def test_forced_rearm_malformed_history_node_is_a_note(tmp_path, part):
+    """A null node is an unreadable history for this row, never a stopped sweep."""
+    forge = forced_forge()
+    forge.arm_histories[1][part]["nodes"].insert(0, None)
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert "not re-armed: arm history unreadable: " in summary
+
+
+def test_forced_rearm_incomplete_labels_stay_off(tmp_path, monkeypatch):
+    """A hold label past the first label page must not be re-armed."""
+    mod = load_train(tmp_path, monkeypatch)
+    labels = tuple(f"other-label-{i}" for i in range(50))
+    node = pull(1, "BLOCKED", suites=[None], labels=labels)
+    node["labels"]["totalCount"] = 51
+    seen, notes = [], {}
+    monkeypatch.setattr(mod, "forced_rearm_target", lambda *args: seen.append(args[2]))
+    conf = {"dependency": (), "security": set(), "min_age": timedelta(0)}
+    served = [(node, "merge state BLOCKED")]
+    assert mod.re_arm_forced({}, conf, repository(node), served, set(), notes) is None
+    assert seen == [[]]
+    assert notes == {1: mod.HOLD_LABELS_INCOMPLETE}
+
+
+def test_forced_rearm_publication_gated_update_stays_on_direct_path(tmp_path, monkeypatch):
+    """A dependency head checked by release evidence is landed directly, never armed."""
+    mod = load_train(tmp_path, monkeypatch)
+    node = pull(1, "BLOCKED", suites=[None], headRefName="renovate/crates")
+    seen = []
+    monkeypatch.setattr(mod, "forced_rearm_target", lambda *args: seen.append(args[2]))
+    conf = {
+        "dependency": ("renovate/",),
+        "security": set(),
+        "min_age": timedelta(days=3),
+        "publication_hold": lambda *_: None,
+    }
+    served = [(node, "merge state BLOCKED")]
+    assert mod.re_arm_forced({}, conf, repository(node), served, set(), {}) is None
+    assert seen == [[]]
+
+
+def test_forced_rearm_unsigned_bot_stays_listed_when_comment_fails(tmp_path):
+    """A refused comment adds its reason to the row; the unsigned bot list still names it."""
+    bot = {"login": "praetor-ops", "__typename": "Bot"}
+    forge = forced_forge(author=bot, headRefName="fix/x")
+    forge.commits[1] = [("fix: automated update without trailer", 1)]
+    forge.rest_faults[fault_request_key(ISSUE_COMMENT_ROUTE)] = [403]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert "; comment not posted: " in summary
+    assert "- fleet/app #1" in summary.splitlines()
+
+
+def test_forced_rearm_commit_read_on_another_head_waits(tmp_path):
+    """The squash message must describe the head the page read checked."""
+    forge = forced_forge()
+    forge.commit_heads[1] = "b" * 40
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert "not re-armed: head moved since the page read: the next run serves it" in summary
+
+
+def test_landing_commit_read_on_another_head_waits(tmp_path):
+    """A clean head whose commit read saw another head is not merged with that message."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    forge.commit_heads[1] = "b" * 40
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert "not landed: head moved since the page read: the next run serves it" in summary
+
+
+@pytest.mark.parametrize(
+    "shape",
+    [
+        "list-body",
+        "empty-node",
+        "no-labels",
+        "named-actor-text",
+        "after-text",
+        "pusher-login-number",
+        "disabler-login-number",
+        "after-oid-number",
+    ],
+)
+def test_forced_rearm_malformed_history_shape_is_a_note(tmp_path, shape):
+    """Every field the re-arm step reads is checked where the history is read."""
+    forge = forced_forge()
+    history = forge.arm_histories[1]
+    if shape == "list-body":
+        forge.arm_raw[1] = []
+    elif shape == "empty-node":
+        history["timelineItems"]["nodes"].insert(0, {})
+    elif shape == "no-labels":
+        del history["labels"]
+    elif shape == "named-actor-text":
+        history["timelineItems"]["nodes"][0]["actor"] = "app"
+    elif shape == "pusher-login-number":
+        history["timelineItems"]["nodes"][1]["actor"] = {"__typename": "User", "login": 1}
+    elif shape == "disabler-login-number":
+        history["timelineItems"]["nodes"][2]["actor"] = {"__typename": "User", "login": 1}
+    elif shape == "after-oid-number":
+        history["timelineItems"]["nodes"][1]["afterCommit"] = {"oid": 1}
+    else:
+        history["timelineItems"]["nodes"][1]["afterCommit"] = "oid"
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert "not re-armed: arm history unreadable: " in summary
+
+
+@pytest.mark.parametrize("label", ["hold", "superseded", "merge-train: session hold"])
+def test_forced_rearm_label_added_after_the_page_read_stays_off(tmp_path, label):
+    """The history read just before arming sees a hold label the page read missed."""
+    forge = forced_forge()
+    forge.arm_histories[1]["labels"] = {"totalCount": 1, "nodes": [{"name": label}]}
+    done, summary = train(tmp_path, forge, hold_labels="hold")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert f"labelled {label}: re-arm waits" in summary
+
+
+def test_forced_rearm_history_labels_past_the_page_stay_off(tmp_path):
+    forge = forced_forge()
+    forge.arm_histories[1]["labels"] = {"totalCount": 101, "nodes": []}
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert "labels not fully read" in summary
+
+
+def test_forced_rearm_unsigned_commit_on_another_head_is_no_refusal(tmp_path):
+    """A moved head with unsigned commits waits; no refusal is said for the checked head."""
+    bot = {"login": "praetor-ops", "__typename": "Bot"}
+    forge = forced_forge(author=bot, headRefName="fix/x")
+    forge.commits[1] = [("fix: automated update without trailer", 1)]
+    forge.commit_heads[1] = "b" * 40
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert forge.posted_comments == []
+    assert "not re-armed: head moved since the page read" in summary
+
+
+def test_forced_rearm_unsigned_dependency_on_another_head_is_no_refusal(tmp_path):
+    """A moved dependency head is compared before sign-offs: no refusal names the stale head."""
+    forge = forced_forge(author=RENOVATE_BOT, headRefName="renovate/foo-2.x")
+    forge.commits[1] = [("chore(deps): update foo to v2", 1)]
+    forge.commit_heads[1] = "b" * 40
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert forge.posted_comments == []
+    assert "not re-armed: head moved since the page read" in summary
+
+
+def test_retitled_unsigned_dependency_arm_kept_when_the_commit_read_moved(tmp_path):
+    """A drifted dependency headline on a moved head keeps its arm; sign-offs wait for the head."""
+    p = unsigned_dep_pull(
+        1,
+        "BLOCKED",
+        title="chore(deps): update foo to v2",
+        autoMergeRequest=armed_squash("chore(deps): update foo to v1 (#1)"),
+    )
+    forge = Forge(repository(p))
+    forge.commits[1] = [("chore(deps): update foo to v2", 1)]
+    forge.commit_heads[1] = "b" * 40
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert "arm kept, not re-armed: head moved since the page read" in summary
+
+
+def test_armed_superseded_pull_is_disarmed(tmp_path):
+    """A superseded label disarms like a hold label, so a recovery arm cannot land it."""
+    held = pull(
+        1, "BLOCKED", labels=("superseded",), autoMergeRequest=armed_squash("change 1 (#1)")
+    )
+    forge = Forge(repository(held))
+    done, summary = train(tmp_path, forge, required_status="", review_bots="")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert disarmed(1) in forge.writes
+    assert "disarmed: labelled superseded |" in summary
+
+
+def test_retitled_arm_kept_when_the_commit_read_moved(tmp_path):
+    """A drifted headline on a moved head keeps the current arm instead of disarming."""
+    p = pull(
+        1,
+        "BLOCKED",
+        title="chore(deps): update tool to v2",
+        autoMergeRequest=armed_squash("chore(deps): update tool to v1 (#1)"),
+    )
+    forge = Forge(repository(p))
+    forge.commit_heads[1] = "b" * 40
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert "arm kept, not re-armed: head moved since the page read" in summary
+
+
+def test_forced_rearm_refusal_comment_with_actions_read_token(tmp_path):
+    """An installation without actions: write still posts the refusal comment."""
+    forge = forced_refusal_forge()
+    forge.installations[0]["permissions"] = dict(WRITE_READ_ACTIONS)
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert len(forge.posted_comments) == 1

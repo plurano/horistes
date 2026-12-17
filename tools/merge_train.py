@@ -15,6 +15,7 @@ import hashlib
 import http.client
 import io
 import json
+import math
 import os
 import re
 import shutil
@@ -151,6 +152,30 @@ LANDER_LEASE = """
 query LanderLease($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
     landerLease: label(name: "merge-train: lander lease") { description }
+  }
+}
+"""
+ARM_HISTORY = """
+query ArmHistory($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      headRefOid
+      timelineItems(last: 20, itemTypes: [AUTO_MERGE_ENABLED_EVENT, AUTO_SQUASH_ENABLED_EVENT,
+        AUTO_REBASE_ENABLED_EVENT, AUTO_MERGE_DISABLED_EVENT, HEAD_REF_FORCE_PUSHED_EVENT]) {
+        nodes {
+          __typename
+          ... on AutoMergeEnabledEvent { createdAt actor { __typename login } }
+          ... on AutoSquashEnabledEvent { createdAt actor { __typename login } }
+          ... on AutoRebaseEnabledEvent { createdAt actor { __typename login } }
+          ... on AutoMergeDisabledEvent { createdAt actor { __typename login } }
+          ... on HeadRefForcePushedEvent {
+            createdAt actor { __typename login } afterCommit { oid }
+          }
+        }
+      }
+      comments(last: 20) { nodes { body } }
+      labels(first: 100) { totalCount nodes { name } }
+    }
   }
 }
 """
@@ -312,6 +337,9 @@ REGENERATION_REQUESTED_LABEL = "merge-train: regeneration requested"
 REVIEW_BODY = "review body: "
 # Pull requests whose review bodies one run reads in one repository (ADR-0070).
 REVIEW_READS = 10
+# Unarmed heads whose arm history one sweep reads (ADR-0091).
+REARM_READS = 5
+ARM_ENABLE_EVENTS = ("AutoMergeEnabledEvent", "AutoSquashEnabledEvent", "AutoRebaseEnabledEvent")
 # advance arms at most one pull per sweep; a small allowance covers held candidates before it.
 ARMING_READS = 3
 # Distinct maintainer logins whose rights one pull request checks (ADR-0077).
@@ -411,6 +439,12 @@ class UnsignedBotError(RefusedError):
         """Record the refusal message and the user-facing skip note."""
         super().__init__(message)
         self.note = note
+
+
+class HeadMovedError(RefusedError):
+    """The commit read saw another head than the page read; the next run serves it."""
+
+    note = "head moved since the page read: the next run serves it"
 
 
 class MergeInProgressError(RefusedError):
@@ -848,6 +882,8 @@ def graphql(env, query, variables):
     except RefusedError as err:
         err.args = (prefix + str(err),)
         raise
+    if not isinstance(answer, dict):
+        raise RefusedError(f"{prefix}GraphQL: the answer is not a JSON object")
     errors = answer.get("errors")
     if errors and all(
         error.get("type") == "UNPROCESSABLE" and error.get("message") == MERGE_IN_PROGRESS
@@ -962,11 +998,16 @@ def fetch(env, conf, reader):
     return repo
 
 
-def pull_commits(env, number):
-    """The head commit oid and non-merge commit messages of one pull request, oldest first."""
+def pull_commits(env, number, expected=None):
+    """The head commit oid and non-merge commit messages of one pull request, oldest first.
+
+    With expected, a read of another head raises HeadMovedError before anything else is judged.
+    """
     owner, name = env["GITHUB_REPOSITORY"].split("/", 1)
     data = read_graphql(env, COMMITS, {"owner": owner, "name": name, "number": number})
     pull = data["repository"]["pullRequest"]
+    if expected is not None and pull["headRefOid"] != expected:
+        raise HeadMovedError(f"#{number}: {HeadMovedError.note}")
     commits = pull["commits"]
     if commits["totalCount"] > 100:
         raise RefusedError(f"#{number}: more than 100 commits, cannot read every sign-off")
@@ -1092,10 +1133,14 @@ def dry_note_unsigned_dependencies(env, conf, repo, rows, notes):
 
 
 def signed_message(env, conf, pull):
-    """The headline and body for a signed pull request; raises when unsigned or invalid."""
-    read_head, messages = pull_commits(env, pull["number"])
+    """The headline and body for a signed pull request at the page head; raises when unsigned.
+
+    Every head, a dependency head included, is compared before any sign-off is judged, so
+    a moved head raises HeadMovedError and no refusal or skip note names a stale head.
+    """
+    read_head, messages = pull_commits(env, pull["number"], pull["headRefOid"])
     try:
-        return squash_message(pull["title"], pull["number"], messages)
+        message = squash_message(pull["title"], pull["number"], messages)
     except NoSignOffError as err:
         if pull["headRefName"].startswith(conf["dependency"]):
             note = unsigned_update_note(env, conf, pull, read_head)
@@ -1105,6 +1150,7 @@ def signed_message(env, conf, pull):
         raise RefusedError(f"#{pull['number']}: {err}") from err
     except ValueError as err:
         raise RefusedError(f"#{pull['number']}: {err}") from err
+    return message
 
 
 def commit_variables(env, conf, pull):
@@ -1148,12 +1194,17 @@ def enqueue(env, conf, pull):
 
 def land(env, conf, pull, queue):
     if queue:
-        return enqueue(env, conf, pull)
+        try:
+            return enqueue(env, conf, pull)
+        except HeadMovedError:
+            return f"not landed: {HeadMovedError.note}"
     try:
         data = graphql(env, MERGE, commit_variables(env, conf, pull))
     except MergeInProgressError:
         # The forge is already merging it; the next run reads the result.
         return "merge in flight"
+    except HeadMovedError:
+        return f"not landed: {HeadMovedError.note}"
     except RefusedError as err:
         moved = moved_state(env, conf, pull, err)
         if moved:
@@ -1164,8 +1215,8 @@ def land(env, conf, pull, queue):
     return "landed"
 
 
-def arm(env, conf, pull):
-    data = graphql(env, ARM, commit_variables(env, conf, pull))
+def arm(env, conf, pull, variables=None):
+    data = graphql(env, ARM, variables or commit_variables(env, conf, pull))
     if not data["enablePullRequestAutoMerge"]["pullRequest"]["autoMergeRequest"]:
         raise RefusedError(f"#{pull['number']}: the forge returned no auto-merge request")
 
@@ -1198,6 +1249,9 @@ def prepare_update(env, conf, pull, notes, arming):
             arm(env, conf, pull)
         except UnsignedBotError as err:
             notes[pull["number"]] = err.note
+            return False
+        except HeadMovedError:
+            notes[pull["number"]] = f"not armed: {HeadMovedError.note}"
             return False
         notes[pull["number"]] = "armed, updated from the default branch"
     elif needs_publication(pull, conf):
@@ -1984,14 +2038,29 @@ def re_arm_after_review(env, conf, pull, notes):
         if notes[pull["number"]].startswith("disarmed: "):
             return f"disarmed #{pull['number']}"
         return None
-    graphql(env, DISARM, {"id": pull["id"]})
     try:
-        arm(env, conf, pull)
+        # Read and check the commits first: a moved head keeps the current arm.
+        variables = commit_variables(env, conf, pull)
+    except HeadMovedError:
+        notes[pull["number"]] = f"arm kept, not re-armed: {HeadMovedError.note}"
+        return None
     except UnsignedBotError as err:
+        graphql(env, DISARM, {"id": pull["id"]})
         notes[pull["number"]] = err.note
         return f"disarmed #{pull['number']}: its commits carry no Signed-off-by"
+    except RefusedError:
+        # An unsigned person head is still disarmed before the refusal, as before.
+        graphql(env, DISARM, {"id": pull["id"]})
+        raise
+    graphql(env, DISARM, {"id": pull["id"]})
+    arm(env, conf, pull, variables)
     notes[pull["number"]] = "re-armed: title changed after arming"
     return f"re-armed #{pull['number']}"
+
+
+def arm_hold_labels(conf):
+    """The labels that keep a pull request unarmed: configured holds, train holds, superseded."""
+    return conf["hold"] | HOLD_LABELS | {"superseded"}
 
 
 def auto_merge_hold(pull, reason, conf):
@@ -2001,7 +2070,7 @@ def auto_merge_hold(pull, reason, conf):
     cause = (reason if reason.startswith(REVIEW_BODY) else None) or required_status_hold(pull, conf)
     if cause:
         return cause
-    label = min(label_names(pull) & (conf["hold"] | HOLD_LABELS), default=None)
+    label = min(label_names(pull) & arm_hold_labels(conf), default=None)
     if label is not None:
         return f"labelled {label}"
     return None if labels_complete(pull) else HOLD_LABELS_INCOMPLETE
@@ -2032,6 +2101,310 @@ def re_arm_drifted(env, conf, served, held, notes):
         if outcome:
             return outcome
     return None
+
+
+def bot_force_pusher(pull, actor, conf):
+    """A bot actor, including a dependency author pushing with a person's token."""
+    if actor is None:
+        return False
+    if actor.kind == "Bot":
+        return True
+    author = pull.get("author") or {}
+    login = actor.login.removesuffix("[bot]")
+    return (
+        bool(login)
+        and is_bot_dependency(pull, conf)
+        and login == (author.get("login") or "").removesuffix("[bot]")
+    )
+
+
+def force_disabler_allowed(actor, pusher, conf):
+    """A forge or bot drop is recoverable; the train and other people deliberately hold."""
+    if actor is None:
+        return True
+    if actor.login.removesuffix("[bot]") == bot_slug(conf):
+        return False
+    return actor.login == pusher.login or actor.kind == "Bot"
+
+
+def forced_push_head(pull, events, conf):
+    """The head a qualifying bot force push left after an arm was lost, or None.
+
+    A bot force push counts while auto-merge is on, or after an earlier qualifying
+    bot force push already dropped it; each moves the recorded destination.
+    """
+    enabled = False
+    pusher = None
+    head = None
+    for event in events[:20]:
+        if event.kind in ARM_ENABLE_EVENTS:
+            enabled, pusher, head = True, None, None
+        elif event.kind == "HeadRefForcePushedEvent":
+            if not bot_force_pusher(pull, event.actor, conf):
+                pusher, head = None, None
+            elif enabled or pusher:
+                pusher, head = event.actor, event.after
+        elif event.kind == "AutoMergeDisabledEvent":
+            enabled = False
+            if pusher and not force_disabler_allowed(event.actor, pusher, conf):
+                pusher, head = None, None
+    return head if pusher is not None else None
+
+
+def forced_disarm(pull, events, conf):
+    """Whether the timeline proves an arm lost after a bot force push to the current head."""
+    head = forced_push_head(pull, events, conf)
+    return head is not None and head == pull["headRefOid"]
+
+
+def history_nodes(detail, key, limit):
+    """The node list of one connection; anything but a list of objects is unreadable."""
+    connection = detail.get(key)
+    nodes = connection.get("nodes") if isinstance(connection, dict) else None
+    if not isinstance(nodes, list) or len(nodes) > limit:
+        raise ValueError(f"{key} is not a bounded node list")
+    if not all(isinstance(node, dict) for node in nodes):
+        raise ValueError(f"a {key} node is not an object")
+    return nodes
+
+
+@dataclass(frozen=True)
+class Actor:
+    """A timeline actor: its GraphQL type name and login."""
+
+    kind: str
+    login: str
+
+
+@dataclass(frozen=True)
+class TimelineEvent:
+    """One arm timeline event: its type, actor (None for the forge) and force-push destination."""
+
+    kind: str
+    actor: Actor | None
+    after: str | None
+
+
+@dataclass(frozen=True)
+class ArmHistory:
+    """One arm history, typed once at the read boundary; the re-arm step reads nothing else."""
+
+    head: str
+    events: tuple[TimelineEvent, ...]
+    comments: tuple[str, ...]
+    labels: frozenset[str]
+    labels_complete: bool
+
+
+def history_text(value, what):
+    """A field the re-arm step reads as text; anything else makes the history unreadable."""
+    if not isinstance(value, str):
+        raise ValueError(f"{what} is not text")
+    return value
+
+
+def parse_actor(value):
+    """A typed timeline actor, or None when the forge acted."""
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("a timeline actor is not an object")
+    return Actor(
+        history_text(value.get("__typename"), "an actor type name"),
+        history_text(value.get("login"), "an actor login"),
+    )
+
+
+def parse_timeline(nodes):
+    """Typed arm timeline events from at most 20 nodes."""
+    events = []
+    for node in nodes[:20]:
+        if not isinstance(node, dict):
+            raise ValueError("a timelineItems node is not an object")
+        after = node.get("afterCommit")
+        if after is not None:
+            if not isinstance(after, dict):
+                raise ValueError("a force push destination is not an object")
+            after = history_text(after.get("oid"), "a force push destination oid")
+        kind = history_text(node.get("__typename"), "a timeline type name")
+        events.append(TimelineEvent(kind, parse_actor(node.get("actor")), after))
+    return tuple(events)
+
+
+def parse_arm_history(detail):
+    """Parse one arm history; a missing or mistyped field any reader uses raises ValueError."""
+    if not isinstance(detail, dict):
+        raise ValueError("the history is not an object")
+    head = history_text(detail.get("headRefOid"), "the history head oid")
+    labels = detail.get("labels")
+    count = labels.get("totalCount") if isinstance(labels, dict) else None
+    if not isinstance(count, int) or isinstance(count, bool):
+        raise ValueError("the label count is not a number")
+    label_nodes = history_nodes(detail, "labels", 100)
+    return ArmHistory(
+        head=head,
+        events=parse_timeline(history_nodes(detail, "timelineItems", 20)),
+        comments=tuple(
+            history_text(node.get("body"), "a comment body")
+            for node in history_nodes(detail, "comments", 20)
+        ),
+        labels=frozenset(history_text(node.get("name"), "a label name") for node in label_nodes),
+        labels_complete=count <= len(label_nodes),
+    )
+
+
+def fresh_hold(pull, history, conf, notes):
+    """Read hold labels again from the history read just before arming.
+
+    The arm mutation takes no label condition, so a label added after this read
+    and before the arm is seen by the next sweep only.
+    """
+    if not history.labels_complete:
+        notes[pull["number"]] = HOLD_LABELS_INCOMPLETE
+        return True
+    held = sorted(history.labels & arm_hold_labels(conf))
+    if held:
+        notes[pull["number"]] = f"labelled {held[0]}: re-arm waits"
+    return bool(held)
+
+
+def forced_arm_history(env, pull, notes):
+    """Read one arm history, refusing unreadable or moved heads without a write."""
+    owner, name = env["GITHUB_REPOSITORY"].split("/", 1)
+    try:
+        data = read_graphql(
+            env, ARM_HISTORY, {"owner": owner, "name": name, "number": pull["number"]}
+        )
+        history = parse_arm_history(data["repository"]["pullRequest"])
+        if history.head != pull["headRefOid"]:
+            notes[pull["number"]] = "head moved since the page read: re-arm waits"
+            return None
+        return history
+    except (RefusedError, KeyError, TypeError, ValueError) as err:
+        notes[pull["number"]] = f"not re-armed: arm history unreadable: {err}"[:200]
+        return None
+
+
+def forced_arm_failure_marker(oid):
+    """The per-head refusal marker shared by scheduling and comment deduplication."""
+    return f"<!-- merge-train:re-arm-failed {oid} -->"
+
+
+def forced_arm_failure(env, pull, history, err, notes):
+    """Say an arm refusal once per head; a refused comment remains a bounded summary note."""
+    number = pull["number"]
+    reason = str(err).replace("\n", " ")[:200]
+    note = f"not re-armed after a bot force push: {reason}"
+    if isinstance(err, UnsignedBotError):
+        note = err.note
+    marker = forced_arm_failure_marker(pull["headRefOid"])
+    if not any(marker in body for body in history.comments):
+        text = (
+            f"{marker}\nThe train could not re-arm auto-merge on this head after a bot force "
+            f"push because {reason}; a person must arm it or push again."
+        )
+        try:
+            call(
+                f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/issues/{number}/comments",
+                env["TRAIN_TOKEN"],
+                "POST",
+                {"body": text},
+            )
+        except RefusedError as failure:
+            note += f"; comment not posted: {str(failure)[:200]}"
+    notes[number] = note
+    return f"re-arm failed #{number}: {reason}"
+
+
+def rearm_run_number(env):
+    """Use a nonnegative sweep number, defaulting to zero when missing or invalid."""
+    try:
+        return max(0, int(env.get("GITHUB_RUN_NUMBER", "0")))
+    except (TypeError, ValueError):
+        return 0
+
+
+def rearm_window(env, candidates):
+    """Rotate by run number; skipped recovery sweeps can repeat windows; keep small lists intact."""
+    if len(candidates) <= REARM_READS:
+        return candidates
+    start = (rearm_run_number(env) * REARM_READS) % len(candidates)
+    return (candidates[start:] + candidates[:start])[:REARM_READS]
+
+
+def rearm_turn(env, count):
+    """Advance marked-head turns once per full history-window cycle."""
+    run = rearm_run_number(env)
+    if count <= REARM_READS:
+        return run
+    return run // (count // math.gcd(count, REARM_READS))
+
+
+def forced_rearm_target(env, conf, window, count, notes):
+    """Prefer unrefused qualifying heads, rotating marked heads with a fresh hold read."""
+    marked = []
+    for pull in window[:REARM_READS]:
+        history = forced_arm_history(env, pull, notes)
+        if not history or not forced_disarm(pull, history.events, conf):
+            continue
+        if fresh_hold(pull, history, conf, notes):
+            continue
+        if late_review_hold(env, conf, pull, notes):
+            continue
+        marker = forced_arm_failure_marker(pull["headRefOid"])
+        if not any(marker in body for body in history.comments):
+            return pull, history
+        marked.append((pull, history))
+        notes[pull["number"]] = "re-arm refused on this head before: unrefused candidates go first"
+    if not marked:
+        return None
+    pick = marked[rearm_turn(env, count) % len(marked)]
+    if late_review_hold(env, conf, pick[0], notes):
+        return None
+    return pick
+
+
+def rearm_labels_read(pull, notes):
+    """A candidate needs every label read; a hold label past the page must not be armed."""
+    if labels_complete(pull):
+        return True
+    notes[pull["number"]] = HOLD_LABELS_INCOMPLETE
+    return False
+
+
+def re_arm_forced(env, conf, repo, served, held, notes):
+    """Recover one unheld auto-merge request dropped after a bot force push."""
+    if conf.get("required_status") or conf.get("review_bots") or not repo["autoMergeAllowed"]:
+        return None
+    if any(in_flight(pull, reason) for pull, reason in served):
+        return None
+    candidates = [
+        pull
+        for pull, reason in served
+        if not pull.get("autoMergeRequest")
+        and pull["number"] not in held
+        and reason in ("merge state BLOCKED", "merge state UNSTABLE")
+        and not is_red(pull)
+        and not has_red_code_scanning(pull)
+        and not needs_publication(pull, conf)
+        and rearm_labels_read(pull, notes)
+    ]
+    target = forced_rearm_target(env, conf, rearm_window(env, candidates), len(candidates), notes)
+    if target is None:
+        return None
+    pull, history = target
+    try:
+        arm(env, conf, pull)
+    except HeadMovedError:
+        notes[pull["number"]] = f"not re-armed: {HeadMovedError.note}"
+        return None
+    except UnsignedBotError as err:
+        forced_arm_failure(env, pull, history, err, notes)
+        return None
+    except RefusedError as err:
+        return forced_arm_failure(env, pull, history, err, notes)
+    notes[pull["number"]] = "re-armed: auto-merge came off after a bot force push"
+    return f"re-armed #{pull['number']} after a bot force push"
 
 
 def disarm_red_scanning(env, rows, notes, conf):
@@ -2715,6 +3088,9 @@ def serve_cycle(env, conf, repo, served, notes, now, held, lease):
     landed_pr = land_clean(env, conf, repo, served, notes)
     if landed_pr:
         return landed_pr
+    forced = re_arm_forced(env, conf, repo, served, held, notes)
+    if forced:
+        return forced
     return serve_pending(env, conf, repo, served, notes, now, lease)
 
 
@@ -2956,7 +3332,9 @@ def close_issues(env, conf, installation, target, now):
 def unsigned_bot_entries(target, notes):
     """The formatted unsigned bot pull requests skipped during this repository run."""
     return [
-        f"{target['full_name']} #{num}" for num, note in notes.items() if note == SKIP_UNSIGNED_BOT
+        f"{target['full_name']} #{num}"
+        for num, note in notes.items()
+        if note == SKIP_UNSIGNED_BOT or note.startswith(f"{SKIP_UNSIGNED_BOT}; ")
     ]
 
 
