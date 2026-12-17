@@ -25,6 +25,9 @@ it. Keep the operation, page size, cursor and any earlier split in the report.
 The page sizes, retry count and backoff stay the same.
 Retry reads only for HTTP 502, 503 or 504, connection errors, timeouts and
 cut bodies, so a malformed HTTP status line is a refusal on the first attempt.
+A body whose length differs from its `Content-Length` counts as cut. So does a
+chunked body with an invalid chunk size, because Python's HTTP client raises the
+same `IncompleteRead` for it as for a truncated chunk.
 
 Only two operations can leave an entry **Not read** after transient retries
 run out. If the train cannot list an account's repositories, mark the account
