@@ -23,6 +23,8 @@ subclass of `RefusedError`, when the last attempt at a GET or GraphQL read
 fails transiently. Keep the transport cause so `transient()` still recognizes
 it. Keep the operation, page size, cursor and any earlier split in the report.
 The page sizes, retry count and backoff stay the same.
+Retry reads only for HTTP 502, 503 or 504, connection errors, timeouts and
+cut bodies, so a malformed HTTP status line is a refusal on the first attempt.
 
 Only two operations can leave an entry **Not read** after transient retries
 run out. If the train cannot list an account's repositories, mark the account
@@ -38,8 +40,9 @@ it can write to the repository. Treat an exhausted read that escapes `run()`
 or `close_issues()` as a refusal because a merge may already have landed.
 Keep the original cause, any page split and any unsigned bot entries.
 
-When paging through the forge's installations or an installation's repositories,
-keep the first entry for each ID in listing order because serving a repeated
+Before checking for duplicate installations or repositories, require each
+entry to have a positive integer ID and reject boolean values.
+Keep the first entry for each ID in listing order because serving a repeated
 entry twice can skew the majority alert. Then exclude archived and disabled
 repositories. Count each attempted repository once, including unread ones.
 A transiently unread account listing counts as one attempt.

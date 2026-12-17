@@ -2937,15 +2937,58 @@ def test_pages_rejects_unverified_endpoint(argument):
 def test_pages_keeps_first_entry_per_id_across_full_page(tmp_path, monkeypatch):
     """A duplicate within 100 raw items must not hide the next page or replace an entry."""
     mod = load_train(tmp_path, monkeypatch)
-    first = [{"id": i} for i in reversed(range(99))]
-    second = {"id": 99}
+    first = [{"id": i} for i in reversed(range(1, 100))]
+    second = {"id": 100}
     batches = {
-        "/app/installations?per_page=100&page=1": [*first, {"id": 98, "later": True}],
-        "/app/installations?per_page=100&page=2": [{"id": 0, "later": True}, second],
+        "/app/installations?per_page=100&page=1": [*first, {"id": 99, "later": True}],
+        "/app/installations?per_page=100&page=2": [{"id": 1, "later": True}, second],
     }
     monkeypatch.setattr(mod, "call", lambda url, token, method: batches.pop(url))
     listed = mod.pages({"GITHUB_API_URL": ""}, "token", "/app/installations")
     assert listed == [*first, second]
+
+
+@pytest.mark.parametrize("path", ["/app/installations", "/installation/repositories"])
+@pytest.mark.parametrize(
+    "entries",
+    [
+        pytest.param([{"id": None}, {"id": None}], id="two-null"),
+        pytest.param([{}], id="missing"),
+        pytest.param([{"id": 1}, {"id": True}], id="bool-collides"),
+        pytest.param([{"id": 1}, {"id": 1.0}], id="float-collides"),
+        pytest.param([{"id": "1"}], id="string"),
+        pytest.param([{"id": 0}], id="zero"),
+        pytest.param([{"id": -1}], id="negative"),
+        pytest.param([None], id="non-object"),
+    ],
+)
+def test_listing_refuses_invalid_id_before_deduplication(tmp_path, path, entries):
+    """Reject invalid IDs before filtering suspended accounts or serving any repository."""
+    forge = two_repository_forge()
+    installations = path == "/app/installations"
+    listing = []
+    for index, entry in enumerate(entries):
+        name = forge.installations[0]["repos"][index]
+        if installations:
+            fields = {"account": {"login": name}, "suspended_at": OLD}
+        else:
+            fields = {"name": name, "full_name": f"fleet/{name}"}
+        listing.append(fields | entry if entry is not None else None)
+    answer = listing if installations else {"repositories": listing}
+    forge.rest_faults[f"GET {path}"] = [(200, json.dumps(answer).encode())]
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    reason = f"GET {path}: expected a positive integer id"
+    if installations:
+        assert summary == ""
+    else:
+        reason = f"fleet: {reason}"
+        assert "| fleet | refused | | | |" in summary
+        assert f"Refused:\n\n- {reason}\n" in summary
+    assert f"::error title=Merge train refused::{reason}" in done.stdout
+    assert "::warning title=Merge train not read::" not in done.stdout
+    assert not forge.read_calls
 
 
 def repeat_installation_on_second_page(forge):
@@ -3157,6 +3200,62 @@ def test_exhausted_read_retries_fail_closed(tmp_path, status):
     assert "Refused:" not in summary
 
 
+def break_gateway_responses(monkeypatch, fault):
+    """Turn queued 502s into malformed status lines, dropped connections or cut bodies."""
+
+    class BrokenResponseHandler(Handler):
+        """Break only the first target's queued gateway responses on the wire."""
+
+        def answer(self, code, body):
+            """Let the HTTP client classify each broken response."""
+            if code != 502:
+                super().answer(code, body)
+            elif fault == "body cut:":
+                self.cut_answer(200, body)
+            else:
+                if fault == "BadStatusLine":
+                    self.wfile.write(b"malformed status\r\n")
+                self.close_connection = True
+
+    monkeypatch.setattr(sys.modules[__name__], "Handler", BrokenResponseHandler)
+
+
+@pytest.mark.parametrize("listing", [False, True], ids=["pull-page", "account"])
+@pytest.mark.parametrize("fault", ["BadStatusLine", "RemoteDisconnected", "body cut:"])
+def test_transport_failure_then_next_repository_lands(tmp_path, monkeypatch, listing, fault):
+    """Break every response for one read and leave the next repository reachable."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    forge.install(8, "other", second=[repository(pull(2, "CLEAN"))])
+    if listing:
+        forge.installations[0]["listing_status"] = 502
+    else:
+        forge.read_statuses["fleet/app"] = [502] * 5
+    break_gateway_responses(monkeypatch, fault)
+    done, summary = train(tmp_path, forge)
+
+    refused = fault == "BadStatusLine"
+    assert done.returncode == int(refused), done.stdout + done.stderr
+    assert forge.where == [("other/second", landed(2))]
+    if listing:
+        assert forge.installations[0]["listing_reads"] == (1 if refused else 3)
+        assert ("| fleet | refused | | | |" if refused else "| fleet | not read | | | |") in summary
+        prefix = "fleet: GET "
+    else:
+        sizes = [v["first"] for repo, v in forge.read_calls if repo == "fleet/app"]
+        assert sizes == ([25] if refused else [25, 12, 6, 6, 6])
+        assert f"| fleet | 1 | 0 | 0 | {int(refused)} |" in summary
+        prefix = "fleet/app: graphql PullPage:"
+    if refused:
+        assert f"Refused:\n\n- {prefix}" in summary
+        assert f"::error title=Merge train refused::{prefix}" in done.stdout
+        assert "BadStatusLine: malformed status" in summary
+        assert UNREAD_HEADING not in summary
+    else:
+        entry = unread_line(done.stdout, summary)
+        assert entry.startswith(prefix) and fault in entry
+        assert "Refused:" not in summary
+
+
 def test_malformed_pull_page_is_refused_and_next_repository_lands(tmp_path):
     """A malformed GraphQL error list refuses just the affected repository."""
     forge = two_repository_forge()
@@ -3258,6 +3357,27 @@ def test_exhausted_read_inside_run_stays_a_refusal(tmp_path):
     assert entry.startswith("fleet/app: graphql Commits: Split open pull request page to 12")
     assert "HTTP 502" in entry
     assert UNREAD_HEADING not in summary
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "url-error"])
+@pytest.mark.parametrize(
+    ("failure", "retry"),
+    [
+        (ConnectionError(), True),
+        (TimeoutError(), True),
+        (http.client.RemoteDisconnected(), True),
+        (http.client.IncompleteRead(b""), True),
+        (http.client.BadStatusLine("malformed"), False),
+        (http.client.LineTooLong("header"), False),
+        (http.client.HTTPException(), False),
+    ],
+)
+def test_transient_transport_causes(tmp_path, monkeypatch, wrapped, failure, retry):
+    """Apply the same retry boundary to direct failures and URLError reasons."""
+    mod = load_train(tmp_path, monkeypatch)
+    refusal = mod.RefusedError("read failed")
+    refusal.__cause__ = urllib.error.URLError(failure) if wrapped else failure
+    assert mod.transient(refusal) is retry
 
 
 @pytest.mark.parametrize("graphql", [False, True], ids=["get", "graphql"])

@@ -771,13 +771,13 @@ def error_text(err):
 
 
 def transient(err):
-    """Whether a refused request failed at the gateway or lost its connection (record 0080)."""
+    """Retry gateway failures, connection errors, timeouts and cut bodies (record 0080)."""
     cause = err.__cause__
     if isinstance(cause, urllib.error.HTTPError):
         return cause.code in RETRY_CODES
     if isinstance(cause, urllib.error.URLError):
         cause = cause.reason
-    return isinstance(cause, (ConnectionError, TimeoutError, http.client.HTTPException))
+    return isinstance(cause, (ConnectionError, TimeoutError, http.client.IncompleteRead))
 
 
 def call(url, token=None, method="POST", body=None, raw=False, redirect=True):
@@ -2818,13 +2818,16 @@ def app_jwt(env, conf):
 
 
 def pages(env, token, path, key=None):
-    """Return every distinct item, first entry per id, in listing order."""
+    """Require positive integer IDs and return the first entry per ID in listing order."""
     by_id = {}
     for page in range(1, MAX_PAGES + 1):
         answer = call(f"{env['GITHUB_API_URL']}{path}?per_page=100&page={page}", token, "GET")
         batch = answer[key] if key else answer
         for item in batch:
-            by_id.setdefault(item["id"], item)
+            item_id = item.get("id") if isinstance(item, dict) else None
+            if type(item_id) is not int or item_id <= 0:
+                raise RefusedError(f"GET {path}: expected a positive integer id")
+            by_id.setdefault(item_id, item)
         if len(batch) < 100:
             return list(by_id.values())
     raise RefusedError(f"GET {path}: more than {MAX_PAGES * 100} entries")
