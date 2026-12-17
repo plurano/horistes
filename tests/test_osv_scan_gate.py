@@ -10,6 +10,7 @@ from pathlib import Path
 
 import ciwf
 import interface
+import osv_scan
 import pytest
 import render
 import yaml
@@ -164,3 +165,10 @@ def test_osv_workflow_is_recorded_in_the_interface_lock() -> None:
     assert lock["workflows"].get(path) == interface.describe(ROOT)["workflows"][path], (
         f"{interface.LOCK} needs to record {path}"
     )
+
+
+def test_workflow_allows_both_scans() -> None:
+    """Budget for binary download, databases, planted scans and both caller scans."""
+    seconds = 120 + len(osv_scan.ECOSYSTEMS) * osv_scan.DOWNLOAD_SECONDS
+    seconds += 5 * osv_scan.SCAN_SECONDS + 3 * osv_scan.LOCAL_IO_SECONDS
+    assert ciwf.load(WORKFLOW)["jobs"]["scan"]["timeout-minutes"] * 60 > seconds

@@ -42,7 +42,8 @@ jobs:
   scan:
     name: OSV scan
     runs-on: ${{ inputs.runner }}
-    timeout-minutes: 30
+    # Eight database downloads, three planted scans and two caller scans.
+    timeout-minutes: 75
     permissions:
       contents: read
     steps:

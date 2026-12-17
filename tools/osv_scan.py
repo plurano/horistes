@@ -3,9 +3,9 @@
 """Gate explicit lock files on known vulnerabilities using a pinned offline OSV scanner.
 
 Fetch whole ecosystem databases, validate the dated exception file, and verify
-the scanner on planted requirements. Compare pins and ecosystems for requirements,
-package-lock.json, Cargo.lock, uv.lock and packages.lock.json. Tracked unsupported
-locks block the scan whether listed or omitted.
+the scanner on planted requirements. Check each release against a synthetic
+advisory before scanning the same files against the real cache. Tracked
+unsupported locks block the scan whether listed or omitted.
 """
 
 from __future__ import annotations
@@ -69,39 +69,41 @@ SUPPORTED_LOCKS = {
     "Cargo.lock": "crates.io",
     "packages.lock.json": "NuGet",
 }
-# Discovery must still flag omitted files when a parser is unavailable.
-TRACKED_LOCKS = SUPPORTED_LOCKS.keys() | {
-    "Pipfile.lock",
-    "poetry.lock",
-    "pdm.lock",
-    "pylock.toml",
-    "composer.lock",
-    "npm-shrinkwrap.json",
-}
 # OSV-Scanner v2.7.1 pkg/osvscanner/internal/scanners/lockfile.go:47-79.
-KNOWN_LOCKS = TRACKED_LOCKS | {
-    "apk-installed",
-    "dpkg-status",
-    "pubspec.lock",
-    "package_config.json",
-    "pnpm-lock.yaml",
-    "yarn.lock",
-    "pom.xml",
-    "buildscript-gradle.lockfile",
-    "gradle.lockfile",
-    "verification-metadata.xml",
-    "mix.lock",
-    "renv.lock",
-    "deps.json",
-    "packages.config",
-    "conan.lock",
-    "go.mod",
-    "bun.lock",
-    "Gemfile.lock",
-    "gems.locked",
-    "cabal.project.freeze",
-    "stack.yaml.lock",
-}
+# Discover locks and installed/resolved inventories, excluding project manifests
+# that specify build inputs (go.mod and pom.xml). Both still block parser overrides.
+PROJECT_MANIFESTS = {"go.mod", "pom.xml"}
+KNOWN_LOCKS = (
+    SUPPORTED_LOCKS.keys()
+    | PROJECT_MANIFESTS
+    | {
+        "Pipfile.lock",
+        "poetry.lock",
+        "pdm.lock",
+        "pylock.toml",
+        "composer.lock",
+        "npm-shrinkwrap.json",
+        "apk-installed",
+        "dpkg-status",
+        "pubspec.lock",
+        "package_config.json",
+        "pnpm-lock.yaml",
+        "yarn.lock",
+        "buildscript-gradle.lockfile",
+        "gradle.lockfile",
+        "verification-metadata.xml",
+        "mix.lock",
+        "renv.lock",
+        "deps.json",
+        "packages.config",
+        "conan.lock",
+        "bun.lock",
+        "Gemfile.lock",
+        "gems.locked",
+        "cabal.project.freeze",
+        "stack.yaml.lock",
+    }
+)
 # npm 12.2.3 @npmcli/arborist/lib/shrinkwrap.js:90-118,252-310,1043-1195.
 NPM_COMMON = {
     "version",
@@ -203,6 +205,13 @@ REQUIREMENT = re.compile(
     rf"(?:[ \t]+{HASH})*"
 )
 Pin = tuple[str, str]
+# PyPA version specifiers, Appendix: Parsing version strings with regular expressions.
+# https://packaging.python.org/en/latest/specifications/version-specifiers/#appendix-parsing-version-strings-with-regular-expressions
+NUMBER = r"(?:0|[1-9][0-9]*)"
+PUBLIC_VERSION = re.compile(
+    rf"(?P<epoch>[1-9][0-9]*!)?(?P<release>{NUMBER}(?:\.{NUMBER})*)"
+    rf"(?P<suffix>(?:(?:a|b|rc){NUMBER})?(?:\.post{NUMBER})?(?:\.dev{NUMBER})?)"
+)
 
 # OSV-Scanner v2.7.1 links ossf/osv-schema/bindings/go at 6410c13304f9.
 # vulnerability.pb.go uses explicit snake_case JSON names. A one-item tuple
@@ -459,7 +468,7 @@ def check_advisory_fields(advisory: dict) -> None:
     raise ValueError("advisory exceeds traversal bound")
 
 
-def check_advisory(archive: zipfile.ZipFile, member: zipfile.ZipInfo) -> None:
+def check_advisory(archive: zipfile.ZipFile, member: zipfile.ZipInfo) -> dict:
     """Read through the ZIP CRC and check the advisory before the offline reader sees it."""
     if not member.filename.endswith(".json"):
         raise ScanError(f"{member.filename!r}: scanner requires a .json member")
@@ -479,8 +488,27 @@ def check_advisory(archive: zipfile.ZipFile, member: zipfile.ZipInfo) -> None:
         if not isinstance(ident, str) or not ident.strip():
             raise ValueError("$.id: expected an advisory object with a non-empty string id")
         check_advisory_fields(advisory)
+        return advisory
     except (OSError, EOFError, RuntimeError, ValueError, zipfile.BadZipFile, zlib.error) as exc:
         raise ScanError(f"unreadable ZIP member {member.filename!r}: {exc}") from exc
+
+
+def checked_advisories(path: Path) -> Iterator[dict]:
+    """Apply identical ZIP, CRC and schema bounds at fetch and cached spelling check."""
+    try:
+        info = path.stat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_DATABASE_BYTES:
+            raise ScanError(f"expected a regular archive of at most {MAX_DATABASE_BYTES} bytes")
+        with zipfile.ZipFile(path) as archive:
+            members = archive.infolist()
+            if not 1 <= len(members) <= MAX_MEMBERS:
+                raise ScanError(f"ZIP archive must have 1 to {MAX_MEMBERS} members")
+            for member in members:
+                yield check_advisory(archive, member)
+    except zipfile.BadZipFile as exc:
+        raise ScanError(f"{path}: unreadable ZIP archive: {exc}") from exc
+    except (OSError, ValueError) as exc:
+        raise ScanError(f"{path}: {exc}") from exc
 
 
 def fetch_database(base: str, ecosystem: str, cache: Path, opener: Callable) -> None:
@@ -496,15 +524,9 @@ def fetch_database(base: str, ecosystem: str, cache: Path, opener: Callable) -> 
                 staged = Path(temporary) / target.name
                 with opener(url, timeout=DOWNLOAD_SECONDS) as response, staged.open("wb") as out:
                     copy_database(response, out, deadline)
-                with zipfile.ZipFile(staged) as archive:
-                    members = archive.infolist()
-                    if not 1 <= len(members) <= MAX_MEMBERS:
-                        raise ScanError(f"ZIP archive must have 1 to {MAX_MEMBERS} members")
-                    for member in members:
-                        check_advisory(archive, member)
+                for _ in checked_advisories(staged):
+                    pass
                 staged.replace(target)
-    except zipfile.BadZipFile as exc:
-        raise ScanError(f"{ecosystem}: unreadable ZIP archive: {exc}") from exc
     except urllib.error.HTTPError as exc:
         with exc:
             raise ScanError(f"{ecosystem}: {exc}") from exc
@@ -743,7 +765,8 @@ def tracked_files() -> list[bytes]:
 
 def is_lockfile(path: Path) -> bool:
     """Select standard locks and pinned requirements, including nested requirements trees."""
-    return lock_format(Lockfile(path)) in TRACKED_LOCKS
+    kind = lock_format(Lockfile(path))
+    return kind in KNOWN_LOCKS and kind not in PROJECT_MANIFESTS
 
 
 def require_listed_locks(locks: list[Lockfile]) -> None:
@@ -757,6 +780,22 @@ def require_listed_locks(locks: list[Lockfile]) -> None:
             missing.append(str(path))
     if missing:
         raise ScanError(f"unlisted tracked lock files: {missing!r}")
+
+
+def check_pin_spelling(path: Path, line: int, name: str, version: str) -> None:
+    """Require canonical public versions, offering only unambiguous corrections."""
+    if PUBLIC_VERSION.fullmatch(version):
+        return
+    pin = f"{path}:{line}: {name}=={version}"
+    # pip 26.2.2 packaging/specifiers.py:969 retains explicit local labels.
+    # Scalibr c80efcc25cd9 requirements.go:349 keeps them literally, so a
+    # versions-only public advisory cannot match the downstream build.
+    if "+" in version:
+        raise ScanError(f"{pin}: unsupported local version")
+    simple = re.sub(r"(?<![0-9])0+(?=[0-9])", "", version.lower().removeprefix("v"))
+    simple = simple.removeprefix("0!")
+    hint = f", use {simple}" if PUBLIC_VERSION.fullmatch(simple) else ""
+    raise ScanError(f"{pin}: expected canonical PEP 440 version{hint}")
 
 
 def requirement_pins(content: str, path: Path) -> list[Pin]:
@@ -778,6 +817,7 @@ def requirement_pins(content: str, path: Path) -> list[Pin]:
             match = REQUIREMENT.fullmatch(line.lstrip(" \t"))
             if not match:
                 raise ScanError(f"{path}:{number}: unsupported requirement syntax")
+            check_pin_spelling(path, number, match[1], match[2])
             pins.append((match[1], match[2]))
         continuation = number if raw.endswith("\\") else 0
         # Scalibr joins physical lines without inserting a space before --hash.
@@ -906,7 +946,7 @@ def npm_link_target(location: str, entry: dict, packages: dict) -> str:
     return target
 
 
-def npm_packages(packages: dict) -> tuple[list[Pin], dict[Pin, Pin]]:
+def npm_packages(packages: dict, workspaces: set[Pin]) -> tuple[list[Pin], dict[Pin, Pin]]:
     """Count link targets once and map v2 local file references to their releases."""
     installed = {}
     links = {}
@@ -921,10 +961,25 @@ def npm_packages(packages: dict) -> tuple[list[Pin], dict[Pin, Pin]]:
         check_fields(entry, NPM_PACKAGE, location)
         name = text_field(entry.get("name", npm_name(location)))
         installed[location] = npm_pin(name, entry, legacy=False)
+    # Scalibr c80efcc25cd9 packagelockjson.go:227-232,289-292 treats
+    # unresolved paths outside node_modules as local. Require a validated link too.
+    targets = set(links.values())
+    external = set()
+    for location, pin in installed.items():
+        if (
+            location in targets
+            and "node_modules" not in location.split("/")
+            and "resolved" not in packages[location]
+        ):
+            workspaces.add(pin)
+        else:
+            external.add(pin)
+    # A second installation of the same release must never inherit an exemption.
+    workspaces.difference_update(external)
     return list(installed.values()), {key: installed[target] for key, target in links.items()}
 
 
-def legacy_npm_pins(dependencies: dict, links: dict[Pin, Pin]) -> list[Pin]:
+def legacy_npm_pins(dependencies: dict, links: dict[Pin, Pin], workspaces: set[Pin]) -> list[Pin]:
     """Walk every nested dependencies map, bounded by the input size."""
     pins = []
     pending = [dependencies]
@@ -937,13 +992,15 @@ def legacy_npm_pins(dependencies: dict, links: dict[Pin, Pin]) -> list[Pin]:
             if link and "resolved" not in entry:
                 pins.append(link)
             else:
-                pins.append(npm_pin(text_field(name), entry, legacy=True))
+                pin = npm_pin(text_field(name), entry, legacy=True)
+                workspaces.discard(pin)
+                pins.append(pin)
             if "dependencies" in entry:
                 pending.append(entry["dependencies"])
     raise ValueError("too many npm dependency maps")
 
 
-def npm_pins(data: dict) -> list[Pin]:
+def npm_pins(data: dict, workspaces: set[Pin]) -> list[Pin]:
     """In v2 both representations must independently declare the same release set."""
     version = schema_version(data, (1, 2, 3), "lockfileVersion")
     if not isinstance(data.get("requires", True), bool):
@@ -955,9 +1012,9 @@ def npm_pins(data: dict) -> list[Pin]:
         fields.add("dependencies")
     check_fields(data, fields, "package-lock.json")
     if version == 1:
-        return legacy_npm_pins(data["dependencies"], {})
-    pins, links = npm_packages(data["packages"])
-    if version == 2 and set(pins) != set(legacy_npm_pins(data["dependencies"], links)):
+        return legacy_npm_pins(data["dependencies"], {}, workspaces)
+    pins, links = npm_packages(data["packages"], workspaces)
+    if version == 2 and set(pins) != set(legacy_npm_pins(data["dependencies"], links, workspaces)):
         raise ValueError("packages and dependencies disagree")
     return pins
 
@@ -990,7 +1047,7 @@ def check_requirements_encoding(raw: bytes, path: Path) -> None:
             raise ScanError(f"{path}:{number}: unsupported coding declaration")
 
 
-def declared_pins(path: Path, kind: str) -> list[Pin]:
+def declared_pins(path: Path, kind: str, *, workspaces: set[Pin] | None = None) -> list[Pin]:
     """Reject non-LF breaks before any parser can normalize or discard them."""
     try:
         raw = read_bounded(path, MAX_LOCK_BYTES)
@@ -1008,7 +1065,7 @@ def declared_pins(path: Path, kind: str) -> list[Pin]:
             return uv_pins(tomllib.loads(content))
         data = json.loads(content, object_pairs_hook=unique_fields, parse_constant=invalid_constant)
         if kind == "package-lock.json":
-            return npm_pins(data)
+            return npm_pins(data, workspaces if workspaces is not None else set())
         if kind == "packages.lock.json":
             return nuget_pins(data)
         raise ValueError(f"no parser for {kind!r}")
@@ -1045,12 +1102,27 @@ def supported_format(lock: Lockfile) -> str:
     return kind
 
 
-def expected_pins(locks: list[Lockfile]) -> dict[Lockfile, Counter[Pin]]:
+@dataclass(frozen=True)
+class Releases:
+    """Keep local projects in the inventory even when they have no advisory lookup."""
+
+    counts: Counter[Pin]
+    required: set[Pin]
+
+
+def expected_pins(locks: list[Lockfile]) -> dict[Lockfile, Releases]:
     """Validate every listed format and its declarations before running the scanner."""
     expected = {}
     for lock in locks:
         kind = supported_format(lock)
-        expected[lock] = pin_counts(declared_pins(lock.path, kind), kind)
+        local: set[Pin] = set()
+        pins = declared_pins(lock.path, kind, workspaces=local)
+        counts = pin_counts(pins, kind)
+        # Scalibr c80efcc25cd9 packageslockjson.go:149 uses info.Resolved.
+        # Only a validated Project reference can declare the empty version.
+        if kind == "packages.lock.json":
+            local.update(pin for pin in counts if pin[1] == "")
+        expected[lock] = Releases(counts, counts.keys() - local)
     return expected
 
 
@@ -1065,14 +1137,14 @@ def ecosystem_failures(path: Path, packages: list[Package], expected: str) -> It
 
 
 def coverage_failures(
-    lock: Lockfile, packages: list[Package], expected: dict[Lockfile, Counter[Pin]]
+    lock: Lockfile, packages: list[Package], expected: dict[Lockfile, Releases]
 ) -> list[str]:
     """Compare release sets per file and reject repeated requirements."""
     failures = []
     if not packages:
         failures.append(f"no packages in scanner output for {lock.path}")
     kind = supported_format(lock)
-    declared = expected[lock]
+    declared = expected[lock].counts
     failures.extend(ecosystem_failures(lock.path, packages, SUPPORTED_LOCKS[kind]))
     reported = pin_counts(((pkg.name, pkg.version) for pkg in packages), kind)
     for label, counts in (("declared", declared), ("reported", reported)):
@@ -1089,7 +1161,7 @@ def coverage_failures(
 def require_coverage(
     locks: list[Lockfile],
     results: dict[Path, list[Package]],
-    expected: dict[Lockfile, Counter[Pin]] | None = None,
+    expected: dict[Lockfile, Releases] | None = None,
 ) -> None:
     """Check all listed files and reject packages with no verified source."""
     if expected is None:
@@ -1104,6 +1176,108 @@ def require_coverage(
             )
     if failures:
         raise ScanError("; ".join(failures))
+
+
+def version_key(version: str) -> str:
+    """Drop only trailing release zeros, preserving epochs and pre/post/dev suffixes."""
+    # pip 26.2.2 packaging/version.py:1198-1207. Scalibr c80efcc25cd9
+    # osvlocal/internal/vulns/vulnerability.go:137-148 compares strings except for v.
+    match = PUBLIC_VERSION.fullmatch(version)
+    if not match:
+        return version
+    parts = match["release"].split(".")
+    for _ in range(len(parts) - 1):
+        if parts[-1] != "0":
+            break
+        parts.pop()
+    return (match["epoch"] or "") + ".".join(parts) + match["suffix"]
+
+
+def listed_versions(cache: Path, names: set[str]) -> Iterator[tuple[str, str, str]]:
+    """Stream explicit PyPI versions for pinned distributions, retaining the source ID."""
+    for advisory in checked_advisories(cache / "osv-scalibr" / "PyPI" / "all.zip"):
+        for record in advisory.get("affected", []):
+            package = record.get("package", {})
+            if package.get("ecosystem") != "PyPI":
+                continue
+            name = package_key(package.get("name", ""), "requirements.txt")
+            if name in names:
+                for listed in record.get("versions", []):
+                    yield name, listed, advisory["id"]
+
+
+def check_listed_versions(cache: Path, expected: dict[Lockfile, Releases]) -> None:
+    """Compare handwritten pins to the cached PyPI versions in a single bounded pass."""
+    pins: dict[Pin, list[tuple[Path, str]]] = {}
+    for lock, releases in expected.items():
+        if supported_format(lock) != "requirements.txt":
+            continue
+        for name, version in releases.required:
+            key = version_key(version)
+            pins.setdefault((name, key), []).append((lock.path, version))
+    if not pins:
+        return
+    for name, listed, ident in listed_versions(cache, {name for name, _ in pins}):
+        for path, version in pins.get((name, version_key(listed)), []):
+            if version != listed:
+                raise ScanError(
+                    f"{path}: {name}=={version} differs from {ident} listed version {listed}"
+                )
+
+
+def synthetic_database(root: Path, expected: dict[Lockfile, Releases]) -> dict[str, dict[Pin, str]]:
+    """Write one versions-only advisory per distinct ecosystem, name and version."""
+    # Empty archives let the scanner report unexpected ecosystems (including GIT)
+    # so require_coverage can identify the offending file and package.
+    ids: dict[str, dict[Pin, str]] = {eco: {} for eco in {"GIT", *SUPPORTED_LOCKS.values()}}
+    releases = {
+        (SUPPORTED_LOCKS[supported_format(lock)], pin)
+        for lock, declared in expected.items()
+        for pin in declared.required
+    }
+    for index, (ecosystem, pin) in enumerate(sorted(releases)):
+        ids[ecosystem][pin] = f"SYNTHETIC-{index}"
+    for ecosystem, entries in ids.items():
+        directory = root / "osv-scalibr" / ecosystem
+        directory.mkdir(parents=True)
+        with zipfile.ZipFile(directory / "all.zip", "w") as archive:
+            for (name, version), ident in entries.items():
+                package = {"ecosystem": ecosystem, "name": name}
+                advisory = {
+                    "id": ident,
+                    "modified": "2026-01-01T00:00:00Z",
+                    "affected": [{"package": package, "versions": [version]}],
+                }
+                archive.writestr(f"{ident}.json", json.dumps(advisory))
+    return ids
+
+
+def require_matches(
+    scanner: Path, locks: list[Lockfile], expected: dict[Lockfile, Releases]
+) -> None:
+    """Prove per-file advisory matching in one isolated scan before trusting real results."""
+    with tempfile.TemporaryDirectory() as temporary:
+        root = Path(temporary)
+        ids = synthetic_database(root, expected)
+        config = root / "empty.toml"
+        config.write_bytes(b"")
+        rc, results = run_scanner(scanner, root, config, locks, root / "proof.json")
+    require_coverage(locks, results, expected)
+    failures = []
+    for lock in locks:
+        kind = supported_format(lock)
+        entries = ids[SUPPORTED_LOCKS[kind]]
+        matched = set()
+        for package in results[lock.path]:
+            pin = (package_key(package.name, kind), package.version)
+            if pin in entries and entries[pin] in package.ids:
+                matched.add(pin)
+        for name, version in sorted(expected[lock].required - matched):
+            failures.append(f"{lock.path}: scanner does not match {name} {version}")
+    if failures:
+        raise ScanError("; ".join(failures))
+    if (rc == 1) != any(ids.values()):
+        raise ScanError(f"scanner exit {rc} disagrees with the match proof")
 
 
 def report_findings(results: dict[Path, list[Package]]) -> bool:
@@ -1129,6 +1303,8 @@ def scan(
         raise ScanError(f"expected 1 to {MAX_LOCKFILES} lock files")
     checked_config = check_config(config, today)
     expected = expected_pins(locks)
+    check_listed_versions(cache, expected)
+    require_matches(scanner, locks, expected)
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         explicit = root / "scanner.toml"
@@ -1231,6 +1407,7 @@ def arguments() -> argparse.Namespace:
 
 
 def main() -> int:
+    """Bound each CLI operation, including both scanner runs for caller files."""
     args = arguments()
     try:
         if args.command == "fetch":
@@ -1242,7 +1419,7 @@ def main() -> int:
             with io_deadline(3 * SCAN_SECONDS + LOCAL_IO_SECONDS, "self-test"):
                 self_test(args.scanner, args.cache, args.today)
         else:
-            with io_deadline(SCAN_SECONDS + LOCAL_IO_SECONDS, "scan"):
+            with io_deadline(2 * SCAN_SECONDS + LOCAL_IO_SECONDS, "scan"):
                 return scan(args.scanner, args.cache, args.config, args.lockfiles, args.today)
     except (OSError, ValueError) as exc:
         message = str(exc).replace("\r", r"\r").replace("\n", r"\n")

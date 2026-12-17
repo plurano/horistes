@@ -92,13 +92,16 @@ Render `templates/callers/osv-scan.yml.tmpl` and set `lockfiles` and
 an explicit parser. The job fetches whole databases for PyPI and any
 requested ecosystems from the allow-list: PyPI, npm, Go, crates.io, Maven,
 NuGet, Packagist and RubyGems. The job verifies the download checksums and
-checks advisory field names and types before scanning offline. Upstream
-publishers remain responsible for complete records. For example, the
-[OSV schema](https://ossf.github.io/osv-schema/#modified-field) requires
-`modified`, but proto3 has no required fields. The pinned Scalibr reader
-skips records on `protojson` decode errors at
-[`osvlocal/zip.go` lines 208–211](https://github.com/google/osv-scalibr/blob/c80efcc25cd9e87731e9e82bf29509bc6ce0a855/enricher/vulnmatch/osvlocal/zip.go#L208-L211).
-An advisory missing only `modified` still loads and can match a package.
+checks advisory field names and types before scanning offline.
+
+**Each declared release must trigger its own test advisory in its own file.**
+The job runs the pinned scanner once over all listed files with an empty
+exception file and a temporary database. Each advisory lists one exact
+version and has no range. The tool checks the package inventory, verifies
+the matches and scans the same inputs with the real cache and your dated
+exceptions. The temporary database is discarded after the test run.
+Both reports must cover every file. The separate planted certifi test
+checks the real PyPI database.
 
 The scan accepts five formats. List all tracked files in the table,
 including vendored files. The only parser override is `requirements.txt:path` for a
@@ -112,27 +115,39 @@ requirements file. It cannot change the format of a known lock filename.
 | `uv.lock` | PyPI | All v1 package entries except the local `virtual = "."` root |
 | `packages.lock.json` | NuGet | Resolved packages in every v1 or v2 target framework and local `Project` references |
 
-A tracked `Pipfile.lock`, `poetry.lock`, `pdm.lock`, `pylock.toml`,
-`pylock.*.toml`, `composer.lock` or `npm-shrinkwrap.json` **blocks the scan**.
-Omitting it fails with the unlisted path. Listing it fails with the path and
-unsupported format. See [ADR-0118](docs/adr/0118-a-shared-osv-scan-reads-lock-files-offline-with-dated-exceptions.md)
-for details. Issue 315 tracks support for the removed formats.
+Discovery covers locks and inventories of resolved or installed packages.
+It excludes project manifests that specify build inputs (`go.mod` and
+`pom.xml`). Listing either manifest still fails. The following tracked
+names **block the scan**. Omission reports the path, and listing reports
+the unsupported format.
 
-Use UTF-8 and LF line endings. In requirements files, use pins such as
-`demo[extra]==1.2` and list each file separately. Coding declarations
-on either of the first two lines (even UTF-8), includes, global options,
-URLs, paths, ranges and parenthesized pins fail with a line number.
+- `Pipfile.lock`, `poetry.lock`, `pdm.lock`, `pylock.toml`, `pylock.*.toml`,
+  `composer.lock`, `npm-shrinkwrap.json`, `pnpm-lock.yaml`, `yarn.lock`, `bun.lock`
+- `apk-installed`, `dpkg-status`, `pubspec.lock`, `package_config.json`,
+  `buildscript-gradle.lockfile`, `gradle.lockfile`, `verification-metadata.xml`
+- `mix.lock`, `renv.lock`, `deps.json`, `packages.config`, `conan.lock`,
+  `Gemfile.lock`, `gems.locked`, `cabal.project.freeze`, `stack.yaml.lock`
+
+Use UTF-8 and LF line endings. In requirements files, use exact pins such
+as `demo[extra]==1.2` and list each file separately. Use canonical PEP 440
+public versions, including nonzero epochs where needed. Local labels such
+as `+cpu` and leading zeros such as `2026.07.22` fail. If PyPI advisories
+list `2026.7.22`, writing `2026.7.22.0` also fails. The diagnostic identifies
+the listed spelling. Coding declarations on either of the first two lines,
+includes, global options, URLs, paths, ranges and parenthesized pins fail.
 
 Every file must yield at least one package in the expected ecosystem.
-For structured locks, the scanner must report exactly the installed set of
-normalized names and versions. Repeated installs and dependency requests
-add no releases. Duplicate requirements pins still fail. A local NuGet
-`Project` without a resolved version must match an empty report version.
+Structured locks compare distinct releases. Duplicate requirements pins
+fail. Only two local entries need inventory coverage alone. An npm workspace
+target must have a `link: true` pointing to it, no `node_modules` path
+component and no `resolved` field. A NuGet `Project` with only optional
+dependencies must have an empty reported version. Archives and remote
+installs always need a match.
 
-A fork or private build is matched by name and version only. The scan
-cannot verify that its code matches a public release. A commit alone or
-a different ecosystem (for example, `GIT` for an npm dependency) fails.
-The caller reports the required `OSV scan` check on merge-group commits too.
+The proof cannot establish upstream advisory completeness or whether a
+fork contains the same code as the public release with that name and
+version. The caller reports the required `OSV scan` check on merge-group
+commits too. See [ADR-0118](docs/adr/0118-a-shared-osv-scan-reads-lock-files-offline-with-dated-exceptions.md).
 
 Add a temporary exception to `osv-scanner.toml` using an
 `[[IgnoredVulns]]` table with one advisory `id`, an unquoted TOML local date in

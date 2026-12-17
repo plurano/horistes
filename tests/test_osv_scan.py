@@ -32,7 +32,9 @@ reason = "category B: planted"
 URL = "https://osv-vulnerabilities.storage.googleapis.com"
 SCANNER = """\
 import json
+import os
 import sys
+import zipfile
 from pathlib import Path
 
 args = sys.argv[1:]
@@ -42,6 +44,12 @@ assert args[args.index("--format") + 1] == "json"
 config = Path(args[args.index("--config") + 1]).read_text()
 output = Path(args[args.index("--output-file") + 1])
 locks = [Path(args[i + 1].split(":")[-1]) for i, arg in enumerate(args) if arg == "-L"]
+cache = Path(os.environ["OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY"])
+proof = cache != Path(__file__).parent
+if proof:
+    assert not config
+    with zipfile.ZipFile(cache / "osv-scalibr/PyPI/all.zip") as archive:
+        records = [json.loads(archive.read(member)) for member in archive.infolist()]
 results = []
 rc = RC
 for lock in locks:
@@ -52,6 +60,11 @@ for lock in locks:
     if red and rc == 0 and not INCONSISTENT:
         rc = 1
     ids = [{"id": "PYSEC-2026-4320"}, {"id": "GHSA-6q48-6c7w-9gw2"}] if red else []
+    if proof:
+        ids = [{"id": a["id"]} for a in records for affected in a.get("affected", [])
+               if affected["versions"] == [version]]
+        if ids and rc == 0:
+            rc = 1
     results.append({
         "source": {"path": str(lock.resolve()), "type": "lockfile"},
         "packages": [{
@@ -123,6 +136,8 @@ def stub(
     false_green: bool = False,
     inconsistent: bool = False,
 ) -> Path:
+    """Install the scanner double and the cache read by the requirements check."""
+    fetch(tmp_path, archive())
     path = tmp_path / "scanner"
     settings = (
         f"RC = {rc}\nBROKEN = {broken}\nFALSE_GREEN = {false_green}\n"
@@ -1572,3 +1587,239 @@ def test_planted_self_test_passes(tmp_path: Path) -> None:
 def test_planted_self_test_refuses_a_red_case_with_rc_zero(tmp_path: Path) -> None:
     with pytest.raises(osv_scan.ScanError, match="planted red"):
         osv_scan.self_test(stub(tmp_path, false_green=True), tmp_path, TODAY)
+
+
+def test_discovery_includes_all_known_locks(checkout: Tree) -> None:
+    """Catch omitted lock names even in mixed Go and Maven projects."""
+    manifests = {"pom.xml", "go.mod"}
+    names = (osv_scan.KNOWN_LOCKS | {"yarn.lock"}) - manifests
+    checkout.write({f"sub/{name}": "" for name in names | manifests})
+    checkout.git("add", "sub")
+    with pytest.raises(osv_scan.ScanError, match="unlisted.*yarn.lock") as caught:
+        osv_scan.require_listed_locks([osv_scan.Lockfile(checkout.root / "requirements/tools.txt")])
+    for name in names | manifests:
+        assert (f"'sub/{name}'" in str(caught.value)) == (name in names)
+
+
+@pytest.mark.parametrize(
+    ("version", "reason"),
+    [
+        ("2026.07.22", "2026.7.22"),
+        ("v1.0", "1.0"),
+        ("0!1.0", "1.0"),
+        ("1.0+cpu", "local"),
+        ("1.0rc01", "1.0rc1"),
+        ("1.0garbage", "canonical"),
+    ],
+)
+def test_requirement_spelling(tmp_path: Path, version: str, reason: str) -> None:
+    """Refuse ambiguous handwritten versions with the offending pin and correction."""
+    path = lock(tmp_path, "requirements.txt", version)
+    message = rf"requirements.txt:1.*certifi.*{re.escape(version)}.*{re.escape(reason)}"
+    with pytest.raises(osv_scan.ScanError, match=message):
+        osv_scan.expected_pins([osv_scan.Lockfile(path)])
+
+
+@pytest.mark.parametrize(
+    ("version", "listed"),
+    [
+        ("2026.7.22.0", "2026.7.22"),
+        ("1", "1.0.0"),
+        ("0.0", "0"),
+        ("2!1.0rc1.post2.dev3", "2!1rc1.post2.dev3"),
+    ],
+)
+def test_versions_only_spelling(
+    checkout: Tree, offline_scanner: Path, version: str, listed: str
+) -> None:
+    """Include every affected record and normalize names before comparing release zeros."""
+    path = "requirements/tools.txt"
+    checkout.write({path: f"Foo.Bar=={version}\n"})
+    package = {"name": "foo_BAR", "ecosystem": "PyPI"}
+    affected = [
+        {"package": {"name": "other", "ecosystem": "PyPI"}, "versions": [version]},
+        {"package": package, "versions": [listed]},
+    ]
+    advisory = {"id": "TEST-1", "affected": affected}
+    fetch(checkout.root, archive(extra=json.dumps(advisory).encode()))
+    message = rf"tools.txt.*foo-bar.*{re.escape(version)}.*listed.*{re.escape(listed)}"
+    with pytest.raises(osv_scan.ScanError, match=message):
+        osv_scan.scan(offline_scanner, checkout.root, Path("absent.toml"), [path], TODAY)
+
+
+@pytest.mark.parametrize("limit", ["MAX_DATABASE_BYTES", "MAX_MEMBERS", "MAX_MEMBER_BYTES"])
+def test_cached_spelling_bounds(
+    checkout: Tree, monkeypatch: pytest.MonkeyPatch, limit: str
+) -> None:
+    """A cached archive beyond the fetch bounds cannot bypass spelling validation."""
+    fetch(checkout.root, archive())
+    monkeypatch.setattr(osv_scan, limit, 0)
+    with pytest.raises(osv_scan.ScanError, match="bytes|members"):
+        osv_scan.scan(
+            Path("missing-scanner"),
+            checkout.root,
+            Path("absent.toml"),
+            ["requirements/tools.txt"],
+            TODAY,
+        )
+
+
+def synthetic_releases(cache: Path) -> set[tuple[str, str, str]]:
+    """Read each unique synthetic ID and its one exact release, excluding ranges."""
+    releases = {}
+    for ecosystem in ("PyPI", "NuGet", "npm"):
+        with zipfile.ZipFile(cache / "osv-scalibr" / ecosystem / "all.zip") as database:
+            for member in database.infolist():
+                advisory = json.loads(database.read(member))
+                ident = advisory["id"]
+                assert ident.startswith("SYNTHETIC-") and ident not in releases
+                (record,) = advisory["affected"]
+                assert "ranges" not in record and record["package"]["ecosystem"] == ecosystem
+                (version,) = record["versions"]
+                releases[ident] = (ecosystem, record["package"]["name"], version)
+    assert len(releases) == 3
+    return set(releases.values())
+
+
+def test_offline_match_isolated(
+    checkout: Tree, offline_scanner: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Prove canonical epochs and local projects in one run, then use caller exceptions."""
+    checkout.write(
+        {
+            "requirements/tools.txt": "certifi==2026.7.22\nother==2!1.0rc1.post2.dev3\n",
+            "package-lock.json": json.dumps(NPM | {"packages": WORKSPACE}),
+            "packages.lock.json": json.dumps(NUGET | {"dependencies": TARGETS}),
+        }
+    )
+    database = checkout.root / "osv-scalibr/PyPI/all.zip"
+    fetch(checkout.root, database.read_bytes(), ecosystems=["NuGet"])
+    day = datetime.date.today()
+    config = checkout.root / "caller.toml"
+    config.write_bytes(osv_scan.planted_exception(day + datetime.timedelta(days=1), dated=True))
+    original = osv_scan.run_scanner
+    calls = []
+
+    def observe(scanner, cache, explicit, locks, output):
+        """Check separation, contents, advisory identity and cleanup at the scanner boundary."""
+        calls.append(cache)
+        assert len(locks) == 3
+        if cache != checkout.root:
+            assert explicit.read_bytes() == b""
+            assert synthetic_releases(cache) == {
+                ("PyPI", "certifi", "2026.7.22"),
+                ("PyPI", "other", "2!1.0rc1.post2.dev3"),
+                ("NuGet", "demo", "1"),
+            }
+        else:
+            assert explicit.read_bytes() == config.read_bytes()
+        return original(scanner, cache, explicit, locks, output)
+
+    monkeypatch.setattr(osv_scan, "run_scanner", observe)
+    paths = ["requirements/tools.txt", "package-lock.json", "packages.lock.json"]
+    assert osv_scan.scan(offline_scanner, checkout.root, config, paths, day) == 0
+    assert len(calls) == 2 and not calls[0].exists() and calls[1] == checkout.root
+
+
+@pytest.mark.parametrize(
+    ("fault", "error"),
+    [
+        ("listed", "second.txt.*scanner does not match.*certifi.*2026.10.19"),
+        ("wrong-id", "second.txt.*scanner does not match.*certifi.*2026.10.19"),
+        ("missing-real", "no packages.*second.txt"),
+        ("extra-proof", "unexpected packages.*extra"),
+        ("exit-zero", "exit 0 disagrees.*proof"),
+    ],
+)
+def test_proof_per_file(
+    checkout: Tree, monkeypatch: pytest.MonkeyPatch, fault: str, error: str
+) -> None:
+    """An identical pin in another file or a different release's id cannot supply a match."""
+    checkout.write({"requirements/second.txt": "certifi==2026.10.19\n"})
+    paths = ["requirements/tools.txt", "requirements/second.txt"]
+    scanner = stub(checkout.root)
+    original = osv_scan.run_scanner
+    calls = []
+
+    def incomplete(binary, cache, config, locks, output):
+        """Lose only the second file's evidence, keeping its package in the inventory."""
+        calls.append(cache)
+        rc, results = original(binary, cache, config, locks, output)
+        second = locks[1].path
+        if cache == checkout.root:
+            if fault == "missing-real":
+                del results[second]
+        elif fault == "exit-zero":
+            rc = 0
+        elif fault == "extra-proof":
+            results[second].append(osv_scan.Package("extra", "1", (), "PyPI"))
+        elif fault in {"listed", "wrong-id"}:
+            ids = ("SYNTHETIC-999",) if fault == "wrong-id" else ()
+            results[second] = [osv_scan.Package("certifi", "2026.10.19", ids, "PyPI")]
+        return rc, results
+
+    monkeypatch.setattr(osv_scan, "run_scanner", incomplete)
+    with pytest.raises(osv_scan.ScanError, match=error):
+        osv_scan.scan(scanner, checkout.root, Path("absent.toml"), paths, TODAY)
+    assert len(calls) == (2 if fault == "missing-real" else 1)
+    assert not calls[0].exists()
+
+
+@pytest.mark.parametrize(
+    "packages",
+    [
+        {"node_modules/demo": {"version": "1.0.0", "resolved": "file:demo.tgz"}},
+        {"apps/demo": {"version": "1.0.0"}},
+        {"apps/demo": {"version": "1.0.0", "resolved": "file:demo.tgz"}},
+        WORKSPACE
+        | {"node_modules/alias": {"name": "demo", "version": "1", "resolved": "file:demo.tgz"}},
+    ],
+)
+def test_offline_unmatched_npm(checkout: Tree, offline_scanner: Path, packages: dict) -> None:
+    """A listed local archive or unlinked target still needs its own npm advisory."""
+    checkout.write({"package-lock.json": json.dumps(NPM | {"packages": packages})})
+    paths = ["requirements/tools.txt", "package-lock.json"]
+    with pytest.raises(
+        osv_scan.ScanError, match="package-lock.json.*scanner does not match.*demo.*1"
+    ):
+        osv_scan.scan(offline_scanner, checkout.root, Path("absent.toml"), paths, TODAY)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        NPM
+        | {"packages": {"apps/demo": {"version": "1", "resolved": "https://example.org/demo.tgz"}}},
+        NPM
+        | {
+            "packages": {
+                "apps/node_modules/demo": {"version": "1"},
+                "node_modules/demo": {"link": True, "resolved": "apps/node_modules/demo"},
+            }
+        },
+        {
+            "lockfileVersion": 2,
+            "packages": WORKSPACE,
+            "dependencies": {"demo": {"version": "1", "resolved": "https://example.org/demo.tgz"}},
+        },
+    ],
+)
+def test_remote_workspace_lookalike(
+    tree: Tree, monkeypatch: pytest.MonkeyPatch, data: dict
+) -> None:
+    """A remote artifact cannot inherit the workspace exemption from its map path."""
+    tree.git("init")
+    monkeypatch.chdir(tree.root)
+    tree.write({"package-lock.json": json.dumps(data)})
+    tree.git("add", "package-lock.json")
+
+    def listed(scanner, cache, config, locks, output):
+        """List the package without matching the install."""
+        return 0, {locks[0].path: [osv_scan.Package("demo", "1", (), "npm")]}
+
+    monkeypatch.setattr(osv_scan, "run_scanner", listed)
+    paths = ["package-lock.json"]
+    with pytest.raises(
+        osv_scan.ScanError, match="package-lock.json.*scanner does not match.*demo.*1"
+    ):
+        osv_scan.scan(Path("stub"), tree.root, Path("absent.toml"), paths, TODAY)
