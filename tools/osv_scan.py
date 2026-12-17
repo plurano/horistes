@@ -74,7 +74,11 @@ JSON_LOCKS = {
     "npm-shrinkwrap.json",
     "packages.lock.json",
 }
-SUPPORTED_LOCKS = PYTHON_LOCKS | JSON_LOCKS | {"Cargo.lock"}
+# Discovery must still flag omitted files when a parser is unavailable.
+TRACKED_LOCKS = PYTHON_LOCKS | JSON_LOCKS | {"Cargo.lock"}
+TOML_LOCKS = {"poetry.lock", "pdm.lock", "uv.lock", "pylock.toml", "Cargo.lock"}
+SUPPORTED_LOCKS = JSON_LOCKS | TOML_LOCKS | {"requirements.txt"}
+NON_LF_BREAK = re.compile(r"[\r\v\f\x1c-\x1e\x85\u2028\u2029]")
 PACKAGE_NAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
 PIN = r"==[ \t]*([A-Za-z0-9][A-Za-z0-9._!+-]*)"
 HASH = r"--hash=[A-Za-z0-9]+:[A-Fa-f0-9]+"
@@ -623,7 +627,7 @@ def tracked_files() -> list[bytes]:
 
 def is_lockfile(path: Path) -> bool:
     """Select standard locks and pinned requirements, including nested requirements trees."""
-    return lock_format(Lockfile(path)) in SUPPORTED_LOCKS
+    return lock_format(Lockfile(path)) in TRACKED_LOCKS
 
 
 def require_listed_locks(locks: list[Lockfile]) -> None:
@@ -645,7 +649,7 @@ def requirement_pins(content: str, path: Path) -> list[Pin]:
     continuation = 0
     separator = ""
     for number, raw in enumerate(content.split("\n"), 1):
-        raw = re.split(r"[ \t]#", raw.removesuffix("\r"), maxsplit=1)[0]
+        raw = re.split(r"[ \t]#", raw, maxsplit=1)[0]
         if not raw.strip(" \t") or raw.startswith("#"):
             if continuation:
                 raise ScanError(f"{path}:{continuation}: unsupported requirement continuation")
@@ -746,9 +750,12 @@ def json_lock_pins(content: str, kind: str) -> list[Pin]:
 
 
 def declared_pins(path: Path, kind: str) -> list[Pin]:
-    """Read bounded lock data under the enclosing scan deadline."""
+    """Reject non-LF breaks before any parser can normalize or discard them."""
     try:
         content = read_bounded(path, MAX_LOCK_BYTES).decode("utf-8-sig")
+        if match := NON_LF_BREAK.search(content):
+            number = content.count("\n", 0, match.start()) + 1
+            raise ScanError(f"{path}:{number}: only LF line breaks are supported")
         if kind == "requirements.txt":
             return requirement_pins(content, path)
         if kind in JSON_LOCKS:
@@ -774,13 +781,20 @@ def pin_counts(pins: Iterable[Pin], kind: str) -> Counter[Pin]:
     return Counter((package_key(name, kind), version) for name, version in pins)
 
 
+def supported_format(lock: Lockfile) -> str:
+    """Require an independent parser for the effective format, including overrides."""
+    kind = lock_format(lock)
+    if kind not in SUPPORTED_LOCKS:
+        raise ScanError(f"{lock.path}: unsupported lock format {kind!r}")
+    return kind
+
+
 def expected_pins(locks: list[Lockfile]) -> dict[Lockfile, Counter[Pin]]:
-    """Validate declarations before the scanner can follow a requirements include."""
+    """Validate every listed format and its declarations before running the scanner."""
     expected = {}
     for lock in locks:
-        kind = lock_format(lock)
-        if kind in SUPPORTED_LOCKS:
-            expected[lock] = pin_counts(declared_pins(lock.path, kind), kind)
+        kind = supported_format(lock)
+        expected[lock] = pin_counts(declared_pins(lock.path, kind), kind)
     return expected
 
 
@@ -797,9 +811,7 @@ def require_coverage(
         packages = results.get(lock.path, [])
         if not packages:
             failures.append(f"no packages in scanner output for {lock.path}")
-        kind = lock_format(lock)
-        if kind not in SUPPORTED_LOCKS:
-            continue
+        kind = supported_format(lock)
         reported = pin_counts(((pkg.name, pkg.version) for pkg in packages), kind)
         declared = expected[lock]
         for label, counts in (("declared", declared), ("reported", reported)):

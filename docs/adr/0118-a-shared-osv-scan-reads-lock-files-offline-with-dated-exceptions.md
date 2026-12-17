@@ -41,10 +41,19 @@ before trusting the caller's inputs.
   [ADR-0010](0010-one-longest-time-for-every-exception.md)
 - Before scanning, the tool compares `lockfiles` with the Git index and
   fails with the paths of any omitted supported locks or pinned requirements,
-  including vendored files.
-- The scan runs with `--offline` and checks the scanner's JSON to verify
-  that every requested file contributed at least one package. Unexcepted
-  vulnerabilities, missing results, and scanner errors fail the check.
+  including vendored files. Discovery includes `pylock.*.toml`,
+  `*requirements*.txt` and `.txt` files under a `requirements/` directory.
+- The tool independently reads pins from `requirements.txt`, `Pipfile.lock`,
+  `poetry.lock`, `pdm.lock`, `uv.lock`, `pylock.toml`, `Cargo.lock`,
+  `composer.lock`, `package-lock.json`, `npm-shrinkwrap.json` and
+  `packages.lock.json`. If a filename or parser override selects another
+  format, the tool refuses the file and names the format. It checks for
+  LF-only line breaks before parsing each file so that a comment cannot
+  hide a pin behind a carriage return.
+- The scan runs with `--offline`. Every listed file must contribute at least
+  one package. The tool compares each file's declared names and exact
+  versions with the scanner's JSON. Missing, extra or duplicate pairs,
+  unexcepted vulnerabilities and scanner errors fail the check.
   The [scanner tests](../../tests/test_osv_scan.py) replay these cases.
 
 ## Consequences
@@ -55,6 +64,19 @@ a daily schedule, and manual dispatch. Consumers can render the
 [caller template](../../templates/callers/osv-scan.yml.tmpl) and supply their
 own lock files and ecosystem list. Both callers also run on `merge_group`
 and report the required `OSV scan` status through the result job.
+
+Support for other formats is follow-up work. Each needs an independent
+parser because a single clean result can conceal a second, unreported pin.
+
+Advisory completeness remains an upstream data responsibility. The tool
+checks the ID and the names and types of supplied fields. For example, the
+[OSV schema](https://ossf.github.io/osv-schema/#modified-field) requires
+`modified`. In OSV-Scanner v2.7.1, the pinned Scalibr reader returns early
+at [`enricher/vulnmatch/osvlocal/zip.go` lines 208–211](https://github.com/google/osv-scalibr/blob/c80efcc25cd9e87731e9e82bf29509bc6ce0a855/enricher/vulnmatch/osvlocal/zip.go#L208-L211)
+only if `protojson.Unmarshal` fails. Proto3 has no required fields, so an
+otherwise valid record without `modified` loads and can still match. The
+offline scanner fixture in [the tests](../../tests/test_osv_scan.py)
+exercises this case.
 
 An OSV exception can cover the whole advisory alias group. An expired
 exception fails before the caller's scan and must be removed or renewed

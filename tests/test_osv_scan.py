@@ -173,6 +173,27 @@ def test_unlisted_poetry_lock_blocks_scan(checkout: Tree) -> None:
     assert osv_scan.scan(stub(checkout.root), checkout.root, config, locks, TODAY) == 0
 
 
+def test_tracked_lock_without_parser_stays_visible(
+    checkout: Tree, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Losing parser support must never remove a tracked name from discovery."""
+    checkout.write({"nested/poetry.lock": '[[package]]\nname="demo"\nversion="1"\n'})
+    checkout.git("add", "nested/poetry.lock")
+    monkeypatch.setattr(osv_scan, "SUPPORTED_LOCKS", osv_scan.SUPPORTED_LOCKS - {"poetry.lock"})
+    locks = ["requirements/tools.txt"]
+    with pytest.raises(osv_scan.ScanError, match=r"nested/poetry\.lock"):
+        osv_scan.scan(stub(checkout.root), checkout.root, Path("absent.toml"), locks, TODAY)
+
+
+def test_listed_tracked_unsupported_lock(checkout: Tree) -> None:
+    """Listing an unsupported tracked file cannot make a partial scan pass."""
+    checkout.write({"web/yarn.lock": 'demo@1:\n  version "1"\n'})
+    checkout.git("add", "web/yarn.lock")
+    locks = ["requirements/tools.txt", "web/yarn.lock"]
+    with pytest.raises(osv_scan.ScanError, match=r"web/yarn\.lock: unsupported.*yarn\.lock"):
+        osv_scan.scan(stub(checkout.root), checkout.root, Path("absent.toml"), locks, TODAY)
+
+
 def test_empty_list_names_omitted_locks(checkout: Tree) -> None:
     """Name omissions even when the caller supplied an empty array."""
     with pytest.raises(osv_scan.ScanError, match=r"unlisted.*requirements/tools\.txt"):
@@ -321,6 +342,35 @@ def test_refuse_before_extraction(checkout: Tree, line: str) -> None:
             ["requirements.txt:requirements/tools.txt"],
             TODAY,
         )
+
+
+@pytest.mark.parametrize(
+    "separator", ["\r", "\r\n", "\v", "\f", "\x1c", "\x1d", "\x1e", "\x85", "\u2028", "\u2029"]
+)
+def test_non_lf_requirement_break(tmp_path: Path, separator: str) -> None:
+    """Check physical lines before a comment can hide a second pin."""
+    path = tmp_path / "requirements.txt"
+    suffix = "" if separator == "\r\n" else "certifi==2026.7.22\n"
+    path.write_bytes(f"clean==1\n# comment{separator}{suffix}".encode())
+    results = {path: [osv_scan.Package("clean", "1", ())]}
+    with pytest.raises(osv_scan.ScanError, match=r"requirements\.txt:2: .*LF"):
+        osv_scan.require_coverage([osv_scan.Lockfile(path)], results)
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        ("poetry.lock", '[[package]]\nname="clean"\r\nversion="1"\n'),
+        ("composer.lock", '{\n"packages":[{"name":"clean","version":"1"}]\r}'),
+    ],
+)
+def test_non_lf_structured_lock(tmp_path: Path, name: str, content: str) -> None:
+    """Refuse non-LF separators even when the TOML or JSON reader accepts them."""
+    path = tmp_path / name
+    path.write_bytes(content.encode())
+    results = {path: [osv_scan.Package("clean", "1", ())]}
+    with pytest.raises(osv_scan.ScanError, match=rf"{re.escape(name)}:2: .*LF"):
+        osv_scan.require_coverage([osv_scan.Lockfile(path)], results)
 
 
 def test_included_requirements_cannot_hide_behind_clean_pin(tmp_path: Path) -> None:
@@ -486,7 +536,30 @@ def test_lock_parser_override_and_virtual_root(tmp_path: Path) -> None:
     )
     results = {path: [osv_scan.Package("foo-bar", "1", ())]}
     osv_scan.require_coverage([osv_scan.Lockfile(path, "uv.lock")], results)
-    osv_scan.require_coverage([osv_scan.Lockfile(path, "yarn.lock")], results)
+
+
+@pytest.mark.parametrize(
+    ("name", "prefix"), [("yarn.lock", ""), ("requirements.txt", "yarn.lock:")]
+)
+def test_unsupported_lock_format(tmp_path: Path, name: str, prefix: str) -> None:
+    """One clean result cannot establish coverage without an independent parser."""
+    path = tmp_path / name
+    path.write_bytes(b'clean@1:\n  version "1"\nmissed@2:\n  version "2"\n')
+    lockfile = osv_scan.Lockfile.parse(f"{prefix}{path}")
+    results = {path: [osv_scan.Package("clean", "1", ())]}
+    with pytest.raises(osv_scan.ScanError, match=rf"{re.escape(name)}: unsupported.*yarn\.lock"):
+        osv_scan.require_coverage([lockfile], results)
+
+
+def test_unsupported_parser_with_precomputed_pins(tmp_path: Path) -> None:
+    """The report check must also refuse a format missing from precomputed pins."""
+    path = tmp_path / "requirements.txt"
+    lockfile = osv_scan.Lockfile(path, "pnpm-lock.yaml")
+    results = {path: [osv_scan.Package("clean", "1", ())]}
+    with pytest.raises(
+        osv_scan.ScanError, match=r"requirements\.txt: unsupported.*pnpm-lock\.yaml"
+    ):
+        osv_scan.require_coverage([lockfile], results, expected={})
 
 
 @pytest.mark.parametrize("name", ["poetry.lock", "composer.lock"])

@@ -92,13 +92,25 @@ Render `templates/callers/osv-scan.yml.tmpl` and set `lockfiles` and
 an explicit parser. The job fetches whole databases for PyPI and any
 requested ecosystems from the allow-list: PyPI, npm, Go, crates.io, Maven,
 NuGet, Packagist and RubyGems. The job verifies the download checksums and
-checks each advisory against the pinned scanner's field names and types
-before scanning offline. Each listed file must contribute
-at least one package. For Python requirements and lock files (`Pipfile.lock`,
-`poetry.lock`, `pdm.lock`, `uv.lock`, `pylock.toml`), `Cargo.lock`,
-`composer.lock`, `package-lock.json`, `npm-shrinkwrap.json` and
-`packages.lock.json`, the declared names and exact versions must match
-that file's results. Missing, unexpected or duplicate pairs fail the check.
+checks advisory field names and types before scanning offline. Upstream
+publishers remain responsible for complete records. For example, the
+[OSV schema](https://ossf.github.io/osv-schema/#modified-field) requires
+`modified`, but proto3 has no required fields. The pinned Scalibr reader
+skips records on `protojson` decode errors at
+[`osvlocal/zip.go` lines 208–211](https://github.com/google/osv-scalibr/blob/c80efcc25cd9e87731e9e82bf29509bc6ce0a855/enricher/vulnmatch/osvlocal/zip.go#L208-L211).
+An advisory missing only `modified` still loads and can match a package.
+
+The scan supports `requirements.txt`, `Pipfile.lock`, `poetry.lock`,
+`pdm.lock`, `uv.lock`, `pylock.toml`, `Cargo.lock`, `composer.lock`,
+`package-lock.json`, `npm-shrinkwrap.json` and `packages.lock.json`.
+If a listed filename or an explicit `parser:path` selects another format,
+the check fails with the file and format. Adding independent parsers for
+other formats is follow-up work.
+
+Use LF line endings in every file. The check reports the file and line for
+CR, CRLF and other non-LF separators. Each file must contribute at least one
+package and its declared names and exact versions must match its results.
+Missing, unexpected or duplicate pairs fail the check.
 
 Use exact pins such as `demo[extra]==1.2` in requirements files. The check
 counts pins for every platform and accepts simple environment markers,
