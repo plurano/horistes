@@ -969,7 +969,7 @@ jobs:
       # it, and the token is revoked at once. A refusal in one repository is recorded
       # and the sweep goes on with the next.
       #
-      # Exit codes: 0 done, 1 a forge call failed or was refused, 3 a setting is invalid.
+      # Exit codes: 0 done, 1 a refusal or mostly unread with nothing landed, 3 a setting is invalid.
       - name: Land or update one pull request in every repository of the app
         id: sweep
         shell: bash
