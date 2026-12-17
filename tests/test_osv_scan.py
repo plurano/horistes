@@ -1072,6 +1072,26 @@ def test_planted_self_test_refuses_a_red_case_with_rc_zero(tmp_path: Path) -> No
         osv_scan.self_test(stub(tmp_path, false_green=True), tmp_path, TODAY)
 
 
+@pytest.mark.parametrize(
+    ("rc", "ids"), [(1, ()), (1, ("OTHER-1",)), (0, ("PYSEC-2026-4320",)), (0, ())]
+)
+def test_planted_red_case_needs_the_exit_code_and_the_known_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rc: int, ids: tuple[str, ...]
+) -> None:
+    """Neither exit code 1 alone nor the known ID alone proves that the scanner works."""
+    original = osv_scan.planted_scan
+
+    def report(scanner, cache, root, label, version, config):
+        """Replace only the red case, leaving the two clean cases intact."""
+        if label == "red":
+            return rc, osv_scan.Package("certifi", version, ids, "PyPI")
+        return original(scanner, cache, root, label, version, config)
+
+    monkeypatch.setattr(osv_scan, "planted_scan", report)
+    with pytest.raises(osv_scan.ScanError, match="planted red scan must exit 1 with"):
+        osv_scan.self_test(stub(tmp_path), tmp_path, TODAY)
+
+
 @pytest.mark.parametrize("case", ["green", "dated"])
 @pytest.mark.parametrize(
     ("rc", "ids"), [(1, ("OTHER-1",)), (1, ("PYSEC-2026-4320",)), (0, ("OTHER-1",)), (1, ())]
