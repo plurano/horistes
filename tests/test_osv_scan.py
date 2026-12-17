@@ -1140,7 +1140,8 @@ def test_planted_scans_hold_only_the_planted_advisory(
 
     monkeypatch.setattr(osv_scan, "run_scanner", scan)
     osv_scan.self_test(scanner, tmp_path, TODAY)
-    assert seen == dict.fromkeys(("red", "green", "dated"), set(osv_scan.PLANTED_IDS))
+    planted = {"PYSEC-2026-4320", "GHSA-6q48-6c7w-9gw2"}
+    assert seen == dict.fromkeys(("red", "green", "dated"), planted)
 
 
 @pytest.mark.parametrize(
