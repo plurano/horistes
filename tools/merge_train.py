@@ -954,8 +954,10 @@ def check_pull_page(connection, where):
         number = node.get("number")
         if type(number) is not int or number <= 0:
             raise RefusedError(f"{path}.number must be a positive integer")
-        if not isinstance(node.get("mergeStateStatus"), str):
-            raise RefusedError(f"{path}.mergeStateStatus must be a string")
+        state = node.get("mergeStateStatus")
+        # Any text passes: an unknown state is reported for its pull request and never lands.
+        if not isinstance(state, str) or not state:
+            raise RefusedError(f"{path}.mergeStateStatus must be a nonempty string")
         if not isinstance(node.get("isDraft"), bool):
             raise RefusedError(f"{path}.isDraft must be a boolean")
     page = connection.get("pageInfo")
@@ -989,15 +991,12 @@ def pull_pages(env, conf, reader):
         page = connection["pageInfo"]
         if not page["hasNextPage"] or len(pulls) == PULL_LIMIT:
             break
-        if (
-            not connection["nodes"]
-            or not page["endCursor"]
-            or page["endCursor"] == variables["after"]
-        ):
+        cursor = page.get("endCursor")
+        if not connection["nodes"] or not cursor or cursor == variables["after"]:
             raise RefusedError(
                 f"graphql {graphql_name(query)}: open pull request page did not advance"
             )
-        variables["after"] = page["endCursor"]
+        variables["after"] = cursor
     repo["pullRequests"]["nodes"] = pulls
     return repo
 

@@ -37,7 +37,11 @@ the next repository. Emit one warning per unread entry and leave it out of the
 refusal count. The next sweep reads these entries again.
 Before advancing the cursor, refuse a malformed open pull request page or
 an invalid node `number`, `mergeStateStatus` or `isDraft`, leaving deeper
-fields and other readers unchecked here.
+fields and other readers unchecked here. A merge state may be any nonempty
+string: an unknown one is reported for its pull request and never lands.
+If a later page cannot be read after a page that passed these checks, the
+repository is still `not read`: nothing of it is served, and the next sweep
+reads the first page again.
 
 Failure to list installations or look up the app's bot identity remains a
 refusal. Every account depends on those reads, so a failed lookup could leave

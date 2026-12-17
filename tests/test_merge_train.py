@@ -3487,6 +3487,7 @@ def test_malformed_pull_page_is_refused_and_next_repository_lands(tmp_path):
         ("number", -1),
         ("mergeStateStatus", _ABSENT),
         ("mergeStateStatus", 1),
+        ("mergeStateStatus", ""),
         ("isDraft", _ABSENT),
         ("isDraft", 0),
         ("pageInfo", None),
@@ -3561,12 +3562,29 @@ def test_last_pull_page_ignores_cursor(tmp_path, monkeypatch, cursor):
     assert [node["number"] for node in fetched["pullRequests"]["nodes"]] == [1]
 
 
-@pytest.mark.parametrize("bad_index", [0, 25], ids=["before-outage", "second-page"])
-def test_invalid_pull_refused_on_its_own_page(tmp_path, bad_index):
+def test_unknown_merge_state_name_is_served(tmp_path, monkeypatch):
+    """A state name the forge may add later passes the page check."""
+    mod = load_train(tmp_path, monkeypatch)
+    repo = repository(pull(1, "NEW_STATE"))
+    monkeypatch.setattr(mod, "graphql", lambda *_: {"repository": repo})
+    reader = mod.PullPageReader(mod.time.monotonic())
+    fetched = mod.fetch({"GITHUB_REPOSITORY": "fleet/app"}, {}, reader)
+    assert [node["number"] for node in fetched["pullRequests"]["nodes"]] == [1]
+
+
+@pytest.mark.parametrize(
+    ("bad_index", "field", "value"),
+    [
+        pytest.param(0, "isDraft", None, id="draft-before-outage"),
+        pytest.param(0, "mergeStateStatus", "", id="state-before-outage"),
+        pytest.param(25, "isDraft", None, id="second-page"),
+    ],
+)
+def test_invalid_pull_refused_on_its_own_page(tmp_path, bad_index, field, value):
     """Refuse before a later outage can hide the bad node, naming its actual page."""
     forge = two_repository_forge()
     nodes = [pull(n, "DIRTY") for n in range(1, 27)]
-    del nodes[bad_index]["isDraft"]
+    nodes[bad_index][field] = value
     forge.reads["fleet/app"] = [repository(*nodes)]
     if bad_index == 0:
         forge.read_statuses["fleet/app"] = [200] + [502] * 5
@@ -3580,7 +3598,7 @@ def test_invalid_pull_refused_on_its_own_page(tmp_path, bad_index):
     entry = pull_refusal_line(done.stdout, summary)
     cursor = cursors[-1] or "start"
     assert entry.startswith(f"fleet/app: graphql PullPage: page size 25, cursor {cursor}: ")
-    assert "isDraft" in entry
+    assert field in entry
 
 
 def test_unread_and_refused_repository_still_fails(tmp_path):
@@ -3797,7 +3815,8 @@ def test_unread_short_final_page_names_cursor(tmp_path):
     ("empty", "cursor", "expected_calls"),
     [
         pytest.param(True, "cursor-1", [25], id="empty-nodes"),
-        pytest.param(False, None, [25], id="missing-cursor"),
+        pytest.param(False, None, [25], id="null-cursor"),
+        pytest.param(False, _ABSENT, [25], id="absent-cursor"),
         pytest.param(False, "", [25], id="empty-cursor"),
         pytest.param(False, "cursor-1", [25, 25], id="repeated-cursor"),
     ],
@@ -3814,6 +3833,8 @@ def test_nonadvancing_pull_page_refuses(tmp_path, monkeypatch, empty, cursor, ex
             "nodes": [] if empty else [pull(1, "CLEAN")],
             "pageInfo": {"hasNextPage": True, "endCursor": cursor},
         }
+        if cursor is _ABSENT:
+            del page["pageInfo"]["endCursor"]
         return {"repository": {"pullRequests": page}}
 
     monkeypatch.setattr(train_mod, "graphql", broken_page)
