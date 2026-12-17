@@ -53,37 +53,52 @@ before trusting the caller's inputs.
   one package. Independently compare every name and exact version with
   the report for that file. Require PyPI for requirements and `uv.lock`,
   npm for `package-lock.json`, crates.io for `Cargo.lock` and NuGet for
-  `packages.lock.json`. Missing or wrong ecosystems, missing, extra or
-  duplicate pins, unexcepted findings and scanner errors fail the check.
-  The [tests](../../tests/test_osv_scan.py) include offline extraction.
+  `packages.lock.json`. Missing or wrong ecosystems, missing or extra
+  releases, duplicate requirements pins, unexcepted findings and scanner
+  errors fail the check. The [tests](../../tests/test_osv_scan.py) include
+  offline extraction.
 
 ### Structured lock coverage
 
-Unknown top-level keys fail. Dependency requests refer to resolved records
-and do not add a second copy of the same pin.
+Compare sets of normalized names and exact versions per file. A release
+installed twice has the same advisories. Check every reported ecosystem
+before collapsing duplicates. Dependency requests can differ from installed
+versions after overrides, or have no installation for an optional peer.
+Only resolved package records declare releases. Unknown top-level keys fail.
 
 - [npm](https://docs.npmjs.com/cli/v11/configuring-npm/package-lock-json/#file-format)
   v1 uses nested `dependencies`, v3 uses `packages` and v2 requires both
-  to agree. Scalibr prefers `packages`, so checking only its output would
-  miss a conflicting legacy pin. Count aliases by their target name and
-  check exact requests in `requires` and ordinary, development, optional
-  and peer dependency maps, including the root. Refuse workspace links,
-  bundle lists, missing versions, Git and noncanonical tarballs.
+  sets to agree. Scalibr prefers `packages`, so checking only its output
+  would miss a conflicting legacy pin. Count aliases by target name.
+  Count workspace targets, skip the local root and require each `link: true`
+  to point to a local target in the map. In v2, match legacy `file:`
+  links to these targets. Workspace patterns, bundled names, accepted
+  ranges and peer requests add no installations.
 - [Cargo](https://github.com/rust-lang/cargo/blob/4260226109e0479cb88e1cb655cd19dded940c9f/crates/cargo-util-schemas/src/lockfile.rs#L15-L83)
-  uses `[[package]]` and its dependency references. Count source-less
-  members as Scalibr does. Refuse Git and alternative registries,
-  `replace`, legacy `root` and `metadata`, and `patch.unused`.
+  uses every `[[package]]`, including source-less members, Git checkouts
+  and alternate registries. Legacy `metadata` checksums describe those
+  records. Refuse `replace`, legacy `root` and `patch.unused`.
 - [uv](https://github.com/astral-sh/uv/blob/48b0225da22099b4dbe9fe0fe09cfcdad14f9245/crates/uv-lock/src/lock/mod.rs#L7074-L7100)
-  v1 uses `[[package]]`. Check ordinary, optional and development groups
-  and exact metadata requests. Only an unversioned `virtual = "."` root
-  has no release. Check its references too. Refuse other virtual records,
-  editable, directory, path, Git, URL and non-PyPI sources, missing
-  versions, the legacy `distribution` alias and the resolver `manifest`.
+  v1 uses `[[package]]`. The
+  [resolver manifest](https://github.com/astral-sh/uv/blob/48b0225da22099b4dbe9fe0fe09cfcdad14f9245/crates/uv-lock/src/lock/mod.rs#L6881-L6919)
+  supplies workspace members, groups, constraints, overrides, exclusions,
+  requirements, build constraints and static metadata. These are inputs
+  to resolution. Require versions for editable, directory and virtual
+  members. The [extractor](https://github.com/google/osv-scalibr/blob/c80efcc25cd9e87731e9e82bf29509bc6ce0a855/extractor/filesystem/language/python/uvlock/uvlock.go#L119-L138)
+  skips only the local `virtual = "."` root, even when versioned. Refuse
+  distribution artifacts on that root and the legacy `distribution` table.
 - [NuGet](https://github.com/NuGet/NuGet.Client/blob/7a84dac70389380433c19c244f6c26fc2df55688/src/NuGet.Core/NuGet.ProjectModel/ProjectLockFile/PackagesLockFileFormat.cs#L201-L230)
-  v1 and v2 use `dependencies` by target. Read every `resolved` version
-  and check references within the target. Refuse `Project` records,
-  repeated releases across targets and v3's top-level target aliases,
-  which the pinned extractor does not read.
+  v1 and v2 use `dependencies` by target. Read every `resolved` version.
+  The extractor emits a local `Project` reference with an empty version.
+  Require that exact entry when the record contains only its type and
+  optional dependencies. Refuse v3 target aliases, which the extractor misses.
+
+For Git, URL, archive and alternate registry sources, require the same
+ecosystem and exact release as for the default registry. A fork or private
+build is matched by name and version only. Its code can differ from the
+public release. A commit alone cannot cover a release. For example, the
+[npm extractor](https://github.com/google/osv-scalibr/blob/c80efcc25cd9e87731e9e82bf29509bc6ce0a855/extractor/filesystem/language/javascript/packagelockjson/packagelockjson.go#L422-L441)
+can classify a commit as `GIT`, which cannot establish npm coverage.
 
 ## Consequences
 

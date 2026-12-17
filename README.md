@@ -107,25 +107,31 @@ requirements file. It cannot change the format of a known lock filename.
 | File | Ecosystem | Accepted records |
 | --- | --- | --- |
 | `*requirements*.txt` or any `.txt` below `requirements/` | PyPI | Exact pins, including extras, simple platform markers and continued hashes |
-| `package-lock.json` | npm | Registry releases in v1–3. Both maps in v2 must agree. |
-| `Cargo.lock` | crates.io | Package records from crates.io and source-less workspace or path packages |
-| `uv.lock` | PyPI | v1 PyPI releases and their dependency references. An unversioned virtual root contributes no release. |
-| `packages.lock.json` | NuGet | Resolved packages in every v1 or v2 target framework |
+| `package-lock.json` | npm | Installed packages, including workspace targets. Both v2 maps must agree on the release set. |
+| `Cargo.lock` | crates.io | All package entries, including workspace members, Git sources and other registries |
+| `uv.lock` | PyPI | All v1 package entries except the local `virtual = "."` root |
+| `packages.lock.json` | NuGet | Resolved packages in every v1 or v2 target framework and local `Project` references |
 
 A tracked `Pipfile.lock`, `poetry.lock`, `pdm.lock`, `pylock.toml`,
 `pylock.*.toml`, `composer.lock` or `npm-shrinkwrap.json` **blocks the scan**.
 Omitting it fails with the unlisted path. Listing it fails with the path and
 unsupported format. See [ADR-0118](docs/adr/0118-a-shared-osv-scan-reads-lock-files-offline-with-dated-exceptions.md)
-for the structured sections and sources the check refuses.
+for details. Issue 315 tracks support for the removed formats.
 
 Use UTF-8 and LF line endings. In requirements files, use pins such as
 `demo[extra]==1.2` and list each file separately. Coding declarations
 on either of the first two lines (even UTF-8), includes, global options,
 URLs, paths, ranges and parenthesized pins fail with a line number.
 
-Every file must yield at least one package. The scanner must report the
-expected ecosystem, name and exact version for each pin. Missing, extra or
-duplicate pins fail, including a NuGet release repeated across frameworks.
+Every file must yield at least one package in the expected ecosystem.
+For structured locks, the scanner must report exactly the installed set of
+normalized names and versions. Repeated installs and dependency requests
+add no releases. Duplicate requirements pins still fail. A local NuGet
+`Project` without a resolved version must match an empty report version.
+
+A fork or private build is matched by name and version only. The scan
+cannot verify that its code matches a public release. A commit alone or
+a different ecosystem (for example, `GIT` for an npm dependency) fails.
 The caller reports the required `OSV scan` check on merge-group commits too.
 
 Add a temporary exception to `osv-scanner.toml` using an

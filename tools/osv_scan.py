@@ -102,9 +102,7 @@ KNOWN_LOCKS = TRACKED_LOCKS | {
     "cabal.project.freeze",
     "stack.yaml.lock",
 }
-CARGO_REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
 # npm 12.2.3 @npmcli/arborist/lib/shrinkwrap.js:90-118,252-310,1043-1195.
-NPM_REQUESTS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
 NPM_COMMON = {
     "version",
     "resolved",
@@ -117,7 +115,14 @@ NPM_COMMON = {
 }
 NPM_LEGACY = NPM_COMMON | {"dependencies", "requires", "bundled"}
 NPM_PACKAGE = NPM_COMMON | {
-    *NPM_REQUESTS,
+    "dependencies",
+    "devDependencies",
+    "optionalDependencies",
+    "peerDependencies",
+    # Workspace patterns, bundled names and accepted ranges describe no extra installs.
+    "workspaces",
+    "bundleDependencies",
+    "acceptDependencies",
     "name",
     "peerDependenciesMeta",
     "funding",
@@ -132,7 +137,59 @@ NPM_PACKAGE = NPM_COMMON | {
     "deprecated",
     "inBundle",
 }
-PYPI_SOURCE = {"registry": "https://pypi.org/simple"}
+# uv 48b0225da220, crates/uv-lock/src/lock/mod.rs, LockWire and PackageWire.
+UV_LOCK = {
+    "version",
+    "revision",
+    "requires-python",
+    "resolution-markers",
+    "supported-markers",
+    "required-markers",
+    "options",
+    "conflicts",
+    "manifest",
+    "package",
+}
+# ResolverManifest (lines 6881–6919) describes inputs to resolution, never installs.
+UV_MANIFEST = {
+    "members",
+    "default-groups",
+    "group-requires-python",
+    "requirements",
+    "dependency-groups",
+    "constraints",
+    "overrides",
+    "excludes",
+    "build-constraints",
+    "dependency-metadata",
+}
+UV_PACKAGE = {
+    "name",
+    "version",
+    "source",
+    "sdist",
+    "wheels",
+    "resolution-markers",
+    "dependencies",
+    "optional-dependencies",
+    "dev-dependencies",
+    "dependency-groups",
+    "metadata",
+    "default-groups",
+    "group-requires-python",
+}
+UV_SOURCES = {"registry", "git", "url", "path", "directory", "editable", "virtual"}
+UV_EDGE = {"name", "version", "source", "extra", "marker"}
+UV_REQUEST = (UV_SOURCES - {"registry"}) | {
+    "name",
+    "extras",
+    "groups",
+    "marker",
+    "specifier",
+    "index",
+    "conflict",
+    "subdirectory",
+}
 NPM_VERSION = re.compile(r"[0-9]+(?:\.[0-9]+){0,2}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
 NON_LF_BREAK = re.compile(r"[\r\v\f\x1c-\x1e\x85\u2028\u2029]")
 PACKAGE_NAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
@@ -579,12 +636,11 @@ def packages_in(source: dict) -> Iterator[Package]:
     for entry in json_array(source["packages"]):
         package = entry["package"]
         ids = tuple(text_field(vuln["id"]) for vuln in json_array(entry.get("vulnerabilities", [])))
-        yield Package(
-            text_field(package["name"]),
-            text_field(package["version"]),
-            ids,
-            package.get("ecosystem"),
-        )
+        name = text_field(package["name"])
+        ecosystem = package.get("ecosystem")
+        # Only an explicitly declared NuGet Project can match this empty version.
+        project = ecosystem == "NuGet" and package.get("version") == ""
+        yield Package(name, "" if project else release(package, name), ids, ecosystem)
 
 
 def json_array(value: object) -> list:
@@ -754,200 +810,141 @@ def release(entry: dict, name: str, key: str = "version") -> str:
     return value
 
 
-def check_reference(index: dict[str, set[str]], name: str, version: str = "") -> None:
-    """Require a matching release, or an unambiguous target for an unversioned edge."""
-    versions = index.get(name, set())
-    matches = version in versions if version else len(versions) == 1
-    if not matches:
-        raise ValueError(f"unresolved dependency {name} {version!r}")
-
-
 def cargo_pins(data: dict) -> list[Pin]:
-    """Count all package records, including source-less workspace members."""
+    """Read every resolved package, including source-less members and Git checkouts."""
     if "patch" in data:
         raise ValueError("unsupported patch table (patch.unused)")
-    check_fields(data, {"version", "package"}, "Cargo.lock")
+    check_fields(data, {"version", "package", "metadata"}, "Cargo.lock")
     if "version" in data:
         schema_version(data, (3, 4))
+    # Legacy metadata stores checksums for package records, never additional installs.
+    for key, value in data.get("metadata", {}).items():
+        if not key.startswith("checksum ") or not isinstance(value, str):
+            raise ValueError(f"unsupported Cargo metadata {key!r}")
     pins = []
-    index: dict[str, set[str]] = {}
-    packages = json_array(data["package"])
-    for entry in packages:
+    for entry in json_array(data["package"]):
         name = text_field(entry["name"])
         check_fields(entry, {"name", "version", "source", "checksum", "dependencies"}, name)
-        source = entry.get("source")
-        if source not in (None, CARGO_REGISTRY):
-            raise ValueError(f"{name}: unsupported source {source!r}")
-        version = release(entry, name)
-        index.setdefault(name, set()).add(version)
-        pins.append((name, version))
-    for entry in packages:
-        for edge in json_array(entry.get("dependencies", [])):
-            parts = text_field(edge).split(" ", 2)
-            if len(parts) == 3 and parts[2] != f"({CARGO_REGISTRY})":
-                raise ValueError(f"unsupported dependency source {edge!r}")
-            check_reference(index, parts[0], parts[1] if len(parts) > 1 else "")
+        pins.append((name, release(entry, name)))
     return pins
 
 
-def uv_edges(entry: dict, direct: str, groups: tuple[str, ...]) -> Iterator[dict]:
-    """Read ordinary, optional and grouped dependency lists and their metadata aliases."""
-    yield from json_array(entry.get(direct, []))
-    for key in groups:
-        for edges in entry.get(key, {}).values():
-            yield from json_array(edges)
-
-
-def check_uv_dependencies(entry: dict, index: dict[str, set[str]]) -> None:
-    """Resolve lock edges and check exact metadata requirements against locked releases."""
-    groups = ("optional-dependencies", "dev-dependencies", "dependency-groups")
-    for edge in uv_edges(entry, "dependencies", groups):
-        name = package_key(text_field(edge["name"]), "uv.lock")
-        check_fields(edge, {"name", "version", "source", "extra", "marker"}, name)
-        if "source" in edge and edge["source"] != PYPI_SOURCE:
-            raise ValueError(f"{name}: unsupported source {edge['source']!r}")
-        version = release(edge, name) if "version" in edge else ""
-        check_reference(index, name, version)
+def check_uv_fields(entry: dict) -> None:
+    """Check known edge and metadata fields without treating requests as resolutions."""
     metadata = entry.get("metadata", {})
     check_fields(
         metadata,
         {"requires-dist", "provides-extras", "requires-dev", "dependency-groups"},
         "metadata",
     )
-    for edge in uv_edges(metadata, "requires-dist", ("requires-dev", "dependency-groups")):
-        name = package_key(text_field(edge["name"]), "uv.lock")
-        check_fields(edge, {"name", "extras", "groups", "marker", "specifier", "conflict"}, name)
-        for spec in edge.get("specifier", "").split(","):
-            if spec.strip().startswith("=="):
-                check_reference(index, name, spec.strip()[2:].strip())
+    for section, direct, groups, fields in (
+        (
+            entry,
+            "dependencies",
+            ("optional-dependencies", "dev-dependencies", "dependency-groups"),
+            UV_EDGE,
+        ),
+        (metadata, "requires-dist", ("requires-dev", "dependency-groups"), UV_REQUEST),
+    ):
+        arrays = [section.get(direct, [])]
+        for group in groups:
+            arrays.extend(section.get(group, {}).values())
+        for edges in arrays:
+            for edge in json_array(edges):
+                check_fields(edge, fields, direct)
 
 
 def uv_pins(data: dict) -> list[Pin]:
-    """Only the unversioned virtual project root represents no release to scan."""
-    check_fields(
-        data,
-        {
-            "version",
-            "revision",
-            "requires-python",
-            "resolution-markers",
-            "supported-markers",
-            "required-markers",
-            "options",
-            "conflicts",
-            "package",
-        },
-        "uv.lock",
-    )
+    """Match Scalibr's sole omission, the local virtual dot root, even if versioned."""
+    check_fields(data, UV_LOCK, "uv.lock")
     schema_version(data, (1,))
+    check_fields(data.get("manifest", {}), UV_MANIFEST, "manifest")
     pins = []
-    index: dict[str, set[str]] = {}
-    packages = json_array(data["package"])
-    for entry in packages:
+    for entry in json_array(data["package"]):
         name = text_field(entry["name"])
-        check_fields(
-            entry,
-            {
-                "name",
-                "version",
-                "source",
-                "sdist",
-                "wheels",
-                "resolution-markers",
-                "dependencies",
-                "optional-dependencies",
-                "dev-dependencies",
-                "dependency-groups",
-                "metadata",
-                "default-groups",
-                "group-requires-python",
-            },
-            name,
-        )
-        source = entry.get("source")
-        if source == {"virtual": "."} and "version" not in entry:
+        check_fields(entry, UV_PACKAGE, name)
+        check_uv_fields(entry)
+        source = entry["source"]
+        if source == {"virtual": "."}:
+            if entry.get("sdist") or entry.get("wheels"):
+                raise ValueError(f"{name}: virtual root declares distribution artifacts")
             continue
-        if source != PYPI_SOURCE:
-            raise ValueError(f"{name}: unsupported source {source!r}")
-        version = release(entry, name)
-        pins.append((name, version))
-        index.setdefault(package_key(name, "uv.lock"), set()).add(version)
-    for entry in packages:
-        check_uv_dependencies(entry, index)
+        check_fields(source, UV_SOURCES | {"subdirectory"}, f"{name} source")
+        if len(source.keys() & UV_SOURCES) != 1 or (
+            "subdirectory" in source and "url" not in source
+        ):
+            raise ValueError(f"{name}: ambiguous source")
+        pins.append((name, release(entry, name)))
     return pins
 
 
 def npm_pin(name: str, entry: dict, *, legacy: bool) -> Pin:
-    """Resolve npm aliases and reject non-release versions and non-registry sources."""
+    """Resolve legacy aliases and require a release version independent of artifact URL."""
     version = release(entry, name)
     if legacy and version.startswith("npm:"):
         name, _, version = version[4:].rpartition("@")
     if not name or not NPM_VERSION.fullmatch(version):
         raise ValueError(f"{name}: unsupported npm version {entry['version']!r}")
-    if "resolved" in entry:
-        resolved = text_field(entry["resolved"])
-        filename = f"{name.rsplit('/', 1)[-1]}-{version}.tgz"
-        if resolved != f"https://registry.npmjs.org/{name}/-/{filename}":
-            raise ValueError(f"{name}: unsupported resolved source {resolved!r}")
     return name, version
 
 
-def npm_references(entry: dict, keys: tuple[str, ...]) -> Iterator[Pin]:
-    """Cross-check exact requests in dependency metadata, including root and alias requests."""
-    for key in keys:
-        for name, request in entry.get(key, {}).items():
-            version = text_field(request).strip()
-            if version.startswith("npm:"):
-                name, _, version = version[4:].rpartition("@")
-            if ":" in version or "/" in version:
-                raise ValueError(f"{key}: unsupported source for {name} {version!r}")
-            version = version.removeprefix("=").strip().removeprefix("v")
-            # Bare major or major.minor requests are ranges, unlike resolved versions.
-            if version.split("-", 1)[0].count(".") == 2 and NPM_VERSION.fullmatch(version):
-                yield text_field(name), version
+def npm_name(location: str) -> str:
+    """Infer a scoped or plain package name as Scalibr does for unnamed targets."""
+    path = Path(location)
+    scope = path.parent.name
+    return f"{scope}/{path.name}" if scope.startswith("@") else path.name
 
 
-def npm_packages(packages: dict) -> list[Pin]:
-    """Count all installed records and check the project's dependency requests too."""
-    pins = []
-    references = set()
+def npm_link_target(location: str, entry: dict, packages: dict) -> str:
+    """Only a local link with an independently counted target can omit its version."""
+    check_fields(entry, {"link", "resolved"}, location)
+    target = entry.get("resolved", "")
+    if not target or ":" in target or target.startswith("/") or target not in packages:
+        raise ValueError(f"{location}: invalid local link")
+    if "link" in packages[target] or "resolved" in packages[target]:
+        raise ValueError(f"{location}: expected local link target")
+    return target
+
+
+def npm_packages(packages: dict) -> tuple[list[Pin], dict[Pin, Pin]]:
+    """Count link targets once and map v2 local file references to their releases."""
+    installed = {}
+    links = {}
     for location, entry in packages.items():
-        check_fields(entry, NPM_PACKAGE, location or "packages root")
-        references.update(npm_references(entry, NPM_REQUESTS))
         if location == "":
+            check_fields(entry, NPM_PACKAGE - {"resolved", "integrity"}, "packages root")
             continue
-        path = Path(location)
-        if "node_modules" not in path.parts[:-1]:
-            raise ValueError(f"unsupported workspace path {location!r}")
-        scope = path.parent.name
-        inferred = f"{scope}/{path.name}" if scope.startswith("@") else path.name
-        pins.append(npm_pin(text_field(entry.get("name", inferred)), entry, legacy=False))
-    if missing := references - set(pins):
-        raise ValueError(f"unresolved packages dependencies {sorted(missing)!r}")
-    return pins
+        if entry.get("link") is True:
+            target = npm_link_target(location, entry, packages)
+            links[npm_name(location), f"file:{target}"] = target
+            continue
+        check_fields(entry, NPM_PACKAGE, location)
+        name = text_field(entry.get("name", npm_name(location)))
+        installed[location] = npm_pin(name, entry, legacy=False)
+    return list(installed.values()), {key: installed[target] for key, target in links.items()}
 
 
-def legacy_npm_pins(dependencies: dict) -> list[Pin]:
+def legacy_npm_pins(dependencies: dict, links: dict[Pin, Pin]) -> list[Pin]:
     """Walk every nested dependencies map, bounded by the input size."""
     pins = []
-    references = set()
     pending = [dependencies]
     for _ in range(MAX_LOCK_BYTES):
         if not pending:
-            if missing := references - set(pins):
-                raise ValueError(f"unresolved requires dependencies {sorted(missing)!r}")
             return pins
         for name, entry in pending.pop().items():
             check_fields(entry, NPM_LEGACY, name)
-            pins.append(npm_pin(text_field(name), entry, legacy=True))
-            references.update(npm_references(entry, ("requires",)))
+            link = links.get((name, release(entry, name)))
+            if link and "resolved" not in entry:
+                pins.append(link)
+            else:
+                pins.append(npm_pin(text_field(name), entry, legacy=True))
             if "dependencies" in entry:
                 pending.append(entry["dependencies"])
     raise ValueError("too many npm dependency maps")
 
 
 def npm_pins(data: dict) -> list[Pin]:
-    """In v2 both representations must independently declare the same releases."""
+    """In v2 both representations must independently declare the same release set."""
     version = schema_version(data, (1, 2, 3), "lockfileVersion")
     if not isinstance(data.get("requires", True), bool):
         raise ValueError("requires must be a boolean")
@@ -958,46 +955,26 @@ def npm_pins(data: dict) -> list[Pin]:
         fields.add("dependencies")
     check_fields(data, fields, "package-lock.json")
     if version == 1:
-        return legacy_npm_pins(data["dependencies"])
-    pins = npm_packages(data["packages"])
-    if version == 2 and Counter(pins) != Counter(legacy_npm_pins(data["dependencies"])):
+        return legacy_npm_pins(data["dependencies"], {})
+    pins, links = npm_packages(data["packages"])
+    if version == 2 and set(pins) != set(legacy_npm_pins(data["dependencies"], links)):
         raise ValueError("packages and dependencies disagree")
     return pins
 
 
-def check_nuget_request(name: str, request: str, resolved: dict[str, str]) -> None:
-    """A plain NuGet version is a minimum. Square brackets around one value pin it."""
-    version = resolved.get(name.lower())
-    if not version or (re.fullmatch(r"\[[^,\]]+\]", request) and version != request[1:-1]):
-        raise ValueError(f"{name}: requested {request!r}, resolved {version!r}")
-
-
 def nuget_pins(data: dict) -> list[Pin]:
-    """Read each target and preserve the per-file prohibition on duplicate pins."""
+    """Match even the empty version Scalibr emits for a local Project reference."""
     schema_version(data, (1, 2))
     check_fields(data, {"version", "dependencies"}, "packages.lock.json")
     pins = []
-    seen = set()
-    for target, group in data["dependencies"].items():
-        resolved = {}
+    for group in data["dependencies"].values():
         for name, entry in group.items():
             check_fields(
                 entry, {"type", "requested", "resolved", "contentHash", "dependencies"}, name
             )
-            if entry.get("type", "").lower() == "project":
-                raise ValueError(f"{target}: {name}: unsupported Project dependency")
-            version = release(entry, name, "resolved")
-            key = (text_field(name).lower(), version)
-            if key in seen or name.lower() in resolved:
-                raise ValueError(f"{target}: duplicate declared pin {name} {version}")
-            seen.add(key)
-            resolved[name.lower()] = version
-            pins.append((name, version))
-        for name, entry in group.items():
-            if "requested" in entry:
-                check_nuget_request(name, text_field(entry["requested"]), resolved)
-            for dep, request in entry.get("dependencies", {}).items():
-                check_nuget_request(dep, text_field(request), resolved)
+            local = entry.get("type") == "Project" and entry.keys() <= {"type", "dependencies"}
+            version = "" if local else release(entry, name, "resolved")
+            pins.append((text_field(name), version))
     return pins
 
 
@@ -1051,8 +1028,9 @@ def package_key(name: str, kind: str) -> str:
 
 
 def pin_counts(pins: Iterable[Pin], kind: str) -> Counter[Pin]:
-    """Normalize names only, preserving exact versions and multiplicity."""
-    return Counter((package_key(name, kind), version) for name, version in pins)
+    """Count repeated requirements but compare structured releases as sets."""
+    normalized = ((package_key(name, kind), version) for name, version in pins)
+    return Counter(normalized if kind == "requirements.txt" else set(normalized))
 
 
 def supported_format(lock: Lockfile) -> str:
@@ -1089,7 +1067,7 @@ def ecosystem_failures(path: Path, packages: list[Package], expected: str) -> It
 def coverage_failures(
     lock: Lockfile, packages: list[Package], expected: dict[Lockfile, Counter[Pin]]
 ) -> list[str]:
-    """Compare one file's reported identities, exact versions and multiplicities."""
+    """Compare release sets per file and reject repeated requirements."""
     failures = []
     if not packages:
         failures.append(f"no packages in scanner output for {lock.path}")
