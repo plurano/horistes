@@ -39,22 +39,51 @@ before trusting the caller's inputs.
   supplies the validated TOML explicitly so that a config beside a lock
   file cannot take precedence. An absent config produces an empty TOML.
   [ADR-0010](0010-one-longest-time-for-every-exception.md)
-- Before scanning, the tool compares `lockfiles` with the Git index and
-  fails with the paths of any omitted supported locks or pinned requirements,
-  including vendored files. Discovery includes `pylock.*.toml`,
-  `*requirements*.txt` and `.txt` files under a `requirements/` directory.
-- The tool independently reads pins from `requirements.txt`, `Pipfile.lock`,
-  `poetry.lock`, `pdm.lock`, `uv.lock`, `pylock.toml`, `Cargo.lock`,
-  `composer.lock`, `package-lock.json`, `npm-shrinkwrap.json` and
-  `packages.lock.json`. If a filename or parser override selects another
-  format, the tool refuses the file and names the format. It checks for
-  LF-only line breaks before parsing each file so that a comment cannot
-  hide a pin behind a carriage return.
-- The scan runs with `--offline`. Every listed file must contribute at least
-  one package. The tool compares each file's declared names and exact
-  versions with the scanner's JSON. Missing, extra or duplicate pairs,
-  unexcepted vulnerabilities and scanner errors fail the check.
-  The [scanner tests](../../tests/test_osv_scan.py) replay these cases.
+- The tool compares `lockfiles` with the Git index, including vendored
+  files. It recognizes `*requirements*.txt`, any `.txt` under `requirements/`
+  and the lock names below. Only `requirements.txt:path` may select a
+  parser explicitly. It cannot override another known lock filename.
+- All files use UTF-8 with LF line breaks. Before decoding requirements,
+  reject UTF-16 and UTF-32 byte order marks and any coding declaration
+  on line one or two, including UTF-8. A decoder such as `unicode_escape`
+  can expose a pin inside what the scanner reads as a comment. The byte
+  pattern and line selection follow pip 26.2.2,
+  `pip/_internal/req/req_file.py` lines 98 and 596–606.
+- With `--offline --all-packages`, each listed file must yield at least
+  one package. Independently compare every name and exact version with
+  the report for that file. Require PyPI for requirements and `uv.lock`,
+  npm for `package-lock.json`, crates.io for `Cargo.lock` and NuGet for
+  `packages.lock.json`. Missing or wrong ecosystems, missing, extra or
+  duplicate pins, unexcepted findings and scanner errors fail the check.
+  The [tests](../../tests/test_osv_scan.py) include offline extraction.
+
+### Structured lock coverage
+
+Unknown top-level keys fail. Dependency requests refer to resolved records
+and do not add a second copy of the same pin.
+
+- [npm](https://docs.npmjs.com/cli/v11/configuring-npm/package-lock-json/#file-format)
+  v1 uses nested `dependencies`, v3 uses `packages` and v2 requires both
+  to agree. Scalibr prefers `packages`, so checking only its output would
+  miss a conflicting legacy pin. Count aliases by their target name and
+  check exact requests in `requires` and ordinary, development, optional
+  and peer dependency maps, including the root. Refuse workspace links,
+  bundle lists, missing versions, Git and noncanonical tarballs.
+- [Cargo](https://github.com/rust-lang/cargo/blob/4260226109e0479cb88e1cb655cd19dded940c9f/crates/cargo-util-schemas/src/lockfile.rs#L15-L83)
+  uses `[[package]]` and its dependency references. Count source-less
+  members as Scalibr does. Refuse Git and alternative registries,
+  `replace`, legacy `root` and `metadata`, and `patch.unused`.
+- [uv](https://github.com/astral-sh/uv/blob/48b0225da22099b4dbe9fe0fe09cfcdad14f9245/crates/uv-lock/src/lock/mod.rs#L7074-L7100)
+  v1 uses `[[package]]`. Check ordinary, optional and development groups
+  and exact metadata requests. Only an unversioned `virtual = "."` root
+  has no release. Check its references too. Refuse other virtual records,
+  editable, directory, path, Git, URL and non-PyPI sources, missing
+  versions, the legacy `distribution` alias and the resolver `manifest`.
+- [NuGet](https://github.com/NuGet/NuGet.Client/blob/7a84dac70389380433c19c244f6c26fc2df55688/src/NuGet.Core/NuGet.ProjectModel/ProjectLockFile/PackagesLockFileFormat.cs#L201-L230)
+  v1 and v2 use `dependencies` by target. Read every `resolved` version
+  and check references within the target. Refuse `Project` records,
+  repeated releases across targets and v3's top-level target aliases,
+  which the pinned extractor does not read.
 
 ## Consequences
 
@@ -65,8 +94,12 @@ a daily schedule, and manual dispatch. Consumers can render the
 own lock files and ecosystem list. Both callers also run on `merge_group`
 and report the required `OSV scan` status through the result job.
 
-Support for other formats is follow-up work. Each needs an independent
-parser because a single clean result can conceal a second, unreported pin.
+A tracked `Pipfile.lock`, `poetry.lock`, `pdm.lock`, `pylock.toml`,
+`pylock.*.toml`, `composer.lock` or `npm-shrinkwrap.json` blocks the caller.
+Omission fails with the tracked path. Listing fails with the path and
+unsupported format. Support waits for issue 315 and independent coverage
+of all dependency sections and ecosystems. For example, both readers
+previously missed pins in custom Pipenv categories such as `docs`.
 
 Advisory completeness remains an upstream data responsibility. The tool
 checks the ID and the names and types of supplied fields. For example, the

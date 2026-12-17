@@ -33,7 +33,6 @@ URL = "https://osv-vulnerabilities.storage.googleapis.com"
 SCANNER = """\
 import json
 import sys
-import tomllib
 from pathlib import Path
 
 args = sys.argv[1:]
@@ -47,8 +46,6 @@ results = []
 rc = RC
 for lock in locks:
     version = lock.read_text().strip().removeprefix("certifi==")
-    if lock.name == "poetry.lock":
-        version = tomllib.loads(version)["package"][0]["version"]
     if not version:
         continue
     red = version == "2026.7.22" and "ignoreUntil" not in config and not FALSE_GREEN
@@ -161,28 +158,421 @@ def checkout(tree: Tree, monkeypatch: pytest.MonkeyPatch) -> Tree:
     return tree
 
 
-def test_unlisted_poetry_lock_blocks_scan(checkout: Tree) -> None:
-    """Refuse an omitted tracked lock before invoking the scanner, then accept both."""
-    checkout.write({"poetry.lock": '[[package]]\nname="certifi"\nversion="2026.10.19"\n'})
-    checkout.git("add", "poetry.lock")
-    locks = ["requirements.txt:./requirements/tools.txt"]
-    config = Path("absent.toml")
-    with pytest.raises(osv_scan.ScanError, match=r"unlisted.*poetry\.lock"):
-        osv_scan.scan(Path("missing-scanner"), checkout.root, config, locks, TODAY)
-    locks.append("poetry.lock")
-    assert osv_scan.scan(stub(checkout.root), checkout.root, config, locks, TODAY) == 0
-
-
-def test_tracked_lock_without_parser_stays_visible(
-    checkout: Tree, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Losing parser support must never remove a tracked name from discovery."""
-    checkout.write({"nested/poetry.lock": '[[package]]\nname="demo"\nversion="1"\n'})
-    checkout.git("add", "nested/poetry.lock")
-    monkeypatch.setattr(osv_scan, "SUPPORTED_LOCKS", osv_scan.SUPPORTED_LOCKS - {"poetry.lock"})
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        (
+            "Pipfile.lock",
+            '{"default":{"clean":{"version":"==1"}},"docs":{"certifi":{"version":"==2026.7.22"}}}',
+        ),
+        ("poetry.lock", '[[package]]\nname="clean"\nversion="1"'),
+        ("pdm.lock", '[[package]]\nname="clean"\nversion="1"'),
+        ("pylock.toml", '[[packages]]\nname="clean"\nversion="1"'),
+        ("pylock.dev.toml", '[[packages]]\nname="clean"\nversion="1"'),
+        ("composer.lock", '{"packages":[{"name":"clean","version":"1"}]}'),
+        ("npm-shrinkwrap.json", '{"dependencies":{"clean":{"version":"1"}}}'),
+    ],
+)
+def test_removed_format_still_blocks_checkout(checkout: Tree, name: str, content: str) -> None:
+    """Neither omitting nor listing a tracked unsupported format can yield a clean scan."""
+    path = f"nested/{name}"
+    checkout.write({path: content})
+    checkout.git("add", path)
     locks = ["requirements/tools.txt"]
-    with pytest.raises(osv_scan.ScanError, match=r"nested/poetry\.lock"):
-        osv_scan.scan(stub(checkout.root), checkout.root, Path("absent.toml"), locks, TODAY)
+    with pytest.raises(osv_scan.ScanError, match=rf"unlisted.*{re.escape(path)}"):
+        osv_scan.scan(Path("missing-scanner"), checkout.root, Path("absent.toml"), locks, TODAY)
+    kind = "pylock.toml" if name.startswith("pylock.") else name
+    with pytest.raises(
+        osv_scan.ScanError, match=rf"{re.escape(path)}: unsupported.*{re.escape(kind)}"
+    ):
+        osv_scan.expected_pins([osv_scan.Lockfile.parse(item) for item in [*locks, path]])
+
+
+@pytest.mark.parametrize(
+    ("parser", "name"),
+    [
+        ("Cargo.lock", "poetry.lock"),
+        ("Cargo.lock", "Cargo.lock"),
+        ("uv.lock", "custom.txt"),
+        ("package-lock.json", "custom.json"),
+        ("packages.lock.json", "custom.json"),
+        *[
+            ("requirements.txt", name)
+            for name in (
+                "poetry.lock",
+                "pylock.dev.toml",
+                "uv.lock",
+                "Cargo.lock",
+                "packages.lock.json",
+                "package-lock.json",
+                "npm-shrinkwrap.json",
+                "yarn.lock",
+            )
+        ],
+    ],
+)
+def test_override_cannot_switch_formats(tmp_path: Path, parser: str, name: str) -> None:
+    """Even matching name/version pairs cannot justify a different extractor."""
+    path = tmp_path / name
+    content = '[[package]]\nname="clean"\nversion="1"'
+    if parser == "requirements.txt":
+        content = "clean==1\n"
+    if parser.endswith(".json"):
+        content = '{"dependencies":{}}'
+    path.write_text(content, encoding="utf-8")
+    lockfile = osv_scan.Lockfile.parse(f"{parser}:{path}")
+    with pytest.raises(
+        osv_scan.ScanError, match=rf"{re.escape(name)}: unsupported.*{re.escape(parser)}"
+    ):
+        osv_scan.expected_pins([lockfile])
+    with pytest.raises(osv_scan.ScanError, match=re.escape(parser)):
+        lockfile.argument()
+
+
+@pytest.mark.parametrize(
+    ("header", "line"),
+    [
+        (b"# coding: unicode_escape\nclean==1\n# x\\ncertifi==2026.7.22", 1),
+        (b"clean==1\n# -*- coding=utf-8 -*-", 2),
+        (b"# header\n# encoding:\tiso-8859-1\n# \xff", 2),
+        (b"\xef\xbb\xbf#coding:utf-8\nclean==1", 1),
+    ],
+)
+def test_pip_coding_declaration(tmp_path: Path, header: bytes, line: int) -> None:
+    """Check pip's byte pattern before decoding, including declarations on line two."""
+    path = tmp_path / "requirements.txt"
+    path.write_bytes(b"# ordinary\nclean==1\n# coding: unicode_escape")
+    assert osv_scan.declared_pins(path, path.name) == [("clean", "1")]
+    path.write_bytes(header)
+    with pytest.raises(osv_scan.ScanError, match=rf"requirements\.txt:{line}: .*coding"):
+        osv_scan.declared_pins(path, path.name)
+
+
+@pytest.mark.parametrize("encoding", ["utf-16-le", "utf-16-be", "utf-32-be", "utf-32-le"])
+def test_wide_requirements_bom(tmp_path: Path, encoding: str) -> None:
+    """All four byte orders must fail at the first line."""
+    path = tmp_path / "requirements.txt"
+    path.write_bytes("\ufeffclean==1\n".encode(encoding))
+    with pytest.raises(osv_scan.ScanError, match=r"requirements\.txt:1: .*BOM"):
+        osv_scan.declared_pins(path, path.name)
+
+
+CARGO = 'version=4\n[[package]]\nname="demo"\nversion="1"\n'
+UV = 'version=1\n[[package]]\nname="demo"\nversion="1"\nsource={registry="https://pypi.org/simple"}\n'
+NPM = {"lockfileVersion": 3, "packages": {"node_modules/demo": {"version": "1"}}}
+NUGET = {"version": 1, "dependencies": {"net8.0": {"Demo": {"type": "Direct", "resolved": "1"}}}}
+
+
+@pytest.mark.parametrize(
+    ("name", "content", "expected"),
+    [
+        ("requirements.txt", "demo==1\n", "PyPI"),
+        ("uv.lock", UV, "PyPI"),
+        ("Cargo.lock", CARGO, "crates.io"),
+        ("package-lock.json", json.dumps(NPM), "npm"),
+        ("packages.lock.json", json.dumps(NUGET), "NuGet"),
+    ],
+)
+@pytest.mark.parametrize("reported", ["Go", None, ""])
+def test_report_ecosystem(
+    tmp_path: Path, name: str, content: str, expected: str, reported: str | None
+) -> None:
+    """Read real report fields and require each package to match its file's ecosystem."""
+    path = tmp_path / name
+    path.write_text(content, encoding="utf-8")
+    report = tmp_path / "report.json"
+    package = {"name": "demo", "version": "1"}
+    if reported is not None:
+        package["ecosystem"] = reported
+    source = {"source": {"path": str(path)}, "packages": [{"package": package}]}
+    report.write_text(json.dumps({"results": [source]}), encoding="utf-8")
+    with pytest.raises(
+        osv_scan.ScanError, match=rf"{re.escape(name)}.*demo.*ecosystem.*{re.escape(expected)}"
+    ) as error:
+        osv_scan.require_coverage([osv_scan.Lockfile(path)], osv_scan.read_report(report))
+    assert (reported or "missing") in str(error.value)
+
+
+@pytest.mark.parametrize(
+    ("name", "content", "reason"),
+    [
+        ("Cargo.lock", CARGO + 'dependencies=["demo 1 (git+https://example.org)"]', "git"),
+        (
+            "Cargo.lock",
+            CARGO + 'dependencies=["demo"]\n[[package]]\nname="demo"\nversion="2"',
+            "demo",
+        ),
+        ("uv.lock", UV + '[package.metadata]\nrequires-dist=[{name="demo",git="repo"}]', "git"),
+        (
+            "uv.lock",
+            UV + '[package.metadata]\ndependency-groups={dev=[{name="demo",url="file"}]}',
+            "url",
+        ),
+        ("uv.lock", UV + 'dependencies=[{name="demo",future="hidden"}]', "future"),
+        ("Cargo.lock", CARGO + '[future]\nname="hidden"', "future"),
+        ("Cargo.lock", CARGO + '[[patch.unused]]\nname="hidden"\nversion="2"', "patch.unused"),
+        ("Cargo.lock", CARGO + '[root]\nname="hidden"\nversion="2"', "root"),
+        ("Cargo.lock", CARGO + '[metadata]\nchecksum="hidden"', "metadata"),
+        ("Cargo.lock", CARGO + 'source="git+https://example.org/demo#abc"', "git"),
+        ("Cargo.lock", CARGO + 'source="registry+https://example.org"', "registry"),
+        ("Cargo.lock", CARGO + 'replace="hidden 2"', "replace"),
+        ("Cargo.lock", CARGO + 'dependencies=["hidden 2"]', "hidden"),
+        ("Cargo.lock", CARGO.replace("version=4", "version=5"), "version"),
+        ("Cargo.lock", CARGO + '[[package]]\nname="hidden"', "hidden"),
+        ("Cargo.lock", CARGO + '[[package]]\nname="lib"\nversion="1"\nfuture=[]', "future"),
+        ("uv.lock", UV + '[[package]]\nname="hidden"\nversion="2"', "source"),
+        (
+            "uv.lock",
+            UV + '[package.metadata]\nrequires-dev={dev=[{name="hidden",specifier="==2"}]}',
+            "hidden",
+        ),
+        ("uv.lock", UV + 'dependencies=[{name="demo",source={git="other"}}]', "git"),
+        (
+            "uv.lock",
+            UV + '[[package]]\nname="hidden"\nsource={virtual="."}\nversion="1"',
+            "virtual",
+        ),
+        ("uv.lock", UV + 'future=[{name="hidden"}]', "future"),
+        ("uv.lock", UV + '[package.metadata]\nfuture=[{name="hidden"}]', "future"),
+        (
+            "uv.lock",
+            UV + '[package.metadata]\nrequires-dist=[{name="demo",specifier="==2"}]',
+            "demo",
+        ),
+        ("uv.lock", UV + 'dependencies=[{name="demo",version="2"}]', "demo"),
+        ("uv.lock", UV + '[future]\nname="hidden"', "future"),
+        ("uv.lock", UV + '[[distribution]]\nname="hidden"\nversion="2"', "distribution"),
+        ("uv.lock", UV + '[manifest]\nrequirements=[{name="hidden"}]', "manifest"),
+        ("uv.lock", UV.replace("version=1", "version=2"), "version"),
+        ("uv.lock", UV + '[[package]]\nname="hidden"\nsource={editable="."}', "hidden"),
+        (
+            "uv.lock",
+            UV + '[[package]]\nname="hidden"\nsource={registry="https://pypi.org/simple"}',
+            "hidden",
+        ),
+        ("uv.lock", UV + 'dependencies=[{name="hidden"}]', "hidden"),
+        ("uv.lock", UV + 'optional-dependencies={dev=[{name="demo",version="2"}]}', "demo"),
+        ("uv.lock", UV + 'dev-dependencies={docs=[{name="hidden"}]}', "hidden"),
+        ("uv.lock", UV + 'dependency-groups={docs=[{name="hidden"}]}', "hidden"),
+        (
+            "uv.lock",
+            UV + '[package.metadata]\nrequires-dist=[{name="hidden",specifier="==2"}]',
+            "hidden",
+        ),
+    ],
+)
+def test_unread_toml_sections(tmp_path: Path, name: str, content: str, reason: str) -> None:
+    """Unsupported records and dangling references must identify the offending field or pin."""
+    path = tmp_path / name
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(osv_scan.ScanError, match=rf"{re.escape(name)}.*{re.escape(reason)}"):
+        osv_scan.expected_pins([osv_scan.Lockfile(path)])
+
+
+@pytest.mark.parametrize(
+    "source", ["editable", "directory", "virtual", "git", "url", "path", "future"]
+)
+def test_uv_non_registry_pin(tmp_path: Path, source: str) -> None:
+    """A non-registry package cannot be vouched for by a same-named PyPI release."""
+    path = tmp_path / "uv.lock"
+    path.write_text(
+        UV + f'[[package]]\nname="local"\nversion="1"\nsource={{{source}="."}}', encoding="utf-8"
+    )
+    with pytest.raises(osv_scan.ScanError, match=rf"uv\.lock.*local.*{source}"):
+        osv_scan.expected_pins([osv_scan.Lockfile(path)])
+
+
+@pytest.mark.parametrize(
+    ("data", "reason"),
+    [
+        ({"lockfileVersion": 1, "dependencies": {"demo": {"version": "npm:broken"}}}, "version"),
+        (NPM | {"packages": {"": {"devDependencies": {"hidden": "1.0.0"}}}}, "hidden"),
+        (NPM | {"packages": {"": {"optionalDependencies": {"hidden": "1.0.0"}}}}, "hidden"),
+        (NPM | {"packages": {"": {"peerDependencies": {"hidden": "1.0.0"}}}}, "hidden"),
+        (NPM | {"requires": {"hidden": "1.0.0"}}, "requires"),
+        (NPM | {"packages": {"": {"bundleDependencies": ["hidden"]}}}, "bundleDependencies"),
+        (
+            NPM | {"packages": {"": {"acceptDependencies": {"hidden": "1.0.0"}}}},
+            "acceptDependencies",
+        ),
+        (NPM | {"packages": {"": {"workspaces": ["apps/*"]}}}, "workspaces"),
+        (NPM | {"packages": {"": {"dependencies": {"hidden": "=1.2.3"}}}}, "hidden"),
+        (
+            NPM | {"packages": {"": {"dependencies": {"hidden": "git+https://example.org"}}}},
+            "hidden",
+        ),
+        (NPM | {"packages": {"": {"link": True}}}, "link"),
+        (NPM | {"packages": {"": {"future": {"hidden": "1.0.0"}}}}, "future"),
+        (
+            NPM
+            | {
+                "packages": {
+                    "node_modules/demo": {
+                        "version": "1",
+                        "resolved": "https://registry.npmjs.org/hidden/-/hidden-2.tgz",
+                    }
+                }
+            },
+            "resolved",
+        ),
+        (
+            {
+                "lockfileVersion": 1,
+                "dependencies": {"demo": {"version": "1", "future": {"hidden": "1.0.0"}}},
+            },
+            "future",
+        ),
+        (NPM | {"future": {"hidden": "1"}}, "future"),
+        (
+            NPM | {"lockfileVersion": 2, "dependencies": {"hidden": {"version": "2"}}},
+            "dependencies",
+        ),
+        (NPM | {"dependencies": {"hidden": {"version": "2"}}}, "dependencies"),
+        (NPM | {"lockfileVersion": 1}, "packages"),
+        (NPM | {"lockfileVersion": 2}, "dependencies"),
+        ({"lockfileVersion": 3, "dependencies": {}}, "dependencies"),
+        ({"lockfileVersion": 3, "packages": {"apps/demo": {"version": "1"}}}, "apps/demo"),
+        (
+            {
+                "lockfileVersion": 1,
+                "dependencies": {"demo": {"version": "1", "requires": {"hidden": "2.0.0"}}},
+            },
+            "hidden",
+        ),
+        ({"dependencies": {}}, "lockfileVersion"),
+        *[
+            (NPM | {"lockfileVersion": value}, "lockfileVersion")
+            for value in (0, 4, True, 2.0, "3")
+        ],
+        *[
+            (NPM | {"packages": {"node_modules/demo": entry}}, reason)
+            for entry, reason in [
+                ({"link": True, "resolved": "packages/demo"}, "link"),
+                ({"version": "1", "resolved": "git+https://example.org/demo#abc"}, "resolved"),
+                ({"version": "1", "resolved": "https://example.org/demo.tgz"}, "resolved"),
+                ({"version": "git+ssh://example.org/demo"}, "version"),
+                ({"version": "file:demo.tgz"}, "version"),
+                ({"version": "npm:demo@1"}, "version"),
+                ({"version": "1", "dependencies": {"hidden": "2.0.0"}}, "hidden"),
+                ({"name": "demo"}, "demo"),
+            ]
+        ],
+        ({"lockfileVersion": 1, "dependencies": {"demo": {"version": "npm:alias@^2"}}}, "version"),
+        (
+            {
+                "lockfileVersion": 1,
+                "dependencies": {"demo": {"version": "https://example.org/a.tgz"}},
+            },
+            "version",
+        ),
+        ({"lockfileVersion": 1, "dependencies": {"demo": {"link": True, "version": "1"}}}, "link"),
+    ],
+)
+def test_npm_refusals(tmp_path: Path, data: dict, reason: str) -> None:
+    """Fail closed on ambiguous maps, unsupported sources and incomplete package entries."""
+    path = tmp_path / "package-lock.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(osv_scan.ScanError, match=rf"package-lock\.json.*{reason}"):
+        osv_scan.expected_pins([osv_scan.Lockfile(path)])
+
+
+@pytest.mark.parametrize(
+    ("data", "reason"),
+    [
+        (
+            {"version": 1, "dependencies": {"net8.0": {"Demo": {"resolved": "1", "future": {}}}}},
+            "future",
+        ),
+        (
+            {
+                "version": 1,
+                "dependencies": {"net8.0": {"Demo": {"requested": "[2.0.0]", "resolved": "1"}}},
+            },
+            "requested",
+        ),
+        (
+            {
+                "version": 1,
+                "dependencies": {
+                    "net8.0": {"Demo": {"resolved": "1", "dependencies": {"hidden": "2.0.0"}}}
+                },
+            },
+            "hidden",
+        ),
+        (NUGET | {"future": {}}, "future"),
+        ({"dependencies": {}}, "version"),
+        *[(NUGET | {"version": value}, "version") for value in (0, 3, 4, True, 1.0, "1")],
+        ({"version": 3, "net9.0": {"framework": "net9.0", "dependencies": {}}}, "version"),
+        (
+            {"version": 1, "dependencies": {"net8.0": {"Demo": {"type": "Transitive"}}}},
+            "Demo.*resolved",
+        ),
+        ({"version": 1, "dependencies": {"net8.0": {"App": {"type": "Project"}}}}, "App.*Project"),
+        (
+            {
+                "version": 1,
+                "dependencies": {
+                    "net8.0": {
+                        "Demo": {
+                            "type": "Direct",
+                            "resolved": "1",
+                            "dependencies": {"hidden": "[2.0.0]"},
+                        }
+                    }
+                },
+            },
+            "hidden",
+        ),
+        (
+            {
+                "version": 1,
+                "dependencies": {
+                    "net8.0": {"Demo": {"resolved": "1"}},
+                    "net9.0": {"demo": {"resolved": "1"}},
+                },
+            },
+            "net9.0.*demo",
+        ),
+    ],
+)
+def test_nuget_refusals(tmp_path: Path, data: dict, reason: str) -> None:
+    """Reject unsupported layouts, unresolved projects and ambiguous cross-target duplicates."""
+    path = tmp_path / "packages.lock.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    with pytest.raises(osv_scan.ScanError, match=rf"packages\.lock\.json.*{reason}"):
+        osv_scan.expected_pins([osv_scan.Lockfile(path)])
+
+
+def test_no_extra_scanner_sources(tmp_path: Path) -> None:
+    """A package from an unlisted source has no independently verified ecosystem."""
+    path = tmp_path / "requirements.txt"
+    path.write_text("demo==1\n", encoding="utf-8")
+    report = tmp_path / "report.json"
+    sources = [
+        {
+            "source": {"path": str(path)},
+            "packages": [{"package": {"name": "demo", "version": "1", "ecosystem": "PyPI"}}],
+        },
+        {
+            "source": {"path": str(tmp_path / "other.lock")},
+            "packages": [{"package": {"name": "hidden", "version": "1", "ecosystem": "Go"}}],
+        },
+    ]
+    report.write_text(json.dumps({"results": sources}), encoding="utf-8")
+    with pytest.raises(osv_scan.ScanError, match=r"other\.lock.*hidden.*Go"):
+        osv_scan.require_coverage([osv_scan.Lockfile(path)], osv_scan.read_report(report))
+
+
+def test_unambiguous_scanner_ecosystem(tmp_path: Path) -> None:
+    """A second ecosystem key must not overwrite the first."""
+    report = tmp_path / "report.json"
+    report.write_text(
+        '{"results":[{"source":{"path":"uv.lock"},"packages":[{"package":'
+        '{"name":"demo","version":"1","ecosystem":"Go","ecosystem":"PyPI"}}]}]}',
+        encoding="utf-8",
+    )
+    with pytest.raises(osv_scan.ScanError, match="duplicate JSON field"):
+        osv_scan.read_report(report)
 
 
 def test_listed_tracked_unsupported_lock(checkout: Tree) -> None:
@@ -283,8 +673,8 @@ def test_mixed_requirements_missing_package(tmp_path: Path, name: str, parser: s
     mixed.write_text("clean==1\ncertifi==2026.7.22\n", encoding="utf-8")
     other = lock(tmp_path, "requirements.txt", "2026.10.19")
     results = {
-        mixed: [osv_scan.Package("clean", "1", ())],
-        other: [osv_scan.Package("certifi", "2026.10.19", ())],
+        mixed: [osv_scan.Package("clean", "1", (), "PyPI")],
+        other: [osv_scan.Package("certifi", "2026.10.19", (), "PyPI")],
     }
     with pytest.raises(osv_scan.ScanError, match=rf"{name}.*certifi"):
         locks = [osv_scan.Lockfile(mixed, parser), osv_scan.Lockfile(other)]
@@ -305,7 +695,7 @@ def test_requirements_paths_share_discovery_and_parsing(checkout: Tree) -> None:
         assert osv_scan.Lockfile(path).argument() == f"requirements.txt:{path}"
         with pytest.raises(osv_scan.ScanError, match="demo"):
             osv_scan.require_coverage(
-                [osv_scan.Lockfile(path)], {path: [osv_scan.Package("demo", "2", ())]}
+                [osv_scan.Lockfile(path)], {path: [osv_scan.Package("demo", "2", (), "PyPI")]}
             )
 
 
@@ -352,7 +742,7 @@ def test_non_lf_requirement_break(tmp_path: Path, separator: str) -> None:
     path = tmp_path / "requirements.txt"
     suffix = "" if separator == "\r\n" else "certifi==2026.7.22\n"
     path.write_bytes(f"clean==1\n# comment{separator}{suffix}".encode())
-    results = {path: [osv_scan.Package("clean", "1", ())]}
+    results = {path: [osv_scan.Package("clean", "1", (), "PyPI")]}
     with pytest.raises(osv_scan.ScanError, match=r"requirements\.txt:2: .*LF"):
         osv_scan.require_coverage([osv_scan.Lockfile(path)], results)
 
@@ -360,15 +750,15 @@ def test_non_lf_requirement_break(tmp_path: Path, separator: str) -> None:
 @pytest.mark.parametrize(
     ("name", "content"),
     [
-        ("poetry.lock", '[[package]]\nname="clean"\r\nversion="1"\n'),
-        ("composer.lock", '{\n"packages":[{"name":"clean","version":"1"}]\r}'),
+        ("Cargo.lock", '[[package]]\nname="clean"\r\nversion="1"\n'),
+        ("package-lock.json", '{\n"packages":[{"name":"clean","version":"1"}]\r}'),
     ],
 )
 def test_non_lf_structured_lock(tmp_path: Path, name: str, content: str) -> None:
     """Refuse non-LF separators even when the TOML or JSON reader accepts them."""
     path = tmp_path / name
     path.write_bytes(content.encode())
-    results = {path: [osv_scan.Package("clean", "1", ())]}
+    results = {path: [osv_scan.Package("clean", "1", (), "PyPI")]}
     with pytest.raises(osv_scan.ScanError, match=rf"{re.escape(name)}:2: .*LF"):
         osv_scan.require_coverage([osv_scan.Lockfile(path)], results)
 
@@ -380,7 +770,7 @@ def test_included_requirements_cannot_hide_behind_clean_pin(tmp_path: Path) -> N
     (tmp_path / "deps.txt").write_text("certifi==2026.7.22\n", encoding="utf-8")
     with pytest.raises(osv_scan.ScanError, match=r"requirements\.txt:2: unsupported requirement"):
         osv_scan.require_coverage(
-            [osv_scan.Lockfile(path)], {path: [osv_scan.Package("clean", "1", ())]}
+            [osv_scan.Lockfile(path)], {path: [osv_scan.Package("clean", "1", (), "PyPI")]}
         )
 
 
@@ -400,10 +790,10 @@ def test_exact_pin_multiset(tmp_path: Path, pins: list[str], reported: list[str]
     path = tmp_path / "requirements.txt"
     locks = [osv_scan.Lockfile(path)]
     path.write_text("Demo_Pkg[a,b]==1 ; python_version < '3.12'\ndemo.pkg==2\n", encoding="utf-8")
-    both = [osv_scan.Package("demo-pkg", v, ()) for v in ("2", "1")]
+    both = [osv_scan.Package("demo-pkg", v, (), "PyPI") for v in ("2", "1")]
     osv_scan.require_coverage(locks, {path: both})
     path.write_text("".join(f"Demo_Pkg=={v}\n" for v in pins), encoding="utf-8")
-    packages = [osv_scan.Package("demo-pkg", v, ()) for v in reported]
+    packages = [osv_scan.Package("demo-pkg", v, (), "PyPI") for v in reported]
     with pytest.raises(osv_scan.ScanError, match="requirements.txt.*demo-pkg"):
         osv_scan.require_coverage(locks, {path: packages})
 
@@ -411,16 +801,10 @@ def test_exact_pin_multiset(tmp_path: Path, pins: list[str], reported: list[str]
 @pytest.mark.parametrize(
     ("name", "content"),
     [
-        *[
-            (kind, '[[package]]\nname="demo"\nversion="1"')
-            for kind in ("uv.lock", "Cargo.lock", "poetry.lock", "pdm.lock")
-        ],
-        ("pylock.dev.toml", '[[packages]]\nname="demo"\nversion="1"'),
-        ("Pipfile.lock", '{"develop":{"demo":{"version":"==1"}}}'),
-        ("composer.lock", '{"packages":[],"packages-dev":[{"name":"demo","version":"1"}]}'),
-        ("package-lock.json", '{"packages":{"node_modules/demo":{"version":"1"}}}'),
-        ("npm-shrinkwrap.json", '{"dependencies":{"alias":{"version":"npm:demo@1"}}}'),
-        ("packages.lock.json", '{"dependencies":{"net8.0":{"DEMO":{"resolved":"1"}}}}'),
+        ("Cargo.lock", CARGO),
+        ("uv.lock", UV),
+        ("package-lock.json", json.dumps(NPM)),
+        ("packages.lock.json", json.dumps(NUGET)),
     ],
 )
 def test_structured_versions(tmp_path: Path, name: str, content: str) -> None:
@@ -428,27 +812,12 @@ def test_structured_versions(tmp_path: Path, name: str, content: str) -> None:
     path = tmp_path / name
     path.write_text(content, encoding="utf-8")
     locks = [osv_scan.Lockfile(path)]
-    osv_scan.require_coverage(locks, {path: [osv_scan.Package("demo", "1", ())]})
+    osv_scan.require_coverage(
+        locks, {path: [osv_scan.Package("demo", "1", (), osv_scan.SUPPORTED_LOCKS[name])]}
+    )
     with pytest.raises(osv_scan.ScanError, match=rf"{name}.*demo.*1"):
-        osv_scan.require_coverage(locks, {path: [osv_scan.Package("demo", "2", ())]})
-
-
-@pytest.mark.parametrize(
-    ("name", "content"),
-    [
-        ("Pipfile.lock", '{"default":{"demo":{"version":">=1"}}}'),
-        ("uv.lock", '[[package]]\nname="demo"'),
-        ("pylock.toml", '[[packages]]\nname="demo"\nversion=1'),
-        ("package-lock.json", '{"dependencies":{"demo":{"version":"npm:demo@"}}}'),
-    ],
-)
-def test_missing_exact_version(tmp_path: Path, name: str, content: str) -> None:
-    """Refuse unreadable versions even when the scanner supplies a version."""
-    path = tmp_path / name
-    path.write_text(content, encoding="utf-8")
-    with pytest.raises(osv_scan.ScanError, match=name):
         osv_scan.require_coverage(
-            [osv_scan.Lockfile(path)], {path: [osv_scan.Package("demo", "1", ())]}
+            locks, {path: [osv_scan.Package("demo", "2", (), osv_scan.SUPPORTED_LOCKS[name])]}
         )
 
 
@@ -466,7 +835,10 @@ def test_requirements_normalization(tmp_path: Path) -> None:
         "\n  # comment\nFoo._-Bar[extra]==1 \\\n    --hash=sha256:abcd\nother == 2  # via foo\n",
         encoding="utf-8",
     )
-    packages = [osv_scan.Package("foo-bar", "1", ()), osv_scan.Package("OTHER", "2", ())]
+    packages = [
+        osv_scan.Package("foo-bar", "1", (), "PyPI"),
+        osv_scan.Package("OTHER", "2", (), "PyPI"),
+    ]
     osv_scan.require_coverage([osv_scan.Lockfile(path)], {path: packages})
 
 
@@ -474,10 +846,10 @@ def test_conditional_pin_is_required(tmp_path: Path) -> None:
     """The repository's Windows-only dependency needs coverage on Linux too."""
     path = tmp_path / "requirements.txt"
     path.write_text("clean==1\ncolorama==0.4.6 ; sys_platform == 'win32'\n", encoding="utf-8")
-    results = {path: [osv_scan.Package("clean", "1", ())]}
+    results = {path: [osv_scan.Package("clean", "1", (), "PyPI")]}
     with pytest.raises(osv_scan.ScanError, match="requirements.txt.*colorama"):
         osv_scan.require_coverage([osv_scan.Lockfile(path)], results)
-    results[path].append(osv_scan.Package("colorama", "0.4.6", ()))
+    results[path].append(osv_scan.Package("colorama", "0.4.6", (), "PyPI"))
     osv_scan.require_coverage([osv_scan.Lockfile(path)], results)
 
 
@@ -489,32 +861,29 @@ def test_unreadable_requirement_refused(tmp_path: Path, line: str) -> None:
     path = tmp_path / "requirements.txt"
     path.write_text(f"foo==1\n{line}\n", encoding="utf-8")
     with pytest.raises(osv_scan.ScanError, match="requirements.txt:2"):
-        results = {path: [osv_scan.Package("foo", "1", ())]}
+        results = {path: [osv_scan.Package("foo", "1", (), "PyPI")]}
         osv_scan.require_coverage([osv_scan.Lockfile(path)], results)
 
 
 @pytest.mark.parametrize(
     ("name", "content"),
     [
-        ("uv.lock", '[[package]]\nname="missed"\nversion="1"'),
-        ("Cargo.lock", '[[package]]\nname="missed"\nversion="1"'),
-        ("poetry.lock", '[[package]]\nname="missed"\nversion="1"'),
-        ("pdm.lock", '[[package]]\nname="missed"\nversion="1"'),
-        ("pylock.dev.toml", '[[packages]]\nname="missed"\nversion="1"'),
-        ("Pipfile.lock", '{"default": {}, "develop": {"missed": {"version":"==1"}}}'),
         (
-            "composer.lock",
-            '{"packages": [], "packages-dev": [{"name": "vendor/missed","version":"1"}]}',
+            "uv.lock",
+            UV
+            + '[[package]]\nname="missed"\nversion="1"\nsource={registry="https://pypi.org/simple"}',
         ),
-        ("package-lock.json", '{"packages":{"":{}, "node_modules/@scope/missed":{"version":"1"}}}'),
-        (
-            "npm-shrinkwrap.json",
-            '{"packages":{"node_modules/alias":{"name":"missed","version":"1"}}}',
-        ),
-        ("packages.lock.json", '{"dependencies":{"net8.0":{"missed":{"resolved":"1"}}}}'),
+        ("Cargo.lock", CARGO + '[[package]]\nname="missed"\nversion="1"'),
         (
             "package-lock.json",
-            '{"dependencies":{"foo":{"version":"1","dependencies":{"missed":{"version":"1"}}}}}',
+            json.dumps(
+                NPM | {"packages": {"": {}, "node_modules/@scope/missed": {"version": "1"}}}
+            ),
+        ),
+        ("packages.lock.json", json.dumps(NUGET).replace("Demo", "missed")),
+        (
+            "package-lock.json",
+            '{"lockfileVersion":1,"dependencies":{"foo":{"version":"1","dependencies":{"missed":{"version":"1"}}}}}',
         ),
     ],
 )
@@ -523,19 +892,8 @@ def test_structured_lock_missing_package(tmp_path: Path, name: str, content: str
     path = tmp_path / name
     path.write_text(content, encoding="utf-8")
     with pytest.raises(osv_scan.ScanError, match=rf"{name}.*missed"):
-        results = {path: [osv_scan.Package("foo", "1", ())]}
+        results = {path: [osv_scan.Package("foo", "1", (), osv_scan.SUPPORTED_LOCKS[name])]}
         osv_scan.require_coverage([osv_scan.Lockfile(path)], results)
-
-
-def test_lock_parser_override_and_virtual_root(tmp_path: Path) -> None:
-    """Honor explicit parser names and exclude uv's virtual project root."""
-    path = tmp_path / "requirements.txt"
-    path.write_text(
-        '[[package]]\nname="root"\nsource={virtual="."}\n[[package]]\nname="foo_bar"\nversion="1"\n',
-        encoding="utf-8",
-    )
-    results = {path: [osv_scan.Package("foo-bar", "1", ())]}
-    osv_scan.require_coverage([osv_scan.Lockfile(path, "uv.lock")], results)
 
 
 @pytest.mark.parametrize(
@@ -546,7 +904,7 @@ def test_unsupported_lock_format(tmp_path: Path, name: str, prefix: str) -> None
     path = tmp_path / name
     path.write_bytes(b'clean@1:\n  version "1"\nmissed@2:\n  version "2"\n')
     lockfile = osv_scan.Lockfile.parse(f"{prefix}{path}")
-    results = {path: [osv_scan.Package("clean", "1", ())]}
+    results = {path: [osv_scan.Package("clean", "1", (), "PyPI")]}
     with pytest.raises(osv_scan.ScanError, match=rf"{re.escape(name)}: unsupported.*yarn\.lock"):
         osv_scan.require_coverage([lockfile], results)
 
@@ -555,20 +913,20 @@ def test_unsupported_parser_with_precomputed_pins(tmp_path: Path) -> None:
     """The report check must also refuse a format missing from precomputed pins."""
     path = tmp_path / "requirements.txt"
     lockfile = osv_scan.Lockfile(path, "pnpm-lock.yaml")
-    results = {path: [osv_scan.Package("clean", "1", ())]}
+    results = {path: [osv_scan.Package("clean", "1", (), "PyPI")]}
     with pytest.raises(
         osv_scan.ScanError, match=r"requirements\.txt: unsupported.*pnpm-lock\.yaml"
     ):
         osv_scan.require_coverage([lockfile], results, expected={})
 
 
-@pytest.mark.parametrize("name", ["poetry.lock", "composer.lock"])
+@pytest.mark.parametrize("name", ["uv.lock", "package-lock.json"])
 def test_malformed_lock_refused(tmp_path: Path, name: str) -> None:
     """An unreadable package table cannot fall back to per-file coverage."""
     path = tmp_path / name
     path.write_text("[", encoding="utf-8")
     with pytest.raises(osv_scan.ScanError, match=name):
-        results = {path: [osv_scan.Package("foo", "1", ())]}
+        results = {path: [osv_scan.Package("foo", "1", (), "PyPI")]}
         osv_scan.require_coverage([osv_scan.Lockfile(path)], results)
 
 
@@ -576,7 +934,7 @@ def test_oversized_lock(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None
     """Refuse an over-limit lock instead of checking a prefix."""
     path = lock(tmp_path, "requirements.txt", "1")
     monkeypatch.setattr(osv_scan, "MAX_LOCK_BYTES", 1, raising=False)
-    results = {path: [osv_scan.Package("certifi", "1", ())]}
+    results = {path: [osv_scan.Package("certifi", "1", (), "PyPI")]}
     with pytest.raises(osv_scan.ScanError, match="requirements.txt.*bytes"):
         osv_scan.require_coverage([osv_scan.Lockfile(path)], results)
 
@@ -647,7 +1005,12 @@ def archive(member: bool = True, *, extra: bytes | None = None) -> bytes:
 
 
 def fetch(
-    cache: Path, data: bytes, url: str = URL, *, hashes: tuple[str, ...] | None = None
+    cache: Path,
+    data: bytes,
+    url: str = URL,
+    *,
+    hashes: tuple[str, ...] | None = None,
+    ecosystems: list[str] | None = None,
 ) -> list[str]:
     """Serve local bytes and HTTP response headers without network access."""
     calls = []
@@ -663,7 +1026,7 @@ def fetch(
             response.headers["X-Goog-Hash"] = value
         return response
 
-    osv_scan.fetch(url, ["npm"], cache, opener=open_database)
+    osv_scan.fetch(url, ecosystems or ["npm"], cache, opener=open_database)
     return calls
 
 
@@ -866,6 +1229,100 @@ def offline_scanner(tmp_path: Path) -> Path:
     advisory = {"id": "PYSEC-2026-4320", "affected": [affected]}
     fetch(tmp_path, archive(extra=json.dumps(advisory).encode()))
     return Path(binary)
+
+
+@pytest.mark.parametrize(
+    ("name", "content", "ecosystem", "expected"),
+    [
+        (
+            "Cargo.lock",
+            CARGO + 'dependencies=["lib 2.0.0"]\n[[package]]\nname="lib"\nversion="2.0.0"\n'
+            'source="registry+https://github.com/rust-lang/crates.io-index"',
+            "crates.io",
+            {"demo", "lib"},
+        ),
+        (
+            "uv.lock",
+            UV + '[[package]]\nname="root"\nsource={virtual="."}\n'
+            'dependencies=[{name="demo"}]\n[package.metadata]\nrequires-dist=[{name="demo",specifier="==1"}]',
+            "PyPI",
+            {"demo"},
+        ),
+        (
+            "package-lock.json",
+            json.dumps(
+                {
+                    "lockfileVersion": 1,
+                    "dependencies": {"alias": {"version": "npm:@org/demo@1.2.3"}},
+                }
+            ),
+            "npm",
+            {"@org/demo"},
+        ),
+        (
+            "package-lock.json",
+            json.dumps(
+                {
+                    "lockfileVersion": 2,
+                    "packages": {
+                        "": {"dependencies": {"alias": "npm:demo@1.2.3"}},
+                        "node_modules/alias": {
+                            "name": "demo",
+                            "version": "1.2.3",
+                            "resolved": "https://registry.npmjs.org/demo/-/demo-1.2.3.tgz",
+                        },
+                    },
+                    "dependencies": {"alias": {"version": "npm:demo@1.2.3"}},
+                }
+            ),
+            "npm",
+            {"demo"},
+        ),
+        ("package-lock.json", json.dumps(NPM), "npm", {"demo"}),
+        ("packages.lock.json", json.dumps(NUGET), "NuGet", {"Demo"}),
+        ("packages.lock.json", json.dumps(NUGET | {"version": 2}), "NuGet", {"Demo"}),
+        (
+            "packages.lock.json",
+            json.dumps(
+                {
+                    "version": 1,
+                    "dependencies": {
+                        "net8.0": {
+                            "Demo": {"resolved": "1", "dependencies": {"Lib": "1.0.0"}},
+                            "Lib": {"resolved": "1.0.0", "requested": "[1.0.0]"},
+                        },
+                        "net9.0": {"Demo": {"resolved": "2"}},
+                    },
+                }
+            ),
+            "NuGet",
+            {"Demo", "Lib"},
+        ),
+    ],
+)
+def test_offline_structured_sources(
+    tmp_path: Path,
+    offline_scanner: Path,
+    name: str,
+    content: str,
+    ecosystem: str,
+    expected: set[str],
+) -> None:
+    """Compare supported layouts and ecosystems against local offline extraction."""
+    path = tmp_path / name
+    path.write_text(content, encoding="utf-8")
+    config = tmp_path / "empty.toml"
+    config.write_bytes(b"")
+    if ecosystem not in {"PyPI", "npm"}:
+        fetch(tmp_path, archive(), ecosystems=[ecosystem])
+    locks = [osv_scan.Lockfile(path)]
+    rc, results = osv_scan.run_scanner(
+        offline_scanner, tmp_path, config, locks, tmp_path / "out.json"
+    )
+    assert rc == 0
+    assert {package.name for package in results[path]} == expected
+    osv_scan.require_coverage(locks, results)
+    assert {getattr(package, "ecosystem", None) for package in results[path]} == {ecosystem}
 
 
 def test_offline_scanner_expiry(tmp_path: Path, offline_scanner: Path) -> None:

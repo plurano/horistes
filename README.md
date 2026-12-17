@@ -67,7 +67,7 @@ pins a full commit of the default branch
 | :--- | :--- | :--- | :--- | :--- |
 | `.github/workflows/licence.yml` | every file carries its licence information (`reuse lint`) | `runner` (Linux label, default `ubuntu-26.04`, the newest working image; the lint step is a container action and fails on a non-Linux runner); `root` (directory checked as the project root, default `.`) | `<calling job> / REUSE lint`; with another `root`, `<calling job> / REUSE lint (<root>)` ([ADR-0027](docs/adr/0027-a-narrowed-licence-run-is-named-for-its-folder.md)) | `docker.io` until 2026-12-31 ([ADR-0005](docs/adr/0005-host-exception-with-an-end.md)); the image is named by digest ([ADR-0008](docs/adr/0008-licence-tool-image-by-digest.md)) |
 | `.github/workflows/secret-scan.yml` | scan of the caller's full history with Gitleaks on fingerprint-scoped exceptions that expire (`.gitleaksignore`), self-tested on planted keys first ([ADR-0055](docs/adr/0055-a-shared-secret-scan-keeps-dated-exceptions.md)) | `runner` (label, default `ubuntu-26.04`, the newest working image) | `<calling job> / Secret scan` | none |
-| `.github/workflows/osv-scan.yml` | known vulnerabilities in every listed lock file, scanned offline after planted tests and a dated exception check ([ADR-0118](docs/adr/0118-a-shared-osv-scan-reads-lock-files-offline-with-dated-exceptions.md)) | `lockfiles` (required JSON array of paths, with optional `parse-as:` prefixes), `config` (default `osv-scanner.toml`), `ecosystems` (JSON array, default `["PyPI"]`), `outside_hosts` (boolean, default false, which fails the run), `runner` (Linux amd64 label, default `ubuntu-26.04`) | `<calling job> / OSV scan` | with `outside_hosts`, `osv-vulnerabilities.storage.googleapis.com` |
+| `.github/workflows/osv-scan.yml` | known vulnerabilities in every listed lock file, scanned offline after planted tests and a dated exception check ([ADR-0118](docs/adr/0118-a-shared-osv-scan-reads-lock-files-offline-with-dated-exceptions.md)) | `lockfiles` (required JSON array of paths, with `requirements.txt:` as the only parser prefix), `config` (default `osv-scanner.toml`), `ecosystems` (JSON array, default `["PyPI"]`), `outside_hosts` (boolean, default false, which fails the run), `runner` (Linux amd64 label, default `ubuntu-26.04`) | `<calling job> / OSV scan` | with `outside_hosts`, `osv-vulnerabilities.storage.googleapis.com` |
 | `.github/workflows/sign-off.yml` | each pull-request commit has a sign-off matching its author name and email, with bot and clean merge exemptions ([ADR-0095](docs/adr/0095-pull-requests-check-the-full-sign-off-ident.md)) | `runner` (label, default `ubuntu-26.04`) | `<calling job> / Sign-off` | none |
 | `.github/workflows/workflow-check.yml` | lint of the caller's workflows with actionlint and pin check of outside actions and called workflows with zizmor ([ADR-0057](docs/adr/0057-a-shared-workflow-check.md)) | `runner` (label, default `ubuntu-26.04`, the newest working image) | `<calling job> / Workflow check` | `pypi.org`, `files.pythonhosted.org` until 2027-01-20 ([ADR-0005](docs/adr/0005-host-exception-with-an-end.md), [ADR-0057](docs/adr/0057-a-shared-workflow-check.md)); the zizmor and PyYAML wheels are hash-pinned |
 | `.github/workflows/scorecard.yml` | the supply-chain checks of the OpenSSF Scorecard action, reported to code scanning and kept as the artifact `scorecard-result` | `outside_hosts` (boolean, default false: the run fails, [ADR-0026](docs/adr/0026-a-call-that-analyses-nothing-fails.md)); `publish` (boolean, default false). The repository's own caller and the consumer template enable both inputs for public repositories, publishing the result under the caller's name ([ADR-0115](docs/adr/0115-scorecard-callers-publish-by-visibility.md)) | `<calling job> / Public repository`, `<calling job> / Analysis`; with `outside_hosts` false, `Analysis` is the failed refusal and the analysis job reports as `Analysis (not started)` | with `outside_hosts`: `www.bestpractices.dev`, `api.deps.dev`, `api.osv.dev`, `oss-fuzz-build-logs.storage.googleapis.com`; with `publish`: `api.scorecard.dev`, `fulcio.sigstore.dev`, `rekor.sigstore.dev`, `tuf-repo-cdn.sigstore.dev` ([ADR-0013](docs/adr/0013-scorecard-behind-a-switch.md)) |
@@ -100,28 +100,33 @@ skips records on `protojson` decode errors at
 [`osvlocal/zip.go` lines 208–211](https://github.com/google/osv-scalibr/blob/c80efcc25cd9e87731e9e82bf29509bc6ce0a855/enricher/vulnmatch/osvlocal/zip.go#L208-L211).
 An advisory missing only `modified` still loads and can match a package.
 
-The scan supports `requirements.txt`, `Pipfile.lock`, `poetry.lock`,
-`pdm.lock`, `uv.lock`, `pylock.toml`, `Cargo.lock`, `composer.lock`,
-`package-lock.json`, `npm-shrinkwrap.json` and `packages.lock.json`.
-If a listed filename or an explicit `parser:path` selects another format,
-the check fails with the file and format. Adding independent parsers for
-other formats is follow-up work.
+The scan accepts five formats. List all tracked files in the table,
+including vendored files. The only parser override is `requirements.txt:path` for a
+requirements file. It cannot change the format of a known lock filename.
 
-Use LF line endings in every file. The check reports the file and line for
-CR, CRLF and other non-LF separators. Each file must contribute at least one
-package and its declared names and exact versions must match its results.
-Missing, unexpected or duplicate pairs fail the check.
+| File | Ecosystem | Accepted records |
+| --- | --- | --- |
+| `*requirements*.txt` or any `.txt` below `requirements/` | PyPI | Exact pins, including extras, simple platform markers and continued hashes |
+| `package-lock.json` | npm | Registry releases in v1–3. Both maps in v2 must agree. |
+| `Cargo.lock` | crates.io | Package records from crates.io and source-less workspace or path packages |
+| `uv.lock` | PyPI | v1 PyPI releases and their dependency references. An unversioned virtual root contributes no release. |
+| `packages.lock.json` | NuGet | Resolved packages in every v1 or v2 target framework |
 
-Use exact pins such as `demo[extra]==1.2` in requirements files. The check
-counts pins for every platform and accepts simple environment markers,
-comments and continued `--hash=` options. List each file separately.
-Includes, global options, URLs, paths, ranges and parenthesized pins fail
-with a line number.
+A tracked `Pipfile.lock`, `poetry.lock`, `pdm.lock`, `pylock.toml`,
+`pylock.*.toml`, `composer.lock` or `npm-shrinkwrap.json` **blocks the scan**.
+Omitting it fails with the unlisted path. Listing it fails with the path and
+unsupported format. See [ADR-0118](docs/adr/0118-a-shared-osv-scan-reads-lock-files-offline-with-dated-exceptions.md)
+for the structured sections and sources the check refuses.
 
+Use UTF-8 and LF line endings. In requirements files, use pins such as
+`demo[extra]==1.2` and list each file separately. Coding declarations
+on either of the first two lines (even UTF-8), includes, global options,
+URLs, paths, ranges and parenthesized pins fail with a line number.
+
+Every file must yield at least one package. The scanner must report the
+expected ecosystem, name and exact version for each pin. Missing, extra or
+duplicate pins fail, including a NuGet release repeated across frameworks.
 The caller reports the required `OSV scan` check on merge-group commits too.
-Before scanning, the job fails and lists any tracked files missing from
-`lockfiles` that match the formats above, `pylock.*.toml`, `*requirements*.txt`
-or `.txt` files under a `requirements/` directory, including vendored files.
 
 Add a temporary exception to `osv-scanner.toml` using an
 `[[IgnoredVulns]]` table with one advisory `id`, an unquoted TOML local date in

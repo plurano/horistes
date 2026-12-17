@@ -3,13 +3,16 @@
 """Gate explicit lock files on known vulnerabilities using a pinned offline OSV scanner.
 
 Fetch whole ecosystem databases, validate the dated exception file, and verify
-the scanner on planted requirements before checking the caller's lock files.
+the scanner on planted requirements. Compare pins and ecosystems for requirements,
+package-lock.json, Cargo.lock, uv.lock and packages.lock.json. Tracked unsupported
+locks block the scan whether listed or omitted.
 """
 
 from __future__ import annotations
 
 import argparse
 import base64
+import codecs
 import datetime
 import hashlib
 import http.client
@@ -59,25 +62,78 @@ CATEGORY_REASON = re.compile(r"category ([ABCD]): (\S.*)")
 PLANTED_IDS = frozenset({"PYSEC-2026-4320", "GHSA-6q48-6c7w-9gw2"})
 RED_VERSION = "2026.7.22"
 GREEN_VERSION = "2026.10.19"
-PYTHON_LOCKS = {
-    "requirements.txt",
+SUPPORTED_LOCKS = {
+    "requirements.txt": "PyPI",
+    "uv.lock": "PyPI",
+    "package-lock.json": "npm",
+    "Cargo.lock": "crates.io",
+    "packages.lock.json": "NuGet",
+}
+# Discovery must still flag omitted files when a parser is unavailable.
+TRACKED_LOCKS = SUPPORTED_LOCKS.keys() | {
     "Pipfile.lock",
     "poetry.lock",
     "pdm.lock",
-    "uv.lock",
     "pylock.toml",
-}
-JSON_LOCKS = {
-    "Pipfile.lock",
     "composer.lock",
-    "package-lock.json",
     "npm-shrinkwrap.json",
-    "packages.lock.json",
 }
-# Discovery must still flag omitted files when a parser is unavailable.
-TRACKED_LOCKS = PYTHON_LOCKS | JSON_LOCKS | {"Cargo.lock"}
-TOML_LOCKS = {"poetry.lock", "pdm.lock", "uv.lock", "pylock.toml", "Cargo.lock"}
-SUPPORTED_LOCKS = JSON_LOCKS | TOML_LOCKS | {"requirements.txt"}
+# OSV-Scanner v2.7.1 pkg/osvscanner/internal/scanners/lockfile.go:47-79.
+KNOWN_LOCKS = TRACKED_LOCKS | {
+    "apk-installed",
+    "dpkg-status",
+    "pubspec.lock",
+    "package_config.json",
+    "pnpm-lock.yaml",
+    "yarn.lock",
+    "pom.xml",
+    "buildscript-gradle.lockfile",
+    "gradle.lockfile",
+    "verification-metadata.xml",
+    "mix.lock",
+    "renv.lock",
+    "deps.json",
+    "packages.config",
+    "conan.lock",
+    "go.mod",
+    "bun.lock",
+    "Gemfile.lock",
+    "gems.locked",
+    "cabal.project.freeze",
+    "stack.yaml.lock",
+}
+CARGO_REGISTRY = "registry+https://github.com/rust-lang/crates.io-index"
+# npm 12.2.3 @npmcli/arborist/lib/shrinkwrap.js:90-118,252-310,1043-1195.
+NPM_REQUESTS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
+NPM_COMMON = {
+    "version",
+    "resolved",
+    "integrity",
+    "dev",
+    "optional",
+    "devOptional",
+    "peer",
+    "extraneous",
+}
+NPM_LEGACY = NPM_COMMON | {"dependencies", "requires", "bundled"}
+NPM_PACKAGE = NPM_COMMON | {
+    *NPM_REQUESTS,
+    "name",
+    "peerDependenciesMeta",
+    "funding",
+    "engines",
+    "os",
+    "cpu",
+    "libc",
+    "_integrity",
+    "license",
+    "hasInstallScript",
+    "bin",
+    "deprecated",
+    "inBundle",
+}
+PYPI_SOURCE = {"registry": "https://pypi.org/simple"}
+NPM_VERSION = re.compile(r"[0-9]+(?:\.[0-9]+){0,2}(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?")
 NON_LF_BREAK = re.compile(r"[\r\v\f\x1c-\x1e\x85\u2028\u2029]")
 PACKAGE_NAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
 PIN = r"==[ \t]*([A-Za-z0-9][A-Za-z0-9._!+-]*)"
@@ -494,6 +550,7 @@ class Package:
     name: str
     version: str
     ids: tuple[str, ...]
+    ecosystem: str | None
 
 
 @dataclass(frozen=True)
@@ -512,18 +569,22 @@ class Lockfile:
 
     def argument(self) -> str:
         """Select the requirements extractor for nested filenames it cannot infer."""
-        if self.parser:
-            return f"{self.parser}:{self.path}"
-        if is_requirements(self.path):
+        if supported_format(self) == "requirements.txt":
             return f"requirements.txt:{self.path}"
         return str(self.path)
 
 
 def packages_in(source: dict) -> Iterator[Package]:
+    """Retain the reported ecosystem for per-file validation, including missing values."""
     for entry in json_array(source["packages"]):
         package = entry["package"]
         ids = tuple(text_field(vuln["id"]) for vuln in json_array(entry.get("vulnerabilities", [])))
-        yield Package(text_field(package["name"]), text_field(package["version"]), ids)
+        yield Package(
+            text_field(package["name"]),
+            text_field(package["version"]),
+            ids,
+            package.get("ecosystem"),
+        )
 
 
 def json_array(value: object) -> list:
@@ -539,8 +600,9 @@ def text_field(value: object) -> str:
 
 
 def read_report(path: Path) -> dict[Path, list[Package]]:
+    """Collect all package records by absolute source path without ambiguous JSON keys."""
     try:
-        report = json.loads(read_bounded(path, MAX_REPORT_BYTES))
+        report = json.loads(read_bounded(path, MAX_REPORT_BYTES), object_pairs_hook=unique_fields)
         sources: dict[Path, list[Package]] = {}
         for result in json_array(report["results"]):
             source = Path(os.path.abspath(text_field(result["source"]["path"])))
@@ -589,9 +651,7 @@ def is_requirements(path: Path) -> bool:
 
 
 def lock_format(lock: Lockfile) -> str:
-    """Follow the pinned scanner's explicit parser override and filename patterns."""
-    if lock.parser:
-        return lock.parser
+    """Identify the filename independently of any requested parser."""
     name = lock.path.name
     if is_requirements(lock.path):
         return "requirements.txt"
@@ -671,96 +731,310 @@ def requirement_pins(content: str, path: Path) -> list[Pin]:
     return pins
 
 
-def toml_pins(content: str, kind: str) -> list[Pin]:
-    """Read package arrays, excluding virtual project roots that have no release."""
-    key = "packages" if kind == "pylock.toml" else "package"
+def check_fields(data: dict, allowed: set[str], section: str) -> None:
+    """Fail closed on sections that the independent reader cannot account for."""
+    unknown = data.keys() - allowed
+    if unknown:
+        raise ValueError(f"{section}: unsupported fields {sorted(unknown)!r}")
+
+
+def schema_version(data: dict, versions: tuple[int, ...], key: str = "version") -> int:
+    """Require a known integer layout, including strict JSON number types."""
+    version = data.get(key)
+    if type(version) is not int or version not in versions:
+        raise ValueError(f"unsupported {key} {version!r}")
+    return version
+
+
+def release(entry: dict, name: str, key: str = "version") -> str:
+    """Keep the package name in a missing or invalid version diagnostic."""
+    value = entry.get(key)
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError(f"{name}: missing or invalid {key}")
+    return value
+
+
+def check_reference(index: dict[str, set[str]], name: str, version: str = "") -> None:
+    """Require a matching release, or an unambiguous target for an unversioned edge."""
+    versions = index.get(name, set())
+    matches = version in versions if version else len(versions) == 1
+    if not matches:
+        raise ValueError(f"unresolved dependency {name} {version!r}")
+
+
+def cargo_pins(data: dict) -> list[Pin]:
+    """Count all package records, including source-less workspace members."""
+    if "patch" in data:
+        raise ValueError("unsupported patch table (patch.unused)")
+    check_fields(data, {"version", "package"}, "Cargo.lock")
+    if "version" in data:
+        schema_version(data, (3, 4))
     pins = []
-    for entry in json_array(tomllib.loads(content)[key]):
-        if kind == "uv.lock" and entry.get("source", {}).get("virtual") == ".":
-            continue
-        if (
-            kind == "pylock.toml"
-            and not entry.get("version")
-            and entry.get("directory", {}).get("path") == "."
-        ):
-            continue
-        pins.append((text_field(entry["name"]), text_field(entry["version"])))
+    index: dict[str, set[str]] = {}
+    packages = json_array(data["package"])
+    for entry in packages:
+        name = text_field(entry["name"])
+        check_fields(entry, {"name", "version", "source", "checksum", "dependencies"}, name)
+        source = entry.get("source")
+        if source not in (None, CARGO_REGISTRY):
+            raise ValueError(f"{name}: unsupported source {source!r}")
+        version = release(entry, name)
+        index.setdefault(name, set()).add(version)
+        pins.append((name, version))
+    for entry in packages:
+        for edge in json_array(entry.get("dependencies", [])):
+            parts = text_field(edge).split(" ", 2)
+            if len(parts) == 3 and parts[2] != f"({CARGO_REGISTRY})":
+                raise ValueError(f"unsupported dependency source {edge!r}")
+            check_reference(index, parts[0], parts[1] if len(parts) > 1 else "")
     return pins
 
 
-def npm_pins(packages: dict) -> list[Pin]:
-    """Read npm's flat package map, preserving scopes and resolving aliases."""
+def uv_edges(entry: dict, direct: str, groups: tuple[str, ...]) -> Iterator[dict]:
+    """Read ordinary, optional and grouped dependency lists and their metadata aliases."""
+    yield from json_array(entry.get(direct, []))
+    for key in groups:
+        for edges in entry.get(key, {}).values():
+            yield from json_array(edges)
+
+
+def check_uv_dependencies(entry: dict, index: dict[str, set[str]]) -> None:
+    """Resolve lock edges and check exact metadata requirements against locked releases."""
+    groups = ("optional-dependencies", "dev-dependencies", "dependency-groups")
+    for edge in uv_edges(entry, "dependencies", groups):
+        name = package_key(text_field(edge["name"]), "uv.lock")
+        check_fields(edge, {"name", "version", "source", "extra", "marker"}, name)
+        if "source" in edge and edge["source"] != PYPI_SOURCE:
+            raise ValueError(f"{name}: unsupported source {edge['source']!r}")
+        version = release(edge, name) if "version" in edge else ""
+        check_reference(index, name, version)
+    metadata = entry.get("metadata", {})
+    check_fields(
+        metadata,
+        {"requires-dist", "provides-extras", "requires-dev", "dependency-groups"},
+        "metadata",
+    )
+    for edge in uv_edges(metadata, "requires-dist", ("requires-dev", "dependency-groups")):
+        name = package_key(text_field(edge["name"]), "uv.lock")
+        check_fields(edge, {"name", "extras", "groups", "marker", "specifier", "conflict"}, name)
+        for spec in edge.get("specifier", "").split(","):
+            if spec.strip().startswith("=="):
+                check_reference(index, name, spec.strip()[2:].strip())
+
+
+def uv_pins(data: dict) -> list[Pin]:
+    """Only the unversioned virtual project root represents no release to scan."""
+    check_fields(
+        data,
+        {
+            "version",
+            "revision",
+            "requires-python",
+            "resolution-markers",
+            "supported-markers",
+            "required-markers",
+            "options",
+            "conflicts",
+            "package",
+        },
+        "uv.lock",
+    )
+    schema_version(data, (1,))
     pins = []
+    index: dict[str, set[str]] = {}
+    packages = json_array(data["package"])
+    for entry in packages:
+        name = text_field(entry["name"])
+        check_fields(
+            entry,
+            {
+                "name",
+                "version",
+                "source",
+                "sdist",
+                "wheels",
+                "resolution-markers",
+                "dependencies",
+                "optional-dependencies",
+                "dev-dependencies",
+                "dependency-groups",
+                "metadata",
+                "default-groups",
+                "group-requires-python",
+            },
+            name,
+        )
+        source = entry.get("source")
+        if source == {"virtual": "."} and "version" not in entry:
+            continue
+        if source != PYPI_SOURCE:
+            raise ValueError(f"{name}: unsupported source {source!r}")
+        version = release(entry, name)
+        pins.append((name, version))
+        index.setdefault(package_key(name, "uv.lock"), set()).add(version)
+    for entry in packages:
+        check_uv_dependencies(entry, index)
+    return pins
+
+
+def npm_pin(name: str, entry: dict, *, legacy: bool) -> Pin:
+    """Resolve npm aliases and reject non-release versions and non-registry sources."""
+    version = release(entry, name)
+    if legacy and version.startswith("npm:"):
+        name, _, version = version[4:].rpartition("@")
+    if not name or not NPM_VERSION.fullmatch(version):
+        raise ValueError(f"{name}: unsupported npm version {entry['version']!r}")
+    if "resolved" in entry:
+        resolved = text_field(entry["resolved"])
+        filename = f"{name.rsplit('/', 1)[-1]}-{version}.tgz"
+        if resolved != f"https://registry.npmjs.org/{name}/-/{filename}":
+            raise ValueError(f"{name}: unsupported resolved source {resolved!r}")
+    return name, version
+
+
+def npm_references(entry: dict, keys: tuple[str, ...]) -> Iterator[Pin]:
+    """Cross-check exact requests in dependency metadata, including root and alias requests."""
+    for key in keys:
+        for name, request in entry.get(key, {}).items():
+            version = text_field(request).strip()
+            if version.startswith("npm:"):
+                name, _, version = version[4:].rpartition("@")
+            if ":" in version or "/" in version:
+                raise ValueError(f"{key}: unsupported source for {name} {version!r}")
+            version = version.removeprefix("=").strip().removeprefix("v")
+            # Bare major or major.minor requests are ranges, unlike resolved versions.
+            if version.split("-", 1)[0].count(".") == 2 and NPM_VERSION.fullmatch(version):
+                yield text_field(name), version
+
+
+def npm_packages(packages: dict) -> list[Pin]:
+    """Count all installed records and check the project's dependency requests too."""
+    pins = []
+    references = set()
     for location, entry in packages.items():
-        if not location or entry.get("link"):
+        check_fields(entry, NPM_PACKAGE, location or "packages root")
+        references.update(npm_references(entry, NPM_REQUESTS))
+        if location == "":
             continue
         path = Path(location)
+        if "node_modules" not in path.parts[:-1]:
+            raise ValueError(f"unsupported workspace path {location!r}")
         scope = path.parent.name
         inferred = f"{scope}/{path.name}" if scope.startswith("@") else path.name
-        pins.append((text_field(entry.get("name") or inferred), text_field(entry["version"])))
+        pins.append(npm_pin(text_field(entry.get("name", inferred)), entry, legacy=False))
+    if missing := references - set(pins):
+        raise ValueError(f"unresolved packages dependencies {sorted(missing)!r}")
     return pins
 
 
 def legacy_npm_pins(dependencies: dict) -> list[Pin]:
-    """Walk nested npm v1 dependency maps without recursion, bounded by the input size."""
+    """Walk every nested dependencies map, bounded by the input size."""
     pins = []
+    references = set()
     pending = [dependencies]
     for _ in range(MAX_LOCK_BYTES):
         if not pending:
+            if missing := references - set(pins):
+                raise ValueError(f"unresolved requires dependencies {sorted(missing)!r}")
             return pins
         for name, entry in pending.pop().items():
-            version = text_field(entry["version"])
-            if version.startswith("npm:"):
-                name, _, version = version[4:].rpartition("@")
-            pins.append((text_field(name), text_field(version)))
+            check_fields(entry, NPM_LEGACY, name)
+            pins.append(npm_pin(text_field(name), entry, legacy=True))
+            references.update(npm_references(entry, ("requires",)))
             if "dependencies" in entry:
                 pending.append(entry["dependencies"])
-    raise ScanError("too many npm dependency maps")
+    raise ValueError("too many npm dependency maps")
 
 
-def pipfile_pins(data: dict) -> list[Pin]:
-    """Require the exact comparator used by Scalibr for both Pipenv groups."""
-    pins = []
-    for group in ("default", "develop"):
-        for name, entry in data.get(group, {}).items():
-            match = re.fullmatch(PIN, text_field(entry["version"]))
-            if not match:
-                raise ValueError(f"{name}: expected an exact Pipfile version")
-            pins.append((text_field(name), match[1]))
+def npm_pins(data: dict) -> list[Pin]:
+    """In v2 both representations must independently declare the same releases."""
+    version = schema_version(data, (1, 2, 3), "lockfileVersion")
+    if not isinstance(data.get("requires", True), bool):
+        raise ValueError("requires must be a boolean")
+    fields = {"name", "version", "lockfileVersion", "requires"}
+    if version != 1:
+        fields.add("packages")
+    if version != 3:
+        fields.add("dependencies")
+    check_fields(data, fields, "package-lock.json")
+    if version == 1:
+        return legacy_npm_pins(data["dependencies"])
+    pins = npm_packages(data["packages"])
+    if version == 2 and Counter(pins) != Counter(legacy_npm_pins(data["dependencies"])):
+        raise ValueError("packages and dependencies disagree")
     return pins
 
 
-def json_lock_pins(content: str, kind: str) -> list[Pin]:
-    """Read names and versions across all dependency groups of each JSON lock schema."""
-    data = json.loads(content, object_pairs_hook=unique_fields, parse_constant=invalid_constant)
-    if kind == "Pipfile.lock":
-        return pipfile_pins(data)
-    if kind == "composer.lock":
-        entries = json_array(data["packages"]) + json_array(data.get("packages-dev", []))
-        return [(text_field(entry["name"]), text_field(entry["version"])) for entry in entries]
-    if kind == "packages.lock.json":
-        return [
-            (text_field(name), text_field(entry["resolved"]))
-            for group in data["dependencies"].values()
-            for name, entry in group.items()
-        ]
-    if "packages" in data:
-        return npm_pins(data["packages"])
-    return legacy_npm_pins(data["dependencies"])
+def check_nuget_request(name: str, request: str, resolved: dict[str, str]) -> None:
+    """A plain NuGet version is a minimum. Square brackets around one value pin it."""
+    version = resolved.get(name.lower())
+    if not version or (re.fullmatch(r"\[[^,\]]+\]", request) and version != request[1:-1]):
+        raise ValueError(f"{name}: requested {request!r}, resolved {version!r}")
+
+
+def nuget_pins(data: dict) -> list[Pin]:
+    """Read each target and preserve the per-file prohibition on duplicate pins."""
+    schema_version(data, (1, 2))
+    check_fields(data, {"version", "dependencies"}, "packages.lock.json")
+    pins = []
+    seen = set()
+    for target, group in data["dependencies"].items():
+        resolved = {}
+        for name, entry in group.items():
+            check_fields(
+                entry, {"type", "requested", "resolved", "contentHash", "dependencies"}, name
+            )
+            if entry.get("type", "").lower() == "project":
+                raise ValueError(f"{target}: {name}: unsupported Project dependency")
+            version = release(entry, name, "resolved")
+            key = (text_field(name).lower(), version)
+            if key in seen or name.lower() in resolved:
+                raise ValueError(f"{target}: duplicate declared pin {name} {version}")
+            seen.add(key)
+            resolved[name.lower()] = version
+            pins.append((name, version))
+        for name, entry in group.items():
+            if "requested" in entry:
+                check_nuget_request(name, text_field(entry["requested"]), resolved)
+            for dep, request in entry.get("dependencies", {}).items():
+                check_nuget_request(dep, text_field(request), resolved)
+    return pins
+
+
+def check_requirements_encoding(raw: bytes, path: Path) -> None:
+    """Inspect bytes before decoding so even a non-UTF-8 body gets a line diagnostic."""
+    if raw.startswith(
+        (codecs.BOM_UTF32_BE, codecs.BOM_UTF32_LE, codecs.BOM_UTF16_BE, codecs.BOM_UTF16_LE)
+    ):
+        raise ScanError(f"{path}:1: unsupported UTF-16/32 BOM")
+    # pip 26.2.2, pip/_internal/req/req_file.py:98,596-606. Also check after a UTF-8 BOM.
+    for number, line in enumerate(raw.removeprefix(codecs.BOM_UTF8).split(b"\n", 2)[:2], 1):
+        if line.startswith(b"#") and re.search(rb"coding[:=]\s*([-\w.]+)", line):
+            raise ScanError(f"{path}:{number}: unsupported coding declaration")
 
 
 def declared_pins(path: Path, kind: str) -> list[Pin]:
     """Reject non-LF breaks before any parser can normalize or discard them."""
     try:
-        content = read_bounded(path, MAX_LOCK_BYTES).decode("utf-8-sig")
+        raw = read_bounded(path, MAX_LOCK_BYTES)
+        if kind == "requirements.txt":
+            check_requirements_encoding(raw, path)
+        content = raw.decode("utf-8-sig")
         if match := NON_LF_BREAK.search(content):
             number = content.count("\n", 0, match.start()) + 1
             raise ScanError(f"{path}:{number}: only LF line breaks are supported")
         if kind == "requirements.txt":
             return requirement_pins(content, path)
-        if kind in JSON_LOCKS:
-            return json_lock_pins(content, kind)
-        return toml_pins(content, kind)
+        if kind == "Cargo.lock":
+            return cargo_pins(tomllib.loads(content))
+        if kind == "uv.lock":
+            return uv_pins(tomllib.loads(content))
+        data = json.loads(content, object_pairs_hook=unique_fields, parse_constant=invalid_constant)
+        if kind == "package-lock.json":
+            return npm_pins(data)
+        if kind == "packages.lock.json":
+            return nuget_pins(data)
+        raise ValueError(f"no parser for {kind!r}")
     except ScanError:
         raise
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
@@ -769,7 +1043,7 @@ def declared_pins(path: Path, kind: str) -> list[Pin]:
 
 def package_key(name: str, kind: str) -> str:
     """Use PEP 503 normalization only for Python distributions."""
-    if kind in PYTHON_LOCKS:
+    if SUPPORTED_LOCKS[kind] == "PyPI":
         return re.sub(r"[-_.]+", "-", name).lower()
     if kind == "packages.lock.json":
         return name.lower()
@@ -784,6 +1058,10 @@ def pin_counts(pins: Iterable[Pin], kind: str) -> Counter[Pin]:
 def supported_format(lock: Lockfile) -> str:
     """Require an independent parser for the effective format, including overrides."""
     kind = lock_format(lock)
+    if lock.parser:
+        if lock.parser != "requirements.txt" or (kind in KNOWN_LOCKS and kind != lock.parser):
+            raise ScanError(f"{lock.path}: unsupported parser {lock.parser!r} for {kind!r}")
+        return lock.parser
     if kind not in SUPPORTED_LOCKS:
         raise ScanError(f"{lock.path}: unsupported lock format {kind!r}")
     return kind
@@ -798,31 +1076,53 @@ def expected_pins(locks: list[Lockfile]) -> dict[Lockfile, Counter[Pin]]:
     return expected
 
 
+def ecosystem_failures(path: Path, packages: list[Package], expected: str) -> Iterator[str]:
+    """Report each mismatched or absent ecosystem alongside its source and package."""
+    for package in packages:
+        if package.ecosystem != expected:
+            yield (
+                f"{path}: {package.name}: ecosystem {package.ecosystem or 'missing'!r}, "
+                f"expected {expected}"
+            )
+
+
+def coverage_failures(
+    lock: Lockfile, packages: list[Package], expected: dict[Lockfile, Counter[Pin]]
+) -> list[str]:
+    """Compare one file's reported identities, exact versions and multiplicities."""
+    failures = []
+    if not packages:
+        failures.append(f"no packages in scanner output for {lock.path}")
+    kind = supported_format(lock)
+    declared = expected[lock]
+    failures.extend(ecosystem_failures(lock.path, packages, SUPPORTED_LOCKS[kind]))
+    reported = pin_counts(((pkg.name, pkg.version) for pkg in packages), kind)
+    for label, counts in (("declared", declared), ("reported", reported)):
+        duplicates = [pin for pin, count in counts.items() if count > 1]
+        if duplicates:
+            failures.append(f"{lock.path}: duplicate {label} pins: {duplicates!r}")
+    if missing := declared - reported:
+        failures.append(f"{lock.path}: missing packages in scanner output: {sorted(missing)!r}")
+    if extra := reported - declared:
+        failures.append(f"{lock.path}: unexpected packages in scanner output: {sorted(extra)!r}")
+    return failures
+
+
 def require_coverage(
     locks: list[Lockfile],
     results: dict[Path, list[Package]],
     expected: dict[Lockfile, Counter[Pin]] | None = None,
 ) -> None:
-    """Check exact per-file coverage and refuse duplicate declarations or results."""
+    """Check all listed files and reject packages with no verified source."""
     if expected is None:
         expected = expected_pins(locks)
     failures = []
     for lock in locks:
-        packages = results.get(lock.path, [])
-        if not packages:
-            failures.append(f"no packages in scanner output for {lock.path}")
-        kind = supported_format(lock)
-        reported = pin_counts(((pkg.name, pkg.version) for pkg in packages), kind)
-        declared = expected[lock]
-        for label, counts in (("declared", declared), ("reported", reported)):
-            duplicates = [pin for pin, count in counts.items() if count > 1]
-            if duplicates:
-                failures.append(f"{lock.path}: duplicate {label} pins: {duplicates!r}")
-        if missing := declared - reported:
-            failures.append(f"{lock.path}: missing packages in scanner output: {sorted(missing)!r}")
-        if extra := reported - declared:
+        failures.extend(coverage_failures(lock, results.get(lock.path, []), expected))
+    for path in results.keys() - {lock.path for lock in locks}:
+        for package in results[path]:
             failures.append(
-                f"{lock.path}: unexpected packages in scanner output: {sorted(extra)!r}"
+                f"{path}: unexpected source for {package.name}, ecosystem {package.ecosystem!r}"
             )
     if failures:
         raise ScanError("; ".join(failures))

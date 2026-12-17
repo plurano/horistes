@@ -7,7 +7,7 @@ on:
   workflow_call:
     inputs:
       lockfiles:
-        description: JSON array of lock-file paths, optionally prefixed with the scanner's parse-as name.
+        description: JSON array of lock-file paths. The only parser override is requirements.txt:path.
         type: string
         required: true
       config:
