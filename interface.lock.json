@@ -302,11 +302,6 @@
           "required": false,
           "type": "string"
         },
-        "ecosystems": {
-          "default": "[\"PyPI\"]",
-          "required": false,
-          "type": "string"
-        },
         "lockfiles": {
           "default": null,
           "required": true,

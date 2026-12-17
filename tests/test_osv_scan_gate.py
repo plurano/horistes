@@ -86,12 +86,13 @@ def test_renovate_matches_the_version_and_digest_as_a_pair() -> None:
 
 
 def test_databases_and_self_test_precede_config_check_and_offline_scan() -> None:
+    """Use one fixed database before both offline scan stages."""
     steps = scan_steps()
     sequence = [
-        ("Fetch ecosystem databases", "fetch"),
+        ("Fetch the PyPI database", "fetch"),
         ("Self-test on planted requirements", "self-test"),
         ("Check dated exceptions", "check-config"),
-        ("Scan lock files offline", "scan"),
+        ("Scan requirements offline", "scan"),
     ]
     assert list(steps)[-len(sequence) :] == [name for name, _ in sequence]
     for name, command in sequence:
@@ -101,9 +102,9 @@ def test_databases_and_self_test_precede_config_check_and_offline_scan() -> None
         )
     assert (
         "--database-url https://osv-vulnerabilities.storage.googleapis.com"
-        in (steps["Fetch ecosystem databases"]["run"])
+        in (steps["Fetch the PyPI database"]["run"])
     )
-    assert '"$RUNNER_TEMP/osv-scan-db"' in steps["Scan lock files offline"]["run"]
+    assert '"$RUNNER_TEMP/osv-scan-db"' in steps["Scan requirements offline"]["run"]
 
 
 def rendered_caller() -> dict:
@@ -168,7 +169,16 @@ def test_osv_workflow_is_recorded_in_the_interface_lock() -> None:
 
 
 def test_workflow_allows_both_scans() -> None:
-    """Budget for binary download, databases, planted scans and both caller scans."""
-    seconds = 120 + len(osv_scan.ECOSYSTEMS) * osv_scan.DOWNLOAD_SECONDS
+    """Budget for binary download, one database, planted scans and both caller scans."""
+    seconds = 120 + osv_scan.DOWNLOAD_SECONDS
     seconds += 5 * osv_scan.SCAN_SECONDS + 3 * osv_scan.LOCAL_IO_SECONDS
     assert ciwf.load(WORKFLOW)["jobs"]["scan"]["timeout-minutes"] * 60 > seconds
+
+
+def test_only_pypi_downloaded() -> None:
+    """Reject stale multi-ecosystem inputs or an oversized job timeout."""
+    doc = ciwf.load(WORKFLOW)
+    assert "ecosystems" not in ciwf.triggers(doc)["workflow_call"]["inputs"]
+    for caller in (ciwf.load(CALLER), rendered_caller()):
+        assert "ecosystems" not in caller["jobs"]["osv-scan"]["with"]
+    assert doc["jobs"]["scan"]["timeout-minutes"] <= 40

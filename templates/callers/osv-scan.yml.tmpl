@@ -3,15 +3,14 @@
 # SPDX-License-Identifier: EUPL-1.2
 #
 # Caller of the shared OSV scan, as a consumer keeps it in .github/workflows/osv-scan-check.yml.
-# Set lockfiles and ecosystems for the consumer's pinned dependencies.
-# The sample paths scan Python requirements files whose names need an explicit parser.
+# List every tracked Python requirements file in lockfiles. Other formats are outside the scan.
 #
 # The result job reports the calling job's name as described in decision
 # record 0030. The licence and shared-workflow pin come from the render context.
 # */ -%>SPDX-<%/* */%>FileCopyrightText: <% .Licence.CopyrightText %>
 # SPDX-<%/* */%>License-Identifier: <% .Licence.Identifier %>
 ---
-# OSV scan: scan pinned dependencies with the offline OSV workflow.
+# OSV scan: scan pinned Python requirements with the offline OSV workflow.
 # The job is the shared workflow of <% .Shared.Repository %>, named by commit.
 name: OSV scan check
 

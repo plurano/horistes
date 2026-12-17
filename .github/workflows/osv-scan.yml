@@ -7,7 +7,7 @@ on:
   workflow_call:
     inputs:
       lockfiles:
-        description: JSON array of lock-file paths. The only parser override is requirements.txt:path.
+        description: JSON array of Python requirements paths. The only parser override is requirements.txt:path.
         type: string
         required: true
       config:
@@ -15,13 +15,8 @@ on:
         type: string
         required: false
         default: osv-scanner.toml
-      ecosystems:
-        description: JSON array of ecosystem databases to fetch. PyPI is always included for the self-test.
-        type: string
-        required: false
-        default: '["PyPI"]'
       outside_hosts:
-        description: Allow the download of public ecosystem databases. The scan fails if this is false.
+        description: Allow the download of the public PyPI database. The scan fails if this is false.
         type: boolean
         required: false
         default: false
@@ -42,8 +37,8 @@ jobs:
   scan:
     name: OSV scan
     runs-on: ${{ inputs.runner }}
-    # Eight database downloads, three planted scans and two caller scans.
-    timeout-minutes: 75
+    # One database download, three planted scans and two caller scans.
+    timeout-minutes: 40
     permissions:
       contents: read
     steps:
@@ -67,7 +62,7 @@ jobs:
           TITLE: OSV database download switched off
           MESSAGE: >-
             The OSV scan did not run because outside_hosts is false.
-            Pass outside_hosts as true to allow downloading the public ecosystem databases.
+            Pass outside_hosts as true to allow downloading the public PyPI database.
         run: |
           echo "::error title=$TITLE::$MESSAGE"
           echo "$MESSAGE" >> "$GITHUB_STEP_SUMMARY"
@@ -106,15 +101,13 @@ jobs:
             "${OSV_SCANNER_SHA256}" 67108864 120 "$scanner"
           chmod +x "$scanner"
 
-      - name: Fetch ecosystem databases
+      - name: Fetch the PyPI database
         if: github.event.pull_request.draft != true && inputs.outside_hosts
         shell: bash
-        env:
-          OSV_ECOSYSTEMS: ${{ inputs.ecosystems }}
         run: |
           python3 -I "$GITHUB_WORKSPACE/osv-scan-source/tools/osv_scan.py" fetch \
             --database-url https://osv-vulnerabilities.storage.googleapis.com \
-            --ecosystems="$OSV_ECOSYSTEMS" --cache "$RUNNER_TEMP/osv-scan-db"
+            --cache "$RUNNER_TEMP/osv-scan-db"
 
       - name: Self-test on planted requirements
         if: github.event.pull_request.draft != true && inputs.outside_hosts
@@ -132,7 +125,7 @@ jobs:
         run: |
           python3 -I "$GITHUB_WORKSPACE/osv-scan-source/tools/osv_scan.py" check-config --config="$OSV_CONFIG"
 
-      - name: Scan lock files offline
+      - name: Scan requirements offline
         if: github.event.pull_request.draft != true && inputs.outside_hosts
         shell: bash
         working-directory: osv-scan-caller
