@@ -40,6 +40,7 @@ PLANTED = f"{CLEAN}{CO_AUTHOR}\n"
 SPACED = "message file.txt"
 # A name that runs `touch planted` when a shell line pastes it inside single quotes.
 HOSTILE = "a'$(touch planted)'b c.txt"
+# The same without a quote or a space outside the command substitution.
 BARE = "a$(touch planted)b"
 OTHER = "Other Person <other@example.org>"
 OTHER_CLEAN = CLEAN.replace(SIGN_OFF, f"Signed-off-by: {OTHER}")
@@ -205,9 +206,20 @@ def test_sign_off_of_another_author_is_refused(tmp_path):
 
 @POSIX_SHELL
 def test_planted_unquoted_file_splits_at_the_space(tmp_path):
-    """A planted unquoted hook command splits on spaced file names and is refused."""
-    done = hook(planted(tmp_path, pasted(SPACED)), CLEAN)
+    """A planted unquoted hook command runs the second word of a spaced file name.
+
+    The stub named like that word records what the job set, so a failure for any
+    other reason, a shell syntax error say, does not pass for a split.
+    """
+    tree = planted(tmp_path, pasted(SPACED))
+    first, second = SPACED.split()
+    stub = tmp_path / "bin" / second
+    stub.parent.mkdir()
+    stub.write_text('#!/bin/sh\nprintf %s "$MESSAGE_FILE" > split\nexit 7\n')
+    stub.chmod(0o755)
+    done = hook(tree, CLEAN)
     assert done.returncode != 0, done.stdout + done.stderr
+    assert (tree.root / "split").read_text() == first, done.stdout + done.stderr
 
 
 @POSIX_SHELL
