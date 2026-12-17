@@ -3595,6 +3595,41 @@ def test_pull_met_on_two_pages_is_served_once(tmp_path, monkeypatch):
     ]
 
 
+def test_pull_twice_on_one_page_is_refused(tmp_path):
+    """Two rows for one pull on a page contradict each other: a hold in one must not vanish."""
+    forge = two_repository_forge()
+    held = pull(1, "CLEAN") | {"body": "Superseded by #9."}
+    repo = repository(held, pull(1, "CLEAN"))
+    forge.active_reads["fleet/app"] = forge.reads["fleet/app"][0]
+    body = json.dumps({"data": {"repository": repo}}).encode()
+    forge.rest_faults["PullPage"] = [(200, body)]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert "names one pull request twice" in pull_refusal_line(done.stdout, summary)
+
+
+def test_repeated_pull_causes_no_further_page(tmp_path, monkeypatch):
+    """A pull met on two pages uses up its rows: the read stops at PULL_LIMIT rows."""
+    mod = load_train(tmp_path, monkeypatch)
+    numbers = [*range(1, 26), *range(25, 50), *range(50, 75), *range(75, 100)]
+    sizes = []
+
+    def page(_env, _query, variables):
+        """Serve the next rows and always announce one more page."""
+        start, size = sum(sizes), variables["first"]
+        sizes.append(size)
+        repo = repository(*(pull(n, "DIRTY") for n in numbers[start : start + size]))
+        repo["pullRequests"]["pageInfo"] = {"hasNextPage": True, "endCursor": f"after-{start}"}
+        return {"repository": repo}
+
+    monkeypatch.setattr(mod, "graphql", page)
+    reader = mod.PullPageReader(mod.time.monotonic())
+    fetched = mod.fetch({"GITHUB_REPOSITORY": "fleet/app"}, {}, reader)
+    assert sizes == [25, 25, 25, 25]
+    assert [n["number"] for n in fetched["pullRequests"]["nodes"]] == list(range(1, 100))
+
+
 @pytest.mark.parametrize("later", [False, True], ids=["first-page", "later-page"])
 def test_unread_warning_names_the_page_that_is_down(tmp_path, later):
     """Only an outage on a later page says that the pages before it are not judged."""

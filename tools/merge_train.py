@@ -970,6 +970,8 @@ def check_pull_page(connection, size, cursors, where):
         raise RefusedError(f"{where}.nodes holds {len(nodes)} rows, more than requested")
     for index, node in enumerate(nodes):
         check_pull_row(node, f"{where}.nodes[{index}]")
+    if len({node["number"] for node in nodes}) != len(nodes):
+        raise RefusedError(f"{where}.nodes names one pull request twice")
     return nodes, next_pull_cursor(connection.get("pageInfo"), nodes, cursors, where)
 
 
@@ -990,9 +992,10 @@ def next_pull_cursor(page, nodes, cursors, where):
 
 
 def pull_pages(env, conf, reader):
-    """Judge each page as it arrives and keep at most the oldest PULL_LIMIT pulls.
+    """Judge each page as it arrives and read at most PULL_LIMIT rows, oldest first.
 
-    The list can shift between two reads, so a pull met twice is kept once, as last read.
+    The list can shift between two reads, so a pull met on two pages is kept once, as last
+    read. The limit counts rows as read: a repeated pull never causes one more request.
     """
     owner, name = env["GITHUB_REPOSITORY"].split("/", 1)
     variables = {"owner": owner, "name": name, "after": None}
@@ -1000,10 +1003,11 @@ def pull_pages(env, conf, reader):
         variables["status"] = conf["required_status"]
     query = pull_query(conf)
     pulls = {}
+    rows = 0
     cursors = set()
     for _ in range(PULL_LIMIT):
         try:
-            repo = reader.read(env, query, variables, PULL_LIMIT - len(pulls))
+            repo = reader.read(env, query, variables, PULL_LIMIT - rows)
         except UnreadError as err:
             if cursors:
                 add_refusal_context(err, "this page is down, the pages before it are not judged")
@@ -1015,7 +1019,8 @@ def pull_pages(env, conf, reader):
         )
         nodes, cursor = check_pull_page(connection, variables["first"], cursors, where)
         pulls.update((node["number"], node) for node in nodes)
-        if cursor is None or len(pulls) == PULL_LIMIT:
+        rows += len(nodes)
+        if cursor is None or rows == PULL_LIMIT:
             break
         cursors.add(cursor)
         variables["after"] = cursor

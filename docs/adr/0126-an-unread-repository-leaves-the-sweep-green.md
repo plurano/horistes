@@ -42,13 +42,15 @@ contract before its rows are used. The repository is refused unless
 - the page holds at most as many rows as requested,
 - every row is an object with a positive integer `number`, a nonempty
   `mergeStateStatus` and a boolean `isDraft`,
+- no pull request appears twice on the page,
 - `hasNextPage` is a boolean, and
 - a page that another one follows holds a row and names an `endCursor` that is
   nonempty text and was not used before in the same pass.
 
 A merge state may be any nonempty string: an unknown one is reported for its
 pull request and never lands. A pull request met on two pages is no fault,
-because the list can shift between two reads. It is kept once, as last read.
+because the list can shift between two reads. It is kept once, as last read,
+and the limit of 100 counts rows as read, so it causes no further request.
 
 This contract has a limit. If a later page is down, the repository is
 `not read` even when an earlier page held a wrong value outside the contract.
