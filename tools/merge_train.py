@@ -940,64 +940,86 @@ class PullPageReader:
         raise AssertionError("halving must reach the minimum page size")
 
 
-def check_pull_page(connection, where):
-    """Refuse a malformed page before keeping any pulls or requesting another page."""
+def check_pull_row(node, where):
+    """Refuse a row without the fields the train reads before it serves the repository."""
+    if not isinstance(node, dict):
+        raise RefusedError(f"{where} must be an object")
+    number = node.get("number")
+    if type(number) is not int or number <= 0:
+        raise RefusedError(f"{where}.number must be a positive integer")
+    # Any text passes: an unknown state is reported for its pull request and never lands.
+    state = node.get("mergeStateStatus")
+    if not isinstance(state, str) or not state:
+        raise RefusedError(f"{where}.mergeStateStatus must be a nonempty string")
+    if not isinstance(node.get("isDraft"), bool):
+        raise RefusedError(f"{where}.isDraft must be a boolean")
+
+
+def check_pull_page(connection, size, cursors, where):
+    """Judge one page against the whole paging contract (record 0126) before its rows are used.
+
+    Return its rows and the cursor of the next page, None after the last page. `cursors`
+    holds the cursors already used in this pass.
+    """
     if not isinstance(connection, dict):
         raise RefusedError(f"{where} must be an object")
     nodes = connection.get("nodes")
     if not isinstance(nodes, list):
         raise RefusedError(f"{where}.nodes must be a list")
+    if len(nodes) > size:
+        raise RefusedError(f"{where}.nodes holds {len(nodes)} rows, more than requested")
     for index, node in enumerate(nodes):
-        path = f"{where}.nodes[{index}]"
-        if not isinstance(node, dict):
-            raise RefusedError(f"{path} must be an object")
-        number = node.get("number")
-        if type(number) is not int or number <= 0:
-            raise RefusedError(f"{path}.number must be a positive integer")
-        state = node.get("mergeStateStatus")
-        # Any text passes: an unknown state is reported for its pull request and never lands.
-        if not isinstance(state, str) or not state:
-            raise RefusedError(f"{path}.mergeStateStatus must be a nonempty string")
-        if not isinstance(node.get("isDraft"), bool):
-            raise RefusedError(f"{path}.isDraft must be a boolean")
-    page = connection.get("pageInfo")
+        check_pull_row(node, f"{where}.nodes[{index}]")
+    return nodes, next_pull_cursor(connection.get("pageInfo"), nodes, cursors, where)
+
+
+def next_pull_cursor(page, nodes, cursors, where):
+    """The unused cursor of the page that follows, or None after the last page."""
     if not isinstance(page, dict):
         raise RefusedError(f"{where}.pageInfo must be an object")
     if not isinstance(page.get("hasNextPage"), bool):
         raise RefusedError(f"{where}.pageInfo.hasNextPage must be a boolean")
-    if page["hasNextPage"]:
-        cursor = page.get("endCursor")
-        if cursor is not None and not isinstance(cursor, str):
-            raise RefusedError(f"{where}.pageInfo.endCursor must be a string or null")
+    if not page["hasNextPage"]:
+        return None
+    if not nodes:
+        raise RefusedError(f"{where}.nodes is empty although a further page follows")
+    cursor = page.get("endCursor")
+    if not isinstance(cursor, str) or not cursor or cursor in cursors:
+        raise RefusedError(f"{where}.pageInfo.endCursor must be new nonempty text")
+    return cursor
 
 
 def pull_pages(env, conf, reader):
-    """Validate each page as it arrives and keep at most the oldest PULL_LIMIT pulls."""
+    """Judge each page as it arrives and keep at most the oldest PULL_LIMIT pulls.
+
+    The list can shift between two reads, so a pull met twice is kept once, as last read.
+    """
     owner, name = env["GITHUB_REPOSITORY"].split("/", 1)
     variables = {"owner": owner, "name": name, "after": None}
     if conf.get("required_status"):
         variables["status"] = conf["required_status"]
     query = pull_query(conf)
-    pulls = []
+    pulls = {}
+    cursors = set()
     for _ in range(PULL_LIMIT):
-        repo = reader.read(env, query, variables, PULL_LIMIT - len(pulls))
+        try:
+            repo = reader.read(env, query, variables, PULL_LIMIT - len(pulls))
+        except UnreadError as err:
+            if cursors:
+                add_refusal_context(err, "this page is down, the pages before it are not judged")
+            raise
         connection = repo.get("pullRequests") if isinstance(repo, dict) else None
         where = (
             f"graphql {graphql_name(query)}: page size {variables['first']}, "
             f"cursor {variables['after'] or 'start'}: {owner}/{name}.pullRequests"
         )
-        check_pull_page(connection, where)
-        pulls.extend(connection["nodes"])
-        page = connection["pageInfo"]
-        if not page["hasNextPage"] or len(pulls) == PULL_LIMIT:
+        nodes, cursor = check_pull_page(connection, variables["first"], cursors, where)
+        pulls.update((node["number"], node) for node in nodes)
+        if cursor is None or len(pulls) == PULL_LIMIT:
             break
-        cursor = page.get("endCursor")
-        if not connection["nodes"] or not cursor or cursor == variables["after"]:
-            raise RefusedError(
-                f"graphql {graphql_name(query)}: open pull request page did not advance"
-            )
+        cursors.add(cursor)
         variables["after"] = cursor
-    repo["pullRequests"]["nodes"] = pulls
+    connection["nodes"] = list(pulls.values())
     return repo
 
 

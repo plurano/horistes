@@ -35,13 +35,26 @@ run out. If the train cannot list an account's repositories, mark the account
 open pull requests, list the repository after the refusals and continue with
 the next repository. Emit one warning per unread entry and leave it out of the
 refusal count. The next sweep reads these entries again.
-Before advancing the cursor, refuse a malformed open pull request page or
-an invalid node `number`, `mergeStateStatus` or `isDraft`, leaving deeper
-fields and other readers unchecked here. A merge state may be any nonempty
-string: an unknown one is reported for its pull request and never lands.
-If a later page cannot be read after a page that passed these checks, the
-repository is still `not read`: nothing of it is served, and the next sweep
-reads the first page again.
+One function judges every open pull request page against the whole paging
+contract before its rows are used. The repository is refused unless
+
+- `pullRequests` and `pageInfo` are objects and `nodes` is a list,
+- the page holds at most as many rows as requested,
+- every row is an object with a positive integer `number`, a nonempty
+  `mergeStateStatus` and a boolean `isDraft`,
+- `hasNextPage` is a boolean, and
+- a page that another one follows holds a row and names an `endCursor` that is
+  nonempty text and was not used before in the same pass.
+
+A merge state may be any nonempty string: an unknown one is reported for its
+pull request and never lands. A pull request met on two pages is no fault,
+because the list can shift between two reads. It is kept once, as last read.
+
+This contract has a limit. If a later page is down, the repository is
+`not read` even when an earlier page held a wrong value outside the contract.
+The warning names the page that was down and says that the pages before it are
+not judged. Nothing of the repository is served, and the next sweep reads the
+first page again. Deeper fields and the other readers are not checked here.
 
 Failure to list installations or look up the app's bot identity remains a
 refusal. Every account depends on those reads, so a failed lookup could leave

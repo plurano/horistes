@@ -3550,6 +3550,64 @@ def test_invalid_cursor_refused_before_next_page_outage(tmp_path, cursor):
     assert "cursor start: fleet/app.pullRequests.pageInfo.endCursor" in entry
 
 
+@pytest.mark.parametrize(
+    ("counts", "cursors", "message"),
+    [
+        pytest.param([1, 1, 1], ["A", "B", "A"], "endCursor must be new", id="cursor-cycle"),
+        pytest.param([26], ["A"], "26 rows, more than requested", id="oversized"),
+    ],
+)
+def test_inconsistent_page_refused_before_outage(tmp_path, counts, cursors, message):
+    """Refuse a page that contradicts the request, even if every later read would fail."""
+    forge = two_repository_forge()
+    numbers = iter(range(1, 100))
+    for count, cursor in zip(counts, cursors, strict=True):
+        repo = repository(*(pull(next(numbers), "DIRTY") for _ in range(count)))
+        repo["pullRequests"]["pageInfo"] = {"hasNextPage": True, "endCursor": cursor}
+        body = json.dumps({"data": {"repository": repo}}).encode()
+        forge.rest_faults.setdefault("PullPage", []).append((200, body))
+    forge.read_statuses["fleet/app"] = [502] * 5
+    done, summary = train(tmp_path, forge)
+
+    assert [repo for repo, _ in forge.read_calls] == ["fleet/second"]
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert UNREAD_HEADING not in summary
+    assert message in pull_refusal_line(done.stdout, summary)
+
+
+def test_pull_met_on_two_pages_is_served_once(tmp_path, monkeypatch):
+    """A list that shifts between two reads repeats a pull: keep one row, as last read."""
+    mod = load_train(tmp_path, monkeypatch)
+    pages = [
+        repository(pull(1, "BEHIND"), pull(2, "BEHIND")),
+        repository(pull(2, "CLEAN"), pull(3, "CLEAN")),
+    ]
+    pages[0]["pullRequests"]["pageInfo"] = {"hasNextPage": True, "endCursor": "A"}
+    answers = iter(pages)
+    monkeypatch.setattr(mod, "graphql", lambda *_: {"repository": next(answers)})
+    reader = mod.PullPageReader(mod.time.monotonic())
+    fetched = mod.fetch({"GITHUB_REPOSITORY": "fleet/app"}, {}, reader)
+    assert [(n["number"], n["mergeStateStatus"]) for n in fetched["pullRequests"]["nodes"]] == [
+        (1, "BEHIND"),
+        (2, "CLEAN"),
+        (3, "CLEAN"),
+    ]
+
+
+@pytest.mark.parametrize("later", [False, True], ids=["first-page", "later-page"])
+def test_unread_warning_names_the_page_that_is_down(tmp_path, later):
+    """Only an outage on a later page says that the pages before it are not judged."""
+    forge = two_repository_forge()
+    forge.reads["fleet/app"] = [repository(*(pull(n, "DIRTY") for n in range(1, 27)))]
+    forge.read_statuses["fleet/app"] = [200] * later + [502] * 5
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    entry = unread_line(done.stdout, summary)
+    assert f"cursor {'cursor-25' if later else 'start'}: " in entry
+    assert ("this page is down, the pages before it are not judged" in entry) is later
+
+
 @pytest.mark.parametrize("cursor", [None, 1])
 def test_last_pull_page_ignores_cursor(tmp_path, monkeypatch, cursor):
     """A final page needs no usable cursor."""
@@ -3822,7 +3880,7 @@ def test_unread_short_final_page_names_cursor(tmp_path):
     ],
 )
 def test_nonadvancing_pull_page_refuses(tmp_path, monkeypatch, empty, cursor, expected_calls):
-    """Empty pages and unusable string or null cursors retain the non-advance refusal."""
+    """A nonfinal page needs a row and a cursor that this pass has not used."""
     train_mod = load_train(tmp_path, monkeypatch)
     calls = []
 
@@ -3838,9 +3896,8 @@ def test_nonadvancing_pull_page_refuses(tmp_path, monkeypatch, empty, cursor, ex
         return {"repository": {"pullRequests": page}}
 
     monkeypatch.setattr(train_mod, "graphql", broken_page)
-    with pytest.raises(
-        train_mod.RefusedError, match="graphql PullPage: open pull request page did not advance"
-    ):
+    reason = "nodes is empty" if empty else "pageInfo.endCursor must be new nonempty text"
+    with pytest.raises(train_mod.RefusedError, match=rf"graphql PullPage: .*{reason}"):
         reader = train_mod.PullPageReader(train_mod.time.monotonic())
         train_mod.fetch({"GITHUB_REPOSITORY": "fleet/app"}, {}, reader)
     assert calls == expected_calls
