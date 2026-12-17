@@ -115,7 +115,10 @@ For temporary exceptions, add one `[[IgnoredVulns]]` table per advisory in
 `osv-scanner.toml`. Supply an `id`, a `reason` such as `category B: awaiting fix`
 and an unquoted TOML date in `ignoreUntil`. This first inactive day must be
 after today and within the MEL category limit. An exception can cover an
-alias group. See [ADR-0118](docs/adr/0118-a-shared-osv-scan-reads-lock-files-offline-with-dated-exceptions.md).
+alias group. The job rejects `..` components in listed paths and rejects
+exceptions if the text after the category prefix lacks a letter or contains
+a comma.
+See [ADR-0118](docs/adr/0118-a-shared-osv-scan-reads-lock-files-offline-with-dated-exceptions.md).
 
 The scorecard job passes whatever it finds and takes no secret. The caller
 grants `contents: read`, `security-events: write` and `id-token: write`. Two

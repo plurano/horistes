@@ -23,7 +23,7 @@ import yaml
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ciwf
-from mel import CATEGORY_DAYS, category_interval, category_problem
+from mel import CATEGORY_DAYS, category_interval, category_problem, reason_problem
 from mel import INTERVAL_PATTERN as INTERVAL_PATTERN
 
 CONFIG = ".github/zizmor.yml"
@@ -119,18 +119,6 @@ RUFF_ENTRY = re.compile(
     r'^(?P<key>"[^"\\]+"|\'[^\']+\'|[A-Za-z0-9_-]+)\s*=\s*\[[^#]*'
     r"# expires (?P<day>\d{4}-\d{2}-\d{2})\s+category\s+(?P<cat>[A-Z]):\s+(?P<why>[^\n]+)$"
 )
-
-
-def reason_problem(why: str) -> str:
-    """Validate that reason is non-empty, contains at least one letter and no commas."""
-    stripped = why.strip()
-    if not stripped:
-        return "reason is empty"
-    if "," in stripped:
-        return "reason contains a comma"
-    if not re.search(r"[A-Za-z]", stripped):
-        return "reason has no letter"
-    return ""
 
 
 def _check_fleet_match(match: re.Match[str], today: datetime.date) -> str:

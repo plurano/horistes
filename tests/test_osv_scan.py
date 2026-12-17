@@ -88,6 +88,12 @@ def test_valid_config_and_boundaries() -> None:
     osv_scan.validate_config(b"", TODAY)
 
 
+@pytest.mark.parametrize("reason", ["category B: awaiting fix", "category A: interval 5 days"])
+def test_valid_exception_reason(reason: str) -> None:
+    """Accept both fixed and explicit category intervals."""
+    osv_scan.validate_config(ENTRY.replace("category B: planted", reason).encode(), TODAY)
+
+
 @pytest.mark.parametrize("day", ["2026-11-22", "2026-11-23"])
 def test_scanner_expiry(day: str) -> None:
     """The first inactive day cannot be today or earlier."""
@@ -120,11 +126,17 @@ def test_one_advisory_per_exception(ident: str) -> None:
         pytest.param(ENTRY.replace("11-24", "11-27"), "more than 3 days ahead", id="too-far"),
         pytest.param(ENTRY.replace("PYSEC-2026-4320", "  "), "non-empty", id="empty-id"),
         pytest.param(ENTRY.replace("B: planted", "B:  "), "category", id="empty-reason"),
+        pytest.param(ENTRY.replace("planted", "!"), "reason has no letter", id="punctuation"),
+        pytest.param(ENTRY.replace("planted", "123"), "reason has no letter", id="digits"),
+        pytest.param(
+            ENTRY.replace("planted", "waiting, upstream"), "reason contains a comma", id="comma"
+        ),
         pytest.param("IgnoredVulns = true\n", "array of tables", id="non-array"),
         pytest.param("[[", "TOML", id="malformed-toml"),
     ],
 )
 def test_refuses_bad_config(text: str, error: str) -> None:
+    """Report the specific TOML or exception rule that failed."""
     with pytest.raises(osv_scan.ScanError, match=error):
         osv_scan.validate_config(text.encode(), TODAY)
 
@@ -442,6 +454,37 @@ def test_missing_repository_fails_closed(tmp_path: Path, monkeypatch: pytest.Mon
     lock(tmp_path, "requirements.txt", "2026.10.19")
     with pytest.raises(osv_scan.ScanError, match="git ls-files"):
         osv_scan.scan(stub(tmp_path), tmp_path, Path("absent.toml"), ["requirements.txt"], TODAY)
+
+
+@pytest.mark.parametrize("prefix", ["", "requirements.txt:"])
+@pytest.mark.parametrize(
+    "path", ["link/../pins.txt", "a/../requirements.txt", "../requirements.txt"]
+)
+def test_parent_component_refused(tmp_path: Path, prefix: str, path: str) -> None:
+    """Collapsing a symlink and its parent can substitute a clean pin."""
+    with chdir(tmp_path):
+        if path == "link/../pins.txt":
+            Path("pkg/build").mkdir(parents=True)
+            Path("link").symlink_to("pkg/build", target_is_directory=True)
+            vulnerable = lock(tmp_path, "pkg/pins.txt", osv_scan.RED_VERSION)
+            lock(tmp_path, "pins.txt", osv_scan.GREEN_VERSION)
+            assert Path(path).samefile(vulnerable)
+        with pytest.raises(osv_scan.ScanError, match=rf"{re.escape(path)}.*\.\. component"):
+            osv_scan.Lockfile.parse(prefix + path)
+
+
+@pytest.mark.parametrize("prefix", ["", "requirements.txt:"])
+def test_accepted_lock_paths(tmp_path: Path, prefix: str) -> None:
+    """Keep symlink names, absolute paths and dots within a filename intact."""
+    target = lock(tmp_path, "requirements..txt", osv_scan.RED_VERSION)
+    alias = tmp_path / "requirements.txt"
+    alias.symlink_to(target)
+    with chdir(tmp_path):
+        paths = (("./requirements.txt", alias), (target.name, target), (str(alias), alias))
+        for path, expected in paths:
+            listed = osv_scan.Lockfile.parse(prefix + path)
+            assert listed.path == expected
+            assert listed.argument() == f"requirements.txt:{expected}"
 
 
 def test_all_listed_files_are_scanned(tmp_path: Path) -> None:

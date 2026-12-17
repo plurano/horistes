@@ -32,7 +32,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mel import category_problem
+from mel import category_problem, reason_problem
 
 DATABASE = Path("osv-scalibr/PyPI/all.zip")
 MAX_DATABASE_BYTES = 268435456
@@ -459,7 +459,7 @@ def exception_id(entry: object, index: int, today: datetime.date) -> str:
     if match is None:
         raise ScanError(f"{label}: reason must be 'category <A|B|C|D>: <text>'")
     try:
-        problem = category_problem(day, match[1], match[2], today)
+        problem = reason_problem(match[2]) or category_problem(day, match[1], match[2], today)
     except ValueError as exc:
         raise ScanError(f"{label}: invalid category interval") from exc
     if problem:
@@ -532,9 +532,11 @@ class Lockfile:
         """Split an optional parser prefix from a caller path."""
         prefix, sep, path = value.partition(":")
         if not sep:
-            return cls(Path(os.path.abspath(prefix)))
-        if not re.fullmatch(r"[\w.-]+", prefix) or not path.strip():
+            prefix, path = "", prefix
+        elif not re.fullmatch(r"[\w.-]+", prefix) or not path.strip():
             raise ScanError(f"invalid lock-file specifier: {value!r}")
+        if ".." in Path(path).parts:
+            raise ScanError(f"{path!r}: lock-file path contains a .. component")
         return cls(Path(os.path.abspath(path)), prefix)
 
     def argument(self) -> str:

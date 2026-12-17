@@ -65,8 +65,9 @@ match paths. They cannot establish upstream data completeness or the
 correctness of the scanner’s comparisons inside a range.
 
 Pass the validated TOML explicitly, using an empty file when absent. Each
-`[[IgnoredVulns]]` entry needs a unique advisory ID, a category and reason,
-and a future first inactive day within the [MEL limit](0010-one-longest-time-for-every-exception.md).
+`[[IgnoredVulns]]` entry needs a unique advisory ID, a MEL category and
+reason as defined in [ADR-0073](0073-suppressions-name-a-mel-category.md),
+and a future first inactive day within that category’s limit.
 An exception may cover an advisory’s aliases.
 
 ## Consequences

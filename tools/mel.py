@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
-"""Shared expiry limits for MEL exception categories."""
+"""Shared reason checks and expiry limits for MEL exception categories."""
 
 from __future__ import annotations
 
@@ -9,6 +9,18 @@ import re
 
 CATEGORY_DAYS = {"B": 3, "C": 10, "D": 120}
 INTERVAL_PATTERN = re.compile(r"\binterval\s+(\d+)\s+days\b")
+
+
+def reason_problem(why: str) -> str:
+    """Validate that reason is non-empty, contains at least one letter and no commas."""
+    stripped = why.strip()
+    if not stripped:
+        return "reason is empty"
+    if "," in stripped:
+        return "reason contains a comma"
+    if not re.search(r"[A-Za-z]", stripped):
+        return "reason has no letter"
+    return ""
 
 
 def category_interval(category: str, reason: str) -> tuple[int | None, str]:
