@@ -963,6 +963,10 @@ def check_pull_page(connection, where):
         raise RefusedError(f"{where}.pageInfo must be an object")
     if not isinstance(page.get("hasNextPage"), bool):
         raise RefusedError(f"{where}.pageInfo.hasNextPage must be a boolean")
+    if page["hasNextPage"]:
+        cursor = page.get("endCursor")
+        if cursor is not None and not isinstance(cursor, str):
+            raise RefusedError(f"{where}.pageInfo.endCursor must be a string or null")
 
 
 def pull_pages(env, conf, reader):
@@ -2876,14 +2880,16 @@ def listing_text(path, item, field):
 
 
 def record_listing_entry(path, item, by_id, by_name):
-    """Keep the first row only if its ID, casefolded name and skip flags agree on repeats."""
+    """Validate each row's names before deduplicating by ID, casefolded name and skip flags."""
     unique_field, other_fields, skip_fields = LISTING_FIELDS[path]
     item_id = item.get("id") if isinstance(item, dict) else None
     if type(item_id) is not int or item_id <= 0:
         raise RefusedError(f"GET {path}: expected a positive integer id")
     name = listing_text(path, item, unique_field).casefold()
     for field in other_fields:
-        listing_text(path, item, field)
+        value = listing_text(path, item, field)
+        if field == "name" and value.casefold() != name.split("/", 1)[1]:
+            raise RefusedError(f"GET {path}: name must match the repository in full_name")
     if by_name.setdefault(name, item_id) != item_id:
         raise RefusedError(f"GET {path}: duplicate {unique_field} across IDs")
     if item_id not in by_id:

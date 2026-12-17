@@ -3096,12 +3096,37 @@ def test_listing_keeps_first_matching_id(tmp_path, monkeypatch, path, upper):
         key = None
     else:
         first = {"id": 7000, "name": "app", "full_name": "fleet/app"}
-        second = {"id": 7000, "name": "other", "full_name": "FLEET/APP" if upper else "fleet/app"}
+        second = {"id": 7000, "name": "APP", "full_name": "FLEET/APP" if upper else "fleet/app"}
         second.update(archived=False, disabled=False)
         key = "repositories"
     answer = json.loads(listing_body(path, [first, second]))
     monkeypatch.setattr(mod, "call", lambda url, token, method: answer)
     assert mod.pages({"GITHUB_API_URL": ""}, "token", path, key) == [first]
+
+
+@pytest.mark.parametrize("prior", [0, 1, 100], ids=["single", "same-page", "next-page"])
+def test_listing_refuses_mismatched_repository_name(tmp_path, prior):
+    """Refuse the whole account before a mismatched name can be served or deduplicated."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    forge.install(8, "other", second=[repository(pull(2, "CLEAN"))])
+    first = {"id": 7000, "name": "app", "full_name": "fleet/app"}
+    rows = [first] * prior + [first | {"name": "other"}]
+    forge.rest_faults[INSTALLATION_REPOSITORIES_ROUTE] = [
+        (200, listing_body(REPOSITORIES_PATH, rows[start : start + 100]))
+        for start in range(0, len(rows), 100)
+    ]
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "| fleet | refused | | | |" in summary
+    assert re.search(r"Refused:\n\n- fleet: GET /installation/repositories: .*\bname\b", summary)
+    assert UNREAD_HEADING not in summary
+    assert "| other | 1 | 1 | 0 | 0 |" in summary
+    assert [body for account, body in forge.minted if account == 7] == [
+        {"permissions": {"metadata": "read"}}
+    ]
+    assert [repo for repo, _ in forge.read_calls] == ["other/second"]
+    assert forge.where == [("other/second", landed(2))]
 
 
 def test_refused_repository_listing_still_serves_next_installation(tmp_path):
@@ -3502,6 +3527,40 @@ def test_invalid_pull_page_refuses_only_its_repository(tmp_path, field, value):
     assert field in entry
 
 
+@pytest.mark.parametrize("cursor", [1, True, [], {}], ids=["integer", "boolean", "list", "object"])
+def test_invalid_cursor_refused_before_next_page_outage(tmp_path, cursor):
+    """A bad cursor must fail on its own page even if every subsequent read would fail."""
+    forge = two_repository_forge()
+    repo = repository(pull(1, "CLEAN"))
+    repo["pullRequests"]["pageInfo"] = {"hasNextPage": True, "endCursor": cursor}
+    body = json.dumps({"data": {"repository": repo}}).encode()
+    # The raw first page bypasses read_calls and the queued failures for the next page.
+    forge.rest_faults["PullPage"] = [(200, body)]
+    forge.read_statuses["fleet/app"] = [502] * 5
+    done, summary = train(tmp_path, forge)
+
+    assert [repo for repo, _ in forge.read_calls] == ["fleet/second"]
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert "| fleet | 2 | 1 | 0 | 1 |" in summary
+    assert UNREAD_HEADING not in summary
+    assert "::warning title=Merge train not read::" not in done.stdout
+    entry = pull_refusal_line(done.stdout, summary)
+    assert "cursor start: fleet/app.pullRequests.pageInfo.endCursor" in entry
+
+
+@pytest.mark.parametrize("cursor", [None, 1])
+def test_last_pull_page_ignores_cursor(tmp_path, monkeypatch, cursor):
+    """A final page needs no usable cursor."""
+    mod = load_train(tmp_path, monkeypatch)
+    repo = repository(pull(1, "CLEAN"))
+    repo["pullRequests"]["pageInfo"]["endCursor"] = cursor
+    monkeypatch.setattr(mod, "graphql", lambda *_: {"repository": repo})
+    reader = mod.PullPageReader(mod.time.monotonic())
+    fetched = mod.fetch({"GITHUB_REPOSITORY": "fleet/app"}, {}, reader)
+    assert [node["number"] for node in fetched["pullRequests"]["nodes"]] == [1]
+
+
 @pytest.mark.parametrize("bad_index", [0, 25], ids=["before-outage", "second-page"])
 def test_invalid_pull_refused_on_its_own_page(tmp_path, bad_index):
     """Refuse before a later outage can hide the bad node, naming its actual page."""
@@ -3734,16 +3793,26 @@ def test_unread_short_final_page_names_cursor(tmp_path):
     assert forge.writes == []
 
 
-@pytest.mark.parametrize("empty", [True, False], ids=["empty-nodes", "missing-cursor"])
-def test_nonadvancing_pull_page_refuses(tmp_path, monkeypatch, empty):
+@pytest.mark.parametrize(
+    ("empty", "cursor", "expected_calls"),
+    [
+        pytest.param(True, "cursor-1", [25], id="empty-nodes"),
+        pytest.param(False, None, [25], id="missing-cursor"),
+        pytest.param(False, "", [25], id="empty-cursor"),
+        pytest.param(False, "cursor-1", [25, 25], id="repeated-cursor"),
+    ],
+)
+def test_nonadvancing_pull_page_refuses(tmp_path, monkeypatch, empty, cursor, expected_calls):
+    """Empty pages and unusable string or null cursors retain the non-advance refusal."""
     train_mod = load_train(tmp_path, monkeypatch)
     calls = []
 
     def broken_page(_env, _query, variables):
+        """Return the same cursor on every request."""
         calls.append(variables["first"])
         page = {
             "nodes": [] if empty else [pull(1, "CLEAN")],
-            "pageInfo": {"hasNextPage": True, "endCursor": "cursor-1" if empty else None},
+            "pageInfo": {"hasNextPage": True, "endCursor": cursor},
         }
         return {"repository": {"pullRequests": page}}
 
@@ -3753,7 +3822,7 @@ def test_nonadvancing_pull_page_refuses(tmp_path, monkeypatch, empty):
     ):
         reader = train_mod.PullPageReader(train_mod.time.monotonic())
         train_mod.fetch({"GITHUB_REPOSITORY": "fleet/app"}, {}, reader)
-    assert calls == [25]
+    assert calls == expected_calls
 
 
 def test_spent_sweep_budget_refuses_before_the_first_pull_page(tmp_path, monkeypatch):

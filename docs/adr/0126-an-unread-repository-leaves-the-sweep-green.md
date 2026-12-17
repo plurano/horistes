@@ -48,7 +48,8 @@ Keep the original cause, any page split and any unsigned bot entries.
 
 Require a list of entries with positive integer IDs (never booleans) and
 nonempty strings for installation `account.login` or repository `name` and
-`full_name` (`owner/name`).
+`full_name` (`owner/name`). Require each repository's `name` to match the
+part of `full_name` after the slash when both are casefolded.
 Before serving any entry, refuse the whole listing if two IDs share a
 casefolded name or one ID has two casefolded names, using `account.login`
 for installations and `full_name` within each installation. Also refuse
