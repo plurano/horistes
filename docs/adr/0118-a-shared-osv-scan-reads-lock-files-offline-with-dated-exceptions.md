@@ -52,9 +52,10 @@ selection still goes through the scanner and inventory check.
 ### Check the scanner and the caller
 
 Planted certifi scans must find the known advisory on the vulnerable release
-and omit it, also as an alias, on the newer release and under a dated
-exception. Other findings are allowed when the exit code agrees with the
-report. The checker must reject an undated exception.
+and omit it on the newer release and under a dated exception. Every ID and
+alias that the first scan ties to it counts. Other findings are allowed when
+the exit code agrees with the report. The checker must reject an undated
+exception.
 
 For each caller pin, prepare two synthetic advisories through
 the same path. One lists an equivalent spelling. The other starts with

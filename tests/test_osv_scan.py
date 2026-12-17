@@ -1097,7 +1097,8 @@ def test_planted_advisories(
     def report(scanner, cache, root, label, version, config):
         """Replace only the selected case, leaving the red control intact."""
         if label == case:
-            return rc, osv_scan.Package("certifi", version, ids, "PyPI")
+            findings = tuple(frozenset({name}) for name in ids)
+            return rc, osv_scan.Package("certifi", version, ids, "PyPI", findings)
         return original(scanner, cache, root, label, version, config)
 
     monkeypatch.setattr(osv_scan, "planted_scan", report)
@@ -1109,36 +1110,57 @@ def test_planted_advisories(
             osv_scan.self_test(scanner, tmp_path, TODAY)
 
 
+KNOWN = "known certifi advisory"
+PYSEC, GHSA = "PYSEC-2026-4320", "GHSA-6q48-6c7w-9gw2"
+
+
 @pytest.mark.parametrize("case", ["green", "dated"])
 @pytest.mark.parametrize(
-    ("aliases", "error"),
+    ("red", "found", "error"),
     [
-        (["PYSEC-2026-4320"], "known certifi advisory"),
-        (["CVE-2026-1", "GHSA-6q48-6c7w-9gw2"], "known certifi advisory"),
-        (["CVE-2026-1"], "exit 0 disagrees"),
-        (None, "exit 0 disagrees"),
-        ([1], "unreadable scanner JSON"),
-        ("PYSEC-2026-4320", "unreadable scanner JSON"),
+        pytest.param([(PYSEC, [])], ("X", [PYSEC]), KNOWN, id="alias"),
+        pytest.param([(PYSEC, [])], ("X", ["CVE-1", GHSA]), KNOWN, id="second-alias"),
+        pytest.param([(PYSEC, ["X"])], ("X", []), KNOWN, id="alias-in-red-only"),
+        pytest.param([(PYSEC, ["CVE-1"])], ("X", ["CVE-1"]), KNOWN, id="shared-alias"),
+        pytest.param(
+            [("X", ["Y"]), ("Y", ["CVE-1"]), (PYSEC, ["CVE-1"])], ("X", None), KNOWN, id="chain"
+        ),
+        pytest.param([(PYSEC, ["CVE-1"]), ("X", [])], ("X", ["CVE-2"]), None, id="unrelated"),
+        pytest.param([(PYSEC, [])], ("X", [1]), "unreadable scanner JSON", id="number"),
+        pytest.param([(PYSEC, [])], ("X", PYSEC), "unreadable scanner JSON", id="text"),
+        pytest.param([(PYSEC, [])], ("X", False), "unreadable scanner JSON", id="false"),
     ],
 )
-def test_planted_advisory_under_another_id(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, aliases: object, error: str
+def test_planted_advisory_under_another_name(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    red: list[tuple[str, object]],
+    found: tuple[str, object],
+    error: str | None,
 ) -> None:
-    """Read the aliases from the scanner JSON: the same advisory may carry another ID."""
-    original = osv_scan.read_report
+    """Any name that the red report ties to the planted advisory counts as the advisory."""
+    original = osv_scan.run_scanner
 
-    def report(path: Path) -> dict[Path, list[osv_scan.Package]]:
-        """Add one finding to the selected case before the real reader parses the file."""
-        if path.name == f"{case}.json":
-            data = json.loads(path.read_text(encoding="utf-8"))
-            finding = {"id": "OTHER-1", "aliases": aliases}
-            data["results"][0]["packages"][0]["vulnerabilities"] = [finding]
-            path.write_text(json.dumps(data), encoding="utf-8")
-        return original(path)
+    def scan(scanner, cache, config, locks, output):
+        """Put the planted findings into the scanner JSON before the real reader parses it."""
+        rc, sources = original(scanner, cache, config, locks, output)
+        findings = {"red.json": red, f"{case}.json": [found]}.get(output.name)
+        if findings is None:
+            return rc, sources
+        data = json.loads(output.read_text(encoding="utf-8"))
+        data["results"][0]["packages"][0]["vulnerabilities"] = [
+            {"id": name, "aliases": aliases} for name, aliases in findings
+        ]
+        output.write_text(json.dumps(data), encoding="utf-8")
+        return 1, osv_scan.read_report(output)
 
-    monkeypatch.setattr(osv_scan, "read_report", report)
-    with pytest.raises(osv_scan.ScanError, match=rf"planted {case}.*{error}"):
+    monkeypatch.setattr(osv_scan, "run_scanner", scan)
+    if error is None:
         osv_scan.self_test(stub(tmp_path), tmp_path, TODAY)
+    else:
+        with pytest.raises(osv_scan.ScanError, match=rf"planted {case}.*{error}"):
+            osv_scan.self_test(stub(tmp_path), tmp_path, TODAY)
 
 
 @pytest.mark.parametrize(
@@ -1237,9 +1259,14 @@ def test_proof_double_matches_each_release(tmp_path: Path) -> None:
     config.write_bytes(b"")
     rc, results = osv_scan.run_scanner(scanner, cache, config, locks, tmp_path / "proof.json")
     assert rc == 1
+    found = {number: (f"LIST-{number}", f"RANGE-{number}") for number in "12"}
     assert results == {
-        first: [osv_scan.Package("certifi", "1", ("LIST-1", "RANGE-1"), "PyPI")],
-        second: [osv_scan.Package("certifi", "2", ("LIST-2", "RANGE-2"), "PyPI")],
+        path: [
+            osv_scan.Package(
+                "certifi", n, found[n], "PyPI", tuple(frozenset({i}) for i in found[n])
+            )
+        ]
+        for path, n in ((first, "1"), (second, "2"))
     }
 
 

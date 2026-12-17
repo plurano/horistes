@@ -520,7 +520,7 @@ class Package:
     version: str
     ids: tuple[str, ...]
     ecosystem: str | None
-    aliases: tuple[str, ...] = ()
+    findings: tuple[frozenset[str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -546,21 +546,26 @@ class Lockfile:
         return f"requirements.txt:{self.path}"
 
 
+def finding_names(vuln: dict) -> frozenset[str]:
+    """Return the ID and the aliases of one finding; all of them name the same vulnerability."""
+    aliases = vuln.get("aliases")
+    aliases = [] if aliases is None else json_array(aliases)
+    return frozenset(text_field(name) for name in (vuln["id"], *aliases))
+
+
 def packages_in(source: dict) -> Iterator[Package]:
     """Retain the reported ecosystem for per-file validation, including missing values."""
     for entry in json_array(source["packages"]):
         package = entry["package"]
         vulns = json_array(entry.get("vulnerabilities", []))
         ids = tuple(text_field(vuln["id"]) for vuln in vulns)
-        aliases = tuple(
-            text_field(alias) for vuln in vulns for alias in json_array(vuln.get("aliases") or [])
-        )
+        findings = tuple(finding_names(vuln) for vuln in vulns)
         name = text_field(package["name"])
         ecosystem = package.get("ecosystem")
         version = package.get("version")
         if not isinstance(version, str) or not version.strip():
             raise ValueError(f"{name}: missing or invalid version")
-        yield Package(name, version, ids, ecosystem, aliases)
+        yield Package(name, version, ids, ecosystem, findings)
 
 
 def json_array(value: object) -> list:
@@ -1032,6 +1037,14 @@ def planted_scan(
     return rc, packages[0]
 
 
+def planted_names(red: Package) -> frozenset[str]:
+    """Collect every name that the red report ties to the planted advisory, in any direction."""
+    names = PLANTED_IDS
+    for _ in red.findings:
+        names = names.union(*(found for found in red.findings if names & found))
+    return names
+
+
 def self_test(scanner: Path, cache: Path, today: datetime.date) -> None:
     """Check the planted advisory independently of other findings in the database."""
     day = today + datetime.timedelta(days=1)
@@ -1042,12 +1055,13 @@ def self_test(scanner: Path, cache: Path, today: datetime.date) -> None:
         rc, red = planted_scan(scanner, cache, root, "red", RED_VERSION, b"")
         if rc != 1 or not PLANTED_IDS.intersection(red.ids):
             raise ScanError("planted red scan must exit 1 with the known certifi advisory")
+        planted = planted_names(red)
         for label, version, config in (
             ("green", GREEN_VERSION, b""),
             ("dated", RED_VERSION, dated),
         ):
             rc, package = planted_scan(scanner, cache, root, label, version, config)
-            if PLANTED_IDS.intersection(package.ids + package.aliases):
+            if any(planted & found for found in package.findings):
                 raise ScanError(f"planted {label} scan reported the known certifi advisory")
             if bool(package.ids) != (rc == 1):
                 raise ScanError(f"planted {label} scan exit {rc} disagrees with the report")
