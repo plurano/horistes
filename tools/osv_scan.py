@@ -520,6 +520,7 @@ class Package:
     version: str
     ids: tuple[str, ...]
     ecosystem: str | None
+    aliases: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -549,13 +550,17 @@ def packages_in(source: dict) -> Iterator[Package]:
     """Retain the reported ecosystem for per-file validation, including missing values."""
     for entry in json_array(source["packages"]):
         package = entry["package"]
-        ids = tuple(text_field(vuln["id"]) for vuln in json_array(entry.get("vulnerabilities", [])))
+        vulns = json_array(entry.get("vulnerabilities", []))
+        ids = tuple(text_field(vuln["id"]) for vuln in vulns)
+        aliases = tuple(
+            text_field(alias) for vuln in vulns for alias in json_array(vuln.get("aliases") or [])
+        )
         name = text_field(package["name"])
         ecosystem = package.get("ecosystem")
         version = package.get("version")
         if not isinstance(version, str) or not version.strip():
             raise ValueError(f"{name}: missing or invalid version")
-        yield Package(name, version, ids, ecosystem)
+        yield Package(name, version, ids, ecosystem, aliases)
 
 
 def json_array(value: object) -> list:
@@ -1042,7 +1047,7 @@ def self_test(scanner: Path, cache: Path, today: datetime.date) -> None:
             ("dated", RED_VERSION, dated),
         ):
             rc, package = planted_scan(scanner, cache, root, label, version, config)
-            if PLANTED_IDS.intersection(package.ids):
+            if PLANTED_IDS.intersection(package.ids + package.aliases):
                 raise ScanError(f"planted {label} scan reported the known certifi advisory")
             if bool(package.ids) != (rc == 1):
                 raise ScanError(f"planted {label} scan exit {rc} disagrees with the report")

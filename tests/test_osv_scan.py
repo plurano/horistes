@@ -1109,6 +1109,38 @@ def test_planted_advisories(
             osv_scan.self_test(scanner, tmp_path, TODAY)
 
 
+@pytest.mark.parametrize("case", ["green", "dated"])
+@pytest.mark.parametrize(
+    ("aliases", "error"),
+    [
+        (["PYSEC-2026-4320"], "known certifi advisory"),
+        (["CVE-2026-1", "GHSA-6q48-6c7w-9gw2"], "known certifi advisory"),
+        (["CVE-2026-1"], "exit 0 disagrees"),
+        (None, "exit 0 disagrees"),
+        ([1], "unreadable scanner JSON"),
+        ("PYSEC-2026-4320", "unreadable scanner JSON"),
+    ],
+)
+def test_planted_advisory_under_another_id(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, aliases: object, error: str
+) -> None:
+    """Read the aliases from the scanner JSON: the same advisory may carry another ID."""
+    original = osv_scan.read_report
+
+    def report(path: Path) -> dict[Path, list[osv_scan.Package]]:
+        """Add one finding to the selected case before the real reader parses the file."""
+        if path.name == f"{case}.json":
+            data = json.loads(path.read_text(encoding="utf-8"))
+            finding = {"id": "OTHER-1", "aliases": aliases}
+            data["results"][0]["packages"][0]["vulnerabilities"] = [finding]
+            path.write_text(json.dumps(data), encoding="utf-8")
+        return original(path)
+
+    monkeypatch.setattr(osv_scan, "read_report", report)
+    with pytest.raises(osv_scan.ScanError, match=rf"planted {case}.*{error}"):
+        osv_scan.self_test(stub(tmp_path), tmp_path, TODAY)
+
+
 @pytest.mark.parametrize(
     ("version", "reason"),
     [
