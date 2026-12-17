@@ -1074,93 +1074,53 @@ def test_planted_self_test_refuses_a_red_case_with_rc_zero(tmp_path: Path) -> No
 
 @pytest.mark.parametrize("case", ["green", "dated"])
 @pytest.mark.parametrize(
-    ("rc", "ids", "error"),
-    [
-        (1, ("OTHER-1",), None),
-        (1, ("PYSEC-2026-4320",), "known certifi advisory"),
-        (1, ("OTHER-1", "GHSA-6q48-6c7w-9gw2"), "known certifi advisory"),
-        (0, ("OTHER-1",), "exit 0 disagrees"),
-        (1, (), "exit 1 disagrees"),
-    ],
+    ("rc", "ids"), [(1, ("OTHER-1",)), (1, ("PYSEC-2026-4320",)), (0, ("OTHER-1",)), (1, ())]
 )
-def test_planted_advisories(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    case: str,
-    rc: int,
-    ids: tuple[str, ...],
-    error: str | None,
+def test_planted_self_test_refuses_any_other_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, rc: int, ids: tuple[str, ...]
 ) -> None:
-    """Allow unrelated findings only when the scanner reports a consistent exit code."""
+    """The fixed release and the dated exception must come back clean, whatever name is found."""
     original = osv_scan.planted_scan
 
     def report(scanner, cache, root, label, version, config):
         """Replace only the selected case, leaving the red control intact."""
         if label == case:
-            findings = tuple(frozenset({name}) for name in ids)
-            return rc, osv_scan.Package("certifi", version, ids, "PyPI", findings)
+            return rc, osv_scan.Package("certifi", version, ids, "PyPI")
         return original(scanner, cache, root, label, version, config)
 
     monkeypatch.setattr(osv_scan, "planted_scan", report)
-    scanner = stub(tmp_path)
-    if error is None:
-        osv_scan.self_test(scanner, tmp_path, TODAY)
-    else:
-        with pytest.raises(osv_scan.ScanError, match=rf"planted {case}.*{error}"):
-            osv_scan.self_test(scanner, tmp_path, TODAY)
+    with pytest.raises(osv_scan.ScanError, match=f"planted {case} scan must exit 0 without"):
+        osv_scan.self_test(stub(tmp_path), tmp_path, TODAY)
 
 
-KNOWN = "known certifi advisory"
-PYSEC, GHSA = "PYSEC-2026-4320", "GHSA-6q48-6c7w-9gw2"
-
-
-@pytest.mark.parametrize("case", ["green", "dated"])
-@pytest.mark.parametrize(
-    ("red", "found", "error"),
-    [
-        pytest.param([(PYSEC, [])], ("X", [PYSEC]), KNOWN, id="alias"),
-        pytest.param([(PYSEC, [])], ("X", ["CVE-1", GHSA]), KNOWN, id="second-alias"),
-        pytest.param([(PYSEC, ["X"])], ("X", []), KNOWN, id="alias-in-red-only"),
-        pytest.param([(PYSEC, ["CVE-1"])], ("X", ["CVE-1"]), KNOWN, id="shared-alias"),
-        pytest.param(
-            [("X", ["Y"]), ("Y", ["CVE-1"]), (PYSEC, ["CVE-1"])], ("X", None), KNOWN, id="chain"
-        ),
-        pytest.param([(PYSEC, ["CVE-1"]), ("X", [])], ("X", ["CVE-2"]), None, id="unrelated"),
-        pytest.param([(PYSEC, [])], ("X", [1]), "unreadable scanner JSON", id="number"),
-        pytest.param([(PYSEC, [])], ("X", PYSEC), "unreadable scanner JSON", id="text"),
-        pytest.param([(PYSEC, [])], ("X", False), "unreadable scanner JSON", id="false"),
-    ],
-)
-def test_planted_advisory_under_another_name(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    case: str,
-    red: list[tuple[str, object]],
-    found: tuple[str, object],
-    error: str | None,
+def test_planted_scans_hold_only_the_planted_advisory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Any name that the red report ties to the planted advisory counts as the advisory."""
+    """A new advisory for a planted release, or a new alias, must not reach the self-test."""
+    scanner = stub(tmp_path)
+    affected = [{"package": {"name": "certifi", "ecosystem": "PyPI"}, "versions": []}]
+    affected[0]["versions"] = [osv_scan.RED_VERSION, osv_scan.GREEN_VERSION]
+    records = [
+        {"id": "PYSEC-2026-4320", "affected": affected},
+        {"id": "GHSA-6q48-6c7w-9gw2", "affected": affected},
+        {"id": "PYSEC-2027-1", "aliases": ["PYSEC-2026-4320"], "affected": affected},
+        {"id": "GHSA-aaaa-bbbb-cccc", "affected": affected},
+    ]
+    with zipfile.ZipFile(tmp_path / osv_scan.DATABASE, "w") as zipped:
+        for record in records:
+            zipped.writestr(f"{record['id']}.json", json.dumps(record))
+    seen = {}
     original = osv_scan.run_scanner
 
     def scan(scanner, cache, config, locks, output):
-        """Put the planted findings into the scanner JSON before the real reader parses it."""
-        rc, sources = original(scanner, cache, config, locks, output)
-        findings = {"red.json": red, f"{case}.json": [found]}.get(output.name)
-        if findings is None:
-            return rc, sources
-        data = json.loads(output.read_text(encoding="utf-8"))
-        data["results"][0]["packages"][0]["vulnerabilities"] = [
-            {"id": name, "aliases": aliases} for name, aliases in findings
-        ]
-        output.write_text(json.dumps(data), encoding="utf-8")
-        return 1, osv_scan.read_report(output)
+        """Record the IDs that the scanner could report in each planted case."""
+        with zipfile.ZipFile(cache / osv_scan.DATABASE) as zipped:
+            seen[output.stem] = {json.loads(zipped.read(name))["id"] for name in zipped.namelist()}
+        return original(scanner, cache, config, locks, output)
 
     monkeypatch.setattr(osv_scan, "run_scanner", scan)
-    if error is None:
-        osv_scan.self_test(stub(tmp_path), tmp_path, TODAY)
-    else:
-        with pytest.raises(osv_scan.ScanError, match=rf"planted {case}.*{error}"):
-            osv_scan.self_test(stub(tmp_path), tmp_path, TODAY)
+    osv_scan.self_test(scanner, tmp_path, TODAY)
+    assert seen == dict.fromkeys(("red", "green", "dated"), set(osv_scan.PLANTED_IDS))
 
 
 @pytest.mark.parametrize(
@@ -1259,14 +1219,9 @@ def test_proof_double_matches_each_release(tmp_path: Path) -> None:
     config.write_bytes(b"")
     rc, results = osv_scan.run_scanner(scanner, cache, config, locks, tmp_path / "proof.json")
     assert rc == 1
-    found = {number: (f"LIST-{number}", f"RANGE-{number}") for number in "12"}
     assert results == {
-        path: [
-            osv_scan.Package(
-                "certifi", n, found[n], "PyPI", tuple(frozenset({i}) for i in found[n])
-            )
-        ]
-        for path, n in ((first, "1"), (second, "2"))
+        first: [osv_scan.Package("certifi", "1", ("LIST-1", "RANGE-1"), "PyPI")],
+        second: [osv_scan.Package("certifi", "2", ("LIST-2", "RANGE-2"), "PyPI")],
     }
 
 

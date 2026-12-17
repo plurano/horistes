@@ -520,7 +520,6 @@ class Package:
     version: str
     ids: tuple[str, ...]
     ecosystem: str | None
-    findings: tuple[frozenset[str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -546,26 +545,17 @@ class Lockfile:
         return f"requirements.txt:{self.path}"
 
 
-def finding_names(vuln: dict) -> frozenset[str]:
-    """Return the ID and the aliases of one finding; all of them name the same vulnerability."""
-    aliases = vuln.get("aliases")
-    aliases = [] if aliases is None else json_array(aliases)
-    return frozenset(text_field(name) for name in (vuln["id"], *aliases))
-
-
 def packages_in(source: dict) -> Iterator[Package]:
     """Retain the reported ecosystem for per-file validation, including missing values."""
     for entry in json_array(source["packages"]):
         package = entry["package"]
-        vulns = json_array(entry.get("vulnerabilities", []))
-        ids = tuple(text_field(vuln["id"]) for vuln in vulns)
-        findings = tuple(finding_names(vuln) for vuln in vulns)
+        ids = tuple(text_field(vuln["id"]) for vuln in json_array(entry.get("vulnerabilities", [])))
         name = text_field(package["name"])
         ecosystem = package.get("ecosystem")
         version = package.get("version")
         if not isinstance(version, str) or not version.strip():
             raise ValueError(f"{name}: missing or invalid version")
-        yield Package(name, version, ids, ecosystem, findings)
+        yield Package(name, version, ids, ecosystem)
 
 
 def json_array(value: object) -> list:
@@ -1019,14 +1009,18 @@ def require_undated_refusal(day: datetime.date, today: datetime.date) -> None:
 def planted_scan(
     scanner: Path, cache: Path, root: Path, label: str, version: str, config: bytes
 ) -> tuple[int, Package]:
-    """Exercise the prepared PyPI data for a single planted certifi pin."""
+    """Scan one planted certifi pin against nothing but the planted advisory.
+
+    A later advisory for either release can then neither fail nor hide a case.
+    """
     lock = Lockfile(root / f"{label}.txt", "requirements.txt")
     lock.path.write_text(f"certifi=={version}\n", encoding="utf-8")
     explicit = root / f"{label}.toml"
     explicit.write_bytes(config)
     try:
         prepared = root / label
-        prepare_database(prepared, checked_advisories(cache / DATABASE), {("certifi", version)})
+        known = (a for a in checked_advisories(cache / DATABASE) if a["id"] in PLANTED_IDS)
+        prepare_database(prepared, known, {("certifi", version)}, label="Planted")
         rc, results = run_scanner(scanner, prepared, explicit, [lock], root / f"{label}.json")
         require_coverage([lock], results)
         packages = results[lock.path]
@@ -1037,16 +1031,7 @@ def planted_scan(
     return rc, packages[0]
 
 
-def planted_names(red: Package) -> frozenset[str]:
-    """Collect every name that the red report ties to the planted advisory, in any direction."""
-    names = PLANTED_IDS
-    for _ in red.findings:
-        names = names.union(*(found for found in red.findings if names & found))
-    return names
-
-
 def self_test(scanner: Path, cache: Path, today: datetime.date) -> None:
-    """Check the planted advisory independently of other findings in the database."""
     day = today + datetime.timedelta(days=1)
     dated = planted_exception(day, dated=True)
     validate_config(dated, today)
@@ -1055,16 +1040,13 @@ def self_test(scanner: Path, cache: Path, today: datetime.date) -> None:
         rc, red = planted_scan(scanner, cache, root, "red", RED_VERSION, b"")
         if rc != 1 or not PLANTED_IDS.intersection(red.ids):
             raise ScanError("planted red scan must exit 1 with the known certifi advisory")
-        planted = planted_names(red)
         for label, version, config in (
             ("green", GREEN_VERSION, b""),
             ("dated", RED_VERSION, dated),
         ):
             rc, package = planted_scan(scanner, cache, root, label, version, config)
-            if any(planted & found for found in package.findings):
-                raise ScanError(f"planted {label} scan reported the known certifi advisory")
-            if bool(package.ids) != (rc == 1):
-                raise ScanError(f"planted {label} scan exit {rc} disagrees with the report")
+            if rc != 0 or package.ids:
+                raise ScanError(f"planted {label} scan must exit 0 without findings")
     require_undated_refusal(day, today)
     sys.stdout.write("OSV self-test passed (red, green, dated and undated exceptions).\n")
 

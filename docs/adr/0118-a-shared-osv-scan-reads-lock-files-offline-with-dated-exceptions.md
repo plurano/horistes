@@ -51,10 +51,10 @@ selection still goes through the scanner and inventory check.
 
 ### Check the scanner and the caller
 
-Planted certifi scans must find the known advisory on the vulnerable release
-and omit it on the newer release and under a dated exception. Every ID and
-alias that the first scan ties to it counts. Other findings are allowed when
-the exit code agrees with the report. The checker must reject an undated
+Planted certifi scans use a database that holds only the known advisory. They
+must find it on the vulnerable release and find nothing on the newer release
+and under a dated exception. A later advisory for either release cannot fail
+the self-test or hide a missed finding. The checker must reject an undated
 exception.
 
 For each caller pin, prepare two synthetic advisories through
