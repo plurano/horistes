@@ -101,6 +101,7 @@ record that supersedes it.
 | [0095](0095-pull-requests-check-the-full-sign-off-ident.md) | 2026-11-17 | Pull requests check the full sign-off ident | Accepted |
 | [0096](0096-the-release-labels-module-leaves-the-release-step.md) | 2026-11-19 | The release labels module leaves the release step | Accepted |
 | [0098](0098-the-release-fan-out-runs-in-its-own-workflow-run.md) | 2026-11-20 | The release fan-out runs in its own workflow run | Accepted |
+| [0099](0099-non-major-updates-wait-for-a-weekly-batch-per-manager.md) | 2026-11-20 | Non-major updates wait for a weekly batch per manager | Accepted |
 | [0100](0100-release-off-follows-a-moved-repository.md) | 2026-11-20 | Release-off follows a moved repository | Accepted |
 | [0105](0105-the-train-asks-the-update-bot-to-recreate-an-unsigned-update.md) | 2026-11-21 | The train asks the update bot to recreate an unsigned update | Accepted |
 | [0106](0106-the-train-cancels-queued-runs-on-a-held-draft.md) | 2026-11-21 | The train cancels queued runs on a held draft | Accepted |
@@ -115,3 +116,4 @@ record that supersedes it.
 | [0122](0122-the-train-disarms-an-armed-pull-request-a-hold-label-covers.md) | 2026-12-10 | The train disarms an armed pull request a hold label covers | Accepted |
 | [0123](0123-a-release-please-caller-sets-the-issues-scope-and-reads-prs-created.md) | 2026-12-12 | A release-please caller sets the issues scope and reads prs_created | Accepted |
 | [0124](0124-the-train-resolves-required-status-per-repository.md) | 2026-12-12 | The train resolves required status per repository | Accepted |
+| [0125](0125-check-renovate-defaults-against-upstream.md) | 2026-12-16 | Check Renovate defaults against upstream | Accepted |

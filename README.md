@@ -226,6 +226,31 @@ the head, a reviewed range ending at the head, or a later pause summary naming
 the full head as last reviewed commit
 ([ADR-0093](docs/adr/0093-a-person-commit-ends-the-dependency-exemption.md)).
 
+Review settling holds a pull request while a `COMMENTED` or `CHANGES_REQUESTED`
+head review that is not a response is at or after the last push or response
+([ADR-0067](docs/adr/0067-the-train-settles-reviews-before-landing.md)).
+On a person's pull request, reviews by the author are responses and reviews by
+anyone else can hold. On an app pull request, only a person's approval, or a
+person's `COMMENTED` review with an empty body whose comments are all fetched
+thread replies, is a response; any other review can hold
+([ADR-0081](docs/adr/0081-a-person-review-answers-an-app-pull-request.md)).
+Every such review counts, including a bot follow-up that only replies inside a
+thread the author already resolved and raises nothing new. The train query
+reads no thread state, and the forge's GraphQL API gives no time at which a
+thread was resolved, so the train cannot tell such a follow-up from a new
+finding. The sweep summary then shows `review settle: review at <time> on head,
+last response at <time>`. To clear it, on a person's pull request the author
+posts one closing reply in that thread on the same head, with no new claim,
+question or mention, so the bot has nothing to answer; on an app pull request a
+person posts that reply with the same constraints, and it must arrive as a
+`COMMENTED` review with an empty body whose comments are all thread replies the
+train query fetched in full (`_thread_replies_only` in `tools/review_state.py`).
+The reply moves the last response past the follow-up; a
+further bot review on the head holds again.
+`test_planted_review_settle_holds_unaddressed_review` and
+`test_planted_review_settle_allows_after_reply` in `tests/test_merge_train.py`
+cover both sides.
+
 Review settling and the dependency exemption live in `tools/review_state.py`;
 the generated rules import them to keep the workflow step below its script cap.
 Every workflow run step has a conservative 4000-field guard
@@ -295,6 +320,7 @@ the landing, and the queue holds each pull request on its own only with its
 | `actions/verified-download/action.yml` | bounded, digest-verified release download over HTTPS; a failed `github.com` release download falls back to `gh release download` ([ADR-0058](docs/adr/0058-shared-installer-actions.md), [ADR-0071](docs/adr/0071-a-failed-release-download-falls-back-to-the-forge-api.md)) | `url` (required); `sha256` (required); `output` (required); `max-bytes` (default `33554432`); `timeout-seconds` (default `120`) | `lib` (absolute path of `verified-download.sh`) | host of `url` (HTTPS only); `api.github.com` on the fallback |
 | `actions/install-gitleaks/action.yml` | installs pinned Gitleaks release binary after SHA-256 verification on Linux/x86_64 ([ADR-0058](docs/adr/0058-shared-installer-actions.md), [ADR-0071](docs/adr/0071-a-failed-release-download-falls-back-to-the-forge-api.md)) | `version` (required, no leading `v`); `sha256` (required); `install-dir` (required) | `path` (absolute path of installed `gitleaks` binary) | `github.com`; `api.github.com` on the fallback |
 | `actions/rust-mutation/action.yml` | runs the installed `cargo-mutants` on changed Rust lines and writes the counts and missed mutants to the step summary | `base-sha` and `head-sha` (required; both commits and their merge base must be available in the checkout) | none | Cargo dependency sources used by the consumer build |
+| `actions/docker-hub-mirror/action.yml` | merges a pull-through mirror into `/etc/docker/daemon.json` and restarts Docker so `docker.io` pulls go through the mirror, preserving existing daemon settings | `mirror` (default empty: the script's default `https://mirror.gcr.io`) | none | host of `mirror` and the runner's Docker daemon (`sudo`, Linux only; skips on other runners or without `docker`) |
 
 ## Layout
 
@@ -735,6 +761,7 @@ and reports to the forge's code scanning ([ADR-0043](docs/adr/0043-codeql-report
 | base | `config:recommended` |
 | commits of the bot | carry the sign-off line (`:gitSignOff`) |
 | waiting time after a release | three days; none for a fix of a known vulnerability, own releases or container image digest updates; forks of outside projects keep three days |
+| update batching | non-major updates (including pin updates) share one weekly batch per manager (Monday before 04:00 UTC); outside that window Renovate changes an open batch branch only after a requested rebase or when the branch is selected, on the Dependency Dashboard or in the global `checkedBranches` option, while the merge train may still merge the default branch into it; a repository rule that names its own group keeps its own branch; a rule with a templated group name such as `{{manager}} tooling` sets its own `groupSlug`. A major update and an own release stay their own proposals; a vulnerability fix stays its own proposal (`batch_problems`, `consumer_group_problems`, `templated_group_slug_problems`, `test_planted_batch_f_vulnerability_group_is_refused`, and `test_a_vulnerability_fix_skips_the_waiting_time` in `tests/test_update_bot.py`; [ADR-0099](docs/adr/0099-non-major-updates-wait-for-a-weekly-batch-per-manager.md)). |
 | merge by the bot | never |
 | after a Go module update | `go mod tidy` (`gomodTidy`) |
 | pull request body | Shared preset: `prHeader` adds a neutral description and checklist that names no command (`neutral_header_problems` in `tests/test_update_bot.py`; [ADR-0121](docs/adr/0121-the-shared-update-header-names-no-command.md)). This repository sets its own `prHeader` in `renovate.json` so the header matches `.github/pull_request_template.md` (`pr_header_problems`). Every box stays unticked; every heading carries text beyond blanks and HTML comments. |

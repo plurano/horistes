@@ -17,13 +17,16 @@ forge or starts the bot; a planted case shows what each check refuses.
 
 from __future__ import annotations
 
+import ast
 import copy
 import json
 import re
 import shlex
+from pathlib import Path
 
 import pytest
 from conftest import ROOT, TRAIN_BOT
+from renovate_defaults import MAX_FACTS
 
 CONFIG = json.loads((ROOT / "renovate.json").read_text(encoding="utf-8"))
 PRESET = json.loads((ROOT / "default.json").read_text(encoding="utf-8"))
@@ -39,6 +42,8 @@ MD_HEADING = re.compile(r"^ {0,3}#{1,6}(?:[ \t]|$)")
 # Markdown hides a comment left open to the end of the text as well.
 HTML_COMMENT = re.compile(r"<!--.*?(?:-->|\Z)", re.DOTALL)
 PLANTED_PRESET = "tests/fixtures/update-bot/planted-preset.json"
+DEFAULTS_FILE = ROOT / "tests/fixtures/update-bot/renovate-defaults.json"
+RENOVATE_FACTS = json.loads(DEFAULTS_FILE.read_text(encoding="utf-8"))["facts"]
 SYNCED = json.loads((ROOT / "settings-sync.json").read_text(encoding="utf-8"))
 PLANTED_SYNCED = "tests/fixtures/update-bot/planted-settings-sync.json"
 # Without a file name Renovate reads `default.json` of the named repository.
@@ -72,6 +77,11 @@ RULE = {
     "matchPackageNames",
     "minimumReleaseAge",
     "prBodyNotes",
+    # Shared batching and the later own-release exceptions belong in the preset.
+    "groupName",
+    "groupSlug",
+    "schedule",
+    "updateNotScheduled",
 }
 # The fleet organisations whose own releases wait for no release age.
 ORGS = (
@@ -269,6 +279,45 @@ def outside_settings_sync(preset: dict) -> list[str]:
 MAX_RULES = 50
 MAX_PATTERNS = 50
 
+# Fixed probes cover each manager, all non-major boundaries, and own releases.
+BATCH_SCHEDULE = ["* 0-3 * * 1"]
+BATCH_OUTSIDE = (
+    ("github-actions", "github-tags", "actions/checkout", "digest"),
+    ("pip-compile", "pypi", "ruff", "patch"),
+    ("gomod", "go", "golang.org/x/net", "minor"),
+    ("npm", "npm", "@types/node", "pin"),
+    ("dockerfile", "docker", "docker.io/library/python", "digest"),
+    ("custom.regex", "github-release-attachments", "rhysd/actionlint", "patch"),
+    ("github-actions", "github-tags", "actions/checkout", "pinDigest"),
+)
+# The pinDigest row is a boundary that majors do not repeat.
+BATCH_MAJOR = BATCH_OUTSIDE[:-1]
+BATCH_OWN = (
+    ("github-actions", "github-tags", "plurano/horistes", "digest"),
+    ("gomod", "go", "github.com/golusoris/x", "minor"),
+    ("dockerfile", "docker", "ghcr.io/vmafx/img", "digest"),
+    ("npm", "npm", "@jellysin/pkg", "patch"),
+    ("github-actions", "github-tags", "lusoris/llama-swap", "minor"),
+)
+BATCH_CASES = (
+    *(
+        (
+            f"outside:{manager}:{kind}",
+            (manager, source, package, kind),
+            (f"{manager} non-major", BATCH_SCHEDULE),
+        )
+        for manager, source, package, kind in BATCH_OUTSIDE
+    ),
+    *(
+        (f"major:{manager}", (manager, source, package, "major"), (None, None))
+        for manager, source, package, _ in BATCH_MAJOR
+    ),
+    *(
+        (f"own:{source}:{package}", (manager, source, package, kind), (None, []))
+        for manager, source, package, kind in BATCH_OWN
+    ),
+)
+
 
 def _glob_to_regex(glob: str) -> str:
     """Convert a segment-aware Renovate glob pattern to an anchored regex."""
@@ -348,6 +397,299 @@ def release_age(
         if "minimumReleaseAge" in rule:
             current_age = rule["minimumReleaseAge"]
     return current_age
+
+
+def _batch_rule_matches(
+    rule: dict, manager: str, datasource: str, package: str, update_type: str
+) -> bool:
+    """Match the selectors used by the batching and own-release rules."""
+    fields = (
+        ("matchManagers", manager),
+        ("matchDatasources", datasource),
+        ("matchUpdateTypes", update_type),
+    )
+    return all(value in rule.get(key, [value]) for key, value in fields) and patterns_match(
+        rule.get("matchPackageNames", ["*"]), package
+    )
+
+
+def batch(
+    preset: dict, manager: str, datasource: str, package: str, update_type: str
+) -> tuple[str | None, list | None]:
+    """Emulate later matching rules overriding groupName and schedule.
+
+    Like release_age, skip rules carrying enabled: the preset uses it only
+    to switch updates off.
+    """
+    rules = preset.get("packageRules", [])
+    if len(rules) > MAX_RULES:
+        raise ValueError(f"preset has {len(rules)} packageRules, at most {MAX_RULES} supported")
+    current = {}
+    for rule in rules[:MAX_RULES]:
+        if "enabled" in rule:
+            continue
+        if not _batch_rule_matches(rule, manager, datasource, package, update_type):
+            continue
+        for key in ("groupName", "schedule"):
+            if key in rule:
+                current[key] = rule[key]
+    group = current.get("groupName")
+    if group is not None:
+        group = group.replace("{{manager}}", manager)
+    return group, current.get("schedule")
+
+
+def batch_problems(preset: dict) -> list[str]:
+    """Named dependencies whose batching differs from the fixed probe table."""
+    return [
+        name for name, dependency, expected in BATCH_CASES if batch(preset, *dependency) != expected
+    ]
+
+
+def _branch_defaults(update_type: str) -> dict:
+    """Apply global facts and only the defaults for this update type."""
+    if len(RENOVATE_FACTS) > MAX_FACTS:
+        raise ValueError(f"expected at most {MAX_FACTS} facts")
+    defaults = {}
+    for path in list(RENOVATE_FACTS)[:MAX_FACTS]:
+        kind, _, key = path.rpartition(".")
+        if not kind or kind == update_type:
+            defaults[key] = RENOVATE_FACTS[path]["value"]
+    return defaults
+
+
+_SLUGIFY_REMOVE = re.compile(r"[^\w\s$*_+~.()\'\"!\-:@]+")
+_SLUGIFY_MAPPED = frozenset("$%&<>|")
+
+
+def _slugify(text: str) -> str:
+    """Match slugify 1.6.9 with ``lower: true`` on ASCII text it does not map.
+
+    slugify first replaces ``$ % & < > |`` and non-ASCII letters through its
+    charMap (``$`` becomes ``dollar``); such text is refused, not guessed.
+    """
+    if not text.isascii() or _SLUGIFY_MAPPED.intersection(text):
+        raise ValueError(f"slugify maps a character of {text!r}; measure it first")
+    cleaned = _SLUGIFY_REMOVE.sub("", text)
+    return re.sub(r"\s+", "-", cleaned.strip()).lower()
+
+
+def _branch_topic(manager: str, group_name: str | None, group_slug: str | None) -> str | None:
+    """Lower-case branch topic from Renovate groupName / groupSlug template fields."""
+    if group_name is None:
+        return None
+    resolved_name = group_name.replace("{{manager}}", manager)
+    if group_slug is not None:
+        raw = group_slug.replace("{{{groupName}}}", resolved_name).replace("{{manager}}", manager)
+    else:
+        raw = resolved_name
+    return _slugify(raw)
+
+
+def batch_branch(
+    preset: dict, manager: str, datasource: str, package: str, update_type: str
+) -> tuple[str | None, bool]:
+    """Emulate update-type defaults, then later rules, for branch topic and updateNotScheduled."""
+    rules = preset.get("packageRules", [])
+    if len(rules) > MAX_RULES:
+        raise ValueError(f"preset has {len(rules)} packageRules, at most {MAX_RULES} supported")
+    current: dict = _branch_defaults(update_type)
+    for rule in rules[:MAX_RULES]:
+        if "enabled" in rule:
+            continue
+        if not _batch_rule_matches(rule, manager, datasource, package, update_type):
+            continue
+        # Replace the slug before merging a matching rule (ADR-0099).
+        replace_slug = (
+            bool(current.get("groupSlug"))
+            and bool(rule.get("groupName"))
+            and not rule.get("groupSlug")
+        )
+        for key in ("groupName", "groupSlug", "updateNotScheduled"):
+            if key in rule:
+                current[key] = rule[key]
+        if replace_slug:
+            current["groupSlug"] = _slugify(str(rule["groupName"]))
+    topic = _branch_topic(manager, current.get("groupName"), current.get("groupSlug"))
+    return topic, bool(current["updateNotScheduled"])
+
+
+BATCH_BRANCH_POSITIVE = (
+    ("pin-npm", ("npm", "npm", "@types/node", "pin"), ("npm-non-major", False)),
+    (
+        "pin-github-actions",
+        ("github-actions", "github-tags", "actions/checkout", "pin"),
+        ("github-actions-non-major", False),
+    ),
+    (
+        "pindigest-github-actions",
+        ("github-actions", "github-tags", "actions/checkout", "pinDigest"),
+        ("github-actions-non-major", False),
+    ),
+    (
+        "patch-pip-compile",
+        ("pip-compile", "pypi", "ruff", "patch"),
+        ("pip-compile-non-major", False),
+    ),
+)
+
+BATCH_BRANCH_OUTSIDE_FLAG = tuple(
+    (
+        f"outside-flag:{manager}:{kind}",
+        (manager, source, package, kind),
+        (f"{manager}-non-major", False),
+    )
+    for manager, source, package, kind in BATCH_OUTSIDE
+)
+
+BATCH_BRANCH_BOUNDARY = (
+    (
+        "major-github-actions",
+        ("github-actions", "github-tags", "actions/checkout", "major"),
+        (None, True),
+    ),
+    ("own-pin-npm", ("npm", "npm", "@jellysin/pkg", "pin"), (None, False)),
+)
+
+BATCH_BRANCH_CASES = (
+    *BATCH_BRANCH_POSITIVE,
+    *BATCH_BRANCH_OUTSIDE_FLAG,
+    *BATCH_BRANCH_BOUNDARY,
+)
+
+
+def batch_branch_problems(preset: dict) -> list[str]:
+    """Named probes whose branch topic or updateNotScheduled differ from the fixed table."""
+    return [
+        name
+        for name, dependency, expected in BATCH_BRANCH_CASES
+        if batch_branch(preset, *dependency) != expected
+    ]
+
+
+def layered(preset: dict, repository_rules: list[dict]) -> dict:
+    """Deep copy of the preset with repository package rules appended after the preset's."""
+    merged = copy.deepcopy(preset)
+    merged["packageRules"] = [*merged.get("packageRules", []), *repository_rules]
+    return merged
+
+
+_OWN_GROUP_RULE = [{"matchPackageNames": ["left-pad"], "groupName": "npm tooling"}]
+_OWN_GROUP_SLUG_RULE = [
+    {"matchPackageNames": ["left-pad"], "groupName": "npm tooling", "groupSlug": "tooling"}
+]
+_OWN_GROUP_NULL_RULE = [{"matchPackageNames": ["left-pad"], "groupName": None}]
+_TEMPLATED_GROUP_RULE = [
+    {
+        "matchPackageNames": ["left-pad", "golang.org/x/text"],
+        "groupName": "{{manager}} tooling",
+    }
+]
+_TEMPLATED_GROUP_SLUG_RULE = [
+    {
+        "matchPackageNames": ["left-pad", "golang.org/x/text"],
+        "groupName": "{{manager}} tooling",
+        "groupSlug": "{{manager}}-tooling",
+    }
+]
+
+CONSUMER_GROUP_CASES = (
+    ("own-group-minor", _OWN_GROUP_RULE, ("npm", "npm", "left-pad", "minor"), "npm-tooling"),
+    ("own-group-pin", _OWN_GROUP_RULE, ("npm", "npm", "left-pad", "pin"), "npm-tooling"),
+    (
+        "other-package-keeps-batch",
+        _OWN_GROUP_RULE,
+        ("npm", "npm", "@types/node", "minor"),
+        "npm-non-major",
+    ),
+    (
+        "own-group-with-own-slug",
+        _OWN_GROUP_SLUG_RULE,
+        ("npm", "npm", "left-pad", "minor"),
+        "tooling",
+    ),
+    ("own-group-null", _OWN_GROUP_NULL_RULE, ("npm", "npm", "left-pad", "minor"), None),
+    (
+        "templated-group-without-slug-npm",
+        _TEMPLATED_GROUP_RULE,
+        ("npm", "npm", "left-pad", "minor"),
+        "manager-tooling",
+    ),
+    (
+        "templated-group-without-slug-gomod",
+        _TEMPLATED_GROUP_RULE,
+        ("gomod", "go", "golang.org/x/text", "minor"),
+        "manager-tooling",
+    ),
+    (
+        "templated-group-with-slug-npm",
+        _TEMPLATED_GROUP_SLUG_RULE,
+        ("npm", "npm", "left-pad", "minor"),
+        "npm-tooling",
+    ),
+    (
+        "templated-group-with-slug-gomod-pin",
+        _TEMPLATED_GROUP_SLUG_RULE,
+        ("gomod", "go", "golang.org/x/text", "pin"),
+        "gomod-tooling",
+    ),
+    (
+        "other-package-pin-keeps-batch",
+        _OWN_GROUP_RULE,
+        ("npm", "npm", "@types/node", "pin"),
+        "npm-non-major",
+    ),
+)
+
+BRANCH_TOPIC_CASES = (
+    ("preset-minor", "{{manager}}-non-major", "{{manager}} non-major", "npm", "npm-non-major"),
+    ("preset-pin", "{{manager}}-non-major", "{{manager}} non-major", "npm", "npm-non-major"),
+    (
+        "manager-slug-consumer-group",
+        "{{manager}}-non-major",
+        "npm tooling",
+        "npm",
+        "npm-non-major",
+    ),
+    ("compiled-slug-minor", "{{{groupName}}}", "{{manager}} non-major", "npm", "npm-non-major"),
+    ("compiled-slug-pin", "{{{groupName}}}", "{{manager}} non-major", "npm", "npm-non-major"),
+    (
+        "compiled-slug-pindigest-gh",
+        "{{{groupName}}}",
+        "{{manager}} non-major",
+        "github-actions",
+        "github-actions-non-major",
+    ),
+    ("consumer-group-minor", "{{{groupName}}}", "npm tooling", "npm", "npm-tooling"),
+    ("consumer-group-pin", "{{{groupName}}}", "npm tooling", "npm", "npm-tooling"),
+    ("pin-type-default-slug", "pin-dependencies", "Pin Dependencies", "npm", "pin-dependencies"),
+    (
+        "consumer-pin-keeps-type-slug",
+        "pin-dependencies",
+        "npm tooling",
+        "npm",
+        "pin-dependencies",
+    ),
+)
+
+
+def consumer_group_problems(preset: dict) -> list[str]:
+    """Layered consumer rules whose batch branch topic differs from the fixed table."""
+    return [
+        name
+        for name, rules, dependency, expected in CONSUMER_GROUP_CASES
+        if batch_branch(layered(preset, rules), *dependency)[0] != expected
+    ]
+
+
+def templated_group_slug_problems(preset: dict) -> list[str]:
+    """Package rules with a templated groupName and no truthy groupSlug."""
+    problems: list[str] = []
+    for index, rule in enumerate(preset.get("packageRules", [])):
+        group_name = rule.get("groupName")
+        if isinstance(group_name, str) and "{{" in group_name and not rule.get("groupSlug"):
+            problems.append(f"packageRules[{index}]")
+    return problems
 
 
 def disabled_package_rules(
@@ -1321,6 +1663,295 @@ def test_planted_makefile_tool_pin_is_not_read(old, new):
     assert matches == []
 
 
+def _literal_entries(node: ast.AST):
+    """Yield option keys assigned literal values or given literal fallbacks."""
+    match node:
+        case ast.Dict(keys=keys, values=values):
+            for key, value in zip(keys, values, strict=True):
+                if isinstance(key, ast.Constant) and isinstance(value, ast.Constant):
+                    yield key.value
+        case ast.keyword(arg=key, value=ast.Constant()):
+            yield key
+        case ast.Assign(
+            targets=[ast.Subscript(slice=ast.Constant(value=key))], value=ast.Constant()
+        ):
+            yield key
+        case ast.Call(
+            func=ast.Attribute(attr="get" | "setdefault"),
+            args=[ast.Constant(value=key), ast.Constant()],
+        ):
+            yield key
+
+
+def _inline_defaults(source: str) -> set[str]:
+    """Follow local helpers and constants reachable from batch_branch, excluding test data."""
+    definitions = {}
+    for statement in ast.parse(source).body:
+        match statement:
+            case ast.FunctionDef(name=name) | ast.Assign(targets=[ast.Name(id=name)]):
+                definitions[name] = statement
+            case ast.AnnAssign(target=ast.Name(id=name)):
+                definitions[name] = statement
+    keys = {path.rsplit(".", 1)[-1] for path in RENOVATE_FACTS}
+    pending = {"batch_branch"}
+    found = set()
+    for _ in range(len(definitions)):
+        if not pending:
+            break
+        definition = definitions.pop(pending.pop())
+        for node in ast.walk(definition):
+            if isinstance(node, ast.Name) and node.id in definitions:
+                pending.add(node.id)
+            found.update(_literal_entries(node))
+    return keys & found
+
+
+def test_branch_defaults_fact_limit(monkeypatch):
+    """Read the last allowed fact and reject overflow instead of truncating it."""
+    facts = {f"fact{i}": {"value": True} for i in range(MAX_FACTS)}
+    monkeypatch.setitem(globals(), "RENOVATE_FACTS", facts)
+    assert len(_branch_defaults("pin")) == MAX_FACTS
+    facts["overflow"] = {"value": False}
+    with pytest.raises(ValueError, match="facts"):
+        _branch_defaults("pin")
+
+
+def test_batch_branch_defaults_come_from_fixture():
+    """No recorded default may be set literally by the emulation."""
+    assert _inline_defaults(Path(__file__).read_text(encoding="utf-8")) == set()
+
+
+def test_planted_inline_branch_default_is_refused():
+    """Replay the former inline schedule default on a copy of this module."""
+    source = Path(__file__).read_text(encoding="utf-8")
+    planted, count = re.subn(
+        r"(?m)^    current: dict = .+$", '    current: dict = {"updateNotScheduled": True}', source
+    )
+    assert count == 1
+    assert "updateNotScheduled" in _inline_defaults(planted)
+
+
+def test_planted_helper_and_constant_defaults_are_refused():
+    """Follow a helper through to its module-level defaults, ignoring unrelated data."""
+    planted = """
+EXAMPLE = {"updateNotScheduled": True}
+PINS = {"groupSlug": "example"}
+def defaults():
+    return dict(PINS, groupName="Example")
+def batch_branch():
+    return defaults()
+"""
+    assert _inline_defaults(planted) == {"groupName", "groupSlug"}
+
+
+@pytest.mark.parametrize("kind", ["pin", "pinDigest"])
+def test_branch_reads_each_update_type_independently(kind, monkeypatch):
+    """A changed fixture affects the named type even when the real defaults coincide."""
+    monkeypatch.setitem(RENOVATE_FACTS[f"{kind}.groupSlug"], "value", "separate")
+    monkeypatch.setitem(RENOVATE_FACTS["updateNotScheduled"], "value", False)
+    assert batch_branch({}, "npm", "npm", "example", kind) == ("separate", False)
+
+
+def test_preset_batches_non_major_updates_per_manager():
+    assert batch_problems(PRESET) == []
+    assert batch_branch_problems(PRESET) == []
+    assert consumer_group_problems(PRESET) == []
+    assert templated_group_slug_problems(PRESET) == []
+
+
+@pytest.mark.parametrize(
+    ("name", "rules", "dependency", "expected_topic"),
+    CONSUMER_GROUP_CASES,
+    ids=[case[0] for case in CONSUMER_GROUP_CASES],
+)
+def test_consumer_group_positive_negative_and_boundary(name, rules, dependency, expected_topic):
+    assert batch_branch(layered(PRESET, rules), *dependency)[0] == expected_topic, name
+
+
+@pytest.mark.parametrize(
+    ("label", "slug", "group_name", "manager", "expected"),
+    BRANCH_TOPIC_CASES,
+    ids=[case[0] for case in BRANCH_TOPIC_CASES],
+)
+def test_branch_topic_matches_renovate_generate_branch_name(
+    label, slug, group_name, manager, expected
+):
+    assert _branch_topic(manager, group_name, slug) == expected, label
+
+
+@pytest.mark.parametrize(
+    ("text", "expected"),
+    [
+        ("{{manager}} tooling", "manager-tooling"),
+        ("{{{groupName}}}", "groupname"),
+        ("  npm  Tooling ", "npm-tooling"),
+    ],
+)
+def test_slugify_matches_measured_slugify_output(text, expected):
+    assert _slugify(text) == expected
+
+
+@pytest.mark.parametrize("text", ["a$b", "a & b", "Ünï tools"])
+def test_slugify_refuses_text_slugify_maps(text):
+    with pytest.raises(ValueError, match="slugify maps"):
+        _slugify(text)
+
+
+def test_manager_non_major_group_slug_matches_the_group_name_slug():
+    planted = copy.deepcopy(PRESET)
+    planted["packageRules"][1]["groupSlug"] = "{{manager}}-non-major"
+    assert consumer_group_problems(planted) == []
+    assert batch_branch_problems(planted) == batch_branch_problems(PRESET)
+
+
+def test_planted_batch_rule_without_group_slug_is_refused():
+    planted = copy.deepcopy(PRESET)
+    planted["packageRules"][1].pop("groupSlug", None)
+    assert consumer_group_problems(planted) == [
+        "templated-group-without-slug-npm",
+        "templated-group-without-slug-gomod",
+        "other-package-pin-keeps-batch",
+    ]
+    assert templated_group_slug_problems(planted) == ["packageRules[1]"]
+
+
+def test_pin_managers_have_distinct_batch_branch_topics():
+    npm_topic = batch_branch(PRESET, "npm", "npm", "@types/node", "pin")
+    gh_topic = batch_branch(PRESET, "github-actions", "github-tags", "actions/checkout", "pin")
+    assert npm_topic[0] == "npm-non-major"
+    assert gh_topic[0] == "github-actions-non-major"
+    assert npm_topic[0] != gh_topic[0]
+
+
+@pytest.mark.parametrize(
+    ("name", "dependency", "expected"),
+    BATCH_BRANCH_CASES,
+    ids=[case[0] for case in BATCH_BRANCH_CASES],
+)
+def test_batch_branch_positive_negative_and_boundary_cases(name, dependency, expected):
+    assert batch_branch(PRESET, *dependency) == expected, name
+
+
+@pytest.mark.parametrize(
+    "dependency",
+    list(BATCH_OWN),
+    ids=[f"own:{manager}:{kind}" for manager, _, _, kind in BATCH_OWN],
+)
+def test_batch_branch_own_release_schedule_empty(dependency):
+    assert batch(PRESET, *dependency)[1] == []
+
+
+@pytest.mark.parametrize(
+    ("case", "field", "problems"),
+    [
+        (
+            "no-group-slug",
+            "groupSlug",
+            [
+                "pin-npm",
+                "pin-github-actions",
+                "pindigest-github-actions",
+                "outside-flag:npm:pin",
+                "outside-flag:github-actions:pinDigest",
+            ],
+        ),
+        (
+            "no-update-not-scheduled",
+            "updateNotScheduled",
+            [
+                *[row[0] for row in BATCH_BRANCH_POSITIVE],
+                *[row[0] for row in BATCH_BRANCH_OUTSIDE_FLAG],
+                "own-pin-npm",
+            ],
+        ),
+    ],
+    ids=["no-group-slug", "no-update-not-scheduled"],
+)
+def test_planted_batch_branch_defect_is_refused(case, field, problems):
+    planted = copy.deepcopy(PRESET)
+    planted["packageRules"][1].pop(field)
+    assert batch_branch_problems(planted) == problems
+
+
+@pytest.mark.parametrize(
+    ("name", "dependency", "expected"), BATCH_CASES, ids=[case[0] for case in BATCH_CASES]
+)
+def test_batch_positive_negative_and_boundary_cases(name, dependency, expected):
+    assert batch(PRESET, *dependency) == expected, name
+
+
+def test_two_managers_have_different_batch_groups():
+    first = batch(PRESET, *BATCH_OUTSIDE[0])
+    second = batch(PRESET, *BATCH_OUTSIDE[1])
+    assert first == ("github-actions non-major", BATCH_SCHEDULE)
+    assert second == ("pip-compile non-major", BATCH_SCHEDULE)
+    assert first[0] != second[0]
+
+
+@pytest.mark.parametrize(
+    ("case", "problems"),
+    [
+        ("a-no-schedule", [row[0] for row in BATCH_CASES[:7]]),
+        ("b-one-group", [row[0] for row in BATCH_CASES[:7]]),
+        ("c-majors-grouped", [row[0] for row in BATCH_CASES[7:13]]),
+        ("d-own-group-inherited", [BATCH_CASES[13][0], BATCH_CASES[17][0]]),
+        ("e-batch-after-own", [row[0] for row in BATCH_CASES[13:18]]),
+        ("g-no-batch", [row[0] for row in BATCH_CASES[:7]]),
+    ],
+    ids=lambda value: value if isinstance(value, str) else None,
+)
+def test_planted_batch_defect_is_refused(case, problems):
+    planted = copy.deepcopy(PRESET)
+    rules = planted["packageRules"]
+    match case:
+        case "a-no-schedule":
+            rules[1].pop("schedule")
+        case "b-one-group":
+            rules[1]["groupName"] = "non-major"
+        case "c-majors-grouped":
+            rules[1]["matchUpdateTypes"].append("major")
+        case "d-own-group-inherited":
+            rules[2].pop("groupName")
+        case "e-batch-after-own":
+            rules.insert(5, rules.pop(1))
+        case "g-no-batch":
+            rules.pop(1)
+        case _:
+            pytest.fail(f"unknown planted case: {case}")
+    assert batch_problems(planted) == problems
+
+
+def test_planted_batch_f_vulnerability_group_is_refused():
+    planted = copy.deepcopy(PRESET)
+    planted["vulnerabilityAlerts"]["groupName"] = "security"
+    assert outside_the_preset(planted) == ["vulnerabilityAlerts.groupName"]
+
+
+@pytest.mark.parametrize(
+    "selector", ["matchManagers", "matchDatasources", "matchUpdateTypes", "matchPackageNames"]
+)
+def test_batch_skips_rules_with_a_nonmatching_selector(selector):
+    planted = {"packageRules": [{selector: ["other"], "groupName": "wrong", "schedule": []}]}
+    assert batch(planted, *BATCH_OUTSIDE[0]) == (None, None)
+
+
+def test_batch_skips_enabled_rules():
+    planted = {"packageRules": [{"enabled": False, "groupName": "wrong", "schedule": []}]}
+    assert batch(planted, *BATCH_OUTSIDE[0]) == (None, None)
+
+
+def test_batch_rule_count_boundaries():
+    assert batch({}, *BATCH_OUTSIDE[0]) == (None, None)
+    rules = [{} for _ in range(MAX_RULES - 1)]
+    rules.append({"groupName": "{{manager}} non-major", "schedule": BATCH_SCHEDULE})
+    assert batch({"packageRules": rules}, *BATCH_OUTSIDE[0]) == (
+        "github-actions non-major",
+        BATCH_SCHEDULE,
+    )
+    with pytest.raises(ValueError, match="preset has 51 packageRules, at most 50 supported"):
+        batch({"packageRules": [*rules, {}]}, *BATCH_OUTSIDE[0])
+
+
 @pytest.mark.parametrize("org", ORGS)
 @pytest.mark.parametrize(
     ("datasource", "template"),
@@ -1515,8 +2146,8 @@ def test_planted_fork_rule_before_own_rules_leaves_fork_unheld():
 
 def test_planted_unanchored_own_rule_is_refused():
     planted = copy.deepcopy(PRESET)
-    patterns = planted["packageRules"][1]["matchPackageNames"]
-    planted["packageRules"][1]["matchPackageNames"] = [p.replace("/^", "/") for p in patterns]
+    patterns = planted["packageRules"][2]["matchPackageNames"]
+    planted["packageRules"][2]["matchPackageNames"] = [p.replace("/^", "/") for p in patterns]
     problems = own_pattern_problems(planted)
     assert "github-tags:evilplurano/x" in problems
     assert release_age(planted, "github-tags", "evilplurano/x") is None
