@@ -1,0 +1,49 @@
+{
+  "description": "Every object key path of default.json, the preset other repositories extend. Some consumers refuse a key they do not know, so a key that is not listed here fails tests/test_update_bot.py. A new key needs its entry here in the same change, and a line in the change text that tells the consumers below which key arrives where.",
+  "keys": {
+    "": [
+      "$schema",
+      "automerge",
+      "description",
+      "extends",
+      "gitIgnoredAuthors",
+      "gomod",
+      "minimumReleaseAge",
+      "osvVulnerabilityAlerts",
+      "packageRules",
+      "postUpdateOptions",
+      "prHeader",
+      "vulnerabilityAlerts"
+    ],
+    "gomod": ["vulnerabilityAlerts"],
+    "gomod.vulnerabilityAlerts": ["rangeStrategy"],
+    "packageRules[*]": [
+      "description",
+      "enabled",
+      "groupName",
+      "groupSlug",
+      "matchDatasources",
+      "matchDepTypes",
+      "matchManagers",
+      "matchPackageNames",
+      "matchUpdateTypes",
+      "minimumReleaseAge",
+      "prBodyNotes",
+      "schedule",
+      "updateNotScheduled"
+    ],
+    "vulnerabilityAlerts": ["addLabels", "minimumReleaseAge", "rebaseWhen"]
+  },
+  "consumers": [
+    {
+      "repository": "lusoris/SnatchArr",
+      "path": "tools/ci/renovate_presets_judge.py",
+      "checks": "top-level keys (ALLOWED_PRESET_TOP_KEYS), packageRules keys (KNOWN_RULE_KEYS), and the keys under gomod and vulnerabilityAlerts"
+    },
+    {
+      "repository": "plurano/golusoris",
+      "path": "scripts/ci/renovate-policy-test.py",
+      "checks": "the keys of its Go modules rule (GO_MODULES_ALLOWED_KEYS)"
+    }
+  ]
+}
