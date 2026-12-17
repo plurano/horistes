@@ -3667,17 +3667,41 @@ def test_repeated_pull_causes_no_further_page(tmp_path, monkeypatch):
     assert [n["number"] for n in fetched["pullRequests"]["nodes"]] == list(range(1, 100))
 
 
-@pytest.mark.parametrize("later", [False, True], ids=["first-page", "later-page"])
-def test_unread_warning_names_the_page_that_is_down(tmp_path, later):
-    """Only an outage on a later page says that the pages before it are not judged."""
+@pytest.mark.parametrize(
+    ("states", "cursor"),
+    [
+        pytest.param(["DIRTY"] * 26, "cursor-25", id="later-page"),
+        pytest.param(["UNKNOWN"], "start", id="settle-read"),
+    ],
+)
+def test_outage_after_the_first_answer_is_refused(tmp_path, states, cursor):
+    """Once a page was served, an outage keeps the run red as before record 0126."""
     forge = two_repository_forge()
-    forge.reads["fleet/app"] = [repository(*(pull(n, "DIRTY") for n in range(1, 27)))]
-    forge.read_statuses["fleet/app"] = [200] * later + [502] * 5
+    nodes = [pull(n, state) for n, state in enumerate(states, 1)]
+    forge.reads["fleet/app"] = [repository(*nodes)]
+    forge.read_statuses["fleet/app"] = [200] + [502] * 5
     done, summary = train(tmp_path, forge)
-    assert done.returncode == 0, done.stdout + done.stderr
-    entry = unread_line(done.stdout, summary)
-    assert f"cursor {'cursor-25' if later else 'start'}: " in entry
-    assert ("this page is down, the pages before it are not judged" in entry) is later
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert UNREAD_HEADING not in summary
+    assert "::warning title=Merge train not read::" not in done.stdout
+    assert f"page size 6, cursor {cursor}: " in pull_refusal_line(done.stdout, summary)
+
+
+@pytest.mark.parametrize("later", [False, True], ids=["first-page", "later-page"])
+def test_listing_outage_is_not_read_only_on_the_first_page(tmp_path, later):
+    """An account whose listing was served in part is refused; the next account still lands."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    forge.install(8, "other", second=[repository(pull(2, "CLEAN"))])
+    rows = [{"id": n, "name": f"r{n}", "full_name": f"fleet/r{n}"} for n in range(1, 101)]
+    full_page = (200, listing_body(REPOSITORIES_PATH, rows))
+    forge.rest_faults[INSTALLATION_REPOSITORIES_ROUTE] = [full_page] * later + [502] * 3
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == int(later), done.stdout + done.stderr
+    assert forge.where == [("other/second", landed(2))]
+    assert f"| fleet | {'refused' if later else 'not read'} | | | |" in summary
+    assert (UNREAD_HEADING in summary) is not later
+    assert ("Refused:\n\n- fleet: GET " in summary) is later
 
 
 @pytest.mark.parametrize("cursor", [None, 1])
@@ -3925,17 +3949,17 @@ def test_short_final_page_refusal_names_cursor(tmp_path):
     )
 
 
-def test_unread_short_final_page_names_cursor(tmp_path):
+def test_short_final_page_outage_names_cursor(tmp_path):
     """The last four pulls use the same retry limit as a page of six."""
     forge = Forge(repository(*(pull(n, "DIRTY") for n in range(1, 101))))
     forge.pull_page_timeout_above = 12
     forge.read_statuses["fleet/app"] = [200] * 8 + [504] * 3
     done, summary = train(tmp_path, forge, required_status="lanes/booked")
     assert done.returncode == 1, done.stdout + done.stderr
-    assert_unread_alert(done.stdout, summary, 1, 1)
+    assert UNREAD_HEADING not in summary
     assert re.search(
         r"fleet/app: graphql PullPageWithStatus: .*page size 4, cursor cursor-96: .*HTTP 504",
-        unread_line(done.stdout, summary),
+        pull_refusal_line(done.stdout, summary),
     )
     assert [(v["after"], v["first"]) for _, v in forge.read_calls[-3:]] == [("cursor-96", 4)] * 3
     assert forge.writes == []

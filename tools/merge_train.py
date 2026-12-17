@@ -930,11 +930,13 @@ def read_page_data(env, query, variables, started):
 @dataclass
 class PullPageReader:
     """Page size and first split reason for one repository, including settle reads; no page
-    or split request starts once the sweep budget from started is spent."""
+    or split request starts once the sweep budget from started is spent. `answered` is set
+    once the forge served a page."""
 
     started: float
     size: int = PULL_PAGE
     split_reason: str = ""
+    answered: bool = False
 
     def split_note(self):
         if self.split_reason:
@@ -1018,6 +1020,7 @@ def pull_pages(env, conf, reader):
 
     The list can shift between two reads, so a pull met on two pages is kept once, as last
     read. The limit counts rows as read: a repeated pull never causes one more request.
+    An outage after the first answer is a refusal: a fault in that answer must not turn green.
     """
     owner, name = env["GITHUB_REPOSITORY"].split("/", 1)
     variables = {"owner": owner, "name": name, "after": None}
@@ -1028,12 +1031,9 @@ def pull_pages(env, conf, reader):
     rows = 0
     cursors = set()
     for _ in range(PULL_LIMIT):
-        try:
+        with refuse_unread() if reader.answered else contextlib.nullcontext():
             repo = reader.read(env, query, variables, PULL_LIMIT - rows)
-        except UnreadError as err:
-            if cursors:
-                add_refusal_context(err, "this page is down, the pages before it are not judged")
-            raise
+        reader.answered = True
         connection = repo.get("pullRequests") if isinstance(repo, dict) else None
         where = (
             f"graphql {graphql_name(query)}: page size {variables['first']}, "
@@ -2952,11 +2952,15 @@ def record_listing_entry(path, item, by_id, by_name):
 
 
 def pages(env, token, path, key=None):
-    """Validate the entire listing before serving the first entry for each ID."""
+    """Validate the entire listing before serving the first entry for each ID.
+
+    An outage after the first page is a refusal, as in pull_pages.
+    """
     by_id = {}
     by_name = {}
     for page in range(1, MAX_PAGES + 1):
-        with refuse_garbled(f"GET {path}"):
+        later = refuse_unread() if page > 1 else contextlib.nullcontext()
+        with later, refuse_garbled(f"GET {path}"):
             answer = call(f"{env['GITHUB_API_URL']}{path}?per_page=100&page={page}", token, "GET")
         batch = listing_batch(path, answer, key)
         for item in batch:
@@ -3061,7 +3065,7 @@ def release_off_ids(env, conf, installation, token, listed, started):
 
 @contextlib.contextmanager
 def refuse_unread():
-    """Keep the original read failure fatal for shared or write-capable steps."""
+    """Keep a read failure a refusal: shared or write-capable steps, or a read answered in part."""
     try:
         yield
     except UnreadError as err:

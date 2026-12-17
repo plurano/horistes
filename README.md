@@ -291,9 +291,10 @@ The train outlasts short forge faults (decision record 0080). A read (GET, and
 every GraphQL read) is tried up to three times when the forge answers 502, 503
 or 504, drops the connection or cuts the body short; a write runs once and a
 500 stays a refusal. The read of open pull requests first asks for smaller
-pages, then makes its three attempts at the smallest size. If retries run out while listing an account's repositories
-or fetching a repository's open pull requests, the train marks that entry
-**not read** and warns. The sweep exits 0 unless there is a refusal or the
+pages, then makes its three attempts at the smallest size. If retries run out on
+the first page of an account's repository list or of a repository's open pull
+requests, the train marks that entry **not read** and warns. An outage on a
+later page stays a refusal. The sweep exits 0 unless there is a refusal or the
 train lands nothing and more than half of the attempted entries go unread.
 Failure to list installations or look up the app's identity remains a refusal because
 every account depends on those reads. A read failure that stops pull processing

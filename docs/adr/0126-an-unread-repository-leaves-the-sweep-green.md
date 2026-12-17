@@ -35,10 +35,20 @@ run out. If the train cannot list an account's repositories, mark the account
 open pull requests, list the repository after the refusals and continue with
 the next repository. Emit one warning per unread entry and leave it out of the
 refusal count. The next sweep reads these entries again.
+
+This holds only while the forge has served no part of that read. After the
+first page of a listing, or the first page of a repository's pull requests, an
+outage on a later page or on a repeated read is a refusal, as before this
+record. Otherwise a wrong value in the served part, which the checks below do
+not cover, could end in a green run. So a repository with more open pull
+requests than one page holds (25, or fewer after a split) can still turn the
+sweep red when a later page is down. The other repositories are served all the
+same.
+
 One function judges every open pull request page against the whole paging
 contract before its rows are used. The repository is refused unless
 
-- the answer is valid JSON whose `data` is an object,
+- the answer decodes as JSON and its `data` is an object,
 - `pullRequests` and `pageInfo` are objects and `nodes` is a list,
 - the page holds at most as many rows as requested,
 - every row is an object with a positive integer `number`, a nonempty
@@ -53,11 +63,7 @@ pull request and never lands. A pull request met on two pages is no fault,
 because the list can shift between two reads. It is kept once, as last read,
 and the limit of 100 counts rows as read, so it causes no further request.
 
-This contract has a limit. If a later page is down, the repository is
-`not read` even when an earlier page held a wrong value outside the contract.
-The warning names the page that was down and says that the pages before it are
-not judged. Nothing of the repository is served, and the next sweep reads the
-first page again. Deeper fields and the other readers are not checked here.
+Deeper fields and the other readers are not checked here.
 
 Failure to list installations or look up the app's bot identity remains a
 refusal. Every account depends on those reads, so a failed lookup could leave
@@ -66,10 +72,11 @@ it can write to the repository. Treat an exhausted read that escapes `run()`
 or `close_issues()` as a refusal because a merge may already have landed.
 Keep the original cause, any page split and any unsigned bot entries.
 
-Require valid JSON that holds a list. Every entry needs a positive integer ID
-(never a boolean) and nonempty strings for installation `account.login` or
-repository `name` and `full_name` (`owner/name`). Require each repository's `name` to match the
-part of `full_name` after the slash when both are casefolded.
+Require an answer that decodes as JSON and holds a list. Every entry needs a
+positive integer ID (never a boolean) and nonempty strings for installation
+`account.login` or repository `name` and `full_name` (`owner/name`). Require
+each repository's `name` to match the part of `full_name` after the slash when
+both are casefolded.
 Before serving any entry, refuse the whole listing if two IDs share a
 casefolded name or one ID has two casefolded names, using `account.login`
 for installations and `full_name` within each installation. Also refuse
@@ -122,6 +129,9 @@ the fleet watch can detect it.
 - Keeping the sweep red obscures the work that finished in other repositories.
 - More retries spend the remaining sweep budget on the same payload. They
   cannot shrink a page that has already reached its minimum size.
+- Leaving a repository unread after an outage on any page would also keep
+  large repositories from turning the sweep red. Every value that the page
+  checks do not cover could then hide behind the outage.
 
 ## Verification
 
@@ -132,6 +142,9 @@ the boundary.
   after repeated HTTP 502 responses or cut bodies.
 - `test_unread_and_refused_repository_still_fails` checks both report sections
   and exit 1 when another repository returns HTTP 500.
+- `test_outage_after_the_first_answer_is_refused` and
+  `test_listing_outage_is_not_read_only_on_the_first_page` check that an
+  outage after a served page is a refusal.
 - `test_exhausted_repositories_read_names_account_as_not_read` checks the
   account row and warning after repeated HTTP 504 responses.
 - `test_mostly_unread_sweep_fails_with_alert` and
