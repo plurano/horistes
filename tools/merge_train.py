@@ -2817,16 +2817,51 @@ def app_jwt(env, conf):
     return f"{signing_input}.{b64url(done.stdout)}"
 
 
+# The first required string on each endpoint must also be unique across IDs.
+LISTING_FIELDS = {
+    "/app/installations": ("account.login",),
+    "/installation/repositories": ("full_name", "name"),
+}
+
+
+def listing_batch(path, answer, key):
+    """Require a list at the expected location, including on the last page."""
+    if key is not None:
+        answer = answer.get(key) if isinstance(answer, dict) else None
+    if not isinstance(answer, list):
+        raise RefusedError(f"GET {path}: expected a list in {key or 'response'}")
+    return answer
+
+
+def listing_text(path, item, field):
+    """Read a required string, following dotted fields only through objects."""
+    value = item
+    for part in field.split("."):
+        value = value.get(part) if isinstance(value, dict) else None
+    if not isinstance(value, str) or not value.strip():
+        raise RefusedError(f"GET {path}: expected non-empty string {field}")
+    if field == "full_name" and not re.fullmatch(r"[^/\s]+/[^/\s]+", value):
+        raise RefusedError(f"GET {path}: expected owner/name in full_name")
+    return value
+
+
 def pages(env, token, path, key=None):
-    """Require positive integer IDs and return the first entry per ID in listing order."""
+    """Validate all pages before serving the first entry for each positive integer ID."""
+    unique_field, *other_fields = LISTING_FIELDS[path]
     by_id = {}
+    by_name = {}
     for page in range(1, MAX_PAGES + 1):
         answer = call(f"{env['GITHUB_API_URL']}{path}?per_page=100&page={page}", token, "GET")
-        batch = answer[key] if key else answer
+        batch = listing_batch(path, answer, key)
         for item in batch:
             item_id = item.get("id") if isinstance(item, dict) else None
             if type(item_id) is not int or item_id <= 0:
                 raise RefusedError(f"GET {path}: expected a positive integer id")
+            name = listing_text(path, item, unique_field).casefold()
+            for field in other_fields:
+                listing_text(path, item, field)
+            if by_name.setdefault(name, item_id) != item_id:
+                raise RefusedError(f"GET {path}: duplicate {unique_field} across IDs")
             by_id.setdefault(item_id, item)
         if len(batch) < 100:
             return list(by_id.values())

@@ -2937,18 +2937,140 @@ def test_pages_rejects_unverified_endpoint(argument):
 def test_pages_keeps_first_entry_per_id_across_full_page(tmp_path, monkeypatch):
     """A duplicate within 100 raw items must not hide the next page or replace an entry."""
     mod = load_train(tmp_path, monkeypatch)
-    first = [{"id": i} for i in reversed(range(1, 100))]
-    second = {"id": 100}
+    first = [{"id": i, "account": {"login": f"org-{i}"}} for i in reversed(range(1, 100))]
+    second = {"id": 100, "account": {"login": "org-100"}}
     batches = {
-        "/app/installations?per_page=100&page=1": [*first, {"id": 99, "later": True}],
-        "/app/installations?per_page=100&page=2": [{"id": 1, "later": True}, second],
+        "/app/installations?per_page=100&page=1": [*first, first[0] | {"later": True}],
+        "/app/installations?per_page=100&page=2": [first[-1] | {"later": True}, second],
     }
     monkeypatch.setattr(mod, "call", lambda url, token, method: batches.pop(url))
     listed = mod.pages({"GITHUB_API_URL": ""}, "token", "/app/installations")
     assert listed == [*first, second]
 
 
-@pytest.mark.parametrize("path", ["/app/installations", "/installation/repositories"])
+INSTALLATIONS_PATH = "/app/installations"
+REPOSITORIES_PATH = "/installation/repositories"
+LISTING_PATHS = (INSTALLATIONS_PATH, REPOSITORIES_PATH)
+
+
+def listing_body(path, entries):
+    """Encode the bare installation list or the nested repository list."""
+    answer = entries if path == INSTALLATIONS_PATH else {"repositories": entries}
+    return json.dumps(answer).encode()
+
+
+def assert_listing_refused(tmp_path, path, reason, *bodies):
+    """Refuse the entire listing before any target token, pull read or write."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    forge.rest_faults[f"GET {path}"] = [(200, body) for body in bodies]
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "Traceback" not in done.stderr + done.stdout
+    assert not forge.where and not forge.read_calls
+    assert "::warning title=Merge train not read::" not in done.stdout
+    prefix = "::error title=Merge train refused::"
+    (line,) = [line for line in done.stdout.splitlines() if line.startswith(prefix)]
+    assert f"GET {path}:" in line and reason in line
+    if path == INSTALLATIONS_PATH:
+        assert done.stdout.splitlines() == [line]
+        assert not forge.minted and not summary
+    else:
+        assert forge.minted == [(7, {"permissions": {"metadata": "read"}})]
+        assert sorted(forge.revoked) == sorted(forge.tokens)
+        assert "| fleet | refused | | | |" in summary
+        assert f"Refused:\n\n- {line.removeprefix(prefix)}\n" in summary
+
+
+@pytest.mark.parametrize("path", LISTING_PATHS)
+@pytest.mark.parametrize("body", [b"", b"{}", b"null", b'"oops"', b'{"other": []}'])
+def test_listing_refuses_bad_response(tmp_path, path, body):
+    """An empty 200 or malformed top level cannot stand for an empty listing."""
+    assert_listing_refused(tmp_path, path, "list", body)
+
+
+@pytest.mark.parametrize("entries", [None, "oops", {}, {"id": 1}])
+def test_repository_listing_refuses_non_list_member(tmp_path, entries):
+    """The repositories key must hold a list even when the value is empty."""
+    body = listing_body(REPOSITORIES_PATH, entries)
+    assert_listing_refused(tmp_path, REPOSITORIES_PATH, "list", body)
+
+
+@pytest.mark.parametrize("path", LISTING_PATHS)
+def test_empty_listing_is_valid(tmp_path, path):
+    """A real empty list serves nothing successfully."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    forge.rest_faults[f"GET {path}"] = [(200, listing_body(path, []))]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not forge.where and not forge.read_calls
+    assert ("| fleet | 0 | 0 | 0 | 0 |" in summary) == (path == REPOSITORIES_PATH)
+
+
+@pytest.mark.parametrize("field", ["account", "account.login", "full_name", "name"])
+@pytest.mark.parametrize("value", [pytest.param(..., id="missing"), None, 42, ""])
+def test_listing_refuses_bad_field_after_valid_entry(tmp_path, field, value):
+    """Validate every row, including a repeated ID, before serving the first row."""
+    if field.startswith("account"):
+        path = INSTALLATIONS_PATH
+        first = {"id": 7, "account": {"login": "fleet"}}
+        entry = {"id": 7, "account": {"login": "fleet"}}
+    else:
+        path = REPOSITORIES_PATH
+        first = {"id": 7000, "name": "app", "full_name": "fleet/app"}
+        entry = first.copy()
+    parent = entry["account"] if field == "account.login" else entry
+    key = field.split(".")[-1]
+    if value is ...:
+        del parent[key]
+    else:
+        parent[key] = value
+    assert_listing_refused(tmp_path, path, field, listing_body(path, [first, entry]))
+
+
+@pytest.mark.parametrize("full_name", ["app", "/app", "fleet/", "fleet/app/extra"])
+def test_listing_requires_owner_and_repository(tmp_path, full_name):
+    """Require both GraphQL name components even before filtering archived rows."""
+    entry = {"id": 7000, "name": "app", "full_name": full_name, "archived": True}
+    body = listing_body(REPOSITORIES_PATH, [entry])
+    assert_listing_refused(tmp_path, REPOSITORIES_PATH, "full_name", body)
+
+
+@pytest.mark.parametrize("path", LISTING_PATHS)
+@pytest.mark.parametrize("upper", [False, True])
+def test_listing_refuses_duplicate_name_across_pages(tmp_path, path, upper):
+    """A later ID cannot claim the first name, even if the sweep would skip it."""
+    if path == INSTALLATIONS_PATH:
+        field = "account.login"
+        first = {"id": 7, "account": {"login": "fleet"}}
+        second = {"id": 8, "account": {"login": "FLEET" if upper else "fleet"}, "suspended_at": OLD}
+    else:
+        field = "full_name"
+        first = {"id": 7000, "name": "app", "full_name": "fleet/app"}
+        full_name = "FLEET/APP" if upper else "fleet/app"
+        second = {"id": 7001, "name": "app", "full_name": full_name, "archived": True}
+    assert_listing_refused(
+        tmp_path,
+        path,
+        f"duplicate {field}",
+        listing_body(path, [first] * 100),
+        listing_body(path, [second]),
+    )
+
+
+def test_refused_repository_listing_still_serves_next_installation(tmp_path):
+    """A bad repository page fails its account while the next account can still land."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    forge.install(8, "other", second=[repository(pull(2, "CLEAN"))])
+    forge.rest_faults[INSTALLATION_REPOSITORIES_ROUTE] = [(200, b'{"repositories": {}}')]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "| fleet | refused | | | |" in summary
+    assert "| other | 1 | 1 | 0 | 0 |" in summary
+    assert forge.where == [("other/second", landed(2))]
+
+
+@pytest.mark.parametrize("path", LISTING_PATHS)
 @pytest.mark.parametrize(
     "entries",
     [
@@ -2957,6 +3079,7 @@ def test_pages_keeps_first_entry_per_id_across_full_page(tmp_path, monkeypatch):
         pytest.param([{"id": 1}, {"id": True}], id="bool-collides"),
         pytest.param([{"id": 1}, {"id": 1.0}], id="float-collides"),
         pytest.param([{"id": "1"}], id="string"),
+        pytest.param([{"id": ""}], id="empty"),
         pytest.param([{"id": 0}], id="zero"),
         pytest.param([{"id": -1}], id="negative"),
         pytest.param([None], id="non-object"),

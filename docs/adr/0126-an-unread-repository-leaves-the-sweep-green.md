@@ -43,8 +43,11 @@ it can write to the repository. Treat an exhausted read that escapes `run()`
 or `close_issues()` as a refusal because a merge may already have landed.
 Keep the original cause, any page split and any unsigned bot entries.
 
-Before checking for duplicate installations or repositories, require each
-entry to have a positive integer ID and reject boolean values.
+Require a list of entries with positive integer IDs (never booleans) and
+nonempty strings for installation `account.login` or repository `name` and
+`full_name` (`owner/name`).
+Refuse the whole listing before serving any entry if two IDs share a
+casefolded login or, within one installation, a casefolded full name.
 Keep the first entry for each ID in listing order because serving a repeated
 entry twice can skew the majority alert. Then exclude archived and disabled
 repositories. Count each attempted repository once, including unread ones.
