@@ -88,21 +88,27 @@ checked ([ADR-0027](docs/adr/0027-a-narrowed-licence-run-is-named-for-its-folder
 
 Render `templates/callers/osv-scan.yml.tmpl` and set `lockfiles` and
 `ecosystems` to match your pinned dependency files. Use
-`requirements.txt:requirements/tools.txt` when a Python requirements filename
-needs an explicit parser. The job fetches whole databases for PyPI and any
+`requirements.txt:custom.txt` when a Python requirements filename needs
+an explicit parser. The job fetches whole databases for PyPI and any
 requested ecosystems from the allow-list: PyPI, npm, Go, crates.io, Maven,
 NuGet, Packagist and RubyGems. The job verifies the download checksums and
-reads every advisory before scanning offline. Each listed file must contribute
+checks each advisory against the pinned scanner's field names and types
+before scanning offline. Each listed file must contribute
 at least one package. For Python requirements and lock files (`Pipfile.lock`,
 `poetry.lock`, `pdm.lock`, `uv.lock`, `pylock.toml`), `Cargo.lock`,
 `composer.lock`, `package-lock.json`, `npm-shrinkwrap.json` and
-`packages.lock.json`, the job also checks every package the file names
-against that file's results. It counts conditional pins on every platform and
-rejects syntax it cannot read.
+`packages.lock.json`, the declared names and exact versions must match
+that file's results. Missing, unexpected or duplicate pairs fail the check.
+
+Use exact pins such as `demo[extra]==1.2` in requirements files. The check
+counts pins for every platform and accepts simple environment markers,
+comments and continued `--hash=` options. List each file separately.
+Includes, global options, URLs, paths, ranges and parenthesized pins fail
+with a line number.
 
 The caller reports the required `OSV scan` check on merge-group commits too.
 Before scanning, the job fails and lists any tracked files missing from
-`lockfiles` that match the formats above, `pylock.*.toml`, `requirements*.txt`
+`lockfiles` that match the formats above, `pylock.*.toml`, `*requirements*.txt`
 or `.txt` files under a `requirements/` directory, including vendored files.
 
 Add a temporary exception to `osv-scanner.toml` using an

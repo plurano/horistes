@@ -28,7 +28,8 @@ import urllib.parse
 import urllib.request
 import zipfile
 import zlib
-from collections.abc import Callable, Iterator
+from collections import Counter
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -75,13 +76,93 @@ JSON_LOCKS = {
 }
 SUPPORTED_LOCKS = PYTHON_LOCKS | JSON_LOCKS | {"Cargo.lock"}
 PACKAGE_NAME = r"[A-Za-z0-9](?:[A-Za-z0-9._-]*[A-Za-z0-9])?"
-PIN = r"==[ \t]*[A-Za-z0-9][A-Za-z0-9._!+-]*"
+PIN = r"==[ \t]*([A-Za-z0-9][A-Za-z0-9._!+-]*)"
+HASH = r"--hash=[A-Za-z0-9]+:[A-Fa-f0-9]+"
+HASH_LINE = re.compile(rf"(?:[ \t]+{HASH})+")
 REQUIREMENT = re.compile(
-    rf"({PACKAGE_NAME})(?:\[{PACKAGE_NAME}(?:,[ \t]*{PACKAGE_NAME})*\])?[ \t]*"
-    rf"(?:{PIN}|\([ \t]*{PIN}[ \t]*\))"
+    rf"({PACKAGE_NAME})(?:\[{PACKAGE_NAME}(?:,[ \t]*{PACKAGE_NAME})*\])?[ \t]*{PIN}"
     r"(?:[ \t]*;[ \t]*(?:sys_platform|python_version|python_full_version|os_name|platform_system)"
-    r"""[ \t]*(?:==|!=|<=|>=|<|>)[ \t]*(?:'[^']+'|"[^"]+"))?"""
-    r"(?:[ \t]+--hash=[A-Za-z0-9]+:[A-Fa-f0-9]+)*"
+    r"""[ \t]*(?:==|!=|<=|>=|<|>)[ \t]*(?:'[^'$\r]+'|"[^"$\r]+"))?"""
+    rf"(?:[ \t]+{HASH})*"
+)
+Pin = tuple[str, str]
+
+# OSV-Scanner v2.7.1 links ossf/osv-schema/bindings/go at 6410c13304f9.
+# vulnerability.pb.go uses explicit snake_case JSON names. A one-item tuple
+# denotes a repeated field, a set an enum, and dict a free protobuf Struct.
+OSV_SEVERITY = {
+    "type": {"UNSPECIFIED", "CVSS_V3", "CVSS_V2", "CVSS_V4", "Ubuntu"},
+    "score": str,
+    "source": {"SOURCE_UNSPECIFIED", "NVD", "CNA", "SELF"},
+}
+OSV_RANGE = {
+    "type": {"UNSPECIFIED", "GIT", "SEMVER", "ECOSYSTEM"},
+    "repo": str,
+    "events": ({"introduced": str, "fixed": str, "limit": str, "last_affected": str},),
+    "database_specific": dict,
+}
+OSV_AFFECTED = {
+    "package": {"name": str, "ecosystem": str, "purl": str},
+    "ranges": (OSV_RANGE,),
+    "versions": (str,),
+    "ecosystem_specific": dict,
+    "database_specific": dict,
+    "severity": (OSV_SEVERITY,),
+}
+OSV_CREDIT = {
+    "name": str,
+    "contact": (str,),
+    "type": {
+        "UNSPECIFIED",
+        "OTHER",
+        "FINDER",
+        "REPORTER",
+        "ANALYST",
+        "COORDINATOR",
+        "REMEDIATION_DEVELOPER",
+        "REMEDIATION_REVIEWER",
+        "REMEDIATION_VERIFIER",
+        "TOOL",
+        "SPONSOR",
+    },
+}
+OSV_REFERENCE = {
+    "type": {
+        "NONE",
+        "ADVISORY",
+        "ARTICLE",
+        "DETECTION",
+        "DISCUSSION",
+        "EVIDENCE",
+        "FIX",
+        "GIT",
+        "INTRODUCED",
+        "PACKAGE",
+        "REPORT",
+        "WEB",
+    },
+    "url": str,
+}
+OSV_ADVISORY = {
+    "schema_version": str,
+    "id": str,
+    "published": datetime.datetime,
+    "modified": datetime.datetime,
+    "withdrawn": datetime.datetime,
+    "aliases": (str,),
+    "related": (str,),
+    "upstream": (str,),
+    "summary": str,
+    "details": str,
+    "affected": (OSV_AFFECTED,),
+    "references": (OSV_REFERENCE,),
+    "database_specific": dict,
+    "severity": (OSV_SEVERITY,),
+    "credits": (OSV_CREDIT,),
+}
+TIMESTAMP = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]{1,9})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
 )
 
 
@@ -177,6 +258,90 @@ def unique_fields(pairs: list[tuple[str, object]]) -> dict[str, object]:
     return fields
 
 
+def valid_timestamp(value: object) -> bool:
+    """Check protobuf Timestamp syntax, calendar validity and UTC range."""
+    if not isinstance(value, str) or not TIMESTAMP.fullmatch(value):
+        return False
+    try:
+        datetime.datetime.fromisoformat(value).astimezone(datetime.UTC)
+    except (ValueError, OverflowError):
+        return False
+    return True
+
+
+def check_json_scalar(value: object, path: str) -> None:
+    """Reject unpaired surrogates and numbers outside protobuf Struct's double range."""
+    if isinstance(value, str):
+        try:
+            value.encode("utf-8")
+        except UnicodeEncodeError as exc:
+            raise ValueError(f"{path}: invalid Unicode string") from exc
+    elif isinstance(value, (int, float)) and abs(value) > sys.float_info.max:
+        raise ValueError(f"{path}: number outside double range")
+
+
+def check_scalar(value: object, rule: object, path: str) -> None:
+    """Mirror protojson enum names and int32 values, including strict JSON scalar types."""
+    if isinstance(rule, set):
+        if isinstance(value, str) and value in rule:
+            return
+        if type(value) is int and -(2**31) <= value < 2**31:
+            return
+        raise ValueError(f"{path}: invalid enum value")
+    if rule is datetime.datetime:
+        if not valid_timestamp(value):
+            raise ValueError(f"{path}: invalid timestamp")
+    elif rule is str and not isinstance(value, str):
+        raise ValueError(f"{path}: expected string")
+    else:
+        check_json_scalar(value, path)
+
+
+def advisory_fields(value: object, rule: object, path: str) -> Iterator[tuple[object, object, str]]:
+    """Reject unknown message keys, allowing arbitrary keys only inside Structs."""
+    if not isinstance(value, dict):
+        raise ValueError(f"{path}: expected object")
+    for key, child in value.items():
+        if isinstance(rule, dict):
+            if key not in rule:
+                raise ValueError(f"{path}.{key}: unknown field")
+            child_rule = rule[key]
+        else:
+            check_json_scalar(key, path)
+            child_rule = object
+        yield child, child_rule, f"{path}.{key}"
+
+
+def advisory_children(
+    value: object, rule: object, path: str
+) -> Iterator[tuple[object, object, str]]:
+    """Yield typed children lazily so even a wide array costs one stack frame."""
+    if isinstance(rule, tuple) or (rule is object and isinstance(value, list)):
+        if not isinstance(value, list):
+            raise ValueError(f"{path}: expected array")
+        item = object if rule is object else rule[0]
+        for index, child in enumerate(value):
+            yield child, item, f"{path}[{index}]"
+    elif isinstance(rule, dict) or rule is dict or (rule is object and isinstance(value, dict)):
+        yield from advisory_fields(value, rule, path)
+    else:
+        check_scalar(value, rule, path)
+
+
+def check_advisory_fields(advisory: dict) -> None:
+    """Walk the pinned Vulnerability schema, pushing and popping each JSON node once."""
+    stack = [advisory_children(advisory, OSV_ADVISORY, "$")]
+    for _ in range(2 * MAX_MEMBER_BYTES):
+        child = next(stack[-1], None)
+        if child is None:
+            stack.pop()
+            if not stack:
+                return
+        else:
+            stack.append(advisory_children(*child))
+    raise ValueError("advisory exceeds traversal bound")
+
+
 def check_advisory(archive: zipfile.ZipFile, member: zipfile.ZipInfo) -> None:
     """Read through the ZIP CRC and check the advisory before the offline reader sees it."""
     if not member.filename.endswith(".json"):
@@ -195,7 +360,8 @@ def check_advisory(archive: zipfile.ZipFile, member: zipfile.ZipInfo) -> None:
         )
         ident = advisory.get("id") if isinstance(advisory, dict) else None
         if not isinstance(ident, str) or not ident.strip():
-            raise ValueError("expected an advisory object with a non-empty string id")
+            raise ValueError("$.id: expected an advisory object with a non-empty string id")
+        check_advisory_fields(advisory)
     except (OSError, EOFError, RuntimeError, ValueError, zipfile.BadZipFile, zlib.error) as exc:
         raise ScanError(f"unreadable ZIP member {member.filename!r}: {exc}") from exc
 
@@ -341,8 +507,11 @@ class Lockfile:
         return cls(Path(os.path.abspath(path)), prefix)
 
     def argument(self) -> str:
+        """Select the requirements extractor for nested filenames it cannot infer."""
         if self.parser:
             return f"{self.parser}:{self.path}"
+        if is_requirements(self.path):
+            return f"requirements.txt:{self.path}"
         return str(self.path)
 
 
@@ -408,12 +577,19 @@ def run_scanner(
     return run.returncode, read_report(output)
 
 
+def is_requirements(path: Path) -> bool:
+    """Recognize Scalibr basenames and any .txt below a requirements directory."""
+    return path.name.endswith(".txt") and (
+        "requirements" in path.name or "requirements" in path.parts[:-1]
+    )
+
+
 def lock_format(lock: Lockfile) -> str:
     """Follow the pinned scanner's explicit parser override and filename patterns."""
     if lock.parser:
         return lock.parser
     name = lock.path.name
-    if "requirements" in name and name.endswith(".txt"):
+    if is_requirements(lock.path):
         return "requirements.txt"
     if name.startswith("pylock.") and name.endswith(".toml"):
         return "pylock.toml"
@@ -447,8 +623,6 @@ def tracked_files() -> list[bytes]:
 
 def is_lockfile(path: Path) -> bool:
     """Select standard locks and pinned requirements, including nested requirements trees."""
-    if path.name.endswith(".txt"):
-        return path.name.startswith("requirements") or "requirements" in path.parts[:-1]
     return lock_format(Lockfile(path)) in SUPPORTED_LOCKS
 
 
@@ -465,25 +639,38 @@ def require_listed_locks(locks: list[Lockfile]) -> None:
         raise ScanError(f"unlisted tracked lock files: {missing!r}")
 
 
-def requirement_names(content: str, path: Path) -> set[str]:
-    """Read each pin independently, including conditional pins on other platforms."""
-    names = set()
+def requirement_pins(content: str, path: Path) -> list[Pin]:
+    """Accept only exact pins and their hash continuations, retaining physical line numbers."""
+    pins = []
+    continuation = 0
+    separator = ""
     for number, raw in enumerate(content.split("\n"), 1):
-        line = raw.strip(" \t\r")
-        if not line or line.startswith(("#", "-")):
+        raw = re.split(r"[ \t]#", raw.removesuffix("\r"), maxsplit=1)[0]
+        if not raw.strip(" \t") or raw.startswith("#"):
+            if continuation:
+                raise ScanError(f"{path}:{continuation}: unsupported requirement continuation")
             continue
-        line = re.split(r"[ \t]#", line, maxsplit=1)[0].removesuffix("\\").rstrip(" \t")
-        match = REQUIREMENT.fullmatch(line)
-        if not match:
-            raise ScanError(f"{path}:{number}: unsupported requirement syntax")
-        names.add(match[1])
-    return names
+        line = raw.removesuffix("\\").rstrip(" \t")
+        if continuation:
+            if not HASH_LINE.fullmatch(separator + line):
+                raise ScanError(f"{path}:{number}: unsupported requirement continuation")
+        else:
+            match = REQUIREMENT.fullmatch(line.lstrip(" \t"))
+            if not match:
+                raise ScanError(f"{path}:{number}: unsupported requirement syntax")
+            pins.append((match[1], match[2]))
+        continuation = number if raw.endswith("\\") else 0
+        # Scalibr joins physical lines without inserting a space before --hash.
+        separator = " " if raw.endswith((" \\", "\t\\")) else ""
+    if continuation:
+        raise ScanError(f"{path}:{continuation}: unsupported requirement continuation")
+    return pins
 
 
-def toml_names(content: str, kind: str) -> set[str]:
+def toml_pins(content: str, kind: str) -> list[Pin]:
     """Read package arrays, excluding virtual project roots that have no release."""
     key = "packages" if kind == "pylock.toml" else "package"
-    names = set()
+    pins = []
     for entry in json_array(tomllib.loads(content)[key]):
         if kind == "uv.lock" and entry.get("source", {}).get("virtual") == ".":
             continue
@@ -493,66 +680,80 @@ def toml_names(content: str, kind: str) -> set[str]:
             and entry.get("directory", {}).get("path") == "."
         ):
             continue
-        names.add(text_field(entry["name"]))
-    return names
+        pins.append((text_field(entry["name"]), text_field(entry["version"])))
+    return pins
 
 
-def npm_names(packages: dict) -> set[str]:
+def npm_pins(packages: dict) -> list[Pin]:
     """Read npm's flat package map, preserving scopes and resolving aliases."""
-    names = set()
+    pins = []
     for location, entry in packages.items():
         if not location or entry.get("link"):
             continue
         path = Path(location)
         scope = path.parent.name
         inferred = f"{scope}/{path.name}" if scope.startswith("@") else path.name
-        names.add(text_field(entry.get("name") or inferred))
-    return names
+        pins.append((text_field(entry.get("name") or inferred), text_field(entry["version"])))
+    return pins
 
 
-def legacy_npm_names(dependencies: dict) -> set[str]:
+def legacy_npm_pins(dependencies: dict) -> list[Pin]:
     """Walk nested npm v1 dependency maps without recursion, bounded by the input size."""
-    names = set()
+    pins = []
     pending = [dependencies]
     for _ in range(MAX_LOCK_BYTES):
         if not pending:
-            return names
+            return pins
         for name, entry in pending.pop().items():
-            version = entry.get("version", "")
+            version = text_field(entry["version"])
             if version.startswith("npm:"):
-                name = version[4:].rpartition("@")[0]
-            names.add(text_field(name))
+                name, _, version = version[4:].rpartition("@")
+            pins.append((text_field(name), text_field(version)))
             if "dependencies" in entry:
                 pending.append(entry["dependencies"])
     raise ScanError("too many npm dependency maps")
 
 
-def json_lock_names(content: str, kind: str) -> set[str]:
-    """Read the dependency groups for each supported JSON lock schema."""
+def pipfile_pins(data: dict) -> list[Pin]:
+    """Require the exact comparator used by Scalibr for both Pipenv groups."""
+    pins = []
+    for group in ("default", "develop"):
+        for name, entry in data.get(group, {}).items():
+            match = re.fullmatch(PIN, text_field(entry["version"]))
+            if not match:
+                raise ValueError(f"{name}: expected an exact Pipfile version")
+            pins.append((text_field(name), match[1]))
+    return pins
+
+
+def json_lock_pins(content: str, kind: str) -> list[Pin]:
+    """Read names and versions across all dependency groups of each JSON lock schema."""
     data = json.loads(content, object_pairs_hook=unique_fields, parse_constant=invalid_constant)
     if kind == "Pipfile.lock":
-        return set(data.get("default", {}).keys()) | set(data.get("develop", {}).keys())
+        return pipfile_pins(data)
     if kind == "composer.lock":
         entries = json_array(data["packages"]) + json_array(data.get("packages-dev", []))
-        return {text_field(entry["name"]) for entry in entries}
+        return [(text_field(entry["name"]), text_field(entry["version"])) for entry in entries]
     if kind == "packages.lock.json":
-        return {name for group in data["dependencies"].values() for name in group}
+        return [
+            (text_field(name), text_field(entry["resolved"]))
+            for group in data["dependencies"].values()
+            for name, entry in group.items()
+        ]
     if "packages" in data:
-        return npm_names(data["packages"])
-    return legacy_npm_names(data["dependencies"])
+        return npm_pins(data["packages"])
+    return legacy_npm_pins(data["dependencies"])
 
 
-def declared_names(path: Path, kind: str) -> set[str]:
+def declared_pins(path: Path, kind: str) -> list[Pin]:
     """Read bounded lock data under the enclosing scan deadline."""
-    if kind not in SUPPORTED_LOCKS:
-        return set()
     try:
         content = read_bounded(path, MAX_LOCK_BYTES).decode("utf-8-sig")
         if kind == "requirements.txt":
-            return requirement_names(content, path)
+            return requirement_pins(content, path)
         if kind in JSON_LOCKS:
-            return json_lock_names(content, kind)
-        return toml_names(content, kind)
+            return json_lock_pins(content, kind)
+        return toml_pins(content, kind)
     except ScanError:
         raise
     except (OSError, ValueError, KeyError, TypeError, AttributeError, RecursionError) as exc:
@@ -568,17 +769,49 @@ def package_key(name: str, kind: str) -> str:
     return name
 
 
-def require_coverage(locks: list[Lockfile], results: dict[Path, list[Package]]) -> None:
-    """Require a result per file and account for every independently readable package."""
-    failures = []
+def pin_counts(pins: Iterable[Pin], kind: str) -> Counter[Pin]:
+    """Normalize names only, preserving exact versions and multiplicity."""
+    return Counter((package_key(name, kind), version) for name, version in pins)
+
+
+def expected_pins(locks: list[Lockfile]) -> dict[Lockfile, Counter[Pin]]:
+    """Validate declarations before the scanner can follow a requirements include."""
+    expected = {}
     for lock in locks:
         kind = lock_format(lock)
-        reported = {package_key(pkg.name, kind) for pkg in results.get(lock.path, [])}
-        expected = {package_key(name, kind) for name in declared_names(lock.path, kind)}
-        if not reported:
+        if kind in SUPPORTED_LOCKS:
+            expected[lock] = pin_counts(declared_pins(lock.path, kind), kind)
+    return expected
+
+
+def require_coverage(
+    locks: list[Lockfile],
+    results: dict[Path, list[Package]],
+    expected: dict[Lockfile, Counter[Pin]] | None = None,
+) -> None:
+    """Check exact per-file coverage and refuse duplicate declarations or results."""
+    if expected is None:
+        expected = expected_pins(locks)
+    failures = []
+    for lock in locks:
+        packages = results.get(lock.path, [])
+        if not packages:
             failures.append(f"no packages in scanner output for {lock.path}")
-        if missing := expected - reported:
+        kind = lock_format(lock)
+        if kind not in SUPPORTED_LOCKS:
+            continue
+        reported = pin_counts(((pkg.name, pkg.version) for pkg in packages), kind)
+        declared = expected[lock]
+        for label, counts in (("declared", declared), ("reported", reported)):
+            duplicates = [pin for pin, count in counts.items() if count > 1]
+            if duplicates:
+                failures.append(f"{lock.path}: duplicate {label} pins: {duplicates!r}")
+        if missing := declared - reported:
             failures.append(f"{lock.path}: missing packages in scanner output: {sorted(missing)!r}")
+        if extra := reported - declared:
+            failures.append(
+                f"{lock.path}: unexpected packages in scanner output: {sorted(extra)!r}"
+            )
     if failures:
         raise ScanError("; ".join(failures))
 
@@ -605,13 +838,14 @@ def scan(
     if not locks:
         raise ScanError(f"expected 1 to {MAX_LOCKFILES} lock files")
     checked_config = check_config(config, today)
+    expected = expected_pins(locks)
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
         explicit = root / "scanner.toml"
         explicit.write_bytes(checked_config)
         rc, results = run_scanner(scanner, cache, explicit, locks, root / "report.json")
     found = report_findings(results)
-    require_coverage(locks, results)
+    require_coverage(locks, results, expected)
     if found != (rc == 1):
         raise ScanError(f"scanner exit {rc} disagrees with the vulnerability report")
     if rc == 0:

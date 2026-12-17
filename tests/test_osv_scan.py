@@ -9,6 +9,7 @@ import datetime
 import hashlib
 import io
 import json
+import re
 import shutil
 import signal
 import sys
@@ -32,6 +33,7 @@ URL = "https://osv-vulnerabilities.storage.googleapis.com"
 SCANNER = """\
 import json
 import sys
+import tomllib
 from pathlib import Path
 
 args = sys.argv[1:]
@@ -45,6 +47,8 @@ results = []
 rc = RC
 for lock in locks:
     version = lock.read_text().strip().removeprefix("certifi==")
+    if lock.name == "poetry.lock":
+        version = tomllib.loads(version)["package"][0]["version"]
     if not version:
         continue
     red = version == "2026.7.22" and "ignoreUntil" not in config and not FALSE_GREEN
@@ -255,7 +259,7 @@ def test_all_listed_files_are_scanned(tmp_path: Path) -> None:
 def test_mixed_requirements_missing_package(tmp_path: Path, name: str, parser: str) -> None:
     """A clean pin and a certifi result in another file cannot hide a skipped pin."""
     mixed = tmp_path / name
-    mixed.write_text("clean==1\ncertifi (==2026.7.22)\n", encoding="utf-8")
+    mixed.write_text("clean==1\ncertifi==2026.7.22\n", encoding="utf-8")
     other = lock(tmp_path, "requirements.txt", "2026.10.19")
     results = {
         mixed: [osv_scan.Package("clean", "1", ())],
@@ -264,6 +268,138 @@ def test_mixed_requirements_missing_package(tmp_path: Path, name: str, parser: s
     with pytest.raises(osv_scan.ScanError, match=rf"{name}.*certifi"):
         locks = [osv_scan.Lockfile(mixed, parser), osv_scan.Lockfile(other)]
         osv_scan.require_coverage(locks, results)
+
+
+def test_requirements_paths_share_discovery_and_parsing(checkout: Tree) -> None:
+    """Discover each path and check its version even without a parser prefix."""
+    names = ("dev-requirements.txt", "requirements-dev.txt", "requirements/x.txt")
+    checkout.write(dict.fromkeys(names, "demo==1\n"))
+    checkout.git("add", "--", *names)
+    with pytest.raises(osv_scan.ScanError, match="unlisted") as caught:
+        osv_scan.require_listed_locks([osv_scan.Lockfile(checkout.root / "requirements/tools.txt")])
+    for name in names:
+        assert name in str(caught.value)
+        path = checkout.root / name
+        assert osv_scan.lock_format(osv_scan.Lockfile(path)) == "requirements.txt"
+        assert osv_scan.Lockfile(path).argument() == f"requirements.txt:{path}"
+        with pytest.raises(osv_scan.ScanError, match="demo"):
+            osv_scan.require_coverage(
+                [osv_scan.Lockfile(path)], {path: [osv_scan.Package("demo", "2", ())]}
+            )
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "--requirement deps.txt",
+        "-r deps.txt",
+        "-c constraints.txt",
+        "-e ./local",
+        "--index-url https://example.invalid",
+        "--require-hashes",
+        "--hash=sha256:abcd",
+        "foo (==2)",
+        "foo>=2",
+        "https://example.invalid/foo.whl",
+        "./local",
+        "foo==2 ; os_name == '${NAME}'",
+        "foo==2 \\",
+        "foo==2 \\\n    --hash=bad",
+        "foo==2 \\\nbar==3",
+        "foo==2\\\n--hash=sha256:abcd",
+    ],
+)
+def test_refuse_before_extraction(checkout: Tree, line: str) -> None:
+    """Reject options and malformed continuations before the scanner can follow includes."""
+    checkout.write({"requirements/tools.txt": f"clean==1\n{line}\n"})
+    number = 3 if "\n" in line else 2
+    with pytest.raises(osv_scan.ScanError, match=rf"tools\.txt:{number}: unsupported requirement"):
+        osv_scan.scan(
+            Path("missing-scanner"),
+            checkout.root,
+            Path("absent.toml"),
+            ["requirements.txt:requirements/tools.txt"],
+            TODAY,
+        )
+
+
+def test_included_requirements_cannot_hide_behind_clean_pin(tmp_path: Path) -> None:
+    """Even a matching report for the first pin cannot cover an ignored include."""
+    path = tmp_path / "requirements.txt"
+    path.write_text("clean==1\n--requirement deps.txt\n", encoding="utf-8")
+    (tmp_path / "deps.txt").write_text("certifi==2026.7.22\n", encoding="utf-8")
+    with pytest.raises(osv_scan.ScanError, match=r"requirements\.txt:2: unsupported requirement"):
+        osv_scan.require_coverage(
+            [osv_scan.Lockfile(path)], {path: [osv_scan.Package("clean", "1", ())]}
+        )
+
+
+@pytest.mark.parametrize(
+    ("pins", "reported"),
+    [
+        (["1", "2"], ["2"]),
+        (["1"], ["1.0"]),
+        (["1"], ["1", "2"]),
+        (["1"], ["1", "1"]),
+        (["1", "1"], ["1"]),
+        (["1", "1"], ["1", "1"]),
+    ],
+)
+def test_exact_pin_multiset(tmp_path: Path, pins: list[str], reported: list[str]) -> None:
+    """Require distinct exact versions in both directions after name normalization."""
+    path = tmp_path / "requirements.txt"
+    locks = [osv_scan.Lockfile(path)]
+    path.write_text("Demo_Pkg[a,b]==1 ; python_version < '3.12'\ndemo.pkg==2\n", encoding="utf-8")
+    both = [osv_scan.Package("demo-pkg", v, ()) for v in ("2", "1")]
+    osv_scan.require_coverage(locks, {path: both})
+    path.write_text("".join(f"Demo_Pkg=={v}\n" for v in pins), encoding="utf-8")
+    packages = [osv_scan.Package("demo-pkg", v, ()) for v in reported]
+    with pytest.raises(osv_scan.ScanError, match="requirements.txt.*demo-pkg"):
+        osv_scan.require_coverage(locks, {path: packages})
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        *[
+            (kind, '[[package]]\nname="demo"\nversion="1"')
+            for kind in ("uv.lock", "Cargo.lock", "poetry.lock", "pdm.lock")
+        ],
+        ("pylock.dev.toml", '[[packages]]\nname="demo"\nversion="1"'),
+        ("Pipfile.lock", '{"develop":{"demo":{"version":"==1"}}}'),
+        ("composer.lock", '{"packages":[],"packages-dev":[{"name":"demo","version":"1"}]}'),
+        ("package-lock.json", '{"packages":{"node_modules/demo":{"version":"1"}}}'),
+        ("npm-shrinkwrap.json", '{"dependencies":{"alias":{"version":"npm:demo@1"}}}'),
+        ("packages.lock.json", '{"dependencies":{"net8.0":{"DEMO":{"resolved":"1"}}}}'),
+    ],
+)
+def test_structured_versions(tmp_path: Path, name: str, content: str) -> None:
+    """A correct name cannot compensate for a different version in any supported format."""
+    path = tmp_path / name
+    path.write_text(content, encoding="utf-8")
+    locks = [osv_scan.Lockfile(path)]
+    osv_scan.require_coverage(locks, {path: [osv_scan.Package("demo", "1", ())]})
+    with pytest.raises(osv_scan.ScanError, match=rf"{name}.*demo.*1"):
+        osv_scan.require_coverage(locks, {path: [osv_scan.Package("demo", "2", ())]})
+
+
+@pytest.mark.parametrize(
+    ("name", "content"),
+    [
+        ("Pipfile.lock", '{"default":{"demo":{"version":">=1"}}}'),
+        ("uv.lock", '[[package]]\nname="demo"'),
+        ("pylock.toml", '[[packages]]\nname="demo"\nversion=1'),
+        ("package-lock.json", '{"dependencies":{"demo":{"version":"npm:demo@"}}}'),
+    ],
+)
+def test_missing_exact_version(tmp_path: Path, name: str, content: str) -> None:
+    """Refuse unreadable versions even when the scanner supplies a version."""
+    path = tmp_path / name
+    path.write_text(content, encoding="utf-8")
+    with pytest.raises(osv_scan.ScanError, match=name):
+        osv_scan.require_coverage(
+            [osv_scan.Lockfile(path)], {path: [osv_scan.Package("demo", "1", ())]}
+        )
 
 
 def test_missing_source_names_the_pin(tmp_path: Path) -> None:
@@ -277,8 +413,7 @@ def test_requirements_normalization(tmp_path: Path) -> None:
     """Match normalized names, extras, comments and uv's continued hashes."""
     path = tmp_path / "requirements.txt"
     path.write_text(
-        "\n  # comment\n--require-hashes\nFoo._-Bar[extra]==1 \\\n"
-        "    --hash=sha256:abcd\nother == 2  # via foo\n",
+        "\n  # comment\nFoo._-Bar[extra]==1 \\\n    --hash=sha256:abcd\nother == 2  # via foo\n",
         encoding="utf-8",
     )
     packages = [osv_scan.Package("foo-bar", "1", ()), osv_scan.Package("OTHER", "2", ())]
@@ -311,21 +446,30 @@ def test_unreadable_requirement_refused(tmp_path: Path, line: str) -> None:
 @pytest.mark.parametrize(
     ("name", "content"),
     [
-        ("uv.lock", '[[package]]\nname="missed"'),
-        ("Cargo.lock", '[[package]]\nname="missed"'),
-        ("poetry.lock", '[[package]]\nname="missed"'),
-        ("pdm.lock", '[[package]]\nname="missed"'),
-        ("pylock.dev.toml", '[[packages]]\nname="missed"'),
+        ("uv.lock", '[[package]]\nname="missed"\nversion="1"'),
+        ("Cargo.lock", '[[package]]\nname="missed"\nversion="1"'),
+        ("poetry.lock", '[[package]]\nname="missed"\nversion="1"'),
+        ("pdm.lock", '[[package]]\nname="missed"\nversion="1"'),
+        ("pylock.dev.toml", '[[packages]]\nname="missed"\nversion="1"'),
         ("Pipfile.lock", '{"default": {}, "develop": {"missed": {"version":"==1"}}}'),
-        ("composer.lock", '{"packages": [], "packages-dev": [{"name": "vendor/missed"}]}'),
+        (
+            "composer.lock",
+            '{"packages": [], "packages-dev": [{"name": "vendor/missed","version":"1"}]}',
+        ),
         ("package-lock.json", '{"packages":{"":{}, "node_modules/@scope/missed":{"version":"1"}}}'),
-        ("npm-shrinkwrap.json", '{"packages":{"node_modules/alias":{"name":"missed"}}}'),
+        (
+            "npm-shrinkwrap.json",
+            '{"packages":{"node_modules/alias":{"name":"missed","version":"1"}}}',
+        ),
         ("packages.lock.json", '{"dependencies":{"net8.0":{"missed":{"resolved":"1"}}}}'),
-        ("package-lock.json", '{"dependencies":{"foo":{"dependencies":{"missed":{}}}}}'),
+        (
+            "package-lock.json",
+            '{"dependencies":{"foo":{"version":"1","dependencies":{"missed":{"version":"1"}}}}}',
+        ),
     ],
 )
 def test_structured_lock_missing_package(tmp_path: Path, name: str, content: str) -> None:
-    """Read package names independently from standard TOML and JSON lock tables."""
+    """Read package pins independently from standard TOML and JSON lock tables."""
     path = tmp_path / name
     path.write_text(content, encoding="utf-8")
     with pytest.raises(osv_scan.ScanError, match=rf"{name}.*missed"):
@@ -337,7 +481,7 @@ def test_lock_parser_override_and_virtual_root(tmp_path: Path) -> None:
     """Honor explicit parser names and exclude uv's virtual project root."""
     path = tmp_path / "requirements.txt"
     path.write_text(
-        '[[package]]\nname="root"\nsource={virtual="."}\n[[package]]\nname="foo_bar"\n',
+        '[[package]]\nname="root"\nsource={virtual="."}\n[[package]]\nname="foo_bar"\nversion="1"\n',
         encoding="utf-8",
     )
     results = {path: [osv_scan.Package("foo-bar", "1", ())]}
@@ -506,6 +650,90 @@ def test_bad_second_advisory(tmp_path: Path, bad: bytes) -> None:
     with pytest.raises(osv_scan.ScanError, match="PyPI.*extra.json"):
         fetch(tmp_path, archive(extra=bad))
     assert (tmp_path / "osv-scalibr" / "PyPI" / "all.zip").read_bytes() == archive()
+
+
+@pytest.mark.parametrize(
+    ("fields", "location"),
+    [
+        ({"affected": {}}, "affected"),
+        ({"aliases": "CVE-2026-1234"}, "aliases"),
+        ({"aliases": [None]}, "aliases[0]"),
+        ({"extra": 1}, "extra"),
+        ({"summary": "\ud800"}, "summary"),
+        ({"database_specific": {"rank": "overflow"}}, "database_specific.rank"),
+        ({"database_specific": {"rank": 10**400}}, "database_specific.rank"),
+        (
+            {"affected": [{"ranges": [{"database_specific": []}]}]},
+            "affected[0].ranges[0].database_specific",
+        ),
+        (
+            {"affected": [{"ranges": [{"events": [{"lastAffected": "1"}]}]}]},
+            "affected[0].ranges[0].events[0].lastAffected",
+        ),
+        ({"schemaVersion": "1.7.0"}, "schemaVersion"),
+        ({"modified": "yesterday"}, "modified"),
+        ({"published": "2026-02-30T00:00:00Z"}, "published"),
+        ({"withdrawn": 123}, "withdrawn"),
+        ({"affected": [{"package": {"name": []}}]}, "affected[0].package.name"),
+        ({"affected": [{"versions": [3]}]}, "affected[0].versions[0]"),
+        ({"affected": [{"ecosystem_specific": []}]}, "affected[0].ecosystem_specific"),
+        ({"affected": [{"ranges": [{"events": ["1"]}]}]}, "affected[0].ranges[0].events[0]"),
+        (
+            {"affected": [{"ranges": [{"events": [{"fixed": 2}]}]}]},
+            "affected[0].ranges[0].events[0].fixed",
+        ),
+        ({"affected": [{"ranges": [{"type": "semver"}]}]}, "affected[0].ranges[0].type"),
+        ({"affected": [{"severity": [{"source": "other"}]}]}, "affected[0].severity[0].source"),
+        ({"severity": [{"score": 5}]}, "severity[0].score"),
+        ({"severity": [{"type": True}]}, "severity[0].type"),
+        ({"references": [{"url": {}}]}, "references[0].url"),
+        ({"references": [{"type": 2**31}]}, "references[0].type"),
+        ({"credits": [{"contact": [False]}]}, "credits[0].contact[0]"),
+        ({"credits": [{"unknown": None}]}, "credits[0].unknown"),
+        ({"database_specific": "metadata"}, "database_specific"),
+    ],
+)
+def test_advisory_schema(tmp_path: Path, fields: dict, location: str) -> None:
+    """Reject a bad second member by filename and field path before replacing the cache."""
+    good = archive(extra=json.dumps(sample_advisory()).encode())
+    fetch(tmp_path, good)
+    with pytest.raises(osv_scan.ScanError, match=rf"PyPI.*extra\.json.*{re.escape(location)}"):
+        payload = json.dumps({"id": "OSV-1"} | fields).replace('"overflow"', "1e999")
+        fetch(tmp_path, archive(extra=payload.encode()))
+    assert (tmp_path / "osv-scalibr" / "PyPI" / "all.zip").read_bytes() == good
+
+
+def sample_advisory() -> dict:
+    """Exercise all nested message types, enum forms and free metadata fields."""
+    severity = [{"type": "CVSS_V3", "score": "CVSS:3.1/AV:N", "source": "NVD"}]
+    metadata = {"reviewed": True, "extra": [None, {"score": 4.5}]}
+    affected = {
+        "package": {"name": "demo", "ecosystem": "PyPI", "purl": "pkg:pypi/demo"},
+        "ranges": [
+            {
+                "type": "ECOSYSTEM",
+                "events": [{"introduced": "0"}, {"fixed": "2"}],
+                "database_specific": metadata,
+            }
+        ],
+        "versions": ["1"],
+        "severity": severity,
+        "ecosystem_specific": metadata,
+        "database_specific": metadata,
+    }
+    advisory = {
+        "id": "OSV-1",
+        "schema_version": "1.7.0",
+        "aliases": ["CVE-2026-1234"],
+        "published": "2026-02-28T15:00:00+01:00",
+        "modified": "2026-03-01T10:11:12.123456789Z",
+        "affected": [affected],
+        "severity": severity,
+        "database_specific": metadata,
+        "references": [{"type": "WEB", "url": "https://example.invalid"}],
+        "credits": [{"type": 2, "name": "Finder", "contact": ["user@example.invalid"]}],
+    }
+    return advisory
 
 
 def test_corrupt_member(tmp_path: Path) -> None:
