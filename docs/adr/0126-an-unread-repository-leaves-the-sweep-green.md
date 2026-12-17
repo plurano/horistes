@@ -24,9 +24,11 @@ fails transiently. Keep the transport cause so `transient()` still recognizes
 it. Keep the operation, page size, cursor and any earlier split in the report.
 The page sizes, retry count and backoff stay the same.
 Retry reads only for HTTP 502, 503 or 504, connection errors, timeouts and
-cut bodies, so a malformed HTTP status line is a refusal on the first attempt.
-The refusal does not repeat that line, because callers look for a status in its
-text.
+cut bodies, as the HTTP client of Python reports them. A status line that this
+client cannot read is a refusal on the first attempt. The refusal does not
+repeat that line, because callers look for a status in its text. A line that the
+client does read counts with the number it reports, so a gateway error written
+as `0502` is an outage like any other 502.
 A body whose length differs from its `Content-Length` counts as cut. So does a
 chunked body with an invalid chunk size, because Python's HTTP client raises the
 same `IncompleteRead` for it as for a truncated chunk.
