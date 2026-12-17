@@ -1022,7 +1022,7 @@ def pull_pages(env, conf, reader):
     """Judge each page as it arrives and read at most PULL_LIMIT rows, oldest first.
 
     The list can shift between two reads, so a pull may come on two pages. Both rows are kept:
-    a hold that only one of them shows still counts.
+    a supersession that only one of them names still counts.
     An outage after the first answer is a refusal: a fault in that answer must not turn green.
     """
     owner, name = env["GITHUB_REPOSITORY"].split("/", 1)

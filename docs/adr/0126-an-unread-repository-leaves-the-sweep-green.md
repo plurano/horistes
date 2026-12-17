@@ -65,7 +65,9 @@ contract before its rows are used. The repository is refused unless
 A merge state may be any nonempty string: an unknown one is reported for its
 pull request and never lands. A pull request met on two pages is no fault,
 because the list can shift between two reads. Both rows are kept, as before this
-record, so a hold that only one of them shows still counts.
+record, so a supersession that only one of them names still holds the pull
+request. Every other condition, such as the required status, is judged for each
+row on its own, also as before.
 
 Deeper fields and the other readers are not checked here.
 
