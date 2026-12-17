@@ -3444,6 +3444,86 @@ def test_malformed_pull_page_is_refused_and_next_repository_lands(tmp_path):
     assert "::warning title=Merge train not read::" not in done.stdout
 
 
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("pullRequests", None),
+        ("nodes", None),
+        ("nodes", "bad"),
+        ("nodes", {}),
+        ("nodes[1]", 1),
+        ("nodes[1]", None),
+        ("nodes[1]", "bad"),
+        ("nodes[1]", []),
+        ("number", _ABSENT),
+        ("number", "1"),
+        ("number", True),
+        ("number", 0),
+        ("number", -1),
+        ("mergeStateStatus", _ABSENT),
+        ("mergeStateStatus", 1),
+        ("isDraft", _ABSENT),
+        ("isDraft", 0),
+        ("pageInfo", None),
+        ("hasNextPage", _ABSENT),
+        ("hasNextPage", 0),
+    ],
+)
+def test_invalid_pull_page_refuses_only_its_repository(tmp_path, field, value):
+    """A malformed connection or later node must leave the next repository serviceable."""
+    forge = two_repository_forge()
+    node = pull(3, "CLEAN")
+    repo = repository(pull(1, "CLEAN"), node)
+    page = repo["pullRequests"]
+    if field == "nodes[1]":
+        page["nodes"][1] = value
+    else:
+        target = {"pullRequests": repo, "nodes": page, "pageInfo": page}
+        target["hasNextPage"] = page["pageInfo"]
+        parent = target.get(field, node)
+        if value is _ABSENT:
+            del parent[field]
+        else:
+            parent[field] = value
+    # The raw response bypasses Forge.pull_page, which normally records the underlying read.
+    forge.active_reads["fleet/app"] = forge.reads["fleet/app"][0]
+    body = json.dumps({"data": {"repository": repo}}).encode()
+    forge.rest_faults["PullPage"] = [(200, body)]
+    done, summary = train(tmp_path, forge)
+
+    assert "Traceback" not in done.stderr + done.stdout
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert "| fleet | 2 | 1 | 0 | 1 |" in summary
+    assert UNREAD_HEADING not in summary
+    assert "::warning title=Merge train not read::" not in done.stdout
+    entry = pull_refusal_line(done.stdout, summary)
+    assert entry.startswith("fleet/app: graphql PullPage: page size 25, cursor start: ")
+    assert field in entry
+
+
+@pytest.mark.parametrize("bad_index", [0, 25], ids=["before-outage", "second-page"])
+def test_invalid_pull_refused_on_its_own_page(tmp_path, bad_index):
+    """Refuse before a later outage can hide the bad node, naming its actual page."""
+    forge = two_repository_forge()
+    nodes = [pull(n, "DIRTY") for n in range(1, 27)]
+    del nodes[bad_index]["isDraft"]
+    forge.reads["fleet/app"] = [repository(*nodes)]
+    if bad_index == 0:
+        forge.read_statuses["fleet/app"] = [200] + [502] * 5
+    done, summary = train(tmp_path, forge)
+
+    cursors = [v["after"] for repo, v in forge.read_calls if repo == "fleet/app"]
+    assert cursors == ([None] if bad_index == 0 else [None, "cursor-25"])
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert UNREAD_HEADING not in summary
+    entry = pull_refusal_line(done.stdout, summary)
+    cursor = cursors[-1] or "start"
+    assert entry.startswith(f"fleet/app: graphql PullPage: page size 25, cursor {cursor}: ")
+    assert "isDraft" in entry
+
+
 def test_unread_and_refused_repository_still_fails(tmp_path):
     """A permanent failure still fails the sweep alongside an unread repository."""
     forge = two_repository_forge()

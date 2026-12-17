@@ -940,8 +940,33 @@ class PullPageReader:
         raise AssertionError("halving must reach the minimum page size")
 
 
+def check_pull_page(connection, where):
+    """Refuse a malformed page before keeping any pulls or requesting another page."""
+    if not isinstance(connection, dict):
+        raise RefusedError(f"{where} must be an object")
+    nodes = connection.get("nodes")
+    if not isinstance(nodes, list):
+        raise RefusedError(f"{where}.nodes must be a list")
+    for index, node in enumerate(nodes):
+        path = f"{where}.nodes[{index}]"
+        if not isinstance(node, dict):
+            raise RefusedError(f"{path} must be an object")
+        number = node.get("number")
+        if type(number) is not int or number <= 0:
+            raise RefusedError(f"{path}.number must be a positive integer")
+        if not isinstance(node.get("mergeStateStatus"), str):
+            raise RefusedError(f"{path}.mergeStateStatus must be a string")
+        if not isinstance(node.get("isDraft"), bool):
+            raise RefusedError(f"{path}.isDraft must be a boolean")
+    page = connection.get("pageInfo")
+    if not isinstance(page, dict):
+        raise RefusedError(f"{where}.pageInfo must be an object")
+    if not isinstance(page.get("hasNextPage"), bool):
+        raise RefusedError(f"{where}.pageInfo.hasNextPage must be a boolean")
+
+
 def pull_pages(env, conf, reader):
-    """Read at most the oldest PULL_LIMIT open pull requests."""
+    """Validate each page as it arrives and keep at most the oldest PULL_LIMIT pulls."""
     owner, name = env["GITHUB_REPOSITORY"].split("/", 1)
     variables = {"owner": owner, "name": name, "after": None}
     if conf.get("required_status"):
@@ -950,7 +975,12 @@ def pull_pages(env, conf, reader):
     pulls = []
     for _ in range(PULL_LIMIT):
         repo = reader.read(env, query, variables, PULL_LIMIT - len(pulls))
-        connection = repo["pullRequests"]
+        connection = repo.get("pullRequests") if isinstance(repo, dict) else None
+        where = (
+            f"graphql {graphql_name(query)}: page size {variables['first']}, "
+            f"cursor {variables['after'] or 'start'}: {owner}/{name}.pullRequests"
+        )
+        check_pull_page(connection, where)
         pulls.extend(connection["nodes"])
         page = connection["pageInfo"]
         if not page["hasNextPage"] or len(pulls) == PULL_LIMIT:

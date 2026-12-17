@@ -35,6 +35,9 @@ run out. If the train cannot list an account's repositories, mark the account
 open pull requests, list the repository after the refusals and continue with
 the next repository. Emit one warning per unread entry and leave it out of the
 refusal count. The next sweep reads these entries again.
+Before advancing the cursor, refuse a malformed open pull request page or
+an invalid node `number`, `mergeStateStatus` or `isDraft`, leaving deeper
+fields and other readers unchecked here.
 
 Failure to list installations or look up the app's bot identity remains a
 refusal. Every account depends on those reads, so a failed lookup could leave
