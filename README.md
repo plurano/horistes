@@ -95,8 +95,9 @@ In `lockfiles`, list every tracked `*requirements*.txt` and every tracked
 names missing paths. Use `requirements.txt:custom.txt` for other requirements
 filenames. This override cannot repurpose a known lock filename.
 
-Use UTF-8, LF line endings and distinct exact public pins such as
-`demo[extra]==1.2`. Simple platform markers and continued hashes are accepted.
+Use UTF-8 without a byte order mark, LF line endings and distinct exact
+public pins such as `demo[extra]==1.2`. Simple platform markers and continued
+hashes are accepted.
 Local versions, coding declarations on the first two lines, includes,
 options, URLs, paths and version ranges fail.
 

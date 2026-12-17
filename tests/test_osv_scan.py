@@ -37,6 +37,15 @@ import sys
 import zipfile
 from pathlib import Path
 
+def matches(affected, name, version):
+    '''Match a synthetic listed version or exact single-release range for this package.'''
+    if affected["package"]["name"] != name:
+        return False
+    events = [{"introduced": version}, {"last_affected": version}]
+    return version in affected.get("versions", []) or any(
+        r["type"] == "ECOSYSTEM" and r["events"] == events for r in affected.get("ranges", [])
+    )
+
 args = sys.argv[1:]
 assert args[:3] == ["scan", "source", "--offline"]
 assert "--all-packages" in args
@@ -53,23 +62,23 @@ if proof:
 results = []
 rc = RC
 for lock in locks:
-    version = lock.read_text().strip().removeprefix("certifi==")
+    name, _, version = lock.read_text().strip().partition("==")
     if not version:
         continue
-    red = version == "2026.7.22" and "ignoreUntil" not in config and not FALSE_GREEN
+    vulnerable = (name, version) == ("certifi", "2026.7.22")
+    red = vulnerable and "ignoreUntil" not in config and not FALSE_GREEN
     if red and rc == 0 and not INCONSISTENT:
         rc = 1
     ids = [{"id": "PYSEC-2026-4320"}, {"id": "GHSA-6q48-6c7w-9gw2"}] if red else []
     if proof:
         ids = [{"id": a["id"]} for a in records for affected in a.get("affected", [])
-               if version in affected.get("versions", []) or
-               any(r["type"] == "ECOSYSTEM" for r in affected.get("ranges", []))]
+               if matches(affected, name, version)]
         if ids and rc == 0:
             rc = 1
     results.append({
         "source": {"path": str(lock.resolve()), "type": "lockfile"},
         "packages": [{
-            "package": {"name": "certifi", "version": version, "ecosystem": "PyPI"},
+            "package": {"name": name, "version": version, "ecosystem": "PyPI"},
             "vulnerabilities": ids,
         }],
     })
@@ -285,7 +294,7 @@ def test_override_cannot_switch_formats(tmp_path: Path, parser: str, name: str) 
         (b"# coding: unicode_escape\nclean==1\n# x\\ncertifi==2026.7.22", 1),
         (b"clean==1\n# -*- coding=utf-8 -*-", 2),
         (b"# header\n# encoding:\tiso-8859-1\n# \xff", 2),
-        (b"\xef\xbb\xbf#coding:utf-8\nclean==1", 1),
+        (b"#coding:utf-8\nclean==1", 1),
     ],
 )
 def test_pip_coding_declaration(tmp_path: Path, header: bytes, line: int) -> None:
@@ -295,6 +304,16 @@ def test_pip_coding_declaration(tmp_path: Path, header: bytes, line: int) -> Non
     assert osv_scan.declared_pins(path) == [("clean", "1")]
     path.write_bytes(header)
     with pytest.raises(osv_scan.ScanError, match=rf"requirements\.txt:{line}: .*coding"):
+        osv_scan.declared_pins(path)
+
+
+@pytest.mark.parametrize("header", ["", "# ordinary\n", "#coding:utf-8\n"])
+def test_utf8_requirements_bom(tmp_path: Path, header: str) -> None:
+    """Reject the mark before parsing a pin, comment or coding declaration."""
+    path = tmp_path / "requirements.txt"
+    path.write_bytes(f"\ufeff{header}clean==1\n".encode())
+    message = rf"{re.escape(str(path))}:1: unsupported UTF-8 BOM"
+    with pytest.raises(osv_scan.ScanError, match=message):
         osv_scan.declared_pins(path)
 
 
@@ -1053,6 +1072,43 @@ def test_planted_self_test_refuses_a_red_case_with_rc_zero(tmp_path: Path) -> No
         osv_scan.self_test(stub(tmp_path, false_green=True), tmp_path, TODAY)
 
 
+@pytest.mark.parametrize("case", ["green", "dated"])
+@pytest.mark.parametrize(
+    ("rc", "ids", "error"),
+    [
+        (1, ("OTHER-1",), None),
+        (1, ("PYSEC-2026-4320",), "known certifi advisory"),
+        (1, ("OTHER-1", "GHSA-6q48-6c7w-9gw2"), "known certifi advisory"),
+        (0, ("OTHER-1",), "exit 0 disagrees"),
+        (1, (), "exit 1 disagrees"),
+    ],
+)
+def test_planted_advisories(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+    rc: int,
+    ids: tuple[str, ...],
+    error: str | None,
+) -> None:
+    """Allow unrelated findings only when the scanner reports a consistent exit code."""
+    original = osv_scan.planted_scan
+
+    def report(scanner, cache, root, label, version, config):
+        """Replace only the selected case, leaving the red control intact."""
+        if label == case:
+            return rc, osv_scan.Package("certifi", version, ids, "PyPI")
+        return original(scanner, cache, root, label, version, config)
+
+    monkeypatch.setattr(osv_scan, "planted_scan", report)
+    scanner = stub(tmp_path)
+    if error is None:
+        osv_scan.self_test(scanner, tmp_path, TODAY)
+    else:
+        with pytest.raises(osv_scan.ScanError, match=rf"planted {case}.*{error}"):
+            osv_scan.self_test(scanner, tmp_path, TODAY)
+
+
 @pytest.mark.parametrize(
     ("version", "reason"),
     [
@@ -1123,6 +1179,36 @@ def test_cached_database_bounds(
             ["requirements/tools.txt"],
             TODAY,
         )
+
+
+def test_proof_double_matches_each_release(tmp_path: Path) -> None:
+    """Each file must receive only its pin's listed and single-release range IDs."""
+    scanner = stub(tmp_path)
+    first = lock(tmp_path, "requirements-first.txt", "1")
+    second = lock(tmp_path, "requirements-second.txt", "2")
+    locks = [osv_scan.Lockfile(first), osv_scan.Lockfile(second)]
+    ids = {
+        ("certifi", "1"): ("LIST-1", "RANGE-1"),
+        ("certifi", "2"): ("LIST-2", "RANGE-2"),
+        ("other", "1"): ("OTHER-LIST", "OTHER-RANGE"),
+    }
+    records = list(osv_scan.synthetic_advisories(ids))
+    events = [{"introduced": "1"}, {"last_affected": "2"}]
+    affected = {
+        "package": {"name": "certifi", "ecosystem": "PyPI"},
+        "ranges": [{"type": "ECOSYSTEM", "events": events}],
+    }
+    records.append({"id": "SPLIT-BOUNDS", "affected": [affected]})
+    cache = tmp_path / "proof"
+    osv_scan.prepare_database(cache, records, set(ids))
+    config = tmp_path / "empty.toml"
+    config.write_bytes(b"")
+    rc, results = osv_scan.run_scanner(scanner, cache, config, locks, tmp_path / "proof.json")
+    assert rc == 1
+    assert results == {
+        first: [osv_scan.Package("certifi", "1", ("LIST-1", "RANGE-1"), "PyPI")],
+        second: [osv_scan.Package("certifi", "2", ("LIST-2", "RANGE-2"), "PyPI")],
+    }
 
 
 @pytest.mark.parametrize(

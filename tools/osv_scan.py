@@ -724,12 +724,14 @@ def requirement_pins(content: str, path: Path) -> list[Pin]:
 
 def check_requirements_encoding(raw: bytes, path: Path) -> None:
     """Inspect bytes before decoding so even a non-UTF-8 body gets a line diagnostic."""
+    if raw.startswith(codecs.BOM_UTF8):
+        raise ScanError(f"{path}:1: unsupported UTF-8 BOM (byte order mark)")
     if raw.startswith(
         (codecs.BOM_UTF32_BE, codecs.BOM_UTF32_LE, codecs.BOM_UTF16_BE, codecs.BOM_UTF16_LE)
     ):
         raise ScanError(f"{path}:1: unsupported UTF-16/32 BOM")
-    # pip 26.2.2, pip/_internal/req/req_file.py:98,596-606. Also check after a UTF-8 BOM.
-    for number, line in enumerate(raw.removeprefix(codecs.BOM_UTF8).split(b"\n", 2)[:2], 1):
+    # pip 26.2.2, pip/_internal/req/req_file.py:98,596-606.
+    for number, line in enumerate(raw.split(b"\n", 2)[:2], 1):
         if line.startswith(b"#") and re.search(rb"coding[:=]\s*([-\w.]+)", line):
             raise ScanError(f"{path}:{number}: unsupported coding declaration")
 
@@ -739,7 +741,7 @@ def declared_pins(path: Path) -> list[Pin]:
     try:
         raw = read_bounded(path, MAX_LOCK_BYTES)
         check_requirements_encoding(raw, path)
-        content = raw.decode("utf-8-sig")
+        content = raw.decode("utf-8")
         if match := NON_LF_BREAK.search(content):
             number = content.count("\n", 0, match.start()) + 1
             raise ScanError(f"{path}:{number}: only LF line breaks are supported")
@@ -1026,6 +1028,7 @@ def planted_scan(
 
 
 def self_test(scanner: Path, cache: Path, today: datetime.date) -> None:
+    """Check the planted advisory independently of other findings in the database."""
     day = today + datetime.timedelta(days=1)
     dated = planted_exception(day, dated=True)
     validate_config(dated, today)
@@ -1034,12 +1037,15 @@ def self_test(scanner: Path, cache: Path, today: datetime.date) -> None:
         rc, red = planted_scan(scanner, cache, root, "red", RED_VERSION, b"")
         if rc != 1 or not PLANTED_IDS.intersection(red.ids):
             raise ScanError("planted red scan must exit 1 with the known certifi advisory")
-        rc, green = planted_scan(scanner, cache, root, "green", GREEN_VERSION, b"")
-        if rc != 0 or green.ids:
-            raise ScanError("planted green scan must exit 0 without certifi advisories")
-        rc, ignored = planted_scan(scanner, cache, root, "dated", RED_VERSION, dated)
-        if rc != 0 or ignored.ids:
-            raise ScanError("planted dated exception must clear the certifi advisory")
+        for label, version, config in (
+            ("green", GREEN_VERSION, b""),
+            ("dated", RED_VERSION, dated),
+        ):
+            rc, package = planted_scan(scanner, cache, root, label, version, config)
+            if PLANTED_IDS.intersection(package.ids):
+                raise ScanError(f"planted {label} scan reported the known certifi advisory")
+            if bool(package.ids) != (rc == 1):
+                raise ScanError(f"planted {label} scan exit {rc} disagrees with the report")
     require_undated_refusal(day, today)
     sys.stdout.write("OSV self-test passed (red, green, dated and undated exceptions).\n")
 

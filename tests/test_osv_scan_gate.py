@@ -170,7 +170,9 @@ def test_osv_workflow_is_recorded_in_the_interface_lock() -> None:
 
 def test_workflow_allows_both_scans() -> None:
     """Budget for binary download, one database, planted scans and both caller scans."""
-    seconds = 120 + osv_scan.DOWNLOAD_SECONDS
+    # actions/verified-download/verified-download.sh:32-43,79,104-119 gives curl
+    # and the gh fallback separate deadlines, each with a five-second TERM grace.
+    seconds = 2 * (120 + 5) + osv_scan.DOWNLOAD_SECONDS
     seconds += 5 * osv_scan.SCAN_SECONDS + 3 * osv_scan.LOCAL_IO_SECONDS
     assert ciwf.load(WORKFLOW)["jobs"]["scan"]["timeout-minutes"] * 60 > seconds
 

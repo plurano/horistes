@@ -22,9 +22,10 @@ The caller lists every tracked `*requirements*.txt` and every tracked
 `.txt` under a `requirements/` directory, including vendored paths. The
 [tool](../../tools/osv_scan.py) reports omissions by path. The only override,
 `requirements.txt:path`, selects a custom requirements filename and fails
-on known lock names. Require UTF-8, LF and exact public pins. Reject local
-labels, coding declarations on either of the first two lines, includes
-and other syntax that could change what the extractor reads.
+on known lock names. Require UTF-8 without a byte order mark, LF and exact
+public pins. Reject local labels, coding declarations on either of the
+first two lines, includes and other syntax that could change what the
+extractor reads.
 
 With `outside_hosts` enabled, the workflow downloads the SHA-256-pinned
 scanner and the full PyPI database. It verifies storage checksums and
@@ -50,9 +51,12 @@ selection still goes through the scanner and inventory check.
 
 ### Check the scanner and the caller
 
-Planted certifi scans use prepared data to check a vulnerable release,
-a clean release and a dated exception. The checker must reject an undated
-exception. For each caller pin, prepare two synthetic advisories through
+Planted certifi scans must find the known advisory on the vulnerable release
+and omit it on the newer release and under a dated exception. Other findings
+are allowed when the exit code agrees with the report. The checker must
+reject an undated exception.
+
+For each caller pin, prepare two synthetic advisories through
 the same path. One lists an equivalent spelling. The other starts with
 a Git range followed by an ecosystem range containing the pin. With an
 empty config, require both IDs on that pin in every file declaring it.
