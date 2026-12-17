@@ -3452,11 +3452,12 @@ def test_transport_failure_then_next_repository_lands(tmp_path, monkeypatch, lis
     if refused:
         assert f"Refused:\n\n- {prefix}" in summary
         assert f"::error title=Merge train refused::{prefix}" in done.stdout
-        assert "BadStatusLine: malformed status" in summary
+        assert "BadStatusLine: malformed status line" in summary
         assert UNREAD_HEADING not in summary
     else:
         entry = unread_line(done.stdout, summary)
         assert entry.startswith(prefix) and fault in entry
+        assert "malformed status line" not in entry
         assert "Refused:" not in summary
 
 
@@ -3613,26 +3614,26 @@ def test_inconsistent_page_refused_before_outage(tmp_path, counts, cursors, mess
     assert message in pull_refusal_line(done.stdout, summary)
 
 
-@pytest.mark.parametrize("state", ["CLEAN", "BEHIND"], ids=["equal", "different"])
-def test_pull_met_on_two_pages(tmp_path, monkeypatch, state):
-    """A list that shifts between two reads repeats a pull: only an equal row is dropped."""
+@pytest.mark.parametrize(
+    ("count", "state"),
+    [(1, "CLEAN"), (True, "CLEAN"), (1, "BEHIND")],
+    ids=["equal", "equal-in-python", "different"],
+)
+def test_pull_met_on_two_pages_keeps_both_rows(tmp_path, monkeypatch, count, state):
+    """A list that shifts between two reads repeats a pull; no row is judged a copy."""
     mod = load_train(tmp_path, monkeypatch)
+    again = pull(2, state) | {"authors": {"totalCount": count}}
     pages = [
-        repository(pull(1, "BEHIND"), pull(2, state)),
-        repository(pull(2, "CLEAN"), pull(3, "CLEAN")),
+        repository(pull(1, "BEHIND"), pull(2, "CLEAN") | {"authors": {"totalCount": 1}}),
+        repository(again, pull(3, "CLEAN")),
     ]
     pages[0]["pullRequests"]["pageInfo"] = {"hasNextPage": True, "endCursor": "A"}
+    rows = [node for page in pages for node in page["pullRequests"]["nodes"]]
     answers = iter(pages)
     monkeypatch.setattr(mod, "graphql", lambda *_: {"repository": next(answers)})
     reader = mod.PullPageReader(mod.time.monotonic())
     fetched = mod.fetch({"GITHUB_REPOSITORY": "fleet/app"}, {}, reader)
-    both = [(2, "BEHIND")] if state == "BEHIND" else []
-    assert [(n["number"], n["mergeStateStatus"]) for n in fetched["pullRequests"]["nodes"]] == [
-        (1, "BEHIND"),
-        *both,
-        (2, "CLEAN"),
-        (3, "CLEAN"),
-    ]
+    assert repr(fetched["pullRequests"]["nodes"]) == repr(rows)
 
 
 @pytest.mark.parametrize("held_first", [True, False], ids=["hold-first", "hold-last"])
@@ -3688,7 +3689,7 @@ def test_repeated_pull_causes_no_further_page(tmp_path, monkeypatch):
     reader = mod.PullPageReader(mod.time.monotonic())
     fetched = mod.fetch({"GITHUB_REPOSITORY": "fleet/app"}, {}, reader)
     assert sizes == [25, 25, 25, 25]
-    assert [n["number"] for n in fetched["pullRequests"]["nodes"]] == list(range(1, 100))
+    assert [n["number"] for n in fetched["pullRequests"]["nodes"]] == numbers
 
 
 @pytest.mark.parametrize(
@@ -3882,6 +3883,28 @@ def test_transient_transport_causes(tmp_path, monkeypatch, wrapped, failure, ret
     refusal = mod.RefusedError("read failed")
     refusal.__cause__ = urllib.error.URLError(failure) if wrapped else failure
     assert mod.transient(refusal) is retry
+
+
+@pytest.mark.parametrize("line", ["HTTP 403 Forbidden", "HTTP 404 Not Found"])
+def test_malformed_status_line_is_no_missing_right(tmp_path, monkeypatch, line):
+    """A garbled line that reads like a status must not release a draft without a queue count."""
+    mod = load_train(tmp_path, monkeypatch)
+
+    class Opener:
+        """Fail every request the way the HTTP client does on such a line."""
+
+        def open(self, *_args, **_kwargs):
+            raise http.client.BadStatusLine(line)
+
+    monkeypatch.setattr(mod.urllib.request, "build_opener", lambda *_: Opener())
+    env = {
+        "GITHUB_API_URL": "https://api.github.test",
+        "GITHUB_REPOSITORY": "fleet/app",
+        "TRAIN_TOKEN": "t",
+    }
+    with pytest.raises(mod.RefusedError, match="BadStatusLine: malformed status line$") as caught:
+        mod.queued_run_count(env, None)
+    assert line[:8] not in str(caught.value)
 
 
 @pytest.mark.parametrize("graphql", [False, True], ids=["get", "graphql"])

@@ -25,6 +25,8 @@ it. Keep the operation, page size, cursor and any earlier split in the report.
 The page sizes, retry count and backoff stay the same.
 Retry reads only for HTTP 502, 503 or 504, connection errors, timeouts and
 cut bodies, so a malformed HTTP status line is a refusal on the first attempt.
+The refusal does not repeat that line, because callers look for a status in its
+text.
 A body whose length differs from its `Content-Length` counts as cut. So does a
 chunked body with an invalid chunk size, because Python's HTTP client raises the
 same `IncompleteRead` for it as for a truncated chunk.
@@ -60,10 +62,8 @@ contract before its rows are used. The repository is refused unless
 
 A merge state may be any nonempty string: an unknown one is reported for its
 pull request and never lands. A pull request met on two pages is no fault,
-because the list can shift between two reads. An equal row is kept once. Rows
-that differ are all kept, as before this record, so a hold that only one of
-them shows still counts. The limit of 100 counts rows as read, so a repeated
-pull request causes no further request.
+because the list can shift between two reads. Both rows are kept, as before this
+record, so a hold that only one of them shows still counts.
 
 Deeper fields and the other readers are not checked here.
 

@@ -835,7 +835,10 @@ def request_once(url, token, method, body, raw, redirect):
             err.close()
     except (OSError, http.client.HTTPException) as err:
         # URLError, timeouts and dropped connections (RemoteDisconnected) refuse this call only.
-        raise RefusedError(f"{method} {url}: {type(err).__name__}: {err}") from err
+        # A malformed status line may read "HTTP 403": callers look for that text (issue 318).
+        garbled = isinstance(err, http.client.BadStatusLine) and not isinstance(err, OSError)
+        detail = "malformed status line" if garbled else err
+        raise RefusedError(f"{method} {url}: {type(err).__name__}: {detail}") from err
     return json.loads(text) if text else {}
 
 
@@ -1018,9 +1021,8 @@ def next_pull_cursor(page, nodes, cursors, where):
 def pull_pages(env, conf, reader):
     """Judge each page as it arrives and read at most PULL_LIMIT rows, oldest first.
 
-    The list can shift between two reads, so an equal row met on two pages is kept once. Rows
-    of one pull that differ are all kept: a hold that only one of them shows still counts. The
-    limit counts rows as read: a repeated pull never causes one more request.
+    The list can shift between two reads, so a pull may come on two pages. Both rows are kept:
+    a hold that only one of them shows still counts.
     An outage after the first answer is a refusal: a fault in that answer must not turn green.
     """
     owner, name = env["GITHUB_REPOSITORY"].split("/", 1)
@@ -1029,11 +1031,10 @@ def pull_pages(env, conf, reader):
         variables["status"] = conf["required_status"]
     query = pull_query(conf)
     pulls = []
-    rows = 0
     cursors = set()
     for _ in range(PULL_LIMIT):
         with refuse_unread() if reader.answered else contextlib.nullcontext():
-            repo = reader.read(env, query, variables, PULL_LIMIT - rows)
+            repo = reader.read(env, query, variables, PULL_LIMIT - len(pulls))
         reader.answered = True
         connection = repo.get("pullRequests") if isinstance(repo, dict) else None
         where = (
@@ -1041,9 +1042,8 @@ def pull_pages(env, conf, reader):
             f"cursor {variables['after'] or 'start'}: {owner}/{name}.pullRequests"
         )
         nodes, cursor = check_pull_page(connection, variables["first"], cursors, where)
-        pulls += [node for node in nodes if node not in pulls]
-        rows += len(nodes)
-        if cursor is None or rows == PULL_LIMIT:
+        pulls += nodes
+        if cursor is None or len(pulls) == PULL_LIMIT:
             break
         cursors.add(cursor)
         variables["after"] = cursor
