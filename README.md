@@ -296,7 +296,7 @@ Failure to list installations or look up the app's identity remains a refusal be
 every account depends on those reads. A read failure that stops pull processing
 or issue closure also counts as a refusal because a merge may already have
 landed. Any refusal makes the sweep exit 1
-([ADR-0124](docs/adr/0124-an-unread-repository-leaves-the-sweep-green.md)).
+([ADR-0126](docs/adr/0126-an-unread-repository-leaves-the-sweep-green.md)).
 A failed token revocation is a warning, since the token
 expires within the hour. A merge or enqueue refused as not mergeable after
 another merge moved the pull request is a note, and the next run serves its

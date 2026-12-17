@@ -3,7 +3,7 @@ SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
 SPDX-License-Identifier: EUPL-1.2
 -->
 
-# ADR-0124: An unread repository leaves the sweep green
+# ADR-0126: An unread repository leaves the sweep green
 
 - **Status**: Accepted (amends [ADR-0080](0080-the-train-outlasts-transient-forge-errors.md) and [ADR-0116](0116-the-train-splits-a-pull-page-the-forge-times-out-on.md))
 - **Date**: 2026-12-16

@@ -423,7 +423,7 @@ class MergeInProgressError(RefusedError):
 
 
 class UngrantedError(RefusedError):
-    """The installation has not accepted the rights the train asks for; none of it can run."""
+    """The installation has not accepted one or more requested token permissions."""
 
 
 class InvalidSettingError(Exception):
@@ -858,7 +858,13 @@ def graphql(env, query, variables):
     except RefusedError as err:
         err.args = (prefix + str(err),)
         raise
+    if not isinstance(answer, dict):
+        raise RefusedError(f"{prefix}GraphQL: the answer is not a JSON object")
     errors = answer.get("errors")
+    if errors is not None and (
+        not isinstance(errors, list) or not all(isinstance(error, dict) for error in errors)
+    ):
+        raise RefusedError(f"{prefix}GraphQL: malformed error list: {json.dumps(errors)[:500]}")
     if errors and all(
         error.get("type") == "UNPROCESSABLE" and error.get("message") == MERGE_IN_PROGRESS
         for error in errors
@@ -3081,44 +3087,80 @@ class SweepResult(NamedTuple):
     unread: list[str]
 
 
-def sweep(env, conf, started):
-    """Sweep installed repositories and distinguish unread listings and pulls from refusals."""
-    accounts, sections, refusals, skipped, releases, off, identity = {}, [], [], [], [], [], {}
-    unsigned_bots, unread = [], []
+def refuse_required_status(installation, target, context, tally, refusals, reason):
+    """Count and report a repository affected by a refused token request with statuses: read."""
+    tally["refused"] += 1
+    refusals.append(
+        f"{target['full_name']}: required status {context}: "
+        f"installation {installation['id']} refused the token request "
+        f"that adds statuses: read: {reason}"
+    )
+
+
+def refuse_remaining_repositories(account, installation, rest, err, tally, refusals):
+    """Count and report the installation's remaining repositories as refused."""
+    tally["repositories"] += rest - 1
+    tally["refused"] += rest
+    refusals.append(
+        f"{account}: installation {installation['id']} has not accepted the rights "
+        f"the train asks for; {rest} repositories skipped: {refusal_line(err)}"
+    )
+
+
+def listed_installations(env, conf, started, result):
+    """Record failed listings and yield each readable installation with the shared bot identity."""
+    identity = {}
     for installation in pages(env, app_jwt(env, conf), "/app/installations"):
         account = installation["account"]["login"]
         if installation.get("suspended_at"):
-            accounts[account] = "suspended"
+            result.accounts[account] = "suspended"
             continue
         try:
             targets, resolved, warnings = repositories(env, conf, installation, identity, started)
         except UnreadError as err:
-            unread.append(f"{account}: {refusal_line(err)}")
-            unsigned_bots.extend(err.unsigned_bots)
-            accounts[account] = "not read"
+            result.unread.append(f"{account}: {refusal_line(err)}")
+            result.unsigned_bots.extend(err.unsigned_bots)
+            result.accounts[account] = "not read"
             continue
         except RefusedError as err:
-            refusals.append(f"{account}: {refusal_line(err)}")
-            accounts[account] = "refused"
+            result.refusals.append(f"{account}: {refusal_line(err)}")
+            result.accounts[account] = "refused"
             continue
-        sections.extend(warnings)
+        result.sections.extend(warnings)
+        yield installation, targets, resolved, identity
+
+
+def sweep(env, conf, started):
+    """Sweep installed repositories and distinguish unread listings and pulls from refusals."""
+    default_status, status_by_repo = conf["required_status"]
+    result = SweepResult({}, [], [], [], [], [], [], [])
+    accounts, sections, refusals, skipped, releases, off, unsigned_bots, unread = result
+    listings = listed_installations(env, conf, started, result)
+    for installation, targets, resolved, identity in listings:
+        account = installation["account"]["login"]
         accounts[account] = tally = {"repositories": 0, "landed": 0, "updated": 0, "refused": 0}
+        reason = ""
         for index, target in enumerate(targets):
             if over_budget(started):
                 skipped.append(target["full_name"])
                 continue
             tally["repositories"] += 1
+            context = status_by_repo.get(target["full_name"].casefold(), default_status)
+            if context and reason:
+                refuse_required_status(installation, target, context, tally, refusals, reason)
+                continue
+            repo_conf = {**conf, **identity, "required_status": context}
             try:
                 outcome, section, moved, release, unsigned = one(
-                    env, {**conf, **identity}, installation, target, datetime.now(UTC), started
+                    env, repo_conf, installation, target, datetime.now(UTC), started
                 )
             except UngrantedError as err:
-                rest = len(targets) - index
-                tally["repositories"] += rest - 1
-                tally["refused"] += rest
-                refusals.append(
-                    f"{account}: installation {installation['id']} has not accepted the rights "
-                    f"the train asks for; {rest} repositories skipped: {refusal_line(err)}"
+                if context and not default_status:
+                    reason = refusal_line(err)
+                    refuse_required_status(installation, target, context, tally, refusals, reason)
+                    continue
+                refuse_remaining_repositories(
+                    account, installation, len(targets) - index, err, tally, refusals
                 )
                 break
             except UnreadError as err:
@@ -3140,7 +3182,7 @@ def sweep(env, conf, started):
                     off.append(target["full_name"])
                 else:
                     releases.append({"owner": account, "name": target["name"]})
-    return SweepResult(accounts, sections, refusals, skipped, releases, off, unsigned_bots, unread)
+    return result
 
 
 def write_records(records, *, path=None, replace=False):
