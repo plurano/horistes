@@ -1130,18 +1130,26 @@ def test_planted_scans_hold_only_the_planted_advisory(
         for record in records:
             zipped.writestr(f"{record['id']}.json", json.dumps(record))
     seen = {}
+    inputs = {}
     original = osv_scan.run_scanner
 
     def scan(scanner, cache, config, locks, output):
-        """Record the IDs that the scanner could report in each planted case."""
+        """Record the IDs, the pin and the exceptions that each planted case hands over."""
         with zipfile.ZipFile(cache / osv_scan.DATABASE) as zipped:
             seen[output.stem] = {json.loads(zipped.read(name))["id"] for name in zipped.namelist()}
+        inputs[output.stem] = (locks[0].path.read_text(), config.read_bytes())
         return original(scanner, cache, config, locks, output)
 
     monkeypatch.setattr(osv_scan, "run_scanner", scan)
     osv_scan.self_test(scanner, tmp_path, TODAY)
     planted = {"PYSEC-2026-4320", "GHSA-6q48-6c7w-9gw2"}
     assert seen == dict.fromkeys(("red", "green", "dated"), planted)
+    tomorrow = TODAY + datetime.timedelta(days=1)
+    assert inputs == {
+        "red": ("certifi==2026.7.22\n", b""),
+        "green": ("certifi==2026.10.19\n", b""),
+        "dated": ("certifi==2026.7.22\n", osv_scan.planted_exception(tomorrow, dated=True)),
+    }
 
 
 @pytest.mark.parametrize(
