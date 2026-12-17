@@ -3058,6 +3058,52 @@ def test_listing_refuses_duplicate_name_across_pages(tmp_path, path, upper):
     )
 
 
+@pytest.mark.parametrize("across_pages", [False, True], ids=["same-page", "next-page"])
+@pytest.mark.parametrize("skipped_first", [True, False], ids=["skipped-first", "active-first"])
+@pytest.mark.parametrize(
+    "field", ["account.login", "full_name", "suspended_at", "archived", "disabled"]
+)
+def test_listing_refuses_conflicting_id(tmp_path, field, across_pages, skipped_first):
+    """Reject changed names or skip flags before serving even an active first row."""
+    if field in {"account.login", "suspended_at"}:
+        path = INSTALLATIONS_PATH
+        first = {"id": 7, "account": {"login": "fleet"}}
+        first["suspended_at"] = OLD if skipped_first else None
+        login = "other" if field == "account.login" else "fleet"
+        second = {"id": 7, "account": {"login": login}, "suspended_at": None}
+    else:
+        path = REPOSITORIES_PATH
+        flag = "disabled" if field == "disabled" else "archived"
+        first = {"id": 7000, "name": "app", "full_name": "fleet/app", flag: skipped_first}
+        full_name = "other/app" if field == "full_name" else "fleet/app"
+        second = {"id": 7000, "name": "app", "full_name": full_name, flag: False}
+    if not skipped_first and field in {"suspended_at", "archived", "disabled"}:
+        second[field] = OLD if field == "suspended_at" else True
+    batches = [[first] * 100, [second]] if across_pages else [[first, second]]
+    assert_listing_refused(tmp_path, path, field, *(listing_body(path, b) for b in batches))
+
+
+@pytest.mark.parametrize("path", LISTING_PATHS)
+@pytest.mark.parametrize("upper", [False, True])
+def test_listing_keeps_first_matching_id(tmp_path, monkeypatch, path, upper):
+    """Keep the first row when case or metadata changes but skip decisions agree."""
+    mod = load_train(tmp_path, monkeypatch)
+    if path == INSTALLATIONS_PATH:
+        first = {"id": 7, "account": {"login": "fleet"}, "permissions": {"actions": "write"}}
+        second = {"id": 7, "account": {"login": "FLEET" if upper else "fleet"}, "permissions": {}}
+        first["suspended_at"] = OLD
+        second["suspended_at"] = NOW.isoformat()
+        key = None
+    else:
+        first = {"id": 7000, "name": "app", "full_name": "fleet/app"}
+        second = {"id": 7000, "name": "other", "full_name": "FLEET/APP" if upper else "fleet/app"}
+        second.update(archived=False, disabled=False)
+        key = "repositories"
+    answer = json.loads(listing_body(path, [first, second]))
+    monkeypatch.setattr(mod, "call", lambda url, token, method: answer)
+    assert mod.pages({"GITHUB_API_URL": ""}, "token", path, key) == [first]
+
+
 def test_refused_repository_listing_still_serves_next_installation(tmp_path):
     """A bad repository page fails its account while the next account can still land."""
     forge = Forge(repository(pull(1, "CLEAN")))

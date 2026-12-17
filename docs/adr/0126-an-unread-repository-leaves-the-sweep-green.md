@@ -46,11 +46,15 @@ Keep the original cause, any page split and any unsigned bot entries.
 Require a list of entries with positive integer IDs (never booleans) and
 nonempty strings for installation `account.login` or repository `name` and
 `full_name` (`owner/name`).
-Refuse the whole listing before serving any entry if two IDs share a
-casefolded login or, within one installation, a casefolded full name.
-Keep the first entry for each ID in listing order because serving a repeated
-entry twice can skew the majority alert. Then exclude archived and disabled
-repositories. Count each attempted repository once, including unread ones.
+Before serving any entry, refuse the whole listing if two IDs share a
+casefolded name or one ID has two casefolded names, using `account.login`
+for installations and `full_name` within each installation. Also refuse
+repeated IDs that disagree on whether an installation is suspended
+(`suspended_at`) or a repository is archived or disabled.
+Otherwise keep the first entry for each ID in listing order because serving
+it twice can skew the majority alert. Then skip suspended installations and
+archived or disabled repositories. Count each attempted repository once,
+including unread ones.
 A transiently unread account listing counts as one attempt.
 
 A refusal can prevent a repository from reporting a merge that already

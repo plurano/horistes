@@ -2817,10 +2817,10 @@ def app_jwt(env, conf):
     return f"{signing_input}.{b64url(done.stdout)}"
 
 
-# The first required string on each endpoint must also be unique across IDs.
+# Unique name, other required strings and fields that cause the sweep to skip a row.
 LISTING_FIELDS = {
-    "/app/installations": ("account.login",),
-    "/installation/repositories": ("full_name", "name"),
+    "/app/installations": ("account.login", (), ("suspended_at",)),
+    "/installation/repositories": ("full_name", ("name",), ("archived", "disabled")),
 }
 
 
@@ -2845,24 +2845,37 @@ def listing_text(path, item, field):
     return value
 
 
+def record_listing_entry(path, item, by_id, by_name):
+    """Keep the first row only if its ID, casefolded name and skip flags agree on repeats."""
+    unique_field, other_fields, skip_fields = LISTING_FIELDS[path]
+    item_id = item.get("id") if isinstance(item, dict) else None
+    if type(item_id) is not int or item_id <= 0:
+        raise RefusedError(f"GET {path}: expected a positive integer id")
+    name = listing_text(path, item, unique_field).casefold()
+    for field in other_fields:
+        listing_text(path, item, field)
+    if by_name.setdefault(name, item_id) != item_id:
+        raise RefusedError(f"GET {path}: duplicate {unique_field} across IDs")
+    if item_id not in by_id:
+        by_id[item_id] = item
+        return
+    first = by_id[item_id]
+    if listing_text(path, first, unique_field).casefold() != name:
+        raise RefusedError(f"GET {path}: conflicting {unique_field} for the same ID")
+    for field in skip_fields:
+        if bool(first.get(field)) != bool(item.get(field)):
+            raise RefusedError(f"GET {path}: conflicting {field} for the same ID")
+
+
 def pages(env, token, path, key=None):
-    """Validate all pages before serving the first entry for each positive integer ID."""
-    unique_field, *other_fields = LISTING_FIELDS[path]
+    """Validate the entire listing before serving the first entry for each ID."""
     by_id = {}
     by_name = {}
     for page in range(1, MAX_PAGES + 1):
         answer = call(f"{env['GITHUB_API_URL']}{path}?per_page=100&page={page}", token, "GET")
         batch = listing_batch(path, answer, key)
         for item in batch:
-            item_id = item.get("id") if isinstance(item, dict) else None
-            if type(item_id) is not int or item_id <= 0:
-                raise RefusedError(f"GET {path}: expected a positive integer id")
-            name = listing_text(path, item, unique_field).casefold()
-            for field in other_fields:
-                listing_text(path, item, field)
-            if by_name.setdefault(name, item_id) != item_id:
-                raise RefusedError(f"GET {path}: duplicate {unique_field} across IDs")
-            by_id.setdefault(item_id, item)
+            record_listing_entry(path, item, by_id, by_name)
         if len(batch) < 100:
             return list(by_id.values())
     raise RefusedError(f"GET {path}: more than {MAX_PAGES * 100} entries")
