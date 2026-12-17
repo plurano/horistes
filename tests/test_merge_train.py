@@ -2989,6 +2989,13 @@ def test_listing_refuses_bad_response(tmp_path, path, body):
     assert_listing_refused(tmp_path, path, "list", body)
 
 
+@pytest.mark.parametrize("path", LISTING_PATHS)
+@pytest.mark.parametrize("body", [b"{", b"\xff"], ids=["json", "utf-8"])
+def test_listing_refuses_garbled_body(tmp_path, path, body):
+    """A complete body that is no JSON or no UTF-8 is a refusal, not a traceback."""
+    assert_listing_refused(tmp_path, path, "the answer is not valid JSON", body)
+
+
 @pytest.mark.parametrize("entries", [None, "oops", {}, {"id": 1}])
 def test_repository_listing_refuses_non_list_member(tmp_path, entries):
     """The repositories key must hold a list even when the value is empty."""
@@ -3129,11 +3136,14 @@ def test_listing_refuses_mismatched_repository_name(tmp_path, prior):
     assert forge.where == [("other/second", landed(2))]
 
 
-def test_refused_repository_listing_still_serves_next_installation(tmp_path):
+@pytest.mark.parametrize(
+    "body", [b'{"repositories": {}}', b"{", b"\xff"], ids=["not-a-list", "json", "utf-8"]
+)
+def test_refused_repository_listing_still_serves_next_installation(tmp_path, body):
     """A bad repository page fails its account while the next account can still land."""
     forge = Forge(repository(pull(1, "CLEAN")))
     forge.install(8, "other", second=[repository(pull(2, "CLEAN"))])
-    forge.rest_faults[INSTALLATION_REPOSITORIES_ROUTE] = [(200, b'{"repositories": {}}')]
+    forge.rest_faults[INSTALLATION_REPOSITORIES_ROUTE] = [(200, body)]
     done, summary = train(tmp_path, forge)
     assert done.returncode == 1, done.stdout + done.stderr
     assert "| fleet | refused | | | |" in summary
@@ -3526,6 +3536,33 @@ def test_invalid_pull_page_refuses_only_its_repository(tmp_path, field, value):
     entry = pull_refusal_line(done.stdout, summary)
     assert entry.startswith("fleet/app: graphql PullPage: page size 25, cursor start: ")
     assert field in entry
+
+
+@pytest.mark.parametrize("splits", [0, 2], ids=["first-size", "smallest-size"])
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        pytest.param(b"{", "the answer is not valid JSON", id="json"),
+        pytest.param(b"\xff", "the answer is not valid JSON", id="utf-8"),
+        pytest.param(b'{"data": null}', "data must be an object", id="data-null"),
+        pytest.param(b'{"data": []}', "data must be an object", id="data-list"),
+        pytest.param(b'{"data": {}}', "pullRequests must be an object", id="no-repository"),
+    ],
+)
+def test_garbled_pull_answer_refuses_only_its_repository(tmp_path, body, message, splits):
+    """An answer without a readable repository is refused by name at every page size."""
+    forge = two_repository_forge()
+    forge.active_reads["fleet/app"] = forge.reads["fleet/app"][0]
+    forge.rest_faults["PullPage"] = [502] * splits + [(200, body)]
+    done, summary = train(tmp_path, forge)
+
+    assert "Traceback" not in done.stderr + done.stdout
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert UNREAD_HEADING not in summary
+    entry = pull_refusal_line(done.stdout, summary)
+    assert message in entry
+    assert f"page size {6 if splits else 25}, cursor start" in entry
 
 
 @pytest.mark.parametrize("cursor", [1, True, [], {}], ids=["integer", "boolean", "list", "object"])

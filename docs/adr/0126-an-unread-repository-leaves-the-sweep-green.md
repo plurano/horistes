@@ -38,6 +38,7 @@ refusal count. The next sweep reads these entries again.
 One function judges every open pull request page against the whole paging
 contract before its rows are used. The repository is refused unless
 
+- the answer is valid JSON whose `data` is an object,
 - `pullRequests` and `pageInfo` are objects and `nodes` is a list,
 - the page holds at most as many rows as requested,
 - every row is an object with a positive integer `number`, a nonempty
@@ -65,9 +66,9 @@ it can write to the repository. Treat an exhausted read that escapes `run()`
 or `close_issues()` as a refusal because a merge may already have landed.
 Keep the original cause, any page split and any unsigned bot entries.
 
-Require a list of entries with positive integer IDs (never booleans) and
-nonempty strings for installation `account.login` or repository `name` and
-`full_name` (`owner/name`). Require each repository's `name` to match the
+Require valid JSON that holds a list. Every entry needs a positive integer ID
+(never a boolean) and nonempty strings for installation `account.login` or
+repository `name` and `full_name` (`owner/name`). Require each repository's `name` to match the
 part of `full_name` after the slash when both are casefolded.
 Before serving any entry, refuse the whole listing if two IDs share a
 casefolded name or one ID has two casefolded names, using `account.login`
@@ -94,11 +95,18 @@ below the account table, emit an error and exit 1. Otherwise exit 0.
 The train does no work in an unread repository until a sweep can read it
 again. The previous behavior skipped the same work and failed the sweep.
 
-- An armed pull request can remain armed even when a
-  [code-scanning hold](0068-the-train-holds-on-failed-code-scanning.md)
-  calls for disarming it. If the forge requires the failing scan, it still
-  blocks the merge. If the scan is advisory, the pull request can land before
-  the train reads it again.
+- A pull request that is already armed or queued stays so, even when a hold
+  calls for taking it out: a
+  [failed code scan](0068-the-train-holds-on-failed-code-scanning.md), an
+  [unanswered review body](0070-the-train-holds-on-unanswered-review-bodies.md),
+  a [required status](0076-train-holds-on-a-required-status.md) that was
+  withdrawn, or a
+  [hold label](0122-the-train-disarms-an-armed-pull-request-a-hold-label-covers.md).
+  The forge blocks the merge only where its own rules require the same check.
+  Otherwise the pull request can land before the train reads it again. The
+  previous behavior missed the hold too, but the run was red. Where such a
+  hold must never be missed, make it a required check in the forge and act
+  on the unread warning.
 - [Issue closing under ADR-0039](0039-the-merge-train-closes-the-issues-its-merges-name.md)
   also waits, even for merges already made. The train can catch up only for
   merges from the last seven days that are still among the ten most recently

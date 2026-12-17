@@ -905,6 +905,28 @@ def read_graphql(env, query, variables, *, started=None):
                 raise RefusedError(f"{pull_page_budget_message(query)} after {err}") from err
 
 
+@contextlib.contextmanager
+def refuse_garbled(what):
+    """Refuse a complete answer of one of the two fleet reads that is no UTF-8 or no JSON."""
+    try:
+        yield
+    except ValueError as err:
+        raise RefusedError(f"{what}: the answer is not valid JSON: {err}") from err
+
+
+def read_page_data(env, query, variables, started):
+    """One pull page answer; `started` is None for a page that can still be split."""
+    name = f"graphql {graphql_name(query)}"
+    with refuse_garbled(name):
+        if started is None:
+            data = graphql(env, query, variables)
+        else:
+            data = read_graphql(env, query, variables, started=started)
+    if not isinstance(data, dict):
+        raise RefusedError(f"{name}: data must be an object")
+    return data
+
+
 @dataclass
 class PullPageReader:
     """Page size and first split reason for one repository, including settle reads; no page
@@ -927,9 +949,9 @@ class PullPageReader:
             if over_budget(self.started):
                 raise RefusedError(f"{pull_page_budget_message(query)} ({where})")
             try:
-                if size <= PULL_PAGE_MIN:
-                    return read_graphql(env, query, variables, started=self.started)["repository"]
-                return graphql(env, query, variables)["repository"]
+                smallest = size <= PULL_PAGE_MIN
+                data = read_page_data(env, query, variables, self.started if smallest else None)
+                return data.get("repository")
             except RefusedError as err:
                 if size <= PULL_PAGE_MIN or not transient(err):
                     add_refusal_context(err, where)
@@ -945,7 +967,7 @@ def check_pull_row(node, where):
     if not isinstance(node, dict):
         raise RefusedError(f"{where} must be an object")
     number = node.get("number")
-    if type(number) is not int or number <= 0:
+    if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
         raise RefusedError(f"{where}.number must be a positive integer")
     # Any text passes: an unknown state is reported for its pull request and never lands.
     state = node.get("mergeStateStatus")
@@ -2909,7 +2931,7 @@ def record_listing_entry(path, item, by_id, by_name):
     """Validate each row's names before deduplicating by ID, casefolded name and skip flags."""
     unique_field, other_fields, skip_fields = LISTING_FIELDS[path]
     item_id = item.get("id") if isinstance(item, dict) else None
-    if type(item_id) is not int or item_id <= 0:
+    if isinstance(item_id, bool) or not isinstance(item_id, int) or item_id <= 0:
         raise RefusedError(f"GET {path}: expected a positive integer id")
     name = listing_text(path, item, unique_field).casefold()
     for field in other_fields:
@@ -2934,7 +2956,8 @@ def pages(env, token, path, key=None):
     by_id = {}
     by_name = {}
     for page in range(1, MAX_PAGES + 1):
-        answer = call(f"{env['GITHUB_API_URL']}{path}?per_page=100&page={page}", token, "GET")
+        with refuse_garbled(f"GET {path}"):
+            answer = call(f"{env['GITHUB_API_URL']}{path}?per_page=100&page={page}", token, "GET")
         batch = listing_batch(path, answer, key)
         for item in batch:
             record_listing_entry(path, item, by_id, by_name)
