@@ -413,9 +413,10 @@ def prepare_record(record: dict, spellings: dict[str, set[str]]) -> None:
     """Expose package ranges and add only equal pin spellings to explicit versions."""
     ranges = record.get("ranges", [])
     # Scalibr c80efcc25cd9 vulnerability.go:77-90 ends a range only at fixed or
-    # last_affected, so a version at or above a limit would still be reported.
+    # last_affected, so a version at or above a limit would still be reported. Any
+    # limit key fails closed, an empty one too: it still enters the event sort.
     package_ranges = [item for item in ranges if item.get("type") in PACKAGE_RANGES]
-    if any(event.get("limit") for item in package_ranges for event in item.get("events", [])):
+    if any("limit" in event for item in package_ranges for event in item.get("events", [])):
         raise ScanError("a package range has a limit event, which the pinned matcher ignores")
     # vulnerability.go:50-60 reads SEMVER events with the package's own PyPI ordering.
     if any(item.get("type") in ("SEMVER", 2) for item in package_ranges):

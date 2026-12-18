@@ -332,10 +332,11 @@ def test_download_rejects_unusable_archive(tmp_path: Path, data: bytes) -> None:
         fetch(tmp_path, data)
 
 
+@pytest.mark.parametrize("limit", ["2", ""])
 @pytest.mark.parametrize("kind", ["ECOSYSTEM", "SEMVER", 2, 3])
-def test_limit_event_of_a_package_range_is_refused(kind: str | int) -> None:
+def test_limit_event_of_a_package_range_is_refused(kind: str | int, limit: str) -> None:
     """The pinned matcher ignores limit, so a pin at or above it would be reported."""
-    ranges = [{"type": kind, "events": [{"introduced": "1"}, {"limit": "2"}]}]
+    ranges = [{"type": kind, "events": [{"introduced": "1"}, {"limit": limit}]}]
     advisory = {"id": "PYSEC-1", "affected": [{"package": PACKAGE, "ranges": ranges}]}
     with pytest.raises(osv_locks.ScanError, match="PYSEC-1 for demo: .*limit event"):
         osv_db.prepare_advisory(advisory, {"demo": {"2": {"2"}}})
@@ -355,10 +356,6 @@ def test_limit_event_outside_the_pinned_records_is_kept(package: dict) -> None:
     advisory = {"id": "PYSEC-2", "affected": [{"package": PACKAGE, "ranges": git}]}
     assert osv_db.prepare_advisory(advisory, {"demo": {"2": {"2"}}})
     assert advisory["affected"][0]["ranges"] == git
-    # The matcher skips an empty limit, so it changes no result.
-    empty = [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"limit": ""}]}]
-    advisory = {"id": "PYSEC-3", "affected": [{"package": PACKAGE, "ranges": empty}]}
-    assert osv_db.prepare_advisory(advisory, {"demo": {"2": {"2"}}})
 
 
 PACKAGE = {"name": "demo", "ecosystem": "PyPI"}
