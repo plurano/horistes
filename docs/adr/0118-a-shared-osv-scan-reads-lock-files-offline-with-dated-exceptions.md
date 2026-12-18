@@ -42,8 +42,9 @@ names a pinned package, because the [offline loader](https://github.com/google/o
 drops a record it cannot read without a message. A new field in an
 unrelated advisory therefore stops no caller. All matching happens offline.
 A disabled download fails the check. The archive is
-staged beside the cache and replaces it only after validation; nothing that
-can fail runs after the replacement.
+staged beside the cache and replaces it only after validation. The download
+deadline ends before the replacement, and nothing that can fail runs
+after it.
 
 ### Prepare a temporary database
 

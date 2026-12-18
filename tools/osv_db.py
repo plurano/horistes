@@ -366,16 +366,21 @@ def checked_advisories(path: Path) -> Iterator[dict]:
         raise ScanError(f"{path}: {exc}") from exc
 
 
-def publish_database(opener: Callable, url: str, target: Path, deadline: float) -> None:
-    """Stage, validate and replace the archive; nothing fallible runs after the replace."""
+def publish_database(opener: Callable, url: str, target: Path) -> None:
+    """Stage and validate the archive under the deadline, then replace the cache after it.
+
+    The timer is off before the replacement, so a late deadline cannot report a failed
+    fetch for a cache that already changed; nothing fallible runs after the replacement.
+    """
     handle, name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".part")
     staged = Path(name)
     published = False
     try:
-        with os.fdopen(handle, "wb") as out, opener(url, timeout=DOWNLOAD_SECONDS) as response:
-            copy_database(response, out, deadline)
-        for _ in checked_advisories(staged):
-            pass
+        with io_deadline(DOWNLOAD_SECONDS, "database download") as deadline:
+            with os.fdopen(handle, "wb") as out, opener(url, timeout=DOWNLOAD_SECONDS) as response:
+                copy_database(response, out, deadline)
+            for _ in checked_advisories(staged):
+                pass
         staged.replace(target)
         published = True
     finally:
@@ -395,9 +400,8 @@ def fetch(base: str, cache: Path, *, opener: Callable | None = None) -> None:
     target = cache / DATABASE
     url = f"{base.rstrip('/')}/PyPI/all.zip"
     try:
-        with io_deadline(DOWNLOAD_SECONDS, "database download") as deadline:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            publish_database(opener, url, target, deadline)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        publish_database(opener, url, target)
     except urllib.error.HTTPError as exc:
         with exc:
             raise ScanError(f"PyPI: {exc}") from exc

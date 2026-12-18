@@ -11,7 +11,10 @@ import json
 import re
 import shutil
 import signal
+import time
 import zipfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from email.message import Message
 from pathlib import Path
 
@@ -415,4 +418,26 @@ def test_failed_validation_keeps_the_old_archive_and_no_staged_file(tmp_path: Pa
         fetch(tmp_path, b"not a zip")
     folder = tmp_path / "osv-scalibr/PyPI"
     assert (folder / "all.zip").read_bytes() == good
+    assert [path.name for path in folder.iterdir()] == ["all.zip"]
+
+
+def test_a_late_deadline_cannot_follow_a_committed_replacement(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A deadline firing as the download ends keeps the old cache instead of failing after it."""
+    old = archive()
+    fetch(tmp_path, old)
+
+    @contextmanager
+    def late(seconds: int, operation: str) -> Iterator[float]:
+        yield time.monotonic() + seconds
+        raise TimeoutError(f"{operation} deadline exceeded")
+
+    monkeypatch.setattr(osv_db, "io_deadline", late)
+    new = archive(extra=b'{"id":"OSV-2"}')
+    assert new != old
+    with pytest.raises(osv_locks.ScanError, match="PyPI.*deadline exceeded"):
+        fetch(tmp_path, new)
+    folder = tmp_path / "osv-scalibr/PyPI"
+    assert (folder / "all.zip").read_bytes() == old
     assert [path.name for path in folder.iterdir()] == ["all.zip"]
