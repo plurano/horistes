@@ -10,10 +10,11 @@ from pathlib import Path
 
 import ciwf
 import interface
+import osv_db
+import osv_locks
 import osv_scan
 import pytest
 import render
-import yaml
 from conftest import ROOT
 
 WORKFLOW = ROOT / ".github/workflows/osv-scan.yml"
@@ -50,6 +51,8 @@ def test_scan_checks_out_the_caller_and_pinned_implementation() -> None:
     assert source["sparse-checkout"].splitlines() == [
         "actions/verified-download/verified-download.sh",
         "tools/osv_scan.py",
+        "tools/osv_db.py",
+        "tools/osv_locks.py",
         "tools/mel.py",
     ]
 
@@ -114,7 +117,7 @@ def rendered_caller() -> dict:
     source = TEMPLATE.read_text(encoding="utf-8")
     rendered = render.render(source, render.SAMPLE, str(TEMPLATE))
     assert render.caller_problems(rendered, ROOT) == []
-    return yaml.load(rendered, Loader=ciwf.StrictLoader)
+    return ciwf.loads(rendered, TEMPLATE)
 
 
 def reports_merge_group(workflow: dict) -> bool:
@@ -174,8 +177,8 @@ def test_workflow_allows_both_scans() -> None:
     """Budget for binary download, one database, planted scans and both caller scans."""
     # actions/verified-download/verified-download.sh:32-43,79,104-119 gives curl
     # and the gh fallback separate deadlines, each with a five-second TERM grace.
-    seconds = 2 * (120 + 5) + osv_scan.DOWNLOAD_SECONDS
-    seconds += 5 * osv_scan.SCAN_SECONDS + 3 * osv_scan.LOCAL_IO_SECONDS
+    seconds = 2 * (120 + 5) + osv_db.DOWNLOAD_SECONDS
+    seconds += 5 * osv_scan.SCAN_SECONDS + 3 * osv_locks.LOCAL_IO_SECONDS
     assert ciwf.load(WORKFLOW)["jobs"]["scan"]["timeout-minutes"] * 60 > seconds
 
 

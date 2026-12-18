@@ -86,6 +86,8 @@ jobs:
           sparse-checkout: |
             actions/verified-download/verified-download.sh
             tools/osv_scan.py
+            tools/osv_db.py
+            tools/osv_locks.py
             tools/mel.py
           sparse-checkout-cone-mode: false
 

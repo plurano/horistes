@@ -20,7 +20,9 @@ inventory can still miss a matching advisory.
 
 The caller lists every tracked `*requirements*.txt` and every tracked
 `.txt` under a `requirements/` directory, including vendored paths. The
-[tool](../../tools/osv_scan.py) reports omissions by path. The only override,
+[tool](../../tools/osv_scan.py), reading lock files in
+[osv_locks](../../tools/osv_locks.py) and the database in
+[osv_db](../../tools/osv_db.py), reports omissions by path. The only override,
 `requirements.txt:path`, selects a custom requirements filename and fails
 on known lock names. Require UTF-8 without a byte order mark, LF and exact
 public pins. Reject local labels, coding declarations on either of the
@@ -29,8 +31,12 @@ extractor reads. Reject a backslash at the end of a line with an inline
 comment: pip joins the next line into the comment, the extractor does not.
 
 With `outside_hosts` enabled, the workflow downloads the SHA-256-pinned
-scanner and the full PyPI database. It verifies storage checksums and
-validates every archive member and the package fields that select an
+scanner and the full PyPI database. It requires the CRC32C value of the
+`x-goog-hash` header, which the
+[object resource](https://cloud.google.com/storage/docs/json_api/v1/objects)
+lists for every object not encrypted with a customer key; an MD5 value,
+which composite objects lack, is checked for its form only. It validates
+every archive member and the package fields that select an
 advisory. The rest of the pinned schema is checked on each advisory that
 names a pinned package, because the [offline loader](https://github.com/google/osv-scalibr/blob/c80efcc25cd9e87731e9e82bf29509bc6ce0a855/enricher/vulnmatch/osvlocal/zip.go#L209-L211)
 drops a record it cannot read without a message. A new field in an
