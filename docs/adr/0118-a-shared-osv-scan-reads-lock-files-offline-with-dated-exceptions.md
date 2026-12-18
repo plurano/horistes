@@ -48,7 +48,9 @@ selection still goes through the scanner and inventory check.
 - The [pinned matcher](https://github.com/google/osv-scalibr/blob/c80efcc25cd9e87731e9e82bf29509bc6ce0a855/enricher/vulnmatch/osvlocal/internal/vulns/vulnerability.go#L77-L90)
   ignores `limit` events, so it would report versions at or above the limit.
   An affected record of a pinned name with such an event in a package range
-  fails the scan with its advisory ID. The PyPI feed of 2026-12-18 held none.
+  fails the scan with its advisory ID, whatever version is pinned. No caller
+  exception covers it; a corrected workflow revision does. The PyPI feed of
+  2026-12-18 held none.
 - The scanner can miss equivalent listed versions. Compare both spellings
   using [PyPA normalization](https://packaging.python.org/en/latest/specifications/version-specifiers/#normalization)
   and zero padding of release segments. Append the pin’s exact spelling

@@ -876,7 +876,7 @@ def prepare_record(record: dict, spellings: dict[str, set[str]]) -> None:
     # Scalibr c80efcc25cd9 vulnerability.go:77-90 ends a range only at fixed or
     # last_affected, so a version at or above a limit would still be reported.
     package_ranges = [item for item in ranges if item.get("type") in PACKAGE_RANGES]
-    if any("limit" in event for item in package_ranges for event in item.get("events", [])):
+    if any(event.get("limit") for item in package_ranges for event in item.get("events", [])):
         raise ScanError("a package range has a limit event, which the pinned matcher ignores")
     # Remove with issue 316 after upgrading past google/osv-scalibr 348577b7ef16
     # (2026-12-06). The pinned matcher stops at GIT.

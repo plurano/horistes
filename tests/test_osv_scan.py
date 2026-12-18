@@ -1474,6 +1474,10 @@ def test_limit_event_outside_the_pinned_records_is_kept(package: dict) -> None:
     advisory = {"id": "PYSEC-2", "affected": [{"package": PACKAGE, "ranges": git}]}
     assert osv_scan.prepare_advisory(advisory, {"demo": {"2": {"2"}}})
     assert advisory["affected"][0]["ranges"] == git
+    # The matcher skips an empty limit, so it changes no result.
+    empty = [{"type": "ECOSYSTEM", "events": [{"introduced": "0"}, {"limit": ""}]}]
+    advisory = {"id": "PYSEC-3", "affected": [{"package": PACKAGE, "ranges": empty}]}
+    assert osv_scan.prepare_advisory(advisory, {"demo": {"2": {"2"}}})
 
 
 PACKAGE = {"name": "demo", "ecosystem": "PyPI"}
