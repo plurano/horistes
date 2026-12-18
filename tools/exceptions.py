@@ -24,7 +24,6 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import ciwf
 from mel import CATEGORY_DAYS, category_interval, category_problem, reason_problem
-from mel import INTERVAL_PATTERN as INTERVAL_PATTERN
 
 CONFIG = ".github/zizmor.yml"
 ACTIONLINT = ".github/actionlint.yaml"
