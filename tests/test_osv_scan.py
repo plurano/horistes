@@ -55,8 +55,9 @@ output = Path(args[args.index("--output-file") + 1])
 locks = [Path(args[i + 1].split(":")[-1]) for i, arg in enumerate(args) if arg == "-L"]
 cache = Path(os.environ["OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY"])
 proof = output.name == "proof.json"
-if proof:
-    assert not config
+assert not proof or not config
+records = []
+if (cache / "osv-scalibr/PyPI/all.zip").exists():
     with zipfile.ZipFile(cache / "osv-scalibr/PyPI/all.zip") as archive:
         records = [json.loads(archive.read(member)) for member in archive.infolist()]
 results = []
@@ -70,6 +71,9 @@ for lock in locks:
     if red and rc == 0 and not INCONSISTENT:
         rc = 1
     ids = [{"id": "PYSEC-2026-4320"}, {"id": "GHSA-6q48-6c7w-9gw2"}] if red else []
+    if red:
+        ids += [{"id": a["id"]} for a in records for affected in a.get("affected", [])
+                if matches(affected, name, version) and {"id": a["id"]} not in ids]
     if proof:
         ids = [{"id": a["id"]} for a in records for affected in a.get("affected", [])
                if matches(affected, name, version)]
@@ -651,6 +655,45 @@ def test_requirements_normalization(tmp_path: Path) -> None:
     osv_scan.require_coverage([osv_scan.Lockfile(path)], {path: packages})
 
 
+HASH = "sha256:" + "ab" * 32
+
+
+@pytest.mark.parametrize(
+    ("content", "line"),
+    [
+        ("demo==1 # generated \\\nother==2\n", 1),
+        ("demo==1\t# generated\\\nother==2\n", 1),
+        (f"demo==1 \\\n    --hash={HASH} # via x \\\n    --hash={HASH}\n", 2),
+    ],
+    ids=["pin", "tab", "hash"],
+)
+def test_inline_comment_before_a_continuation_is_refused(
+    tmp_path: Path, content: str, line: int
+) -> None:
+    """pip joins the next line into the comment; the extractor would read it as a pin."""
+    path = tmp_path / "requirements.txt"
+    message = rf"requirements\.txt:{line}: unsupported requirement continuation after an inline"
+    with pytest.raises(osv_scan.ScanError, match=message):
+        osv_scan.requirement_pins(content, path)
+
+
+@pytest.mark.parametrize(
+    "content",
+    [
+        "# note \\\ndemo==1\n",
+        "#a #b \\\ndemo==1\n",
+        "  # note \\\ndemo==1\n",
+        "demo==1 # note\n",
+        f"demo==1 \\\n    --hash={HASH}\n",
+    ],
+    ids=["comment", "comment-with-hash-sign", "indented-comment", "inline", "continued-hash"],
+)
+def test_comment_lines_and_plain_continuations_stay_accepted(tmp_path: Path, content: str) -> None:
+    """pip does not join a line that starts as a comment, so it ends there."""
+    path = tmp_path / "requirements.txt"
+    assert osv_scan.requirement_pins(content, path) == [("demo", "1")]
+
+
 def test_conditional_pin_is_required(tmp_path: Path) -> None:
     """The repository's Windows-only dependency needs coverage on Linux too."""
     path = tmp_path / "requirements.txt"
@@ -1000,7 +1043,7 @@ def test_offline_scanner_expiry(tmp_path: Path, offline_scanner: Path) -> None:
         day = today + datetime.timedelta(days=offset)
         config = osv_scan.planted_exception(day, dated=True)
         rc, _ = osv_scan.planted_scan(
-            offline_scanner, tmp_path, tmp_path, f"day{offset}", osv_scan.RED_VERSION, config
+            offline_scanner, tmp_path, f"day{offset}", osv_scan.RED_VERSION, config
         )
         assert rc == expected
 
@@ -1008,7 +1051,9 @@ def test_offline_scanner_expiry(tmp_path: Path, offline_scanner: Path) -> None:
 def test_offline_caller_locks(tmp_path: Path, offline_scanner: Path) -> None:
     """Check that the pinned scanner accounts for the caller's universal lock files."""
     locks = [f"requirements.txt:{ROOT}/requirements/{name}" for name in ("tools.txt", "fuzz.txt")]
-    assert osv_scan.scan(offline_scanner, tmp_path, tmp_path / "absent.toml", locks, TODAY) == 0
+    # git ls-files lists the tracked files of the working directory's checkout.
+    with chdir(ROOT):
+        assert osv_scan.scan(offline_scanner, tmp_path, tmp_path / "absent.toml", locks, TODAY) == 0
 
 
 def test_download_requires_https(tmp_path: Path) -> None:
@@ -1064,37 +1109,52 @@ def test_download_rejects_unusable_archive(tmp_path: Path, data: bytes) -> None:
 
 
 def test_planted_self_test_passes(tmp_path: Path) -> None:
-    osv_scan.self_test(stub(tmp_path), tmp_path, TODAY)
+    osv_scan.self_test(stub(tmp_path), TODAY)
+
+
+def test_planted_self_test_needs_no_downloaded_database(tmp_path: Path) -> None:
+    """A feed that lost the old fixture records, or the whole archive, cannot stop the self-test."""
+    scanner = stub(tmp_path)
+    (tmp_path / osv_scan.DATABASE).unlink()
+    osv_scan.self_test(scanner, TODAY)
 
 
 def test_planted_self_test_refuses_a_red_case_with_rc_zero(tmp_path: Path) -> None:
     with pytest.raises(osv_scan.ScanError, match="planted red"):
-        osv_scan.self_test(stub(tmp_path, false_green=True), tmp_path, TODAY)
+        osv_scan.self_test(stub(tmp_path, false_green=True), TODAY)
 
 
 @pytest.mark.parametrize(
-    ("rc", "ids"), [(1, ()), (1, ("OTHER-1",)), (0, ("PYSEC-2026-4320",)), (0, ())]
+    ("rc", "ids"),
+    [
+        (1, ()),
+        (1, ("OTHER-1",)),
+        (1, ("PYSEC-2026-4320",)),
+        (0, (osv_scan.PLANTED_ID,)),
+        (0, ()),
+    ],
 )
 def test_planted_red_case_needs_the_exit_code_and_the_known_id(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rc: int, ids: tuple[str, ...]
 ) -> None:
-    """Neither exit code 1 alone nor the known ID alone proves that the scanner works."""
+    """Neither exit code 1 alone nor the planted ID alone proves that the scanner works."""
     original = osv_scan.planted_scan
 
-    def report(scanner, cache, root, label, version, config):
+    def report(scanner, root, label, version, config):
         """Replace only the red case, leaving the two clean cases intact."""
         if label == "red":
             return rc, osv_scan.Package("certifi", version, ids, "PyPI")
-        return original(scanner, cache, root, label, version, config)
+        return original(scanner, root, label, version, config)
 
     monkeypatch.setattr(osv_scan, "planted_scan", report)
     with pytest.raises(osv_scan.ScanError, match="planted red scan must exit 1 with"):
-        osv_scan.self_test(stub(tmp_path), tmp_path, TODAY)
+        osv_scan.self_test(stub(tmp_path), TODAY)
 
 
 @pytest.mark.parametrize("case", ["green", "dated"])
 @pytest.mark.parametrize(
-    ("rc", "ids"), [(1, ("OTHER-1",)), (1, ("PYSEC-2026-4320",)), (0, ("OTHER-1",)), (1, ())]
+    ("rc", "ids"),
+    [(1, ("OTHER-1",)), (1, (osv_scan.PLANTED_ID,)), (0, ("OTHER-1",)), (1, ())],
 )
 def test_planted_self_test_refuses_any_other_result(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, case: str, rc: int, ids: tuple[str, ...]
@@ -1102,21 +1162,21 @@ def test_planted_self_test_refuses_any_other_result(
     """The fixed release and the dated exception must come back clean, whatever name is found."""
     original = osv_scan.planted_scan
 
-    def report(scanner, cache, root, label, version, config):
+    def report(scanner, root, label, version, config):
         """Replace only the selected case, leaving the red control intact."""
         if label == case:
             return rc, osv_scan.Package("certifi", version, ids, "PyPI")
-        return original(scanner, cache, root, label, version, config)
+        return original(scanner, root, label, version, config)
 
     monkeypatch.setattr(osv_scan, "planted_scan", report)
     with pytest.raises(osv_scan.ScanError, match=f"planted {case} scan must exit 0 without"):
-        osv_scan.self_test(stub(tmp_path), tmp_path, TODAY)
+        osv_scan.self_test(stub(tmp_path), TODAY)
 
 
 def test_planted_scans_hold_only_the_planted_advisory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A new advisory for a planted release, or a new alias, must not reach the self-test."""
+    """No feed record for a planted release, old fixture IDs included, reaches the self-test."""
     scanner = stub(tmp_path)
     affected = [{"package": {"name": "certifi", "ecosystem": "PyPI"}, "versions": []}]
     affected[0]["versions"] = [osv_scan.RED_VERSION, osv_scan.GREEN_VERSION]
@@ -1141,9 +1201,8 @@ def test_planted_scans_hold_only_the_planted_advisory(
         return original(scanner, cache, config, locks, output)
 
     monkeypatch.setattr(osv_scan, "run_scanner", scan)
-    osv_scan.self_test(scanner, tmp_path, TODAY)
-    planted = {"PYSEC-2026-4320", "GHSA-6q48-6c7w-9gw2"}
-    assert seen == dict.fromkeys(("red", "green", "dated"), planted)
+    osv_scan.self_test(scanner, TODAY)
+    assert seen == dict.fromkeys(("red", "green", "dated"), {"HORISTES-PLANTED-1"})
     tomorrow = TODAY + datetime.timedelta(days=1)
     assert inputs == {
         "red": ("certifi==2026.7.22\n", b""),
@@ -1352,7 +1411,9 @@ def test_offline_match_isolated(
     before = database.read_bytes()
     day = datetime.date.today()
     config = checkout.root / "caller.toml"
-    config.write_bytes(osv_scan.planted_exception(day + datetime.timedelta(days=1), dated=True))
+    # The caller's own dated exception for the feed record, not the planted one.
+    tomorrow = day + datetime.timedelta(days=1)
+    config.write_text(ENTRY.replace("2026-11-24", str(tomorrow)), encoding="utf-8")
     original = osv_scan.run_scanner
     calls = []
 
@@ -1384,12 +1445,38 @@ def test_offline_match_isolated(
     assert database.read_bytes() == before
 
 
-def test_planted_preparation(tmp_path: Path, offline_scanner: Path) -> None:
-    """A differently spelled red advisory must still exercise red, green and dated scans."""
-    record = {"package": {"name": "certifi", "ecosystem": "PyPI"}, "versions": ["2026.07.22"]}
-    advisory = {"id": "PYSEC-2026-4320", "affected": [record]}
-    fetch(tmp_path, archive(extra=json.dumps(advisory).encode()))
-    osv_scan.self_test(offline_scanner, tmp_path, datetime.date.today())
+def test_planted_self_test_with_the_real_scanner(tmp_path: Path, offline_scanner: Path) -> None:
+    """The pinned scanner reports the synthetic record on red and clears green and dated."""
+    (tmp_path / osv_scan.DATABASE).unlink()
+    osv_scan.self_test(offline_scanner, datetime.date.today())
+
+
+@pytest.mark.parametrize("kind", ["ECOSYSTEM", "SEMVER", 2, 3])
+def test_limit_event_of_a_package_range_is_refused(kind: str | int) -> None:
+    """The pinned matcher ignores limit, so a pin at or above it would be reported."""
+    ranges = [{"type": kind, "events": [{"introduced": "1"}, {"limit": "2"}]}]
+    advisory = {"id": "PYSEC-1", "affected": [{"package": PACKAGE, "ranges": ranges}]}
+    with pytest.raises(osv_scan.ScanError, match="PYSEC-1 for demo: .*limit event"):
+        osv_scan.prepare_advisory(advisory, {"demo": {"2": {"2"}}})
+
+
+@pytest.mark.parametrize(
+    "package",
+    [{"name": "other", "ecosystem": "PyPI"}, {"name": "demo", "ecosystem": "npm"}],
+    ids=["other-name", "other-ecosystem"],
+)
+def test_limit_event_outside_the_pinned_records_is_kept(package: dict) -> None:
+    """Records the scan does not select and Git ranges keep their limit events."""
+    ranges = [{"type": "ECOSYSTEM", "events": [{"introduced": "1"}, {"limit": "2"}]}]
+    advisory = {"id": "PYSEC-1", "affected": [{"package": package, "ranges": ranges}]}
+    assert not osv_scan.prepare_advisory(advisory, {"demo": {"2": {"2"}}})
+    git = [{"type": "GIT", "repo": "https://example.invalid/r", "events": [{"limit": "a"}]}]
+    advisory = {"id": "PYSEC-2", "affected": [{"package": PACKAGE, "ranges": git}]}
+    assert osv_scan.prepare_advisory(advisory, {"demo": {"2": {"2"}}})
+    assert advisory["affected"][0]["ranges"] == git
+
+
+PACKAGE = {"name": "demo", "ecosystem": "PyPI"}
 
 
 def test_prepared_records(

@@ -25,7 +25,8 @@ The caller lists every tracked `*requirements*.txt` and every tracked
 on known lock names. Require UTF-8 without a byte order mark, LF and exact
 public pins. Reject local labels, coding declarations on either of the
 first two lines, includes and other syntax that could change what the
-extractor reads.
+extractor reads. Reject a backslash at the end of a line with an inline
+comment: pip joins the next line into the comment, the extractor does not.
 
 With `outside_hosts` enabled, the workflow downloads the SHA-256-pinned
 scanner and the full PyPI database. It verifies storage checksums and
@@ -44,6 +45,10 @@ selection still goes through the scanner and inventory check.
   range. Remove Git ranges only from affected records that also have a
   package range. Issue 316 tracks removal after the scanner incorporates
   the [Scalibr fix](https://github.com/google/osv-scalibr/commit/348577b7ef16).
+- The [pinned matcher](https://github.com/google/osv-scalibr/blob/c80efcc25cd9e87731e9e82bf29509bc6ce0a855/enricher/vulnmatch/osvlocal/internal/vulns/vulnerability.go#L77-L90)
+  ignores `limit` events, so it would report versions at or above the limit.
+  An affected record of a pinned name with such an event in a package range
+  fails the scan with its advisory ID. The PyPI feed of 2026-12-18 held none.
 - The scanner can miss equivalent listed versions. Compare both spellings
   using [PyPA normalization](https://packaging.python.org/en/latest/specifications/version-specifiers/#normalization)
   and zero padding of release segments. Append the pin’s exact spelling
@@ -51,9 +56,10 @@ selection still goes through the scanner and inventory check.
 
 ### Check the scanner and the caller
 
-Planted certifi scans use a database that holds only the known advisory. They
-must find it on the vulnerable release and find nothing on the newer release
-and under a dated exception. A later advisory for either release cannot fail
+Planted certifi scans use a database that holds one synthetic advisory for
+the vulnerable release; they do not read the downloaded feed. They must find
+it on the vulnerable release and find nothing on the newer release and under
+a dated exception. No advisory added to the feed or removed from it can fail
 the self-test or hide a missed finding. The checker must reject an undated
 exception.
 

@@ -92,6 +92,9 @@ jobs:
       - name: Install the pinned OSV scanner
         if: github.event.pull_request.draft != true && inputs.outside_hosts
         shell: bash
+        env:
+          # The gh release download fallback of fetch_verified reads it.
+          GH_TOKEN: ${{ github.token }}
         run: |
           scanner="$RUNNER_TEMP/osv-scanner"
           # shellcheck source=actions/verified-download/verified-download.sh
@@ -114,7 +117,7 @@ jobs:
         shell: bash
         run: |
           python3 -I "$GITHUB_WORKSPACE/osv-scan-source/tools/osv_scan.py" self-test \
-            --scanner "$RUNNER_TEMP/osv-scanner" --cache "$RUNNER_TEMP/osv-scan-db"
+            --scanner "$RUNNER_TEMP/osv-scanner"
 
       - name: Check dated exceptions
         if: github.event.pull_request.draft != true && inputs.outside_hosts

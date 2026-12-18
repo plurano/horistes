@@ -99,7 +99,8 @@ filenames. This override cannot repurpose a known lock filename.
 
 Use UTF-8 without a byte order mark, LF line endings and distinct exact
 public pins such as `demo[extra]==1.2`. Simple platform markers and continued
-hashes are accepted.
+hashes are accepted. A backslash after an inline comment fails, because pip
+joins the next line into the comment.
 Local versions, coding declarations on the first two lines, includes,
 options, URLs, paths and version ranges fail.
 
@@ -107,7 +108,9 @@ The job verifies the PyPI archive and prepares a temporary database for
 the pinned names. It normalizes distribution names, adds equivalent
 [PEP 440 spellings](https://packaging.python.org/en/latest/specifications/version-specifiers/#normalization)
 and removes Git ranges where they can hide package ranges. The cache stays
-unchanged. Planted certifi scans check detection and exception handling.
+unchanged. Planted certifi scans of one synthetic advisory check detection
+and exception handling without reading the downloaded database. A package
+range with a `limit` event fails, because the pinned matcher ignores it.
 
 Before the real scan, each pin must match two test advisories in its own
 file, one by listed version and one by range. Both scans check the full

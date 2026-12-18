@@ -51,7 +51,11 @@ MAX_LOCK_BYTES = 64 * 1024 * 1024
 EXCEPTION_KEYS = frozenset({"id", "ignoreUntil", "reason"})
 ADVISORY_ID = re.compile(r"[A-Z][A-Z0-9]*(?:-[A-Za-z0-9]+)+")
 CATEGORY_REASON = re.compile(r"category ([ABCD]): (\S.*)")
-PLANTED_IDS = frozenset({"PYSEC-2026-4320", "GHSA-6q48-6c7w-9gw2"})
+# The planted cases read this record only, so no change in the feed can fail or hide them.
+PLANTED_ID = "HORISTES-PLANTED-1"
+# Package range types; Range_Type also accepts protobuf numbers
+# (ossf/osv-schema 6410c13304f9, vulnerability.pb.go:85-88).
+PACKAGE_RANGES = ("SEMVER", "ECOSYSTEM", 2, 3)
 RED_VERSION = "2026.7.22"
 GREEN_VERSION = "2026.10.19"
 # OSV-Scanner v2.7.1 pkg/osvscanner/internal/scanners/lockfile.go:47-79.
@@ -693,13 +697,29 @@ def check_pin_spelling(path: Path, line: int, name: str, version: str) -> None:
     raise ScanError(f"{pin}: expected a public PEP 440 version")
 
 
+def strip_inline_comment(physical: str, path: Path, number: int) -> str:
+    """Drop an inline comment, refusing one that precedes a line continuation.
+
+    pip joins a line that ends in a backslash with the next one before it strips comments,
+    unless the line itself starts as a comment, so the comment swallows the next line. The
+    extractor strips the comment first and would read that line as a pin of its own.
+    """
+    raw = re.split(r"[ \t]#", physical, maxsplit=1)[0]
+    joined = raw != physical and physical.endswith("\\") and not raw.startswith("#")
+    if joined and raw.strip(" \t"):
+        raise ScanError(
+            f"{path}:{number}: unsupported requirement continuation after an inline comment"
+        )
+    return raw
+
+
 def requirement_pins(content: str, path: Path) -> list[Pin]:
     """Accept only exact pins and their hash continuations, retaining physical line numbers."""
     pins = []
     continuation = 0
     separator = ""
     for number, raw in enumerate(content.split("\n"), 1):
-        raw = re.split(r"[ \t]#", raw, maxsplit=1)[0]
+        raw = strip_inline_comment(raw, path, number)
         if not raw.strip(" \t") or raw.startswith("#"):
             if continuation:
                 raise ScanError(f"{path}:{continuation}: unsupported requirement continuation")
@@ -853,10 +873,14 @@ def version_key(version: str) -> str:
 def prepare_record(record: dict, spellings: dict[str, set[str]]) -> None:
     """Expose package ranges and add only equal pin spellings to explicit versions."""
     ranges = record.get("ranges", [])
+    # Scalibr c80efcc25cd9 vulnerability.go:77-90 ends a range only at fixed or
+    # last_affected, so a version at or above a limit would still be reported.
+    package_ranges = [item for item in ranges if item.get("type") in PACKAGE_RANGES]
+    if any("limit" in event for item in package_ranges for event in item.get("events", [])):
+        raise ScanError("a package range has a limit event, which the pinned matcher ignores")
     # Remove with issue 316 after upgrading past google/osv-scalibr 348577b7ef16
-    # (2026-12-06). The pinned matcher stops at GIT. Range_Type also accepts
-    # protobuf numbers (ossf/osv-schema 6410c13304f9, vulnerability.pb.go:85-88).
-    if any(item.get("type") in ("SEMVER", "ECOSYSTEM", 2, 3) for item in ranges):
+    # (2026-12-06). The pinned matcher stops at GIT.
+    if package_ranges:
         record["ranges"] = [item for item in ranges if item.get("type") not in ("GIT", 1)]
     versions = record.get("versions", [])
     additions = set()
@@ -875,7 +899,10 @@ def prepare_advisory(advisory: dict, names: dict[str, dict[str, set[str]]]) -> b
             # Scalibr c80efcc25cd9 vulnerability.go:155-167 compares PyPI
             # names literally with the extractor's normalized distribution.
             package["name"] = name
-            prepare_record(record, names[name])
+            try:
+                prepare_record(record, names[name])
+            except ScanError as exc:
+                raise ScanError(f"advisory {advisory.get('id')} for {name}: {exc}") from exc
             selected = True
     return selected
 
@@ -989,10 +1016,16 @@ def scan(
     return rc
 
 
+def planted_advisory() -> dict:
+    """The one synthetic advisory of the self-test: certifi RED_VERSION is affected."""
+    package = {"name": "certifi", "ecosystem": "PyPI"}
+    return {"id": PLANTED_ID, "affected": [{"package": package, "versions": [RED_VERSION]}]}
+
+
 def planted_exception(day: datetime.date, *, dated: bool) -> bytes:
     expiry = f"ignoreUntil = {day}\n" if dated else ""
     return (
-        '[[IgnoredVulns]]\nid = "PYSEC-2026-4320"\n' + expiry + 'reason = "category B: planted"\n'
+        f'[[IgnoredVulns]]\nid = "{PLANTED_ID}"\n' + expiry + 'reason = "category B: planted"\n'
     ).encode()
 
 
@@ -1007,11 +1040,12 @@ def require_undated_refusal(day: datetime.date, today: datetime.date) -> None:
 
 
 def planted_scan(
-    scanner: Path, cache: Path, root: Path, label: str, version: str, config: bytes
+    scanner: Path, root: Path, label: str, version: str, config: bytes
 ) -> tuple[int, Package]:
-    """Scan one planted certifi pin against nothing but the planted advisory.
+    """Scan one planted certifi pin against nothing but the synthetic planted advisory.
 
-    A later advisory for either release can then neither fail nor hide a case.
+    The downloaded feed is not read, so no advisory added to it or removed from it can fail or
+    hide a case.
     """
     lock = Lockfile(root / f"{label}.txt", "requirements.txt")
     lock.path.write_text(f"certifi=={version}\n", encoding="utf-8")
@@ -1019,8 +1053,7 @@ def planted_scan(
     explicit.write_bytes(config)
     try:
         prepared = root / label
-        known = (a for a in checked_advisories(cache / DATABASE) if a["id"] in PLANTED_IDS)
-        prepare_database(prepared, known, {("certifi", version)}, label="Planted")
+        prepare_database(prepared, [planted_advisory()], {("certifi", version)}, label="Planted")
         rc, results = run_scanner(scanner, prepared, explicit, [lock], root / f"{label}.json")
         require_coverage([lock], results)
         packages = results[lock.path]
@@ -1031,20 +1064,21 @@ def planted_scan(
     return rc, packages[0]
 
 
-def self_test(scanner: Path, cache: Path, today: datetime.date) -> None:
+def self_test(scanner: Path, today: datetime.date) -> None:
+    """Prove the scanner on planted pins: red reported, clean and dated cases exit 0."""
     day = today + datetime.timedelta(days=1)
     dated = planted_exception(day, dated=True)
     validate_config(dated, today)
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
-        rc, red = planted_scan(scanner, cache, root, "red", RED_VERSION, b"")
-        if rc != 1 or not PLANTED_IDS.intersection(red.ids):
+        rc, red = planted_scan(scanner, root, "red", RED_VERSION, b"")
+        if rc != 1 or PLANTED_ID not in red.ids:
             raise ScanError("planted red scan must exit 1 with the known certifi advisory")
         for label, version, config in (
             ("green", GREEN_VERSION, b""),
             ("dated", RED_VERSION, dated),
         ):
-            rc, package = planted_scan(scanner, cache, root, label, version, config)
+            rc, package = planted_scan(scanner, root, label, version, config)
             if rc != 0 or package.ids:
                 raise ScanError(f"planted {label} scan must exit 0 without findings")
     require_undated_refusal(day, today)
@@ -1079,7 +1113,7 @@ def arguments() -> argparse.Namespace:
         command.add_argument("--config", type=Path, default=Path("osv-scanner.toml"))
     for command in (plant, run):
         command.add_argument("--scanner", type=Path, required=True)
-        command.add_argument("--cache", type=Path, required=True)
+    run.add_argument("--cache", type=Path, required=True)
     run.add_argument("--lockfiles", type=string_list, required=True)
     return parser.parse_args()
 
@@ -1095,7 +1129,7 @@ def main() -> int:
                 check_config(args.config, args.today)
         elif args.command == "self-test":
             with io_deadline(3 * SCAN_SECONDS + LOCAL_IO_SECONDS, "self-test"):
-                self_test(args.scanner, args.cache, args.today)
+                self_test(args.scanner, args.today)
         else:
             with io_deadline(2 * SCAN_SECONDS + LOCAL_IO_SECONDS, "scan"):
                 return scan(args.scanner, args.cache, args.config, args.lockfiles, args.today)

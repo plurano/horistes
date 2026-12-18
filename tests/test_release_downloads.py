@@ -271,6 +271,13 @@ def test_static_release_download_steps_source_and_call_fetch_verified() -> None:
         assert "fetch_verified" in run, f"{path.name}: {name} does not call fetch_verified"
 
 
+def test_static_release_download_steps_pass_the_job_token_to_gh() -> None:
+    """The gh fallback reads GH_TOKEN; a runner without a gh login cannot fall back otherwise."""
+    for path, name, step, _ in find_release_download_steps():
+        env = step.get("env", {})
+        assert env.get("GH_TOKEN") == "${{ github.token }}", f"{path.name}: {name} lacks GH_TOKEN"
+
+
 def test_static_no_run_holds_curl_and_releases_download() -> None:
     """No workflow step run script holds curl and releases/download/ together."""
     all_steps = find_all_workflow_steps()

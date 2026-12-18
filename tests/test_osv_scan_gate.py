@@ -105,6 +105,8 @@ def test_databases_and_self_test_precede_config_check_and_offline_scan() -> None
         in (steps["Fetch the PyPI database"]["run"])
     )
     assert '"$RUNNER_TEMP/osv-scan-db"' in steps["Scan requirements offline"]["run"]
+    # The planted cases read their own synthetic record, never the download.
+    assert "osv-scan-db" not in steps["Self-test on planted requirements"]["run"]
 
 
 def rendered_caller() -> dict:
