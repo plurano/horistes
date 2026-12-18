@@ -106,6 +106,13 @@ jobs:
             "${OSV_SCANNER_SHA256}" 67108864 120 "$scanner"
           chmod +x "$scanner"
 
+      - name: Set up Python
+        if: github.event.pull_request.draft != true && inputs.outside_hosts
+        # The CLI imports tomllib, so the runner image's own python3 is not enough.
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
       - name: Fetch the PyPI database
         if: github.event.pull_request.draft != true && inputs.outside_hosts
         shell: bash

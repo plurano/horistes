@@ -9,6 +9,7 @@ import copy
 import io
 import json
 import re
+import shutil
 import signal
 import zipfile
 from email.message import Message
@@ -358,3 +359,60 @@ def test_limit_event_outside_the_pinned_records_is_kept(package: dict) -> None:
 
 
 PACKAGE = {"name": "demo", "ecosystem": "PyPI"}
+
+
+@pytest.mark.parametrize("kind", ["SEMVER", 2])
+def test_semver_range_of_a_pinned_record_is_refused(kind: str | int) -> None:
+    """The pinned matcher compares SEMVER events with the PyPI ordering, not SemVer."""
+    events = [{"introduced": "1.0.0-alpha.1"}, {"fixed": "1.0.0"}]
+    advisory = {
+        "id": "PYSEC-4",
+        "affected": [{"package": dict(PACKAGE), "ranges": [{"type": kind, "events": events}]}],
+    }
+    with pytest.raises(osv_locks.ScanError, match="PYSEC-4 for demo: .*SEMVER"):
+        osv_db.prepare_advisory(advisory, {"demo": {"2": {"2"}}})
+
+
+@pytest.mark.parametrize("other", ["UNSPECIFIED", 0, "GIT", 1])
+def test_only_package_ranges_stay_in_a_pinned_record(other: str | int) -> None:
+    """The pinned matcher stops at the first range that is not a package range."""
+    first: dict = {"type": other, "events": [{"introduced": "0"}]}
+    if other in ("GIT", 1):
+        first["repo"] = "https://example.invalid/r"
+    package = {"type": "ECOSYSTEM", "events": [{"introduced": "1"}, {"fixed": "3"}]}
+    record = {"package": dict(PACKAGE), "ranges": [first, package]}
+    assert osv_db.prepare_advisory({"id": "PYSEC-5", "affected": [record]}, {"demo": {"2": {"2"}}})
+    assert record["ranges"] == [package]
+
+
+def test_wildcard_package_name_is_refused() -> None:
+    """An advisory for every PyPI package cannot be dropped as matching no pin."""
+    record = {"package": {"name": "*", "ecosystem": "PyPI"}, "versions": ["1"]}
+    with pytest.raises(osv_locks.ScanError, match="PYSEC-6: .*wildcard"):
+        osv_db.prepare_advisory({"id": "PYSEC-6", "affected": [record]}, {"demo": {"2": {"2"}}})
+
+
+def test_published_archive_is_not_failed_by_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Once the archive is published, no later filesystem step can fail the fetch."""
+
+    def planted(*_args: object, **_kwargs: object) -> None:
+        raise OSError(5, "planted EIO")
+
+    monkeypatch.setattr(Path, "unlink", planted)
+    monkeypatch.setattr(shutil, "rmtree", planted)
+    data = archive()
+    fetch(tmp_path, data)
+    assert (tmp_path / "osv-scalibr/PyPI/all.zip").read_bytes() == data
+
+
+def test_failed_validation_keeps_the_old_archive_and_no_staged_file(tmp_path: Path) -> None:
+    """A rejected download leaves the published archive alone and removes its staged copy."""
+    good = archive()
+    fetch(tmp_path, good)
+    with pytest.raises(osv_locks.ScanError, match="PyPI"):
+        fetch(tmp_path, b"not a zip")
+    folder = tmp_path / "osv-scalibr/PyPI"
+    assert (folder / "all.zip").read_bytes() == good
+    assert [path.name for path in folder.iterdir()] == ["all.zip"]

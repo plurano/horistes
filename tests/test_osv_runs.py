@@ -159,6 +159,10 @@ def test_empty_list_without_tracked_locks(tree: Tree, monkeypatch: pytest.Monkey
 
 def test_missing_repository_fails_closed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Failure to enumerate the checkout cannot yield a passing scan."""
+    # A --basetemp inside a checkout would otherwise let git find that repository.
+    monkeypatch.setenv("GIT_CEILING_DIRECTORIES", str(tmp_path.parent))
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.chdir(tmp_path)
     lock(tmp_path, "requirements.txt", "2026.10.19")
     with pytest.raises(osv_locks.ScanError, match="git ls-files"):
@@ -387,3 +391,14 @@ def test_proof_double_matches_each_release(tmp_path: Path) -> None:
         first: [osv_locks.Package("certifi", "1", ("LIST-1", "RANGE-1"), "PyPI")],
         second: [osv_locks.Package("certifi", "2", ("LIST-2", "RANGE-2"), "PyPI")],
     }
+
+
+def test_equal_spellings_share_one_proof_pair() -> None:
+    """Equal releases get one listed and one ranged advisory; each spelling keeps both IDs."""
+    pins = {("demo", "1.0"), ("demo", "1.00"), ("demo", "01.0"), ("demo", "2"), ("other", "1.0")}
+    ids, representatives = osv_scan.proof_ids(pins)
+    assert set(ids) == pins
+    assert ids[("demo", "1.0")] == ids[("demo", "1.00")] == ids[("demo", "01.0")]
+    assert len({ids[("demo", "1.0")], ids[("demo", "2")], ids[("other", "1.0")]}) == 3
+    assert sorted(representatives.values()) == sorted(set(ids.values()))
+    assert len(representatives) == 3

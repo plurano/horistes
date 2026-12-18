@@ -41,7 +41,9 @@ advisory. The rest of the pinned schema is checked on each advisory that
 names a pinned package, because the [offline loader](https://github.com/google/osv-scalibr/blob/c80efcc25cd9e87731e9e82bf29509bc6ce0a855/enricher/vulnmatch/osvlocal/zip.go#L209-L211)
 drops a record it cannot read without a message. A new field in an
 unrelated advisory therefore stops no caller. All matching happens offline.
-A disabled download fails the check.
+A disabled download fails the check. The archive is
+staged beside the cache and replaces it only after validation; nothing that
+can fail runs after the replacement.
 
 ### Prepare a temporary database
 
@@ -51,10 +53,18 @@ because the [offline matcher](https://github.com/google/osv-scalibr/blob/c80efcc
 compares PyPI names literally. Leave the verified cache intact. An empty
 selection still goes through the scanner and inventory check.
 
-- OSV-Scanner v2.7.1 can stop at a Git range before reaching a package
-  range. Remove Git ranges only from affected records that also have a
-  package range. Issue 316 tracks removal after the scanner incorporates
-  the [Scalibr fix](https://github.com/google/osv-scalibr/commit/348577b7ef16).
+- The [pinned matcher](https://github.com/google/osv-scalibr/blob/c80efcc25cd9e87731e9e82bf29509bc6ce0a855/enricher/vulnmatch/osvlocal/internal/vulns/vulnerability.go#L98-L108)
+  stops at the first range that is neither an ecosystem nor a SemVer range,
+  so a Git or unspecified range can hide a package range after it. Keep only
+  the package ranges of an affected record that has one. Issue 316 tracks
+  the Git part, fixed in [Scalibr](https://github.com/google/osv-scalibr/commit/348577b7ef16).
+- The [pinned matcher](https://github.com/google/osv-scalibr/blob/c80efcc25cd9e87731e9e82bf29509bc6ce0a855/enricher/vulnmatch/osvlocal/internal/vulns/vulnerability.go#L50-L60)
+  orders SemVer range events with the PyPI comparator. A SemVer range in a
+  record of a pinned name fails the scan with its advisory ID.
+- An advisory naming the PyPI wildcard package `*` fails the scan with its
+  ID: it concerns every pin, and the matcher would compare the name
+  literally and drop it. The PyPI feed of 2026-12-18 held no SemVer range,
+  no wildcard and no other range type before a package range.
 - The [pinned matcher](https://github.com/google/osv-scalibr/blob/c80efcc25cd9e87731e9e82bf29509bc6ce0a855/enricher/vulnmatch/osvlocal/internal/vulns/vulnerability.go#L77-L90)
   ignores `limit` events, so it would report versions at or above the limit.
   An affected record of a pinned name with such an event in a package range
@@ -75,10 +85,11 @@ a dated exception. No advisory added to the feed or removed from it can fail
 the self-test or hide a missed finding. The checker must reject an undated
 exception.
 
-For each caller pin, prepare two synthetic advisories through
-the same path. One lists an equivalent spelling. The other starts with
-a Git range followed by an ecosystem range containing the pin. With an
-empty config, require both IDs on that pin in every file declaring it.
+For each pinned name and release, prepare two synthetic advisories
+through the same path; equal spellings of one release share them. One lists
+an equivalent spelling. The other starts with a Git and an unspecified range
+followed by an ecosystem range containing the pin. With an empty config,
+require both IDs on every spelling in every file declaring it.
 
 Scan again with the prepared PyPI data. Both reports must agree with the
 independently parsed pins and PyPI ecosystem in each file. Empty files,

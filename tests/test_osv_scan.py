@@ -447,7 +447,7 @@ PACKAGE_RANGE = {"type": "ECOSYSTEM", "events": [{"introduced": "1"}, {"fixed": 
     "record",
     [
         {"ranges": [GIT_RANGE, PACKAGE_RANGE]},
-        {"ranges": [GIT_RANGE, dict(PACKAGE_RANGE, type="SEMVER")]},
+        {"ranges": [{"type": "UNSPECIFIED", "events": [{"introduced": "0"}]}, PACKAGE_RANGE]},
         {"ranges": [dict(GIT_RANGE, type=1), dict(PACKAGE_RANGE, type=3)]},
         {"ranges": [PACKAGE_RANGE, GIT_RANGE]},
         {"ranges": [GIT_RANGE], "versions": ["2"]},
@@ -456,7 +456,7 @@ PACKAGE_RANGE = {"type": "ECOSYSTEM", "events": [{"introduced": "1"}, {"fixed": 
 def test_range_order(
     checkout: Tree, offline_scanner: Path, capsys: pytest.CaptureFixture[str], record: dict
 ) -> None:
-    """A Git range must leave package ranges and listed releases usable."""
+    """A Git or unspecified range must leave package ranges and listed releases usable."""
     path = "requirements/tools.txt"
     checkout.write({path: "demo==2\n"})
     affected = {"package": {"name": "demo", "ecosystem": "PyPI"}, **record}

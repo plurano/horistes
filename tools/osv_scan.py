@@ -39,6 +39,7 @@ from osv_locks import (
     require_coverage,
     require_listed_locks,
     unique_fields,
+    version_key,
 )
 
 MAX_CONFIG_BYTES = 1024 * 1024
@@ -194,16 +195,31 @@ def run_scanner(
     return run.returncode, read_report(output)
 
 
+def proof_ids(pins: set[Pin]) -> tuple[dict[Pin, tuple[str, str]], dict[Pin, tuple[str, str]]]:
+    """Give equal releases of one name one ID pair, and pick one pin to build its advisories.
+
+    Preparation adds every equal spelling to a listed advisory, so one pair per spelling
+    would grow with the square of the spellings of one release.
+    """
+    groups: dict[tuple[str, str], tuple[str, str]] = {}
+    representatives = {}
+    for pin in sorted(pins):
+        key = (package_key(pin[0]), version_key(pin[1]))
+        if key not in groups:
+            groups[key] = (f"SYNTHETIC-LIST-{len(groups)}", f"SYNTHETIC-RANGE-{len(groups)}")
+            representatives[pin] = groups[key]
+    ids = {pin: groups[(package_key(pin[0]), version_key(pin[1]))] for pin in pins}
+    return ids, representatives
+
+
 def require_matches(
     scanner: Path, locks: list[Lockfile], expected: dict[Lockfile, Counter[Pin]], pins: set[Pin]
 ) -> None:
     """Require both synthetic IDs on each pin in each file, without caller exceptions."""
-    ids = {
-        pin: (f"SYNTHETIC-LIST-{i}", f"SYNTHETIC-RANGE-{i}") for i, pin in enumerate(sorted(pins))
-    }
+    ids, representatives = proof_ids(pins)
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
-        prepare_database(root, synthetic_advisories(ids), pins, label="Match proof")
+        prepare_database(root, synthetic_advisories(representatives), pins, label="Match proof")
         config = root / "empty.toml"
         config.write_bytes(b"")
         rc, results = run_scanner(scanner, root, config, locks, root / "proof.json")

@@ -189,3 +189,16 @@ def test_only_pypi_downloaded() -> None:
     for caller in (ciwf.load(CALLER), rendered_caller()):
         assert "ecosystems" not in caller["jobs"]["osv-scan"]["with"]
     assert doc["jobs"]["scan"]["timeout-minutes"] <= 40
+
+
+def test_scan_job_sets_up_the_pinned_python_before_the_cli() -> None:
+    """The CLI needs Python 3.12 (tomllib), whatever the caller's runner image holds."""
+    steps = list(scan_steps().values())
+    names = [step["name"] for step in steps]
+    setup = scan_steps()["Set up Python"]
+    assert setup["uses"].startswith("actions/setup-python@")
+    assert len(setup["uses"].split("@", 1)[1]) == 40
+    assert setup["with"] == {"python-version": "3.12"}
+    assert setup["if"] == READY_AND_ENABLED
+    first_cli = next(i for i, step in enumerate(steps) if "python3 -I" in step.get("run", ""))
+    assert names.index("Set up Python") < first_cli

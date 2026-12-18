@@ -9,6 +9,7 @@ import binascii
 import datetime
 import http.client
 import json
+import os
 import re
 import signal
 import stat
@@ -365,6 +366,23 @@ def checked_advisories(path: Path) -> Iterator[dict]:
         raise ScanError(f"{path}: {exc}") from exc
 
 
+def publish_database(opener: Callable, url: str, target: Path, deadline: float) -> None:
+    """Stage, validate and replace the archive; nothing fallible runs after the replace."""
+    handle, name = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".part")
+    staged = Path(name)
+    published = False
+    try:
+        with os.fdopen(handle, "wb") as out, opener(url, timeout=DOWNLOAD_SECONDS) as response:
+            copy_database(response, out, deadline)
+        for _ in checked_advisories(staged):
+            pass
+        staged.replace(target)
+        published = True
+    finally:
+        if not published:
+            staged.unlink(missing_ok=True)
+
+
 def fetch(base: str, cache: Path, *, opener: Callable | None = None) -> None:
     """Publish the PyPI database atomically after checksum and advisory validation."""
     address = urllib.parse.urlsplit(base)
@@ -379,13 +397,7 @@ def fetch(base: str, cache: Path, *, opener: Callable | None = None) -> None:
     try:
         with io_deadline(DOWNLOAD_SECONDS, "database download") as deadline:
             target.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.TemporaryDirectory(dir=target.parent) as temporary:
-                staged = Path(temporary) / target.name
-                with opener(url, timeout=DOWNLOAD_SECONDS) as response, staged.open("wb") as out:
-                    copy_database(response, out, deadline)
-                for _ in checked_advisories(staged):
-                    pass
-                staged.replace(target)
+            publish_database(opener, url, target, deadline)
     except urllib.error.HTTPError as exc:
         with exc:
             raise ScanError(f"PyPI: {exc}") from exc
@@ -401,10 +413,14 @@ def prepare_record(record: dict, spellings: dict[str, set[str]]) -> None:
     package_ranges = [item for item in ranges if item.get("type") in PACKAGE_RANGES]
     if any(event.get("limit") for item in package_ranges for event in item.get("events", [])):
         raise ScanError("a package range has a limit event, which the pinned matcher ignores")
-    # Remove with issue 316 after upgrading past google/osv-scalibr 348577b7ef16
-    # (2026-12-06). The pinned matcher stops at GIT.
+    # vulnerability.go:50-60 reads SEMVER events with the package's own PyPI ordering.
+    if any(item.get("type") in ("SEMVER", 2) for item in package_ranges):
+        raise ScanError("a package range uses SEMVER, which the pinned matcher orders as PyPI")
+    # vulnerability.go:98-108 stops at the first range that is neither ECOSYSTEM nor
+    # SEMVER, so only package ranges stay. Issue 316 tracks the upstream fix for GIT
+    # (google/osv-scalibr 348577b7ef16, 2026-12-06).
     if package_ranges:
-        record["ranges"] = [item for item in ranges if item.get("type") not in ("GIT", 1)]
+        record["ranges"] = package_ranges
     versions = record.get("versions", [])
     additions = set()
     for key in {version_key(listed) for listed in versions}:
@@ -418,7 +434,12 @@ def prepare_advisory(advisory: dict, names: dict[str, dict[str, set[str]]]) -> b
     Scalibr c80efcc25cd9 zip.go:209-211 drops a record that protojson cannot read, without
     a message, so a selected advisory must pass the whole pinned schema first.
     """
-    if not pypi_names(advisory).intersection(names):
+    found = pypi_names(advisory)
+    if "*" in found:
+        raise ScanError(
+            f"advisory {advisory.get('id')}: the PyPI wildcard package name is unsupported"
+        )
+    if not found.intersection(names):
         return False
     try:
         check_advisory_fields(advisory)
@@ -475,6 +496,7 @@ def synthetic_advisories(ids: dict[Pin, tuple[str, str]]) -> Iterator[dict]:
                 "repo": "https://example.invalid/proof",
                 "events": [{"introduced": "0"}],
             },
+            {"type": "UNSPECIFIED", "events": [{"introduced": "0"}]},
             {"type": "ECOSYSTEM", "events": [{"introduced": version}, {"last_affected": version}]},
         ]
         yield {"id": ranged, "affected": [{"package": package, "ranges": ranges}]}
