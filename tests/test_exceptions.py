@@ -499,17 +499,16 @@ def test_category_d_wrong_interval_refused(tree):
 
 
 def test_mutation_empty_category_days_fails_valid_category_c_entry(tree):
-    source = (ROOT / "tools" / "exceptions.py").read_text(encoding="utf-8")
+    tools = ROOT / "tools"
+    source = (tools / "mel.py").read_text(encoding="utf-8")
     mutated = source.replace('CATEGORY_DAYS = {"B": 3, "C": 10, "D": 120}', "CATEGORY_DAYS = {}")
     assert mutated != source
-    mutant = tree.root / "tools" / "mutant_exceptions.py"
-    mutant.parent.mkdir(parents=True, exist_ok=True)
-    mutant.write_text(mutated, encoding="utf-8")
-    for dep in ("ciwf.py",):
-        src = ROOT / "tools" / dep
-        if src.exists():
-            dst = tree.root / "tools" / dep
-            dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+    mutant_tools = tree.root / "tools"
+    mutant_tools.mkdir()
+    mutant = mutant_tools / "exceptions.py"
+    shutil.copyfile(tools / "exceptions.py", mutant)
+    shutil.copyfile(tools / "ciwf.py", mutant_tools / "ciwf.py")
+    (mutant_tools / "mel.py").write_text(mutated, encoding="utf-8")
     files = {
         OWN: _with_category("C", "2026-10-11", "2026-10-21"),
         SUBJECT: "{}\n",

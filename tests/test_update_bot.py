@@ -1445,10 +1445,14 @@ def test_first_custom_manager_is_the_licence_manager():
 
 def test_custom_tool_managers_declare_github_release_attachments():
     managers = tool_managers()
-    assert len(managers) == 3
+    assert len(managers) == 4
     for manager in managers:
         assert manager["datasourceTemplate"] == "github-release-attachments"
-        assert manager["depNameTemplate"] in {"rhysd/actionlint", "gitleaks/gitleaks"}
+    assert {manager["depNameTemplate"] for manager in managers} == {
+        "rhysd/actionlint",
+        "gitleaks/gitleaks",
+        "google/osv-scanner",
+    }
 
 
 def test_a_checksum_pin_reads_the_release_tag_itself():

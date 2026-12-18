@@ -1,0 +1,59 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+---
+# Scan this repository's pinned Python requirements with the reusable OSV workflow.
+name: OSV scan check
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
+  push:
+    branches: [main]
+  merge_group:
+  schedule:
+    - cron: "37 4 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: osv-scan-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  osv-scan:
+    name: OSV scan
+    if: >-
+      github.event_name != 'pull_request'
+      || github.event.pull_request.draft == false
+    permissions:
+      contents: read
+    uses: ./.github/workflows/osv-scan.yml
+    with:
+      lockfiles: '["requirements.txt:requirements/tools.txt", "requirements.txt:requirements/fuzz.txt"]'
+      outside_hosts: true
+      runner: ubuntu-26.04
+
+  result:
+    name: OSV scan
+    needs: osv-scan
+    if: always()
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Report the draft
+        if: needs.osv-scan.result == 'skipped'
+        shell: bash
+        run: >
+          echo "::error title=Gate not run on a draft::The gate did not run
+          because the pull request is a draft.
+          It runs when the pull request is marked ready for review."
+
+          exit 1
+      - name: Fail unless the OSV scan passed
+        if: needs.osv-scan.result != 'success'
+        shell: bash
+        run: |
+          echo "The OSV scan did not pass."
+          exit 1

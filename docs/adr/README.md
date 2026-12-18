@@ -110,6 +110,7 @@ record that supersedes it.
 | [0115](0115-scorecard-callers-publish-by-visibility.md) | 2026-11-23 | Scorecard callers publish results for public repositories | Accepted |
 | [0116](0116-the-train-splits-a-pull-page-the-forge-times-out-on.md) | 2026-11-25 | The train splits a pull page the forge times out on | Accepted |
 | [0117](0117-undated-images-outside-docker-hub-keep-the-waiting-time.md) | 2026-11-23 | Undated images outside Docker Hub keep the waiting time | Accepted |
+| [0118](0118-a-shared-osv-scan-reads-lock-files-offline-with-dated-exceptions.md) | 2026-11-23 | A shared OSV scan reads lock files offline with dated exceptions | Accepted |
 | [0119](0119-an-exception-whose-cause-stays-open-renews-in-category-d.md) | 2026-12-08 | An exception whose cause stays open renews in category D | Accepted |
 | [0120](0120-a-go-vulnerability-fix-may-move-the-required-version.md) | 2026-12-08 | A Go vulnerability fix may move the required version | Accepted |
 | [0121](0121-the-shared-update-header-names-no-command.md) | 2026-11-23 | The shared update header names no command | Accepted |

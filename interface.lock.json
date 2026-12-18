@@ -295,6 +295,36 @@
         "actions"
       ]
     },
+    ".github/workflows/osv-scan.yml": {
+      "inputs": {
+        "config": {
+          "default": "osv-scanner.toml",
+          "required": false,
+          "type": "string"
+        },
+        "lockfiles": {
+          "default": null,
+          "required": true,
+          "type": "string"
+        },
+        "outside_hosts": {
+          "default": false,
+          "required": false,
+          "type": "boolean"
+        },
+        "runner": {
+          "default": "ubuntu-26.04",
+          "required": false,
+          "type": "string"
+        }
+      },
+      "jobs": {
+        "scan": "OSV scan"
+      },
+      "outputs": [],
+      "secrets": {},
+      "write_scopes": []
+    },
     ".github/workflows/release-please.yml": {
       "inputs": {
         "app_client_id": {
