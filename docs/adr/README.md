@@ -117,3 +117,4 @@ record that supersedes it.
 | [0123](0123-a-release-please-caller-sets-the-issues-scope-and-reads-prs-created.md) | 2026-12-12 | A release-please caller sets the issues scope and reads prs_created | Accepted |
 | [0124](0124-the-train-resolves-required-status-per-repository.md) | 2026-12-12 | The train resolves required status per repository | Accepted |
 | [0125](0125-check-renovate-defaults-against-upstream.md) | 2026-12-16 | Check Renovate defaults against upstream | Accepted |
+| [0126](0126-an-unread-repository-leaves-the-sweep-green.md) | 2026-12-16 | An unread repository leaves the sweep green | Accepted |

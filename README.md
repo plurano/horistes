@@ -290,7 +290,20 @@ hold, such as an older pin, does not release those drafts.
 The train outlasts short forge faults (decision record 0080). A read (GET, and
 every GraphQL read) is tried up to three times when the forge answers 502, 503
 or 504, drops the connection or cuts the body short; a write runs once and a
-500 stays a refusal. A failed token revocation is a warning, since the token
+500 stays a refusal. The read of open pull requests first asks for smaller
+pages, then makes its three attempts at the smallest size. If retries run out
+before the forge has answered any page of an account's repository list or of a
+repository's open pull requests, the train marks that entry **not read** and
+warns. An outage after the first answer stays a refusal, also when the train
+reads the first page again to settle a merge state. The sweep exits 0 unless
+there is a refusal or the train lands nothing and more than half of the
+attempted entries go unread.
+Failure to list installations or look up the app's identity remains a refusal because
+every account depends on those reads. A read failure that stops pull processing
+or issue closure also counts as a refusal because a merge may already have
+landed. Any refusal makes the sweep exit 1
+([ADR-0126](docs/adr/0126-an-unread-repository-leaves-the-sweep-green.md)).
+A failed token revocation is a warning, since the token
 expires within the hour. A merge or enqueue refused as not mergeable after
 another merge moved the pull request is a note, and the next run serves its
 new state. A failed

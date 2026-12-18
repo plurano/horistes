@@ -30,6 +30,7 @@ import zipfile
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from functools import partial
+from typing import NamedTuple
 
 sys.path.insert(0, os.environ["RUNNER_TEMP"])
 from cargo_release_age import git_blob_id, newest_publication, published
@@ -404,6 +405,10 @@ class RefusedError(Exception):
     unsigned_bots = ()
 
 
+class UnreadError(RefusedError):
+    """A transient forge read failure that persisted through the last attempt."""
+
+
 class UnsignedBotError(RefusedError):
     """A pull request whose commits carry no sign-off; the train skips it."""
 
@@ -766,13 +771,13 @@ def error_text(err):
 
 
 def transient(err):
-    """Whether a refused request failed at the gateway or lost its connection (record 0080)."""
+    """Retry gateway failures, connection errors, timeouts and cut bodies (record 0080)."""
     cause = err.__cause__
     if isinstance(cause, urllib.error.HTTPError):
         return cause.code in RETRY_CODES
     if isinstance(cause, urllib.error.URLError):
         cause = cause.reason
-    return isinstance(cause, (ConnectionError, TimeoutError, http.client.HTTPException))
+    return isinstance(cause, (ConnectionError, TimeoutError, http.client.IncompleteRead))
 
 
 def call(url, token=None, method="POST", body=None, raw=False, redirect=True):
@@ -786,7 +791,12 @@ def call(url, token=None, method="POST", body=None, raw=False, redirect=True):
             if not transient(err):
                 raise
         time.sleep(READ_BACKOFF_SECONDS)
-    return request_once(url, token, method, body, raw, redirect)
+    try:
+        return request_once(url, token, method, body, raw, redirect)
+    except RefusedError as err:
+        if method == "GET" and transient(err):
+            raise UnreadError(str(err)) from err.__cause__
+        raise
 
 
 def request_once(url, token, method, body, raw, redirect):
@@ -825,7 +835,10 @@ def request_once(url, token, method, body, raw, redirect):
             err.close()
     except (OSError, http.client.HTTPException) as err:
         # URLError, timeouts and dropped connections (RemoteDisconnected) refuse this call only.
-        raise RefusedError(f"{method} {url}: {type(err).__name__}: {err}") from err
+        # A malformed status line may read "HTTP 403": callers look for that text (issue 318).
+        garbled = isinstance(err, http.client.BadStatusLine) and not isinstance(err, OSError)
+        detail = "malformed status line" if garbled else err
+        raise RefusedError(f"{method} {url}: {type(err).__name__}: {detail}") from err
     return json.loads(text) if text else {}
 
 
@@ -886,21 +899,47 @@ def read_graphql(env, query, variables, *, started=None):
         try:
             return graphql(env, query, variables)
         except RefusedError as err:
-            if not transient(err) or attempt == READ_ATTEMPTS:
+            if not transient(err):
                 raise
+            if attempt == READ_ATTEMPTS:
+                raise UnreadError(str(err)) from err.__cause__
             time.sleep(READ_BACKOFF_SECONDS)
             if started is not None and over_budget(started):
                 raise RefusedError(f"{pull_page_budget_message(query)} after {err}") from err
 
 
+@contextlib.contextmanager
+def refuse_garbled(what):
+    """Refuse a complete answer of one of the two fleet reads that is no UTF-8 or no JSON."""
+    try:
+        yield
+    except ValueError as err:
+        raise RefusedError(f"{what}: the answer is not valid JSON: {err}") from err
+
+
+def read_page_data(env, query, variables, started):
+    """One pull page answer; `started` is None for a page that can still be split."""
+    name = f"graphql {graphql_name(query)}"
+    with refuse_garbled(name):
+        if started is None:
+            data = graphql(env, query, variables)
+        else:
+            data = read_graphql(env, query, variables, started=started)
+    if not isinstance(data, dict):
+        raise RefusedError(f"{name}: data must be an object")
+    return data
+
+
 @dataclass
 class PullPageReader:
     """Page size and first split reason for one repository, including settle reads; no page
-    or split request starts once the sweep budget from started is spent."""
+    or split request starts once the sweep budget from started is spent. `answered` is set
+    once the forge served a page."""
 
     started: float
     size: int = PULL_PAGE
     split_reason: str = ""
+    answered: bool = False
 
     def split_note(self):
         if self.split_reason:
@@ -915,9 +954,9 @@ class PullPageReader:
             if over_budget(self.started):
                 raise RefusedError(f"{pull_page_budget_message(query)} ({where})")
             try:
-                if size <= PULL_PAGE_MIN:
-                    return read_graphql(env, query, variables, started=self.started)["repository"]
-                return graphql(env, query, variables)["repository"]
+                smallest = size <= PULL_PAGE_MIN
+                data = read_page_data(env, query, variables, self.started if smallest else None)
+                return data.get("repository")
             except RefusedError as err:
                 if size <= PULL_PAGE_MIN or not transient(err):
                     add_refusal_context(err, where)
@@ -928,31 +967,87 @@ class PullPageReader:
         raise AssertionError("halving must reach the minimum page size")
 
 
+def check_pull_row(node, where):
+    """Refuse a row without the fields the train reads before it serves the repository."""
+    if not isinstance(node, dict):
+        raise RefusedError(f"{where} must be an object")
+    number = node.get("number")
+    if isinstance(number, bool) or not isinstance(number, int) or number <= 0:
+        raise RefusedError(f"{where}.number must be a positive integer")
+    # Any text passes: an unknown state is reported for its pull request and never lands.
+    state = node.get("mergeStateStatus")
+    if not isinstance(state, str) or not state:
+        raise RefusedError(f"{where}.mergeStateStatus must be a nonempty string")
+    if not isinstance(node.get("isDraft"), bool):
+        raise RefusedError(f"{where}.isDraft must be a boolean")
+
+
+def check_pull_page(connection, size, cursors, where):
+    """Judge one page against the whole paging contract (record 0126) before its rows are used.
+
+    Return its rows and the cursor of the next page, None after the last page. `cursors`
+    holds the cursors already used in this pass.
+    """
+    if not isinstance(connection, dict):
+        raise RefusedError(f"{where} must be an object")
+    nodes = connection.get("nodes")
+    if not isinstance(nodes, list):
+        raise RefusedError(f"{where}.nodes must be a list")
+    if len(nodes) > size:
+        raise RefusedError(f"{where}.nodes holds {len(nodes)} rows, more than requested")
+    for index, node in enumerate(nodes):
+        check_pull_row(node, f"{where}.nodes[{index}]")
+    if len({node["number"] for node in nodes}) != len(nodes):
+        raise RefusedError(f"{where}.nodes names one pull request twice")
+    return nodes, next_pull_cursor(connection.get("pageInfo"), nodes, cursors, where)
+
+
+def next_pull_cursor(page, nodes, cursors, where):
+    """The unused cursor of the page that follows, or None after the last page."""
+    if not isinstance(page, dict):
+        raise RefusedError(f"{where}.pageInfo must be an object")
+    if not isinstance(page.get("hasNextPage"), bool):
+        raise RefusedError(f"{where}.pageInfo.hasNextPage must be a boolean")
+    if not page["hasNextPage"]:
+        return None
+    if not nodes:
+        raise RefusedError(f"{where}.nodes is empty although a further page follows")
+    cursor = page.get("endCursor")
+    if not isinstance(cursor, str) or not cursor or cursor in cursors:
+        raise RefusedError(f"{where}.pageInfo.endCursor must be new nonempty text")
+    return cursor
+
+
 def pull_pages(env, conf, reader):
-    """Read at most the oldest PULL_LIMIT open pull requests."""
+    """Judge each page as it arrives and read at most PULL_LIMIT rows, oldest first.
+
+    The list can shift between two reads, so a pull may come on two pages. Both rows are kept:
+    a supersession that only one of them names still counts.
+    An outage after the first answer is a refusal: a fault in that answer must not turn green.
+    """
     owner, name = env["GITHUB_REPOSITORY"].split("/", 1)
     variables = {"owner": owner, "name": name, "after": None}
     if conf.get("required_status"):
         variables["status"] = conf["required_status"]
     query = pull_query(conf)
     pulls = []
+    cursors = set()
     for _ in range(PULL_LIMIT):
-        repo = reader.read(env, query, variables, PULL_LIMIT - len(pulls))
-        connection = repo["pullRequests"]
-        pulls.extend(connection["nodes"])
-        page = connection["pageInfo"]
-        if not page["hasNextPage"] or len(pulls) == PULL_LIMIT:
+        with refuse_unread() if reader.answered else contextlib.nullcontext():
+            repo = reader.read(env, query, variables, PULL_LIMIT - len(pulls))
+        reader.answered = True
+        connection = repo.get("pullRequests") if isinstance(repo, dict) else None
+        where = (
+            f"graphql {graphql_name(query)}: page size {variables['first']}, "
+            f"cursor {variables['after'] or 'start'}: {owner}/{name}.pullRequests"
+        )
+        nodes, cursor = check_pull_page(connection, variables["first"], cursors, where)
+        pulls += nodes
+        if cursor is None or len(pulls) == PULL_LIMIT:
             break
-        if (
-            not connection["nodes"]
-            or not page["endCursor"]
-            or page["endCursor"] == variables["after"]
-        ):
-            raise RefusedError(
-                f"graphql {graphql_name(query)}: open pull request page did not advance"
-            )
-        variables["after"] = page["endCursor"]
-    repo["pullRequests"]["nodes"] = pulls
+        cursors.add(cursor)
+        variables["after"] = cursor
+    connection["nodes"] = pulls
     return repo
 
 
@@ -2805,15 +2900,74 @@ def app_jwt(env, conf):
     return f"{signing_input}.{b64url(done.stdout)}"
 
 
+# Unique name, other required strings and fields that cause the sweep to skip a row.
+LISTING_FIELDS = {
+    "/app/installations": ("account.login", (), ("suspended_at",)),
+    "/installation/repositories": ("full_name", ("name",), ("archived", "disabled")),
+}
+
+
+def listing_batch(path, answer, key):
+    """Require a list at the expected location, including on the last page."""
+    if key is not None:
+        answer = answer.get(key) if isinstance(answer, dict) else None
+    if not isinstance(answer, list):
+        raise RefusedError(f"GET {path}: expected a list in {key or 'response'}")
+    return answer
+
+
+def listing_text(path, item, field):
+    """Read a required string, following dotted fields only through objects."""
+    value = item
+    for part in field.split("."):
+        value = value.get(part) if isinstance(value, dict) else None
+    if not isinstance(value, str) or not value.strip():
+        raise RefusedError(f"GET {path}: expected non-empty string {field}")
+    if field == "full_name" and not re.fullmatch(r"[^/\s]+/[^/\s]+", value):
+        raise RefusedError(f"GET {path}: expected owner/name in full_name")
+    return value
+
+
+def record_listing_entry(path, item, by_id, by_name):
+    """Validate each row's names before deduplicating by ID, casefolded name and skip flags."""
+    unique_field, other_fields, skip_fields = LISTING_FIELDS[path]
+    item_id = item.get("id") if isinstance(item, dict) else None
+    if isinstance(item_id, bool) or not isinstance(item_id, int) or item_id <= 0:
+        raise RefusedError(f"GET {path}: expected a positive integer id")
+    name = listing_text(path, item, unique_field).casefold()
+    for field in other_fields:
+        value = listing_text(path, item, field)
+        if field == "name" and value.casefold() != name.split("/", 1)[1]:
+            raise RefusedError(f"GET {path}: name must match the repository in full_name")
+    if by_name.setdefault(name, item_id) != item_id:
+        raise RefusedError(f"GET {path}: duplicate {unique_field} across IDs")
+    if item_id not in by_id:
+        by_id[item_id] = item
+        return
+    first = by_id[item_id]
+    if listing_text(path, first, unique_field).casefold() != name:
+        raise RefusedError(f"GET {path}: conflicting {unique_field} for the same ID")
+    for field in skip_fields:
+        if bool(first.get(field)) != bool(item.get(field)):
+            raise RefusedError(f"GET {path}: conflicting {field} for the same ID")
+
+
 def pages(env, token, path, key=None):
-    """Every item of a paginated list, at most MAX_PAGES pages of 100."""
-    items = []
+    """Validate the entire listing before serving the first entry for each ID.
+
+    An outage after the first page is a refusal, as in pull_pages.
+    """
+    by_id = {}
+    by_name = {}
     for page in range(1, MAX_PAGES + 1):
-        answer = call(f"{env['GITHUB_API_URL']}{path}?per_page=100&page={page}", token, "GET")
-        batch = answer[key] if key else answer
-        items += batch
+        later = refuse_unread() if page > 1 else contextlib.nullcontext()
+        with later, refuse_garbled(f"GET {path}"):
+            answer = call(f"{env['GITHUB_API_URL']}{path}?per_page=100&page={page}", token, "GET")
+        batch = listing_batch(path, answer, key)
+        for item in batch:
+            record_listing_entry(path, item, by_id, by_name)
         if len(batch) < 100:
-            return items
+            return list(by_id.values())
     raise RefusedError(f"GET {path}: more than {MAX_PAGES * 100} entries")
 
 
@@ -2910,6 +3064,15 @@ def release_off_ids(env, conf, installation, token, listed, started):
     return frozenset(resolved), []
 
 
+@contextlib.contextmanager
+def refuse_unread():
+    """Keep a read failure a refusal: shared or write-capable steps, or a read answered in part."""
+    try:
+        yield
+    except UnreadError as err:
+        raise RefusedError(str(err)) from err.__cause__
+
+
 def repositories(env, conf, installation, identity, started):
     """Served repositories, resolved release-off IDs and warnings, read with a read-only token.
 
@@ -2918,7 +3081,8 @@ def repositories(env, conf, installation, identity, started):
     token = mint(env, conf, installation, LIST_RIGHTS)
     try:
         if not identity:
-            identity["bot_login"], identity["bot_id"] = bot_identity(env, conf, token)
+            with refuse_unread():
+                identity["bot_login"], identity["bot_id"] = bot_identity(env, conf, token)
         listed = pages(env, token, "/installation/repositories", "repositories")
         resolved, warnings = release_off_ids(env, conf, installation, token, listed, started)
     finally:
@@ -3001,9 +3165,10 @@ def one(env, conf, installation, target, now, started):
     reader = PullPageReader(started)
     try:
         repo = fetch(local, conf, reader)
-        rows, notes, outcome = run(local, conf, repo, now, notes)
-        if conf["switch"] == "on":
-            section_notes.extend(close_issues(local, conf, installation, target, now))
+        with refuse_unread():
+            rows, notes, outcome = run(local, conf, repo, now, notes)
+            if conf["switch"] == "on":
+                section_notes.extend(close_issues(local, conf, installation, target, now))
     except RefusedError as err:
         if split_note := reader.split_note():
             add_refusal_context(err, split_note)
@@ -3050,6 +3215,19 @@ def release_is_off(target, conf, resolved):
     return target["full_name"].casefold() in conf["release_off"] or target["id"] in resolved
 
 
+class SweepResult(NamedTuple):
+    """Account tallies, report entries and release selections for one sweep."""
+
+    accounts: dict[str, str | dict[str, int]]
+    sections: list[str]
+    refusals: list[str]
+    skipped: list[str]
+    releases: list[dict[str, str]]
+    off: list[str]
+    unsigned_bots: list[str]
+    unread: list[str]
+
+
 def refuse_required_status(installation, target, context, tally, refusals, reason):
     """Count and report a repository affected by a refused token request with statuses: read."""
     tally["refused"] += 1
@@ -3070,25 +3248,38 @@ def refuse_remaining_repositories(account, installation, rest, err, tally, refus
     )
 
 
-def sweep(env, conf, started):
-    """Run the train in every repository; the per-account tally, the sections, the refusals."""
-    default_status, status_by_repo = conf["required_status"]
-    accounts, sections, refusals, skipped, releases, off, identity = {}, [], [], [], [], [], {}
-    unsigned_bots = []
+def listed_installations(env, conf, started, result):
+    """Record failed listings and yield each readable installation with the shared bot identity."""
+    identity = {}
     for installation in pages(env, app_jwt(env, conf), "/app/installations"):
         account = installation["account"]["login"]
         if installation.get("suspended_at"):
-            accounts[account] = "suspended"
+            result.accounts[account] = "suspended"
             continue
         try:
             targets, resolved, warnings = repositories(env, conf, installation, identity, started)
-        except RefusedError as err:
-            refusals.append(f"{account}: {refusal_line(err)}")
-            accounts[account] = "refused"
+        except UnreadError as err:
+            result.unread.append(f"{account}: {refusal_line(err)}")
+            result.unsigned_bots.extend(err.unsigned_bots)
+            result.accounts[account] = "not read"
             continue
-        sections.extend(warnings)
-        tally = {"repositories": 0, "landed": 0, "updated": 0, "refused": 0}
-        accounts[account] = tally
+        except RefusedError as err:
+            result.refusals.append(f"{account}: {refusal_line(err)}")
+            result.accounts[account] = "refused"
+            continue
+        result.sections.extend(warnings)
+        yield installation, targets, resolved, identity
+
+
+def sweep(env, conf, started):
+    """Sweep installed repositories and distinguish unread listings and pulls from refusals."""
+    default_status, status_by_repo = conf["required_status"]
+    result = SweepResult({}, [], [], [], [], [], [], [])
+    accounts, sections, refusals, skipped, releases, off, unsigned_bots, unread = result
+    listings = listed_installations(env, conf, started, result)
+    for installation, targets, resolved, identity in listings:
+        account = installation["account"]["login"]
+        accounts[account] = tally = {"repositories": 0, "landed": 0, "updated": 0, "refused": 0}
         reason = ""
         for index, target in enumerate(targets):
             if over_budget(started):
@@ -3101,9 +3292,8 @@ def sweep(env, conf, started):
                 continue
             repo_conf = {**conf, **identity, "required_status": context}
             try:
-                now = datetime.now(UTC)
                 outcome, section, moved, release, unsigned = one(
-                    env, repo_conf, installation, target, now, started
+                    env, repo_conf, installation, target, datetime.now(UTC), started
                 )
             except UngrantedError as err:
                 if context and not default_status:
@@ -3114,6 +3304,10 @@ def sweep(env, conf, started):
                     account, installation, len(targets) - index, err, tally, refusals
                 )
                 break
+            except UnreadError as err:
+                unread.append(f"{target['full_name']}: {refusal_line(err)}")
+                unsigned_bots.extend(err.unsigned_bots)
+                continue
             except RefusedError as err:
                 tally["refused"] += 1
                 refusals.append(f"{target['full_name']}: {refusal_line(err)}")
@@ -3129,7 +3323,7 @@ def sweep(env, conf, started):
                     off.append(target["full_name"])
                 else:
                     releases.append({"owner": account, "name": target["name"]})
-    return accounts, sections, refusals, skipped, releases, off, unsigned_bots
+    return result
 
 
 def write_records(records, *, path=None, replace=False):
@@ -3169,7 +3363,27 @@ def release_summary(releases, off):
     return lines
 
 
-def summary(env, accounts, sections, refusals, skipped, releases, off, unsigned_bots):
+def mostly_unread(result: SweepResult) -> str | None:
+    """Alert when most attempts went unread and a complete tally shows no landings.
+
+    A refusal can occur after a merge but before its landing reaches the tally.
+    """
+    if result.refusals:
+        return None
+    attempted = landed = 0
+    for tally in result.accounts.values():
+        if isinstance(tally, dict):
+            attempted += tally["repositories"]
+            landed += tally["landed"]
+        elif tally == "not read":
+            attempted += 1
+    unread = len(result.unread)
+    if attempted and landed == 0 and unread * 2 > attempted:
+        return f"landed nothing and could not read {unread} of {attempted} entries"
+    return None
+
+
+def summary(env, result):
     """Return the sweep's report records and cap the release matrix."""
     lines = [
         "## Merge train sweep",
@@ -3179,7 +3393,7 @@ def summary(env, accounts, sections, refusals, skipped, releases, off, unsigned_
         "| Account | Repositories | Landed | Updated | Refused |",
         "|---|---|---|---|---|",
     ]
-    for account, tally in sorted(accounts.items(), key=lambda item: item[0].lower()):
+    for account, tally in sorted(result.accounts.items(), key=lambda item: item[0].lower()):
         if isinstance(tally, str):
             lines.append(f"| {note_cell(account)} | {note_cell(tally)} | | | |")
         else:
@@ -3188,18 +3402,27 @@ def summary(env, accounts, sections, refusals, skipped, releases, off, unsigned_
                 f"| {note_cell(tally['landed'])} | {note_cell(tally['updated'])} "
                 f"| {note_cell(tally['refused'])} |"
             )
-    if refusals:
-        lines += ["", "Refused:", ""] + [f"- {refusal_line(line)}" for line in refusals]
-    if unsigned_bots:
+    if alert := mostly_unread(result):
+        lines += ["", f"Alert: the train {refusal_line(alert)}."]
+    if result.refusals:
+        lines += ["", "Refused:", ""] + [f"- {refusal_line(line)}" for line in result.refusals]
+    if result.unread:
+        lines += [
+            "",
+            "Not read, the next run reads them again:",
+            "",
+            *(f"- {refusal_line(line)}" for line in result.unread),
+        ]
+    if result.unsigned_bots:
         lines += [
             "",
             "Bot pull requests without Signed-off-by, their producers sign them:",
             "",
-            *(f"- {entry}" for entry in unsigned_bots),
+            *(f"- {entry}" for entry in result.unsigned_bots),
         ]
-    if skipped:
-        lines += ["", f"Not reached within {SWEEP_SECONDS} s: {', '.join(skipped)}"]
-    return [*lines, *release_summary(releases, off), "", *sections]
+    if result.skipped:
+        lines += ["", f"Not reached within {SWEEP_SECONDS} s: {', '.join(result.skipped)}"]
+    return [*lines, *release_summary(result.releases, result.off), "", *result.sections]
 
 
 class AnnotationRecord(str):
@@ -3264,19 +3487,22 @@ def main(env):
         annotate("error", "Merge train setting", err)
         return 3
     try:
-        accounts, sections, refusals, skipped, releases, off, unsigned_bots = sweep(
-            env, conf, time.monotonic()
-        )
+        result = sweep(env, conf, time.monotonic())
     except RefusedError as err:
         annotate("error", "Merge train refused", err)
         return 1
-    emit(env, summary(env, accounts, sections, refusals, skipped, releases, off, unsigned_bots))
-    write_release_outputs(env, releases)
-    for line in refusals:
+    emit(env, summary(env, result))
+    write_release_outputs(env, result.releases)
+    for line in result.refusals:
         annotate("error", "Merge train refused", line)
-    if skipped:
-        annotate("warning", "Merge train", f"{len(skipped)} repositories not reached")
-    return 1 if refusals else 0
+    for line in result.unread:
+        annotate("warning", "Merge train not read", line)
+    if result.skipped:
+        annotate("warning", "Merge train", f"{len(result.skipped)} repositories not reached")
+    if alert := mostly_unread(result):
+        annotate("error", "Merge train mostly not read", alert)
+        return 1
+    return 1 if result.refusals else 0
 
 
 if __name__ == "__main__":

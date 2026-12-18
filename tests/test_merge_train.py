@@ -1239,8 +1239,9 @@ class Forge:
         self.write(full, write)
         return 200, {}
 
-    def installation_list(self) -> list[dict]:
-        return [
+    def installation_list(self, query: dict[str, list[str]]) -> list[dict]:
+        """Page the listing independently of the unique installations that mint tokens."""
+        listing = [
             {
                 "id": i["id"],
                 "account": {"login": i["account"]},
@@ -1249,11 +1250,17 @@ class Forge:
             }
             for i in self.installations
         ]
+        repeats = [i for i, inst in enumerate(self.installations) if inst.get("repeat")]
+        return listing_page(listing, repeats, query)
 
-    def repositories(self, header: str) -> dict:
+    def repositories(self, header: str, query: dict[str, list[str]]) -> tuple[int, dict]:
+        """Serve one installation page, including any repeated entries in the listing."""
         kind = self.tokens[header.removeprefix("Bearer ")]
         assert kind[0] == "list", kind
         (inst,) = [i for i in self.installations if i["id"] == kind[1]]
+        inst["listing_reads"] = inst.get("listing_reads", 0) + 1
+        if status := inst.get("listing_status"):
+            return status, {"message": "stand-in forge: repository listing unavailable"}
         repos = [
             {
                 "id": inst["id"] * 1000 + index,
@@ -1264,7 +1271,8 @@ class Forge:
             }
             for index, name in enumerate(inst["repos"])
         ]
-        return {"total_count": len(repos), "repositories": repos}
+        page = listing_page(repos, inst.get("repeat_indices", []), query)
+        return 200, {"total_count": len(repos), "repositories": page}
 
     def repository_read(self, header: str, path: str) -> tuple[int, object]:
         """Metadata lookups use the live list token, including a moved repository's new path."""
@@ -1285,6 +1293,14 @@ class Forge:
                 if path.casefold() in (f"/repos/{full}".casefold(), f"/repositories/{repo_id}"):
                     return 200, {"id": repo_id, "full_name": full}
         return 404, {"message": "Not Found"}
+
+
+def listing_page(items, repeats, query):
+    """Append repeated entries before slicing the requested forge page."""
+    listing = items + [items[i] for i in repeats]
+    size = int(query["per_page"][0])
+    start = (int(query["page"][0]) - 1) * size
+    return listing[start : start + size]
 
 
 ARTIFACTS_ROUTE = "GET /repos/{owner}/{repo}/actions/artifacts"
@@ -1711,6 +1727,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_body(data)
 
     def _dispatch_app(self, path: str) -> bool:
+        """Serve app metadata, installations and repository pages."""
         if path == "/app":
             if not self.app_call():
                 self.answer(200, {"slug": "merge-train-app"})
@@ -1729,10 +1746,12 @@ class Handler(BaseHTTPRequestHandler):
             return True
         if path == "/app/installations":
             if not self.app_call():
-                self.answer(200, self.server.forge.installation_list())
+                query = parse_qs(urlsplit(self.path).query)
+                self.answer(200, self.server.forge.installation_list(query))
             return True
         if path == "/installation/repositories":
-            self.answer(200, self.server.forge.repositories(self.headers["Authorization"]))
+            query = parse_qs(urlsplit(self.path).query)
+            self.answer(*self.server.forge.repositories(self.headers["Authorization"], query))
             return True
         if self.route in {RELEASE_NAME_ROUTE, RELEASE_ID_ROUTE}:
             self._get_repository(path)
@@ -1928,8 +1947,11 @@ REPORT_HEADINGS = {
     "| Account | Repositories | Landed | Updated | Refused |",
     "| Pull request | Merge state | Train |",
 }
+UNREAD_HEADING = "Not read, the next run reads them again:"
 REPORT_LINES = re.compile(
     r"## Merge train sweep|### \S+: .*|review bots: .*|Refused:|"
+    r"Alert: the train landed nothing and could not read \d+ of \d+ entries\.|"
+    rf"{re.escape(UNREAD_HEADING)}|"
     r"Bot pull requests without Signed-off-by, their producers sign them:|"
     r"- .+|Not reached within .*|No release run, the job matrix holds .*|"
     r"Release train off: .*|Release pull requests and releases next: .*|"
@@ -2799,6 +2821,1131 @@ MULTILINE_READ_ERROR = b"stand-in forge: first error line\r\nstand-in forge: sec
 FLATTENED_READ_ERROR = " ".join(MULTILINE_READ_ERROR.decode().splitlines())
 
 
+def unread_line(stdout, summary):
+    """Require one warning and the same single-line entry under the unread heading."""
+    prefix = "::warning title=Merge train not read::"
+    (warning,) = [line for line in stdout.splitlines() if line.startswith(prefix)]
+    entry = warning.removeprefix(prefix)
+    assert f"{UNREAD_HEADING}\n\n- {entry}\n" in summary
+    return entry
+
+
+def oversized_signatures(source):
+    """Name functions with more than eight parameters, counting every kind of argument."""
+    found = {}
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            count = sum(isinstance(arg, ast.arg) for arg in ast.iter_child_nodes(node.args))
+            if count > 8:
+                found[getattr(node, "name", "<lambda>")] = count
+    return found
+
+
+def test_merge_train_functions_take_at_most_eight_parameters():
+    """Enforce the parameter limit across the entire train, including nested functions."""
+    assert oversized_signatures(script()) == {}
+
+
+def test_planted_ninth_summary_parameter_is_named():
+    """Exercise all argument kinds at the limit and one beyond it."""
+    source = script()
+    eight = "def summary(env, /, result, a, b, *args, c, d, **kwargs):"
+    boundary, changes = re.subn(r"^def summary\(.*\):$", eight, source, flags=re.MULTILINE)
+    assert changes == 1
+    assert oversized_signatures(boundary) == {}
+    planted = boundary.replace(eight, eight.replace("**kwargs", "ninth, **kwargs"))
+    assert oversized_signatures(planted) == {"summary": 9}
+
+
+def two_repository_forge():
+    """Serve two clean pulls in the same installation, in sweep order."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    forge.installations[0]["repos"].append("second")
+    forge.reads["fleet/second"] = [repository(pull(2, "CLEAN"))]
+    return forge
+
+
+def assert_unread_alert(stdout, summary, unread, attempted):
+    """Require one summary alert and exactly one matching error annotation."""
+    text = f"landed nothing and could not read {unread} of {attempted} entries"
+    alerts = [line for line in summary.splitlines() if line.startswith("Alert:")]
+    assert alerts == [f"Alert: the train {text}."]
+    prefix = "::error title=Merge train mostly not read::"
+    assert [line for line in stdout.splitlines() if line.startswith(prefix)] == [prefix + text]
+
+
+@pytest.mark.parametrize(
+    ("repositories", "unread", "expected"),
+    [
+        (0, [], None),
+        (3, ["other", "fleet/app"], None),
+        (
+            3,
+            ["other", "fleet/app", "fleet/second"],
+            "landed nothing and could not read 3 of 4 entries",
+        ),
+    ],
+    ids=["empty", "exact-half", "one-above-half"],
+)
+def test_mostly_unread_threshold(tmp_path, monkeypatch, repositories, unread, expected):
+    """Count each attempted repository and each unread account once."""
+    mod = load_train(tmp_path, monkeypatch)
+    accounts = {"paused": "suspended", "blocked": "refused"}
+    if repositories:
+        accounts["fleet"] = {"repositories": repositories, "landed": 0}
+        accounts["other"] = "not read"
+    result = mod.SweepResult(accounts, [], [], [], [], [], [], unread)
+    assert mod.mostly_unread(result) == expected
+
+
+@pytest.mark.parametrize("unread", [["fleet/app", "fleet/second"], ["other", "fleet/app"]])
+def test_mostly_unread_with_refusal(tmp_path, monkeypatch, unread):
+    """A refusal makes the landing count unreliable for either kind of unread entry."""
+    mod = load_train(tmp_path, monkeypatch)
+    accounts = {"fleet": {"repositories": 3, "landed": 0, "refused": 1}}
+    if "other" in unread:
+        accounts["fleet"]["repositories"] = 2
+        accounts["other"] = "not read"
+    result = mod.SweepResult(accounts, [], ["fleet/third: refused"], [], [], [], [], unread)
+    assert mod.mostly_unread(result) is None
+
+
+def assert_id_bearing_pages(source):
+    """Require a known ID-bearing path at every pages call, including keyword calls."""
+    allowed = {"/installation/repositories", "/app/installations"}
+    for _, _, ref, node in transport_calls(ast.parse(source)):
+        if ref == "pages":
+            path = call_argument(node, *TRANSPORT_URL[ref])
+            assert isinstance(path, ast.Constant) and path.value in allowed, (
+                f"{SCRIPT}:{node.lineno}: unverified pages endpoint: {ast.unparse(node)}"
+            )
+
+
+def test_pages_only_lists_id_bearing_endpoints():
+    """All paginated train listings must provide an ID for each entry."""
+    assert_id_bearing_pages(script())
+
+
+@pytest.mark.parametrize("argument", ['"/other"', 'path="/other"', "path=unknown"])
+def test_pages_rejects_unverified_endpoint(argument):
+    """Catch a new unlisted or dynamic endpoint alongside the allowed calls."""
+    planted = f"{script()}\npages(env, token, {argument})\n"
+    with pytest.raises(AssertionError, match="unverified pages endpoint"):
+        assert_id_bearing_pages(planted)
+
+
+def test_pages_keeps_first_entry_per_id_across_full_page(tmp_path, monkeypatch):
+    """A duplicate within 100 raw items must not hide the next page or replace an entry."""
+    mod = load_train(tmp_path, monkeypatch)
+    first = [{"id": i, "account": {"login": f"org-{i}"}} for i in reversed(range(1, 100))]
+    second = {"id": 100, "account": {"login": "org-100"}}
+    batches = {
+        "/app/installations?per_page=100&page=1": [*first, first[0] | {"later": True}],
+        "/app/installations?per_page=100&page=2": [first[-1] | {"later": True}, second],
+    }
+    monkeypatch.setattr(mod, "call", lambda url, token, method: batches.pop(url))
+    listed = mod.pages({"GITHUB_API_URL": ""}, "token", "/app/installations")
+    assert listed == [*first, second]
+
+
+INSTALLATIONS_PATH = "/app/installations"
+REPOSITORIES_PATH = "/installation/repositories"
+LISTING_PATHS = (INSTALLATIONS_PATH, REPOSITORIES_PATH)
+
+
+def listing_body(path, entries):
+    """Encode the bare installation list or the nested repository list."""
+    answer = entries if path == INSTALLATIONS_PATH else {"repositories": entries}
+    return json.dumps(answer).encode()
+
+
+def assert_listing_refused(tmp_path, path, reason, *bodies):
+    """Refuse the entire listing before any target token, pull read or write."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    forge.rest_faults[f"GET {path}"] = [(200, body) for body in bodies]
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "Traceback" not in done.stderr + done.stdout
+    assert not forge.where and not forge.read_calls
+    assert "::warning title=Merge train not read::" not in done.stdout
+    prefix = "::error title=Merge train refused::"
+    (line,) = [line for line in done.stdout.splitlines() if line.startswith(prefix)]
+    assert f"GET {path}:" in line and reason in line
+    if path == INSTALLATIONS_PATH:
+        assert done.stdout.splitlines() == [line]
+        assert not forge.minted and not summary
+    else:
+        assert forge.minted == [(7, {"permissions": {"metadata": "read"}})]
+        assert sorted(forge.revoked) == sorted(forge.tokens)
+        assert "| fleet | refused | | | |" in summary
+        assert f"Refused:\n\n- {line.removeprefix(prefix)}\n" in summary
+
+
+@pytest.mark.parametrize("path", LISTING_PATHS)
+@pytest.mark.parametrize("body", [b"", b"{}", b"null", b'"oops"', b'{"other": []}'])
+def test_listing_refuses_bad_response(tmp_path, path, body):
+    """An empty 200 or malformed top level cannot stand for an empty listing."""
+    assert_listing_refused(tmp_path, path, "list", body)
+
+
+@pytest.mark.parametrize("path", LISTING_PATHS)
+@pytest.mark.parametrize("body", [b"{", b"\xff"], ids=["json", "utf-8"])
+def test_listing_refuses_garbled_body(tmp_path, path, body):
+    """A complete body that is no JSON or no UTF-8 is a refusal, not a traceback."""
+    assert_listing_refused(tmp_path, path, "the answer is not valid JSON", body)
+
+
+@pytest.mark.parametrize("entries", [None, "oops", {}, {"id": 1}])
+def test_repository_listing_refuses_non_list_member(tmp_path, entries):
+    """The repositories key must hold a list even when the value is empty."""
+    body = listing_body(REPOSITORIES_PATH, entries)
+    assert_listing_refused(tmp_path, REPOSITORIES_PATH, "list", body)
+
+
+@pytest.mark.parametrize("path", LISTING_PATHS)
+def test_empty_listing_is_valid(tmp_path, path):
+    """A real empty list serves nothing successfully."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    forge.rest_faults[f"GET {path}"] = [(200, listing_body(path, []))]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not forge.where and not forge.read_calls
+    assert ("| fleet | 0 | 0 | 0 | 0 |" in summary) == (path == REPOSITORIES_PATH)
+
+
+@pytest.mark.parametrize("field", ["account", "account.login", "full_name", "name"])
+@pytest.mark.parametrize("value", [pytest.param(..., id="missing"), None, 42, ""])
+def test_listing_refuses_bad_field_after_valid_entry(tmp_path, field, value):
+    """Validate every row, including a repeated ID, before serving the first row."""
+    if field.startswith("account"):
+        path = INSTALLATIONS_PATH
+        first = {"id": 7, "account": {"login": "fleet"}}
+        entry = {"id": 7, "account": {"login": "fleet"}}
+    else:
+        path = REPOSITORIES_PATH
+        first = {"id": 7000, "name": "app", "full_name": "fleet/app"}
+        entry = first.copy()
+    parent = entry["account"] if field == "account.login" else entry
+    key = field.split(".")[-1]
+    if value is ...:
+        del parent[key]
+    else:
+        parent[key] = value
+    assert_listing_refused(tmp_path, path, field, listing_body(path, [first, entry]))
+
+
+@pytest.mark.parametrize("full_name", ["app", "/app", "fleet/", "fleet/app/extra"])
+def test_listing_requires_owner_and_repository(tmp_path, full_name):
+    """Require both GraphQL name components even before filtering archived rows."""
+    entry = {"id": 7000, "name": "app", "full_name": full_name, "archived": True}
+    body = listing_body(REPOSITORIES_PATH, [entry])
+    assert_listing_refused(tmp_path, REPOSITORIES_PATH, "full_name", body)
+
+
+@pytest.mark.parametrize("path", LISTING_PATHS)
+@pytest.mark.parametrize("upper", [False, True])
+def test_listing_refuses_duplicate_name_across_pages(tmp_path, path, upper):
+    """A later ID cannot claim the first name, even if the sweep would skip it."""
+    if path == INSTALLATIONS_PATH:
+        field = "account.login"
+        first = {"id": 7, "account": {"login": "fleet"}}
+        second = {"id": 8, "account": {"login": "FLEET" if upper else "fleet"}, "suspended_at": OLD}
+    else:
+        field = "full_name"
+        first = {"id": 7000, "name": "app", "full_name": "fleet/app"}
+        full_name = "FLEET/APP" if upper else "fleet/app"
+        second = {"id": 7001, "name": "app", "full_name": full_name, "archived": True}
+    assert_listing_refused(
+        tmp_path,
+        path,
+        f"duplicate {field}",
+        listing_body(path, [first] * 100),
+        listing_body(path, [second]),
+    )
+
+
+@pytest.mark.parametrize("across_pages", [False, True], ids=["same-page", "next-page"])
+@pytest.mark.parametrize("skipped_first", [True, False], ids=["skipped-first", "active-first"])
+@pytest.mark.parametrize(
+    "field", ["account.login", "full_name", "suspended_at", "archived", "disabled"]
+)
+def test_listing_refuses_conflicting_id(tmp_path, field, across_pages, skipped_first):
+    """Reject changed names or skip flags before serving even an active first row."""
+    if field in {"account.login", "suspended_at"}:
+        path = INSTALLATIONS_PATH
+        first = {"id": 7, "account": {"login": "fleet"}}
+        first["suspended_at"] = OLD if skipped_first else None
+        login = "other" if field == "account.login" else "fleet"
+        second = {"id": 7, "account": {"login": login}, "suspended_at": None}
+    else:
+        path = REPOSITORIES_PATH
+        flag = "disabled" if field == "disabled" else "archived"
+        first = {"id": 7000, "name": "app", "full_name": "fleet/app", flag: skipped_first}
+        full_name = "other/app" if field == "full_name" else "fleet/app"
+        second = {"id": 7000, "name": "app", "full_name": full_name, flag: False}
+    if not skipped_first and field in {"suspended_at", "archived", "disabled"}:
+        second[field] = OLD if field == "suspended_at" else True
+    batches = [[first] * 100, [second]] if across_pages else [[first, second]]
+    assert_listing_refused(tmp_path, path, field, *(listing_body(path, b) for b in batches))
+
+
+@pytest.mark.parametrize("path", LISTING_PATHS)
+@pytest.mark.parametrize("upper", [False, True])
+def test_listing_keeps_first_matching_id(tmp_path, monkeypatch, path, upper):
+    """Keep the first row when case or metadata changes but skip decisions agree."""
+    mod = load_train(tmp_path, monkeypatch)
+    if path == INSTALLATIONS_PATH:
+        first = {"id": 7, "account": {"login": "fleet"}, "permissions": {"actions": "write"}}
+        second = {"id": 7, "account": {"login": "FLEET" if upper else "fleet"}, "permissions": {}}
+        first["suspended_at"] = OLD
+        second["suspended_at"] = NOW.isoformat()
+        key = None
+    else:
+        first = {"id": 7000, "name": "app", "full_name": "fleet/app"}
+        second = {"id": 7000, "name": "APP", "full_name": "FLEET/APP" if upper else "fleet/app"}
+        second.update(archived=False, disabled=False)
+        key = "repositories"
+    answer = json.loads(listing_body(path, [first, second]))
+    monkeypatch.setattr(mod, "call", lambda url, token, method: answer)
+    assert mod.pages({"GITHUB_API_URL": ""}, "token", path, key) == [first]
+
+
+@pytest.mark.parametrize("prior", [0, 1, 100], ids=["single", "same-page", "next-page"])
+def test_listing_refuses_mismatched_repository_name(tmp_path, prior):
+    """Refuse the whole account before a mismatched name can be served or deduplicated."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    forge.install(8, "other", second=[repository(pull(2, "CLEAN"))])
+    first = {"id": 7000, "name": "app", "full_name": "fleet/app"}
+    rows = [first] * prior + [first | {"name": "other"}]
+    forge.rest_faults[INSTALLATION_REPOSITORIES_ROUTE] = [
+        (200, listing_body(REPOSITORIES_PATH, rows[start : start + 100]))
+        for start in range(0, len(rows), 100)
+    ]
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "| fleet | refused | | | |" in summary
+    assert re.search(r"Refused:\n\n- fleet: GET /installation/repositories: .*\bname\b", summary)
+    assert UNREAD_HEADING not in summary
+    assert "| other | 1 | 1 | 0 | 0 |" in summary
+    assert [body for account, body in forge.minted if account == 7] == [
+        {"permissions": {"metadata": "read"}}
+    ]
+    assert [repo for repo, _ in forge.read_calls] == ["other/second"]
+    assert forge.where == [("other/second", landed(2))]
+
+
+@pytest.mark.parametrize(
+    "body", [b'{"repositories": {}}', b"{", b"\xff"], ids=["not-a-list", "json", "utf-8"]
+)
+def test_refused_repository_listing_still_serves_next_installation(tmp_path, body):
+    """A bad repository page fails its account while the next account can still land."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    forge.install(8, "other", second=[repository(pull(2, "CLEAN"))])
+    forge.rest_faults[INSTALLATION_REPOSITORIES_ROUTE] = [(200, body)]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "| fleet | refused | | | |" in summary
+    assert "| other | 1 | 1 | 0 | 0 |" in summary
+    assert forge.where == [("other/second", landed(2))]
+
+
+@pytest.mark.parametrize("path", LISTING_PATHS)
+@pytest.mark.parametrize(
+    "entries",
+    [
+        pytest.param([{"id": None}, {"id": None}], id="two-null"),
+        pytest.param([{}], id="missing"),
+        pytest.param([{"id": 1}, {"id": True}], id="bool-collides"),
+        pytest.param([{"id": 1}, {"id": 1.0}], id="float-collides"),
+        pytest.param([{"id": "1"}], id="string"),
+        pytest.param([{"id": ""}], id="empty"),
+        pytest.param([{"id": 0}], id="zero"),
+        pytest.param([{"id": -1}], id="negative"),
+        pytest.param([None], id="non-object"),
+    ],
+)
+def test_listing_refuses_invalid_id_before_deduplication(tmp_path, path, entries):
+    """Reject invalid IDs before filtering suspended accounts or serving any repository."""
+    forge = two_repository_forge()
+    installations = path == "/app/installations"
+    listing = []
+    for index, entry in enumerate(entries):
+        name = forge.installations[0]["repos"][index]
+        if installations:
+            fields = {"account": {"login": name}, "suspended_at": OLD}
+        else:
+            fields = {"name": name, "full_name": f"fleet/{name}"}
+        listing.append(fields | entry if entry is not None else None)
+    answer = listing if installations else {"repositories": listing}
+    forge.rest_faults[f"GET {path}"] = [(200, json.dumps(answer).encode())]
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    reason = f"GET {path}: expected a positive integer id"
+    if installations:
+        assert summary == ""
+    else:
+        reason = f"fleet: {reason}"
+        assert "| fleet | refused | | | |" in summary
+        assert f"Refused:\n\n- {reason}\n" in summary
+    assert f"::error title=Merge train refused::{reason}" in done.stdout
+    assert "::warning title=Merge train not read::" not in done.stdout
+    assert not forge.read_calls
+
+
+def repeat_installation_on_second_page(forge):
+    """Fill page one with suspended accounts and repeat the fleet installation on page two."""
+    for index in range(len(forge.installations), 100):
+        forge.install(1000 + index, f"paused-{index}", suspended=True)
+    forge.installations[0]["repeat"] = True
+
+
+def test_duplicate_installation_page_entry_is_swept_once(tmp_path):
+    """One installation on two pages gets one repository listing and one account row."""
+    forge = Forge(repository())
+    repeat_installation_on_second_page(forge)
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.installations[0]["listing_reads"] == 1
+    assert summary.count("| fleet | 1 | 0 | 0 | 0 |") == 1
+
+
+def test_duplicate_unread_installation_counts_once(tmp_path):
+    """One unread listing and one readable repository leave exactly half unread."""
+    forge = Forge(repository())
+    forge.installations[0]["listing_status"] = 502
+    forge.install(8, "other", second=[repository()])
+    repeat_installation_on_second_page(forge)
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.installations[0]["listing_reads"] == 3
+    assert unread_line(done.stdout, summary).startswith("fleet: GET ")
+    assert "| other | 1 | 0 | 0 | 0 |" in summary
+    assert "Alert:" not in summary
+    assert "::error" not in done.stdout
+
+
+def test_duplicate_installation_keeps_its_landing(tmp_path):
+    """Revisiting the now-empty repository would erase the only landing from the tally."""
+    forge = Forge(repository(pull(1, "CLEAN")), repository())
+    forge.install(8, "other", second=[repository()], third=[repository()])
+    forge.read_statuses = {"other/second": [502] * 5, "other/third": [502] * 5}
+    repeat_installation_on_second_page(forge)
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.where == [("fleet/app", landed(1))]
+    assert "| fleet | 1 | 1 | 0 | 0 |" in summary
+    assert done.stdout.count("::warning title=Merge train not read::") == 2
+    assert "Alert:" not in summary
+    assert "::error" not in done.stdout
+
+
+def repeat_on_second_page(forge, name):
+    """Fill the first page with archived repositories and repeat one live ID on page two."""
+    installation = forge.installations[0]
+    names = installation["repos"]
+    for index in range(len(names), 100):
+        names.append(f"archived-{index}")
+        forge.archived.add(f"fleet/archived-{index}")
+    installation["repeat_indices"] = [names.index(name)]
+
+
+def test_duplicate_repository_page_entry_is_served_once(tmp_path):
+    """An ID on two installation pages gets one pull read and one table entry."""
+    forge = Forge(repository())
+    repeat_on_second_page(forge, "app")
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [(repo, v["after"]) for repo, v in forge.read_calls] == [("fleet/app", None)]
+    assert "| fleet | 1 | 0 | 0 | 0 |" in summary
+
+
+def test_duplicate_repository_does_not_hide_the_alert(tmp_path):
+    """Repeating the only readable repository cannot turn a majority into a tie."""
+    forge = two_repository_forge()
+    forge.read_statuses = {"fleet/app": [502] * 5, "fleet/second": [502] * 5}
+    forge.installations[0]["repos"].append("third")
+    forge.reads["fleet/third"] = [repository()]
+    repeat_on_second_page(forge, "third")
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "| fleet | 3 | 0 | 0 | 0 |" in summary
+    assert_unread_alert(done.stdout, summary, 2, 3)
+
+
+def test_mostly_unread_sweep_fails_with_alert(tmp_path):
+    """Two exhausted pull reads fail the sweep without a refusal."""
+    forge = two_repository_forge()
+    forge.read_statuses = {"fleet/app": [502] * 5, "fleet/second": [502] * 5}
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == []
+    assert_unread_alert(done.stdout, summary, 2, 2)
+    assert "| fleet | 2 | 0 | 0 | 0 |\n\nAlert: " in summary
+    assert "Refused:" not in summary
+    prefix = "::warning title=Merge train not read::"
+    entries = [
+        line.removeprefix(prefix) for line in done.stdout.splitlines() if line.startswith(prefix)
+    ]
+    for repo, entry in zip(("fleet/app", "fleet/second"), entries, strict=True):
+        assert entry.startswith(f"{repo}: graphql PullPage:") and "HTTP 502" in entry
+    assert f"{UNREAD_HEADING}\n\n- {entries[0]}\n- {entries[1]}\n" in summary
+
+
+def test_half_unread_sweep_stays_green(tmp_path):
+    """One unread and one empty repository leave the sweep green."""
+    forge = two_repository_forge()
+    forge.read_statuses["fleet/app"] = [502] * 5
+    forge.reads["fleet/second"] = [repository()]
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "| fleet | 2 | 0 | 0 | 0 |" in summary
+    assert unread_line(done.stdout, summary).startswith("fleet/app: graphql PullPage:")
+    assert "Alert:" not in summary
+    assert "::error" not in done.stdout
+
+
+def test_unread_majority_with_a_landing_stays_green(tmp_path):
+    """A landing in another account prevents the majority alert."""
+    forge = two_repository_forge()
+    forge.read_statuses = {"fleet/app": [502] * 5, "fleet/second": [502] * 5}
+    forge.install(8, "other", third=[repository(pull(3, "CLEAN"))])
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.where == [("other/third", landed(3))]
+    assert done.stdout.count("::warning title=Merge train not read::") == 2
+    assert "Alert:" not in summary
+    assert "::error" not in done.stdout
+
+
+def test_landing_then_refusal_with_unread_majority_shows_no_false_alert(tmp_path):
+    """An exhausted issue scan after a merge must not imply that nothing landed."""
+    forge = two_repository_forge()
+    forge.read_statuses = {"fleet/app": [502] * 5, "fleet/second": [502] * 5}
+    forge.install(8, "other", third=[repository(pull(3, "CLEAN"))])
+    forge.rest_faults["Merged"] = [504] * 4
+    done, summary = train(tmp_path, forge, switch="on")
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("other/third", landed(3))]
+    assert forge.rest_faults["Merged"] == [504]
+    assert done.stdout.count("::warning title=Merge train not read::") == 2
+    assert "Refused:\n\n- other/third: graphql Merged:" in summary
+    assert re.search(
+        r"::error title=Merge train refused::other/third: graphql Merged: .*HTTP 504", done.stdout
+    )
+    assert "Alert:" not in summary
+    assert "Merge train mostly not read" not in done.stdout
+
+
+def test_unread_account_counts_toward_alert(tmp_path):
+    """The lone unread listing counts as one attempt even without a repository tally."""
+    forge = Forge(repository())
+    forge.rest_faults[INSTALLATION_REPOSITORIES_ROUTE] = [502] * 3
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "| fleet | not read | | | |\n\nAlert: " in summary
+    assert_unread_alert(done.stdout, summary, 1, 1)
+    assert unread_line(done.stdout, summary).startswith("fleet: GET ")
+
+
+@pytest.mark.parametrize("fault", ["HTTP 502", "body cut:"])
+def test_planted_unread_repository_does_not_fail_the_fleet(tmp_path, fault):
+    """Exhaust both page splits and all three floor attempts, then land the next pull."""
+    forge = two_repository_forge()
+    if fault == "HTTP 502":
+        forge.read_statuses["fleet/app"] = [502] * 5
+    else:
+        forge.graphql_cuts["read"] = 5
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [v["first"] for repo, v in forge.read_calls if repo == "fleet/app"] == [25, 12, 6, 6, 6]
+    assert forge.where == [("fleet/second", landed(2))]
+    assert "| fleet | 2 | 1 | 0 | 0 |" in summary
+    entry = unread_line(done.stdout, summary)
+    assert entry.startswith("fleet/app: graphql PullPage: Split open pull request page to 6")
+    assert fault in entry.partition("page size 6, cursor start: ")[2]
+    assert "Refused:" not in summary
+    assert "::error" not in done.stdout
+
+
+@pytest.mark.parametrize("status", [502, 504])
+def test_exhausted_read_retries_fail_closed(tmp_path, status):
+    """Leave the gated repository untouched and unread while the plain repository lands."""
+    forge = two_repository_forge()
+    forge.read_error_bodies[status] = MULTILINE_READ_ERROR
+    forge.read_statuses["fleet/app"] = [status] * 6
+    done, summary = train(tmp_path, forge, required_status="fleet/app=lanes/booked")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.read_statuses["fleet/app"] == [status]
+    reads = [v for repo, v in forge.read_calls if repo == "fleet/app"]
+    assert [v["first"] for v in reads] == [25, 12, 6, 6, 6]
+    assert all(v.get("status") == "lanes/booked" for v in reads)
+    assert [v.get("status") for repo, v in forge.read_calls if repo == "fleet/second"] == [None]
+    assert forge.where == [("fleet/second", landed(2))]
+    assert "| fleet | 2 | 1 | 0 | 0 |" in summary
+    entry = unread_line(done.stdout, summary)
+    assert entry.startswith("fleet/app: graphql PullPageWithStatus:")
+    assert "page size 6, cursor start:" in entry
+    assert entry.endswith(f"HTTP {status} {FLATTENED_READ_ERROR}")
+    assert "Refused:" not in summary
+
+
+def break_gateway_responses(monkeypatch, fault):
+    """Turn queued 502s into malformed status lines, dropped connections or cut bodies."""
+
+    class BrokenResponseHandler(Handler):
+        """Break only the first target's queued gateway responses on the wire."""
+
+        def answer(self, code, body):
+            """Let the HTTP client classify each broken response."""
+            if code != 502:
+                super().answer(code, body)
+            elif fault == "body cut:":
+                self.cut_answer(200, body)
+            else:
+                if fault == "BadStatusLine":
+                    self.wfile.write(b"malformed status\r\n")
+                self.close_connection = True
+
+    monkeypatch.setattr(sys.modules[__name__], "Handler", BrokenResponseHandler)
+
+
+@pytest.mark.parametrize("listing", [False, True], ids=["pull-page", "account"])
+@pytest.mark.parametrize("fault", ["BadStatusLine", "RemoteDisconnected", "body cut:"])
+def test_transport_failure_then_next_repository_lands(tmp_path, monkeypatch, listing, fault):
+    """Break every response for one read and leave the next repository reachable."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    forge.install(8, "other", second=[repository(pull(2, "CLEAN"))])
+    if listing:
+        forge.installations[0]["listing_status"] = 502
+    else:
+        forge.read_statuses["fleet/app"] = [502] * 5
+    break_gateway_responses(monkeypatch, fault)
+    done, summary = train(tmp_path, forge)
+
+    refused = fault == "BadStatusLine"
+    assert done.returncode == int(refused), done.stdout + done.stderr
+    assert forge.where == [("other/second", landed(2))]
+    if listing:
+        assert forge.installations[0]["listing_reads"] == (1 if refused else 3)
+        assert ("| fleet | refused | | | |" if refused else "| fleet | not read | | | |") in summary
+        prefix = "fleet: GET "
+    else:
+        sizes = [v["first"] for repo, v in forge.read_calls if repo == "fleet/app"]
+        assert sizes == ([25] if refused else [25, 12, 6, 6, 6])
+        assert f"| fleet | 1 | 0 | 0 | {int(refused)} |" in summary
+        prefix = "fleet/app: graphql PullPage:"
+    if refused:
+        assert f"Refused:\n\n- {prefix}" in summary
+        assert f"::error title=Merge train refused::{prefix}" in done.stdout
+        assert "BadStatusLine: malformed status line" in summary
+        assert UNREAD_HEADING not in summary
+    else:
+        entry = unread_line(done.stdout, summary)
+        assert entry.startswith(prefix) and fault in entry
+        assert "malformed status line" not in entry
+        assert "Refused:" not in summary
+
+
+def test_malformed_pull_page_is_refused_and_next_repository_lands(tmp_path):
+    """A malformed GraphQL error list refuses just the affected repository."""
+    forge = two_repository_forge()
+    forge.rest_faults["PullPage"] = [(200, b'{"errors":[null]}')]
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert "| fleet | 2 | 1 | 0 | 1 |" in summary
+    entry = (
+        "fleet/app: graphql PullPage: page size 25, cursor start: "
+        "GraphQL: malformed error list: [null]"
+    )
+    assert f"Refused:\n\n- {entry}\n" in summary
+    assert f"::error title=Merge train refused::{entry}" in done.stdout
+    assert UNREAD_HEADING not in summary
+    assert "::warning title=Merge train not read::" not in done.stdout
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("pullRequests", None),
+        ("nodes", None),
+        ("nodes", "bad"),
+        ("nodes", {}),
+        ("nodes[1]", 1),
+        ("nodes[1]", None),
+        ("nodes[1]", "bad"),
+        ("nodes[1]", []),
+        ("number", _ABSENT),
+        ("number", "1"),
+        ("number", True),
+        ("number", 0),
+        ("number", -1),
+        ("mergeStateStatus", _ABSENT),
+        ("mergeStateStatus", 1),
+        ("mergeStateStatus", ""),
+        ("isDraft", _ABSENT),
+        ("isDraft", 0),
+        ("pageInfo", None),
+        ("hasNextPage", _ABSENT),
+        ("hasNextPage", 0),
+    ],
+)
+def test_invalid_pull_page_refuses_only_its_repository(tmp_path, field, value):
+    """A malformed connection or later node must leave the next repository serviceable."""
+    forge = two_repository_forge()
+    node = pull(3, "CLEAN")
+    repo = repository(pull(1, "CLEAN"), node)
+    page = repo["pullRequests"]
+    if field == "nodes[1]":
+        page["nodes"][1] = value
+    else:
+        target = {"pullRequests": repo, "nodes": page, "pageInfo": page}
+        target["hasNextPage"] = page["pageInfo"]
+        parent = target.get(field, node)
+        if value is _ABSENT:
+            del parent[field]
+        else:
+            parent[field] = value
+    # The raw response bypasses Forge.pull_page, which normally records the underlying read.
+    forge.active_reads["fleet/app"] = forge.reads["fleet/app"][0]
+    body = json.dumps({"data": {"repository": repo}}).encode()
+    forge.rest_faults["PullPage"] = [(200, body)]
+    done, summary = train(tmp_path, forge)
+
+    assert "Traceback" not in done.stderr + done.stdout
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert "| fleet | 2 | 1 | 0 | 1 |" in summary
+    assert UNREAD_HEADING not in summary
+    assert "::warning title=Merge train not read::" not in done.stdout
+    entry = pull_refusal_line(done.stdout, summary)
+    assert entry.startswith("fleet/app: graphql PullPage: page size 25, cursor start: ")
+    assert field in entry
+
+
+@pytest.mark.parametrize("splits", [0, 2], ids=["first-size", "smallest-size"])
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        pytest.param(b"{", "the answer is not valid JSON", id="json"),
+        pytest.param(b"\xff", "the answer is not valid JSON", id="utf-8"),
+        pytest.param(b'{"data": null}', "data must be an object", id="data-null"),
+        pytest.param(b'{"data": []}', "data must be an object", id="data-list"),
+        pytest.param(b'{"data": {}}', "pullRequests must be an object", id="no-repository"),
+    ],
+)
+def test_garbled_pull_answer_refuses_only_its_repository(tmp_path, body, message, splits):
+    """An answer without a readable repository is refused by name at every page size."""
+    forge = two_repository_forge()
+    forge.active_reads["fleet/app"] = forge.reads["fleet/app"][0]
+    forge.rest_faults["PullPage"] = [502] * splits + [(200, body)]
+    done, summary = train(tmp_path, forge)
+
+    assert "Traceback" not in done.stderr + done.stdout
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert UNREAD_HEADING not in summary
+    entry = pull_refusal_line(done.stdout, summary)
+    assert message in entry
+    assert f"page size {6 if splits else 25}, cursor start" in entry
+
+
+@pytest.mark.parametrize("cursor", [1, True, [], {}], ids=["integer", "boolean", "list", "object"])
+def test_invalid_cursor_refused_before_next_page_outage(tmp_path, cursor):
+    """A bad cursor must fail on its own page even if every subsequent read would fail."""
+    forge = two_repository_forge()
+    repo = repository(pull(1, "CLEAN"))
+    repo["pullRequests"]["pageInfo"] = {"hasNextPage": True, "endCursor": cursor}
+    body = json.dumps({"data": {"repository": repo}}).encode()
+    # The raw first page bypasses read_calls and the queued failures for the next page.
+    forge.rest_faults["PullPage"] = [(200, body)]
+    forge.read_statuses["fleet/app"] = [502] * 5
+    done, summary = train(tmp_path, forge)
+
+    assert [repo for repo, _ in forge.read_calls] == ["fleet/second"]
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert "| fleet | 2 | 1 | 0 | 1 |" in summary
+    assert UNREAD_HEADING not in summary
+    assert "::warning title=Merge train not read::" not in done.stdout
+    entry = pull_refusal_line(done.stdout, summary)
+    assert "cursor start: fleet/app.pullRequests.pageInfo.endCursor" in entry
+
+
+@pytest.mark.parametrize(
+    ("counts", "cursors", "message"),
+    [
+        pytest.param([1, 1, 1], ["A", "B", "A"], "endCursor must be new", id="cursor-cycle"),
+        pytest.param([26], ["A"], "26 rows, more than requested", id="oversized"),
+    ],
+)
+def test_inconsistent_page_refused_before_outage(tmp_path, counts, cursors, message):
+    """Refuse a page that contradicts the request, even if every later read would fail."""
+    forge = two_repository_forge()
+    numbers = iter(range(1, 100))
+    for count, cursor in zip(counts, cursors, strict=True):
+        repo = repository(*(pull(next(numbers), "DIRTY") for _ in range(count)))
+        repo["pullRequests"]["pageInfo"] = {"hasNextPage": True, "endCursor": cursor}
+        body = json.dumps({"data": {"repository": repo}}).encode()
+        forge.rest_faults.setdefault("PullPage", []).append((200, body))
+    forge.read_statuses["fleet/app"] = [502] * 5
+    done, summary = train(tmp_path, forge)
+
+    assert [repo for repo, _ in forge.read_calls] == ["fleet/second"]
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert UNREAD_HEADING not in summary
+    assert message in pull_refusal_line(done.stdout, summary)
+
+
+@pytest.mark.parametrize(
+    ("count", "state"),
+    [(1, "CLEAN"), (True, "CLEAN"), (1, "BEHIND")],
+    ids=["equal", "equal-in-python", "different"],
+)
+def test_pull_met_on_two_pages_keeps_both_rows(tmp_path, monkeypatch, count, state):
+    """A list that shifts between two reads repeats a pull; no row is judged a copy."""
+    mod = load_train(tmp_path, monkeypatch)
+    again = pull(2, state) | {"authors": {"totalCount": count}}
+    pages = [
+        repository(pull(1, "BEHIND"), pull(2, "CLEAN") | {"authors": {"totalCount": 1}}),
+        repository(again, pull(3, "CLEAN")),
+    ]
+    pages[0]["pullRequests"]["pageInfo"] = {"hasNextPage": True, "endCursor": "A"}
+    rows = [node for page in pages for node in page["pullRequests"]["nodes"]]
+    answers = iter(pages)
+    monkeypatch.setattr(mod, "graphql", lambda *_: {"repository": next(answers)})
+    reader = mod.PullPageReader(mod.time.monotonic())
+    fetched = mod.fetch({"GITHUB_REPOSITORY": "fleet/app"}, {}, reader)
+    assert repr(fetched["pullRequests"]["nodes"]) == repr(rows)
+
+
+@pytest.mark.parametrize("held_first", [True, False], ids=["hold-first", "hold-last"])
+@pytest.mark.parametrize("body", [_ABSENT, None, ""], ids=["absent", "null", "empty"])
+def test_hold_on_one_of_two_rows_keeps_the_pull_open(tmp_path, held_first, body):
+    """A pull met on two pages stays held when only one of its rows names the successor."""
+    forge = two_repository_forge()
+    other = pull(1, "CLEAN") | {"body": body}
+    if body is _ABSENT:
+        del other["body"]
+    rows = [pull(1, "CLEAN") | {"body": "Superseded by #9."}, other]
+    pages = [repository(row) for row in (rows if held_first else rows[::-1])]
+    pages[0]["pullRequests"]["pageInfo"] = {"hasNextPage": True, "endCursor": "A"}
+    forge.active_reads["fleet/app"] = forge.reads["fleet/app"][0]
+    forge.rest_faults["PullPage"] = [
+        (200, json.dumps({"data": {"repository": page}}).encode()) for page in pages
+    ]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert UNREAD_HEADING not in summary
+
+
+def test_pull_twice_on_one_page_is_refused(tmp_path):
+    """Two rows for one pull on a page contradict each other: a hold in one must not vanish."""
+    forge = two_repository_forge()
+    held = pull(1, "CLEAN") | {"body": "Superseded by #9."}
+    repo = repository(held, pull(1, "CLEAN"))
+    forge.active_reads["fleet/app"] = forge.reads["fleet/app"][0]
+    body = json.dumps({"data": {"repository": repo}}).encode()
+    forge.rest_faults["PullPage"] = [(200, body)]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert "names one pull request twice" in pull_refusal_line(done.stdout, summary)
+
+
+def test_repeated_pull_causes_no_further_page(tmp_path, monkeypatch):
+    """A pull met on two pages uses up its rows: the read stops at PULL_LIMIT rows."""
+    mod = load_train(tmp_path, monkeypatch)
+    numbers = [*range(1, 26), *range(25, 50), *range(50, 75), *range(75, 100)]
+    sizes = []
+
+    def page(_env, _query, variables):
+        """Serve the next rows and always announce one more page."""
+        start, size = sum(sizes), variables["first"]
+        sizes.append(size)
+        repo = repository(*(pull(n, "DIRTY") for n in numbers[start : start + size]))
+        repo["pullRequests"]["pageInfo"] = {"hasNextPage": True, "endCursor": f"after-{start}"}
+        return {"repository": repo}
+
+    monkeypatch.setattr(mod, "graphql", page)
+    reader = mod.PullPageReader(mod.time.monotonic())
+    fetched = mod.fetch({"GITHUB_REPOSITORY": "fleet/app"}, {}, reader)
+    assert sizes == [25, 25, 25, 25]
+    assert [n["number"] for n in fetched["pullRequests"]["nodes"]] == numbers
+
+
+@pytest.mark.parametrize(
+    ("states", "cursor"),
+    [
+        pytest.param(["DIRTY"] * 26, "cursor-25", id="later-page"),
+        pytest.param(["UNKNOWN"], "start", id="settle-read"),
+    ],
+)
+def test_outage_after_the_first_answer_is_refused(tmp_path, states, cursor):
+    """Once a page was served, an outage keeps the run red as before record 0126."""
+    forge = two_repository_forge()
+    nodes = [pull(n, state) for n, state in enumerate(states, 1)]
+    forge.reads["fleet/app"] = [repository(*nodes)]
+    forge.read_statuses["fleet/app"] = [200] + [502] * 5
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert UNREAD_HEADING not in summary
+    assert "::warning title=Merge train not read::" not in done.stdout
+    assert f"page size 6, cursor {cursor}: " in pull_refusal_line(done.stdout, summary)
+
+
+@pytest.mark.parametrize("later", [False, True], ids=["first-page", "later-page"])
+def test_listing_outage_is_not_read_only_on_the_first_page(tmp_path, later):
+    """An account whose listing was served in part is refused; the next account still lands."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    forge.install(8, "other", second=[repository(pull(2, "CLEAN"))])
+    rows = [{"id": n, "name": f"r{n}", "full_name": f"fleet/r{n}"} for n in range(1, 101)]
+    full_page = (200, listing_body(REPOSITORIES_PATH, rows))
+    forge.rest_faults[INSTALLATION_REPOSITORIES_ROUTE] = [full_page] * later + [502] * 3
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == int(later), done.stdout + done.stderr
+    assert forge.where == [("other/second", landed(2))]
+    assert f"| fleet | {'refused' if later else 'not read'} | | | |" in summary
+    assert (UNREAD_HEADING in summary) is not later
+    assert ("Refused:\n\n- fleet: GET " in summary) is later
+
+
+@pytest.mark.parametrize("cursor", [None, 1])
+def test_last_pull_page_ignores_cursor(tmp_path, monkeypatch, cursor):
+    """A final page needs no usable cursor."""
+    mod = load_train(tmp_path, monkeypatch)
+    repo = repository(pull(1, "CLEAN"))
+    repo["pullRequests"]["pageInfo"]["endCursor"] = cursor
+    monkeypatch.setattr(mod, "graphql", lambda *_: {"repository": repo})
+    reader = mod.PullPageReader(mod.time.monotonic())
+    fetched = mod.fetch({"GITHUB_REPOSITORY": "fleet/app"}, {}, reader)
+    assert [node["number"] for node in fetched["pullRequests"]["nodes"]] == [1]
+
+
+def test_unknown_merge_state_name_is_served(tmp_path, monkeypatch):
+    """A state name the forge may add later passes the page check."""
+    mod = load_train(tmp_path, monkeypatch)
+    repo = repository(pull(1, "NEW_STATE"))
+    monkeypatch.setattr(mod, "graphql", lambda *_: {"repository": repo})
+    reader = mod.PullPageReader(mod.time.monotonic())
+    fetched = mod.fetch({"GITHUB_REPOSITORY": "fleet/app"}, {}, reader)
+    assert [node["number"] for node in fetched["pullRequests"]["nodes"]] == [1]
+
+
+@pytest.mark.parametrize(
+    ("bad_index", "field", "value"),
+    [
+        pytest.param(0, "isDraft", None, id="draft-before-outage"),
+        pytest.param(0, "mergeStateStatus", "", id="state-before-outage"),
+        pytest.param(25, "isDraft", None, id="second-page"),
+    ],
+)
+def test_invalid_pull_refused_on_its_own_page(tmp_path, bad_index, field, value):
+    """Refuse before a later outage can hide the bad node, naming its actual page."""
+    forge = two_repository_forge()
+    nodes = [pull(n, "DIRTY") for n in range(1, 27)]
+    nodes[bad_index][field] = value
+    forge.reads["fleet/app"] = [repository(*nodes)]
+    if bad_index == 0:
+        forge.read_statuses["fleet/app"] = [200] + [502] * 5
+    done, summary = train(tmp_path, forge)
+
+    cursors = [v["after"] for repo, v in forge.read_calls if repo == "fleet/app"]
+    assert cursors == ([None] if bad_index == 0 else [None, "cursor-25"])
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert UNREAD_HEADING not in summary
+    entry = pull_refusal_line(done.stdout, summary)
+    cursor = cursors[-1] or "start"
+    assert entry.startswith(f"fleet/app: graphql PullPage: page size 25, cursor {cursor}: ")
+    assert field in entry
+
+
+def test_unread_and_refused_repository_still_fails(tmp_path):
+    """A permanent failure still fails the sweep alongside an unread repository."""
+    forge = two_repository_forge()
+    forge.read_statuses = {"fleet/app": [502] * 5, "fleet/second": [500]}
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == []
+    assert "| fleet | 2 | 0 | 0 | 1 |" in summary
+    assert "Refused:\n\n- fleet/second: graphql PullPage:" in summary
+    assert "::error title=Merge train refused::fleet/second: graphql PullPage:" in done.stdout
+    assert unread_line(done.stdout, summary).startswith("fleet/app: graphql PullPage:")
+    assert summary.index("Refused:") < summary.index(UNREAD_HEADING)
+
+
+def test_exhausted_repositories_read_names_account_as_not_read(tmp_path):
+    """Keep the unread account and its flattened warning alongside the alert."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    failure = (504, MULTILINE_READ_ERROR)
+    forge.rest_faults[INSTALLATION_REPOSITORIES_ROUTE] = [failure] * 4
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert_unread_alert(done.stdout, summary, 1, 1)
+    assert forge.rest_faults[INSTALLATION_REPOSITORIES_ROUTE] == [failure]
+    assert forge.where == []
+    assert "| fleet | not read | | | |" in summary
+    entry = unread_line(done.stdout, summary)
+    assert re.fullmatch(
+        r"fleet: GET \S+/installation/repositories\?\S+: HTTP 504 "
+        + re.escape(FLATTENED_READ_ERROR),
+        entry,
+    )
+    assert "Refused:" not in summary
+    assert "::error title=Merge train refused::" not in done.stdout
+
+
+def test_exhausted_identity_read_still_fails(tmp_path):
+    """A missing app identity blocks every account that needs it."""
+    forge = pull_fault_forge()
+    forge.rest_faults["GET /app"] = [502] * 4
+    done, summary = train(tmp_path, forge)
+
+    assert forge.rest_faults["GET /app"] == [502]
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "| fleet | refused | | | |" in summary
+    assert "Refused:\n\n- fleet: GET " in summary
+    assert re.search(
+        r"::error title=Merge train refused::fleet: GET \S+/app: HTTP 502", done.stdout
+    )
+    assert "| fleet | not read |" not in summary
+    assert UNREAD_HEADING not in summary
+
+
+def test_exhausted_close_issues_read_after_landing_still_fails(tmp_path):
+    """A failed issue scan can follow a successful merge in the same repository."""
+    forge = pull_fault_forge()
+    forge.rest_faults["Merged"] = [504] * 4
+    done, summary = train(tmp_path, forge, switch="on")
+
+    assert forge.where == [("fleet/app", landed(1))]
+    assert forge.rest_faults["Merged"] == [504]
+    assert done.returncode == 1, done.stdout + done.stderr
+    entry = pull_refusal_line(done.stdout, summary)
+    assert re.search(r"fleet/app: graphql Merged: .*HTTP 504", entry)
+    assert UNREAD_HEADING not in summary
+    assert "::warning title=Merge train not read::" not in done.stdout
+
+
+def test_exhausted_read_inside_run_stays_a_refusal(tmp_path):
+    """A commit read during landing keeps the earlier pull-page split in its refusal."""
+    forge = pull_fault_forge()
+    forge.read_statuses["fleet/app"] = [504]
+    forge.rest_faults["Commits"] = [502] * 4
+    done, summary = train(tmp_path, forge)
+
+    assert forge.rest_faults["Commits"] == [502]
+    assert done.returncode == 1, done.stdout + done.stderr
+    entry = pull_refusal_line(done.stdout, summary)
+    assert entry.startswith("fleet/app: graphql Commits: Split open pull request page to 12")
+    assert "HTTP 502" in entry
+    assert UNREAD_HEADING not in summary
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "url-error"])
+@pytest.mark.parametrize(
+    ("failure", "retry"),
+    [
+        (ConnectionError(), True),
+        (TimeoutError(), True),
+        (http.client.RemoteDisconnected(), True),
+        (http.client.IncompleteRead(b""), True),
+        (http.client.BadStatusLine("malformed"), False),
+        (http.client.LineTooLong("header"), False),
+        (http.client.HTTPException(), False),
+    ],
+)
+def test_transient_transport_causes(tmp_path, monkeypatch, wrapped, failure, retry):
+    """Apply the same retry boundary to direct failures and URLError reasons."""
+    mod = load_train(tmp_path, monkeypatch)
+    refusal = mod.RefusedError("read failed")
+    refusal.__cause__ = urllib.error.URLError(failure) if wrapped else failure
+    assert mod.transient(refusal) is retry
+
+
+@pytest.mark.parametrize("line", ["HTTP 403 Forbidden", "HTTP 404 Not Found"])
+def test_malformed_status_line_is_no_missing_right(tmp_path, monkeypatch, line):
+    """A garbled line that reads like a status must not release a draft without a queue count."""
+    mod = load_train(tmp_path, monkeypatch)
+
+    class Opener:
+        """Fail every request the way the HTTP client does on such a line."""
+
+        def open(self, *_args, **_kwargs):
+            raise http.client.BadStatusLine(line)
+
+    monkeypatch.setattr(mod.urllib.request, "build_opener", lambda *_: Opener())
+    env = {
+        "GITHUB_API_URL": "https://api.github.test",
+        "GITHUB_REPOSITORY": "fleet/app",
+        "TRAIN_TOKEN": "t",
+    }
+    with pytest.raises(mod.RefusedError, match="BadStatusLine: malformed status line$") as caught:
+        mod.queued_run_count(env, None)
+    assert line[:8] not in str(caught.value)
+
+
+@pytest.mark.parametrize("graphql", [False, True], ids=["get", "graphql"])
+@pytest.mark.parametrize("status", [502, 500])
+def test_unread_error_keeps_transient_cause(tmp_path, monkeypatch, graphql, status):
+    """Both read wrappers preserve the last transport cause and distinguish a 500."""
+    mod = load_train(tmp_path, monkeypatch)
+    url = "https://api.github.test/call"
+    errors = []
+
+    def failing_opener(*args):
+        """Plant a distinct transport error for each attempt."""
+        error = urllib.error.HTTPError(url, status, "failure", {}, None)
+        errors.append(error)
+        return _raising_opener(error)
+
+    monkeypatch.setattr(mod.urllib.request, "build_opener", failing_opener)
+    monkeypatch.setattr(mod, "READ_BACKOFF_SECONDS", 0)
+    with pytest.raises(mod.RefusedError) as caught:
+        if graphql:
+            env = {"GITHUB_GRAPHQL_URL": url, "TRAIN_TOKEN": "test"}
+            mod.read_graphql(env, "query Example { viewer { login } }", {})
+        else:
+            mod.call(url, method="GET")
+    assert len(errors) == (3 if status == 502 else 1)
+    assert caught.value.__cause__ is errors[-1]
+    assert mod.transient(caught.value) is (status == 502)
+    assert caught.type is (mod.UnreadError if status == 502 else mod.RefusedError)
+
+
+def test_refuse_unread_preserves_message_and_transport_cause(tmp_path, monkeypatch):
+    """Converting an exhausted read must leave the transport failure directly accessible."""
+    mod = load_train(tmp_path, monkeypatch)
+    cause = ConnectionResetError("disconnected")
+    with pytest.raises(mod.RefusedError) as caught, mod.refuse_unread():
+        raise mod.UnreadError("failed read") from cause
+    assert caught.type is mod.RefusedError
+    assert str(caught.value) == "failed read"
+    assert caught.value.__cause__ is cause
+
+
 def pull_refusal_line(stdout, summary):
     """Read the pull refusal and require its summary and annotation copies to match."""
     prefix = "::error title=Merge train refused::"
@@ -2813,7 +3960,8 @@ def pull_refusal_line(stdout, summary):
 
 
 @pytest.mark.parametrize("status", [502, 504])
-def test_exhausted_read_retries_fail_closed(tmp_path, status):
+def test_exhausted_read_retries_leave_the_repository_unread(tmp_path, status):
+    """Keep the last page and the flattened gateway response in the warning."""
     forge = Forge(repository(pull(1, "CLEAN")))
     forge.read_error_bodies[status] = MULTILINE_READ_ERROR
     if status == 504:
@@ -2822,9 +3970,10 @@ def test_exhausted_read_retries_fail_closed(tmp_path, status):
         forge.read_statuses["fleet/app"] = [status] * 6
     done, summary = train(tmp_path, forge)
     assert done.returncode == 1, done.stdout + done.stderr
-    refusal = pull_refusal_line(done.stdout, summary)
-    assert re.match(r"fleet/app: graphql PullPage: .*page size 6, cursor start:", refusal)
-    assert refusal.endswith(f"HTTP {status} {FLATTENED_READ_ERROR}")
+    assert_unread_alert(done.stdout, summary, 1, 1)
+    entry = unread_line(done.stdout, summary)
+    assert re.match(r"fleet/app: graphql PullPage: .*page size 6, cursor start:", entry)
+    assert entry.endswith(f"HTTP {status} {FLATTENED_READ_ERROR}")
     assert forge.writes == []
     assert [v["first"] for _, v in forge.read_calls] == [25, 12, 6, 6, 6]
     if status == 502:
@@ -2832,39 +3981,69 @@ def test_exhausted_read_retries_fail_closed(tmp_path, status):
 
 
 def test_short_final_page_refusal_names_cursor(tmp_path):
+    """A permanent status-page error refuses that repository even after a transient split."""
+    forge = two_repository_forge()
+    forge.reads["fleet/app"] = [repository(*(pull(n, "DIRTY") for n in range(1, 101)))]
+    forge.read_statuses["fleet/app"] = [504] + [200] * 8 + [500]
+    done, summary = train(tmp_path, forge, required_status="fleet/app=lanes/booked")
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert UNREAD_HEADING not in summary
+    assert re.search(
+        r"fleet/app: graphql PullPageWithStatus: .*page size 4, cursor cursor-96: .*HTTP 500",
+        pull_refusal_line(done.stdout, summary),
+    )
+
+
+def test_short_final_page_outage_names_cursor(tmp_path):
+    """The last four pulls use the same retry limit as a page of six."""
     forge = Forge(repository(*(pull(n, "DIRTY") for n in range(1, 101))))
     forge.pull_page_timeout_above = 12
     forge.read_statuses["fleet/app"] = [200] * 8 + [504] * 3
     done, summary = train(tmp_path, forge, required_status="lanes/booked")
     assert done.returncode == 1, done.stdout + done.stderr
+    assert UNREAD_HEADING not in summary
     assert re.search(
         r"fleet/app: graphql PullPageWithStatus: .*page size 4, cursor cursor-96: .*HTTP 504",
-        summary,
+        pull_refusal_line(done.stdout, summary),
     )
     assert [(v["after"], v["first"]) for _, v in forge.read_calls[-3:]] == [("cursor-96", 4)] * 3
     assert forge.writes == []
 
 
-@pytest.mark.parametrize("empty", [True, False], ids=["empty-nodes", "missing-cursor"])
-def test_nonadvancing_pull_page_refuses(tmp_path, monkeypatch, empty):
+@pytest.mark.parametrize(
+    ("empty", "cursor", "expected_calls"),
+    [
+        pytest.param(True, "cursor-1", [25], id="empty-nodes"),
+        pytest.param(False, None, [25], id="null-cursor"),
+        pytest.param(False, _ABSENT, [25], id="absent-cursor"),
+        pytest.param(False, "", [25], id="empty-cursor"),
+        pytest.param(False, "cursor-1", [25, 25], id="repeated-cursor"),
+    ],
+)
+def test_nonadvancing_pull_page_refuses(tmp_path, monkeypatch, empty, cursor, expected_calls):
+    """A nonfinal page needs a row and a cursor that this pass has not used."""
     train_mod = load_train(tmp_path, monkeypatch)
     calls = []
 
     def broken_page(_env, _query, variables):
+        """Return the same cursor on every request."""
         calls.append(variables["first"])
         page = {
             "nodes": [] if empty else [pull(1, "CLEAN")],
-            "pageInfo": {"hasNextPage": True, "endCursor": "cursor-1" if empty else None},
+            "pageInfo": {"hasNextPage": True, "endCursor": cursor},
         }
+        if cursor is _ABSENT:
+            del page["pageInfo"]["endCursor"]
         return {"repository": {"pullRequests": page}}
 
     monkeypatch.setattr(train_mod, "graphql", broken_page)
-    with pytest.raises(
-        train_mod.RefusedError, match="graphql PullPage: open pull request page did not advance"
-    ):
+    reason = "nodes is empty" if empty else "pageInfo.endCursor must be new nonempty text"
+    with pytest.raises(train_mod.RefusedError, match=rf"graphql PullPage: .*{reason}"):
         reader = train_mod.PullPageReader(train_mod.time.monotonic())
         train_mod.fetch({"GITHUB_REPOSITORY": "fleet/app"}, {}, reader)
-    assert calls == [25]
+    assert calls == expected_calls
 
 
 def test_spent_sweep_budget_refuses_before_the_first_pull_page(tmp_path, monkeypatch):
@@ -7107,8 +8286,8 @@ def test_after_an_unsigned_bot_pull_request_the_next_clean_pull_lands(tmp_path):
     assert forge.writes == [landed(2)]
 
 
-def test_unsigned_bot_listed_in_summary_when_later_pull_is_refused(tmp_path):
-    """An unsigned bot skipped before a later refusal is retained in the sweep summary."""
+def unsigned_bot_before_failure(late_read):
+    """Skip an unsigned bot before a refused merge or an exhausted follow-up read."""
     bot = {"login": "praetor-ops", "__typename": "Bot"}
     forge = Forge(
         repository(
@@ -7117,7 +8296,17 @@ def test_unsigned_bot_listed_in_summary_when_later_pull_is_refused(tmp_path):
         )
     )
     forge.commits[1] = [("fix: automated update without trailer", 1)]
-    forge.refuse_merge = "refused here"
+    if late_read:
+        forge.rest_faults["Merged"] = [502] * 3
+    else:
+        forge.refuse_merge = "refused here"
+    return forge
+
+
+@pytest.mark.parametrize("late_read", [False, True], ids=["merge", "issue-scan"])
+def test_unsigned_bot_listed_in_summary_when_later_pull_is_refused(tmp_path, late_read):
+    """Keep the skipped bot in the summary even if the repository cannot finish."""
+    forge = unsigned_bot_before_failure(late_read)
     done, summary = train(tmp_path, forge)
     assert done.returncode == 1, done.stdout + done.stderr
     assert "Refused:" in summary
@@ -7125,23 +8314,17 @@ def test_unsigned_bot_listed_in_summary_when_later_pull_is_refused(tmp_path):
     assert "- fleet/app #1" in summary.splitlines()
 
 
-def test_planted_sweep_without_unsigned_bots_extend_drops_skipped_bot(tmp_path):
-    """Planted mutant: without unsigned_bots.extend on RefusedError, skipped bots are lost."""
+@pytest.mark.parametrize("late_read", [False, True], ids=["merge", "issue-scan"])
+def test_planted_sweep_without_unsigned_bots_extend_drops_skipped_bot(tmp_path, late_read):
+    """Remove both repository handlers' collection of skipped bots and check the loss."""
     target = "                unsigned_bots.extend(err.unsigned_bots)"
-    assert script().count(target) == 1
+    assert script().count(target) == 2
     flow = script().replace(target, "                pass")
     assert flow != script()
-    bot = {"login": "praetor-ops", "__typename": "Bot"}
-    forge = Forge(
-        repository(
-            pull(1, "CLEAN", author=bot, headRefName="fix/x"),
-            pull(2, "CLEAN"),
-        )
-    )
-    forge.commits[1] = [("fix: automated update without trailer", 1)]
-    forge.refuse_merge = "refused here"
+    forge = unsigned_bot_before_failure(late_read)
     done, summary = train(tmp_path, forge, flow)
     assert done.returncode == 1, done.stdout + done.stderr
+    assert "Refused:" in summary
     assert "- fleet/app #1" not in summary.splitlines()
 
 
@@ -12041,6 +13224,23 @@ def test_check_required_status_validates_and_strips(tmp_path):
         rules.check_required_status("x" * 101)
 
 
+def test_required_status_with_spaces_end_to_end(tmp_path):
+    """Spaces separate status entries, so the former two-word context fails before any read."""
+    forge = two_repository_forge()
+    done, _ = train(tmp_path, forge, required_status="ci/circleci: build")
+    assert done.returncode == 3, done.stdout + done.stderr
+    assert "at most one bare context" in done.stdout
+    assert not forge.request_ledger
+
+    forge.reads["fleet/second"] = [repository(pull(2, "CLEAN", status=ctx("build", "SUCCESS")))]
+    done, summary = train(
+        tmp_path, forge, required_status="fleet/app=ci/circleci: fleet/second=build"
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "| #1 | CLEAN | status ci/circleci: absent: held |" in summary
+    assert forge.where == [("fleet/second", landed(2))]
+
+
 @pytest.mark.parametrize(
     ("setting", "message"),
     [
@@ -12580,37 +13780,35 @@ def test_transient_rest_read_is_tried_again(tmp_path, fault):
 
 @pytest.mark.parametrize("fault", [502, DROP])
 def test_exhausted_rest_read_retries_refuse_the_repository(tmp_path, fault):
+    """Gateway failures and dropped GETs both stop before the refresh write."""
     forge = stopped_forge()
     forge.rest_faults[JOBS_ROUTE] = [fault] * 4
-    done, _ = train(tmp_path, forge)
+    done, summary = train(tmp_path, forge)
     assert done.returncode == 1, done.stdout + done.stderr
-    assert "::error title=Merge train refused::fleet/app: GET " in done.stdout
+    assert pull_refusal_line(done.stdout, summary).startswith("fleet/app: GET ")
     assert "Traceback" not in done.stderr
     assert forge.rest_faults[JOBS_ROUTE] == [fault]
     assert forge.writes == []
 
 
 def test_exhausted_installation_read_refusal_stays_on_one_line(tmp_path):
-    """Three gateway failures refuse the installation and keep both body lines in each report."""
+    """Installation discovery must succeed before the train can report any accounts."""
     forge = Forge(repository(pull(1, "CLEAN")))
     failure = (502, MULTILINE_READ_ERROR)
-    forge.rest_faults[INSTALLATION_REPOSITORIES_ROUTE] = [failure] * 4
+    forge.rest_faults[LIST_INSTALLATIONS_ROUTE] = [failure] * 4
     done, summary = train(tmp_path, forge)
 
     assert done.returncode == 1, done.stdout + done.stderr
-    assert forge.rest_faults[INSTALLATION_REPOSITORIES_ROUTE] == [failure]
+    assert forge.rest_faults[LIST_INSTALLATIONS_ROUTE] == [failure]
     assert forge.writes == []
+    assert summary == ""
     prefix = "::error title=Merge train refused::"
     (annotation,) = [line for line in done.stdout.splitlines() if line.startswith(prefix)]
     refusal = annotation.removeprefix(prefix)
     assert re.fullmatch(
-        r"fleet: GET \S+/installation/repositories\?\S+: HTTP 502 "
-        + re.escape(FLATTENED_READ_ERROR),
+        r"GET \S+/app/installations\?\S+: HTTP 502 " + re.escape(FLATTENED_READ_ERROR),
         refusal,
     )
-    assert [line for line in summary.splitlines() if line.startswith("- fleet: ")] == [
-        f"- {refusal}"
-    ]
 
 
 def test_rest_read_500_is_not_tried_again(tmp_path):
@@ -12623,14 +13821,15 @@ def test_rest_read_500_is_not_tried_again(tmp_path):
 
 
 def test_without_the_read_retry_a_gateway_error_refuses(tmp_path):
-    """Mutation: a GET that runs once turns the planted 502 on the jobs read red."""
+    """Removing retries loses the refresh on the first gateway failure."""
     text = script()
     old = 'retries = READ_ATTEMPTS - 1 if method == "GET" else 0'
     assert text.count(old) == 1
     forge = stopped_forge()
     forge.rest_faults[JOBS_ROUTE] = [502]
-    done, _ = train(tmp_path, forge, text.replace(old, "retries = 0"))
+    done, summary = train(tmp_path, forge, text.replace(old, "retries = 0"))
     assert done.returncode == 1, done.stdout + done.stderr
+    assert "HTTP 502" in pull_refusal_line(done.stdout, summary)
     assert forge.writes == []
 
 
@@ -13014,14 +14213,16 @@ def test_moved_state_read_is_tried_again(tmp_path, fault):
 
 
 def test_exhausted_moved_state_reads_refuse_the_repository(tmp_path):
-    """Boundary: three failed state reads refuse the repository; the fourth is never sent."""
+    """Three failed state reads refuse the repository without a fourth request."""
     forge = Forge(repository(pull(1, "CLEAN")))
     forge.merge_errors = [NOT_MERGEABLE]
     forge.merge_states[1] = "BEHIND"
     forge.merge_state_statuses = [502] * 4
     done, summary = train(tmp_path, forge)
     assert done.returncode == 1, done.stdout + done.stderr
-    assert re.search(r"fleet/app: graphql MergeState: .*HTTP 502", done.stdout)
+    assert re.search(
+        r"fleet/app: graphql MergeState: .*HTTP 502", pull_refusal_line(done.stdout, summary)
+    )
     assert forge.merge_state_statuses == [502]
     assert "not landed: the merge state moved" not in summary
 
@@ -14170,7 +15371,7 @@ def observe_sweep_refusals(train_mod, patch):
     def observed(*args):
         """Forward the sweep result and record the entries it passes to the renderer."""
         result = sweep(*args)
-        refusals.extend(result[2])
+        refusals.extend(result.refusals)
         return result
 
     patch.setattr(train_mod, "sweep", observed)
@@ -14235,7 +15436,7 @@ def fault_reason(key, forge, origin):
 
 
 FAULT_NOTES = {
-    "LanderLease": ("CLEAN", "lander lease unreadable: RefusedError: "),
+    "LanderLease": ("CLEAN", "lander lease unreadable: UnreadError: "),
     "ReviewBodies": ("CLEAN", "review body: cannot read: "),
     "RetryHistory": ("BEHIND", "held for retry: history unreadable: "),
     "FileModes": ("BEHIND", "held for retry: history unreadable: "),
@@ -14284,16 +15485,14 @@ def assert_fault_warning(key, forge, reason, destinations):
         assert_fault_diagnostics(destinations, stdout=[warning], summary=[warning])
 
 
-def assert_fatal_fault(case, reason, refusals, destinations):
-    """Check the one error annotation and the matching summary refusal when written."""
+def assert_reported_fault(case, reason, refusals, destinations, *, unread):
+    """Check the exact annotation and corresponding summary entry when a sweep ran."""
     prefix = "::error title=Merge train refused::"
     if case == LIST_INSTALLATIONS_ROUTE:
         assert refusals == []
         assert not any(destinations[name] for name in ("summary", "output", "release"))
         assert_fault_diagnostics(destinations, stdout=[prefix + reason])
         return
-    (refusal,) = refusals
-    assert refusal.splitlines() == [refusal]
     if case in {"PullPage", "PullPageWithStatus"}:
         operation, _, request = reason.partition(": ")
         initial = reason.removesuffix(" second line")
@@ -14305,10 +15504,17 @@ def assert_fatal_fault(case, reason, refusals, destinations):
     target = "fleet" if case in account_faults else "fleet/app"
     if case == RECREATE_LABEL_CASE:
         reason = f"#1: could not ask the update bot to recreate it: {reason}"
-    assert refusal == f"{target}: {reason}"
-    annotation = prefix + refusal.replace("%", "%25")
+    entry = f"{target}: {reason}"
+    if unread:
+        assert refusals == []
+        assert_unread_alert(destinations["stdout"], destinations["summary"], 1, 1)
+        assert f"{UNREAD_HEADING}\n\n- {entry}\n" in destinations["summary"]
+        prefix = "::warning title=Merge train not read::"
+    else:
+        assert refusals == [entry]
+    annotation = prefix + entry.replace("%", "%25")
     assert_fault_diagnostics(
-        destinations, stdout=[f"- {refusal}", annotation], summary=[f"- {refusal}"]
+        destinations, stdout=[f"- {entry}", annotation], summary=[f"- {entry}"]
     )
 
 
@@ -14348,8 +15554,9 @@ def assert_fault_disposition(case, forge, code, refusals, output, origin):
         else:
             assert_fault_warning(case, forge, reason, output)
     else:
+        unread = case in {INSTALLATION_REPOSITORIES_ROUTE, "PullPage", "PullPageWithStatus"}
         assert code == 1, output
-        assert_fatal_fault(case, reason, refusals, output)
+        assert_reported_fault(case, reason, refusals, output, unread=unread)
     if case != LIST_INSTALLATIONS_ROUTE:
         (line,) = output["output"].splitlines()
         assert line.startswith("releases=")
@@ -14448,7 +15655,7 @@ def test_emit_writes_each_record_on_one_line(tmp_path, monkeypatch, capfd):
         "active|account": {"repositories": 4, "landed": 3, "updated": 2, "refused": 1},
         "stopped|account": "suspended\r\nsecond cell |",
     }
-    records = mod.summary(env, accounts, [], [], [], [], [], [])
+    records = mod.summary(env, mod.SweepResult(accounts, [], [], [], [], [], [], []))
     mod.emit(env, [*records, "note: first line\r\nsecond line", ""])
     stdout, stderr = capfd.readouterr()
     assert stderr == ""
@@ -15289,7 +16496,7 @@ def test_lander_lease_unreadable_lands_nothing(tmp_path, answer, cause):
         assert cause in heading
         if answer is None:
             assert re.fullmatch(
-                r"### fleet/app: lander lease unreadable: RefusedError: graphql LanderLease: "
+                r"### fleet/app: lander lease unreadable: UnreadError: graphql LanderLease: "
                 r"POST http://127\.0\.0\.1:\d+/graphql: HTTP 502 first line second line",
                 heading,
             )
@@ -16349,7 +17556,7 @@ def test_adr92_empty_review_bots_summary(tmp_path, monkeypatch, capfd):
         "GITHUB_OUTPUT": str(tmp_path / "output"),
     }
     watch_report_files(env)
-    records = mod.summary(env, {}, [], [], [], [], [], [])
+    records = mod.summary(env, mod.SweepResult({}, [], [], [], [], [], [], []))
     if records is not None:
         mod.emit(env, records)
     assert capfd.readouterr().out.count("review bots: none set, zero-review hold off") == 1
@@ -16522,7 +17729,8 @@ def test_summary_release_file_matches_output(tmp_path, monkeypatch, write_file):
         env["TRAIN_RELEASE_FILE"] = str(path)
     watch_report_files(env)
     releases = [{"owner": "a", "name": f"r{i}"} for i in range(mod.MAX_RELEASES + 1)]
-    mod.emit(env, mod.summary(env, {}, [], [], [], releases, [], []))
+    result = mod.SweepResult({}, [], [], [], releases, [], [], [])
+    mod.emit(env, mod.summary(env, result))
     mod.write_release_outputs(env, releases)
     assert len(releases) == mod.MAX_RELEASES
     expected = json.dumps(releases, separators=(",", ":"))
