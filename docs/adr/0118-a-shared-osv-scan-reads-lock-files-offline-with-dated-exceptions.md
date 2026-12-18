@@ -30,7 +30,11 @@ comment: pip joins the next line into the comment, the extractor does not.
 
 With `outside_hosts` enabled, the workflow downloads the SHA-256-pinned
 scanner and the full PyPI database. It verifies storage checksums and
-validates archive members and advisory fields. All matching happens offline.
+validates every archive member and the package fields that select an
+advisory. The rest of the pinned schema is checked on each advisory that
+names a pinned package, because the [offline loader](https://github.com/google/osv-scalibr/blob/c80efcc25cd9e87731e9e82bf29509bc6ce0a855/enricher/vulnmatch/osvlocal/zip.go#L209-L211)
+drops a record it cannot read without a message. A new field in an
+unrelated advisory therefore stops no caller. All matching happens offline.
 A disabled download fails the check.
 
 ### Prepare a temporary database

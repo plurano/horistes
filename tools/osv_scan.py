@@ -371,6 +371,31 @@ def check_advisory_fields(advisory: dict) -> None:
     raise ValueError("advisory exceeds traversal bound")
 
 
+def pypi_names(advisory: dict) -> set[str]:
+    """Read the normalized PyPI names that selection uses, refusing any other shape there.
+
+    Only this path is checked for every advisory. The full schema waits until an advisory
+    names a pinned package, so a new field in an unrelated record cannot stop a caller.
+    """
+    affected = advisory.get("affected", [])
+    if not isinstance(affected, list):
+        raise ValueError("$.affected: expected array")
+    names = set()
+    for index, record in enumerate(affected):
+        path = f"$.affected[{index}]"
+        if not isinstance(record, dict):
+            raise ValueError(f"{path}: expected object")
+        package = record.get("package", {})
+        if not isinstance(package, dict):
+            raise ValueError(f"{path}.package: expected object")
+        for key in ("name", "ecosystem"):
+            if not isinstance(package.get(key, ""), str):
+                raise ValueError(f"{path}.package.{key}: expected string")
+        if package.get("ecosystem") == "PyPI":
+            names.add(package_key(package.get("name", "")))
+    return names
+
+
 def check_advisory(archive: zipfile.ZipFile, member: zipfile.ZipInfo) -> dict:
     """Read through the ZIP CRC and check the advisory before the offline reader sees it."""
     if not member.filename.endswith(".json"):
@@ -390,14 +415,14 @@ def check_advisory(archive: zipfile.ZipFile, member: zipfile.ZipInfo) -> dict:
         ident = advisory.get("id") if isinstance(advisory, dict) else None
         if not isinstance(ident, str) or not ident.strip():
             raise ValueError("$.id: expected an advisory object with a non-empty string id")
-        check_advisory_fields(advisory)
+        pypi_names(advisory)
         return advisory
     except (OSError, EOFError, RuntimeError, ValueError, zipfile.BadZipFile, zlib.error) as exc:
         raise ScanError(f"unreadable ZIP member {member.filename!r}: {exc}") from exc
 
 
 def checked_advisories(path: Path) -> Iterator[dict]:
-    """Apply identical ZIP, CRC and schema bounds at fetch and scan time."""
+    """Apply identical ZIP, CRC, JSON and selection bounds at fetch and scan time."""
     try:
         info = path.stat()
         if not stat.S_ISREG(info.st_mode) or info.st_size > MAX_DATABASE_BYTES:
@@ -890,7 +915,17 @@ def prepare_record(record: dict, spellings: dict[str, set[str]]) -> None:
 
 
 def prepare_advisory(advisory: dict, names: dict[str, dict[str, set[str]]]) -> bool:
-    """Prepare every pinned PyPI record and select its whole advisory."""
+    """Prepare every pinned PyPI record and select its whole advisory.
+
+    Scalibr c80efcc25cd9 zip.go:209-211 drops a record that protojson cannot read, without
+    a message, so a selected advisory must pass the whole pinned schema first.
+    """
+    if not pypi_names(advisory).intersection(names):
+        return False
+    try:
+        check_advisory_fields(advisory)
+    except ValueError as exc:
+        raise ScanError(f"advisory {advisory.get('id')}: {exc}") from exc
     selected = False
     for record in advisory.get("affected", []):
         package = record.get("package", {})

@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import base64
+import copy
 import datetime
 import hashlib
 import io
@@ -903,7 +904,6 @@ def test_bad_second_advisory(tmp_path: Path, bad: bytes) -> None:
 @pytest.mark.parametrize(
     ("fields", "location"),
     [
-        ({"affected": {}}, "affected"),
         ({"aliases": "CVE-2026-1234"}, "aliases"),
         ({"aliases": [None]}, "aliases[0]"),
         ({"extra": 1}, "extra"),
@@ -922,7 +922,6 @@ def test_bad_second_advisory(tmp_path: Path, bad: bytes) -> None:
         ({"modified": "yesterday"}, "modified"),
         ({"published": "2026-02-30T00:00:00Z"}, "published"),
         ({"withdrawn": 123}, "withdrawn"),
-        ({"affected": [{"package": {"name": []}}]}, "affected[0].package.name"),
         ({"affected": [{"versions": [3]}]}, "affected[0].versions[0]"),
         ({"affected": [{"ecosystem_specific": []}]}, "affected[0].ecosystem_specific"),
         ({"affected": [{"ranges": [{"events": ["1"]}]}]}, "affected[0].ranges[0].events[0]"),
@@ -942,12 +941,40 @@ def test_bad_second_advisory(tmp_path: Path, bad: bytes) -> None:
     ],
 )
 def test_advisory_schema(tmp_path: Path, fields: dict, location: str) -> None:
-    """Reject a bad second member by filename and field path before replacing the cache."""
+    """Refuse a field off the pinned schema once the advisory names a pinned package.
+
+    Elsewhere it stays in the cache: the scanner never reads an advisory it does not select.
+    """
+    payload = json.dumps({"id": "OSV-1"} | fields).replace('"overflow"', "1e999")
+    fetch(tmp_path, archive(extra=payload.encode()))
+    advisory = json.loads(payload)
+    for record in advisory.setdefault("affected", [{}]):
+        record.setdefault("package", {"name": "other", "ecosystem": "PyPI"})
+    assert not osv_scan.prepare_advisory(copy.deepcopy(advisory), {"demo": {"1": {"1"}}})
+    for record in advisory["affected"]:
+        record["package"] = {"name": "demo", "ecosystem": "PyPI"}
+    with pytest.raises(osv_scan.ScanError, match=rf"advisory OSV-1: .*{re.escape(location)}"):
+        osv_scan.prepare_advisory(advisory, {"demo": {"1": {"1"}}})
+
+
+@pytest.mark.parametrize(
+    ("fields", "location"),
+    [
+        ({"affected": {}}, "$.affected"),
+        ({"affected": ["demo"]}, "$.affected[0]"),
+        ({"affected": [{"package": "demo"}]}, "$.affected[0].package"),
+        ({"affected": [{"package": {"name": []}}]}, "$.affected[0].package.name"),
+        ({"affected": [{"package": {"name": "demo", "ecosystem": 1}}]}, "ecosystem"),
+    ],
+)
+def test_selection_fields_are_checked_in_every_advisory(
+    tmp_path: Path, fields: dict, location: str
+) -> None:
+    """A malformed package name could hide a pinned advisory, so fetch refuses it anywhere."""
     good = archive(extra=json.dumps(sample_advisory()).encode())
     fetch(tmp_path, good)
     with pytest.raises(osv_scan.ScanError, match=rf"PyPI.*extra\.json.*{re.escape(location)}"):
-        payload = json.dumps({"id": "OSV-1"} | fields).replace('"overflow"', "1e999")
-        fetch(tmp_path, archive(extra=payload.encode()))
+        fetch(tmp_path, archive(extra=json.dumps({"id": "OSV-1"} | fields).encode()))
     assert (tmp_path / "osv-scalibr" / "PyPI" / "all.zip").read_bytes() == good
 
 
