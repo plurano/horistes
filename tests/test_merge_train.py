@@ -4502,6 +4502,55 @@ def test_release_age_keeps_a_dependency_head_under_direct_train_control(tmp_path
     assert not rules.in_flight(update, reason)
 
 
+def _disarm_senders(source):
+    """Names of the functions that pass DISARM to a call, in source order."""
+    senders = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        for call in ast.walk(node):
+            if isinstance(call, ast.Call) and any(
+                isinstance(arg, ast.Name) and arg.id == "DISARM" for arg in call.args
+            ):
+                senders.append(node.name)
+    return senders
+
+
+def test_disarm_mutation_is_sent_only_by_the_helper_that_clears_the_pull():
+    """Review lesson of PR 289: a disarmed pull request must not read as armed later.
+
+    Every disarm goes through disarm(), which also clears autoMergeRequest on the
+    in-memory pull, so later steps of the same sweep (regenerate wait, update
+    disarm, landing) never act on a stale armed state.
+    """
+    assert _disarm_senders(SCRIPT.read_text(encoding="utf-8")) == ["disarm"]
+    planted = "def other(env, pull):\n    graphql(env, DISARM, {'id': pull['id']})\n"
+    assert _disarm_senders(planted) == ["other"]
+
+
+@pytest.mark.parametrize(
+    ("labels", "conf_extra"),
+    [
+        (("hold-me",), {"hold": {"hold-me"}}),
+        ((), {"publication_hold": lambda *_: None, "min_age": timedelta(days=3)}),
+    ],
+)
+def test_disarmed_pull_reads_as_unarmed_in_the_same_sweep(
+    tmp_path, monkeypatch, labels, conf_extra
+):
+    """A label hold and a release-evidence hold both leave the pull unarmed in memory."""
+    train_mod = load_train(tmp_path, monkeypatch)
+    branch = "renovate/crates" if conf_extra else "feat/change-1"
+    held = pull(1, "CLEAN", labels=labels, headRefName=branch, autoMergeRequest={"enabledAt": OLD})
+    conf = {"hold": set(), "dependency": ("renovate/",), "security": set(), **conf_extra}
+    mutations, notes = [], {}
+    monkeypatch.setattr(train_mod, "graphql", lambda *args: mutations.append(args))
+    train_mod.disarm_red_scanning({}, [(held, "land")], notes, conf)
+    assert mutations == [({}, train_mod.DISARM, {"id": held["id"]})]
+    assert notes[1].startswith("disarmed: ")
+    assert held["autoMergeRequest"] is None
+
+
 def test_dependency_update_younger_than_minimum_age_does_not_land(tmp_path):
     one_day_ago = (NOW - timedelta(days=1)).isoformat()
     update = pull(
@@ -12461,7 +12510,27 @@ def test_retitled_armed_pr_not_re_armed_when_code_scanning_is_red(tmp_path):
     assert done.returncode == 0, done.stdout + done.stderr
     assert disarmed(1) in forge.writes
     assert armed(1) not in forge.writes
-    assert "not re-armed: code-scanning check failed" in summary
+    # Disarmed earlier in the sweep, it reads as unarmed, so the headline refresh skips it.
+    assert "| #1 | BLOCKED | disarmed: code-scanning check failed |" in summary
+
+
+def test_re_arm_drifted_keeps_red_scan_guard_for_an_armed_pull(tmp_path, monkeypatch):
+    """The second barrier: an armed retitled red-scan pull is never re-armed directly."""
+    train_mod = load_train(tmp_path, monkeypatch)
+    retitled = pull(
+        1,
+        "BLOCKED",
+        title="chore(deps): update tool to v2",
+        autoMergeRequest=armed_squash("chore(deps): update tool to v1 (#1)"),
+        suites=["SUCCESS", suite(1001, "FAILURE", 10, None, "github-code-scanning")],
+    )
+    conf = {"hold": set(), "dependency": (), "security": set(), "method": "SQUASH"}
+    monkeypatch.setattr(train_mod, "graphql", lambda *args: pytest.fail(f"write {args[1][:40]}"))
+    notes = {}
+    assert (
+        train_mod.re_arm_drifted({}, conf, [(retitled, "merge state BLOCKED")], {}, notes) is None
+    )
+    assert notes == {1: "not re-armed: code-scanning check failed"}
 
 
 def test_without_code_scanning_hold_the_red_scan_pr_would_land(tmp_path):
