@@ -4643,6 +4643,28 @@ def test_armed_behind_with_incomplete_labels_is_only_disarmed(tmp_path):
     assert forge.writes == [disarmed(1)]
 
 
+def test_armed_behind_with_incomplete_labels_stays_idle_under_required_status(tmp_path):
+    """Review of PR 321: the disarm clears the armed state, the label hold must still hold.
+
+    disarm_red_scanning disarms the pull for its unread labels; advance then sees an
+    unarmed pull with arm=False (required_status set) and must not update it.
+    """
+    labels = tuple(f"other-label-{i}" for i in range(50))
+    pull_node = pull(
+        1,
+        "BEHIND",
+        labels=labels,
+        autoMergeRequest=armed_squash("change 1 (#1)"),
+        status=ctx("lanes/booked", "SUCCESS"),
+    )
+    pull_node["labels"]["totalCount"] = 51
+    forge = Forge(repository(pull_node))
+    done, summary = train(tmp_path, forge, required_status="lanes/booked")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [disarmed(1)]
+    assert "| #1 | BEHIND | disarmed: labels not fully read |" in summary
+
+
 def test_unarmed_behind_is_not_updated_without_auto_merge(tmp_path):
     forge = Forge(repository(pull(1, "BEHIND"), auto_merge=False))
     done, summary = train(tmp_path, forge)
