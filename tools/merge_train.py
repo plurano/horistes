@@ -1265,6 +1265,12 @@ def land(env, conf, pull, queue):
     return "landed"
 
 
+def disarm(env, pull):
+    """Take auto-merge off; the pull then reads as unarmed for the rest of the sweep."""
+    graphql(env, DISARM, {"id": pull["id"]})
+    pull["autoMergeRequest"] = None
+
+
 def arm(env, conf, pull):
     data = graphql(env, ARM, commit_variables(env, conf, pull))
     if not data["enablePullRequestAutoMerge"]["pullRequest"]["autoMergeRequest"]:
@@ -1306,7 +1312,7 @@ def prepare_update(env, conf, pull, notes, arming):
             "updated from the default branch, release evidence will be checked again"
         )
     elif (conf.get("required_status") or conf.get("review_bots")) and pull["autoMergeRequest"]:
-        graphql(env, DISARM, {"id": pull["id"]})
+        disarm(env, pull)
         notes[pull["number"]] = "disarmed, updated from the default branch"
     else:
         notes[pull["number"]] = "updated from the default branch"
@@ -2085,7 +2091,7 @@ def re_arm_after_review(env, conf, pull, notes):
         if notes[pull["number"]].startswith("disarmed: "):
             return f"disarmed #{pull['number']}"
         return None
-    graphql(env, DISARM, {"id": pull["id"]})
+    disarm(env, pull)
     try:
         arm(env, conf, pull)
     except UnsignedBotError as err:
@@ -2124,7 +2130,7 @@ def re_arm_drifted(env, conf, served, held, notes):
             notes[pull["number"]] = "not re-armed: code-scanning check failed"
             continue
         if conf.get("required_status") or conf.get("review_bots"):
-            graphql(env, DISARM, {"id": pull["id"]})
+            disarm(env, pull)
             notes[pull["number"]] = (
                 "disarmed: title changed after arming, the train lands it directly"
             )
@@ -2149,9 +2155,7 @@ def disarm_red_scanning(env, rows, notes, conf):
             continue
         cause = has_red_code_scanning(pull) or auto_merge_hold(pull, reason, conf)
         if cause:
-            graphql(env, DISARM, {"id": pull["id"]})
-            if needs_publication(pull, conf):
-                pull["autoMergeRequest"] = None
+            disarm(env, pull)
             notes[pull["number"]] = f"disarmed: {cause}"
 
 
@@ -2489,7 +2493,7 @@ def late_review_hold(env, conf, pull, notes, *, arming=False):
     if not hold:
         return False
     if pull.get("autoMergeRequest"):
-        graphql(env, DISARM, {"id": pull["id"]})
+        disarm(env, pull)
         hold = f"disarmed: {hold}"
     notes[pull["number"]] = hold
     return True
