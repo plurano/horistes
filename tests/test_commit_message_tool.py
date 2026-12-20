@@ -120,7 +120,8 @@ def test_author_ident_sign_off(author, name, value, findings):
 
 
 @pytest.mark.parametrize(
-    ("login", "valid"), [("-x", False), ("x" * 40, False), ("A-" + "x" * 37, True)]
+    ("login", "valid"),
+    [("-x", False), ("x" * 40, False), ("\u212a", False), ("A-" + "x" * 37, True)],
 )
 def test_forge_bot_login_for_person_sign_off(login, valid):
     """Only a valid bot author can rely on another person's sign-off."""
@@ -128,6 +129,25 @@ def test_forge_bot_login_for_person_sign_off(login, valid):
     findings = commit_message.foreign_sign_off(author, CLEAN)
     expected = [] if valid else [f"sign-off person@example.org is not the author {author}"]
     assert findings == expected
+
+
+@pytest.mark.parametrize(
+    ("signer", "person"),
+    [
+        ("person@example.org", True),
+        ("2+renovate[bot]@users.noreply.github.com", False),
+        (f"2+{'a' * 40}[bot]@users.noreply.github.com", False),
+        ("2+-x[bot]@users.noreply.github.com", False),
+        ("other[BOT]@USERS.NOREPLY.GITHUB.COM", False),
+        ("josé@example.org", False),
+    ],
+)
+def test_forge_bot_requires_person_for_foreign_sign_off(signer, person):
+    """Malformed bot logins and non-ASCII addresses cannot grant the exemption."""
+    author = "1+dependabot[bot]@users.noreply.github.com"
+    message = f"fix: example\n\nSigned-off-by: Other <{signer}>\n"
+    expected = [] if person else [f"sign-off {signer} is not the author {author}"]
+    assert commit_message.foreign_sign_off(author, message) == expected
 
 
 def tree_commit(repo, message=CLEAN, parents=(), **identity):

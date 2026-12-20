@@ -28,7 +28,8 @@ MERGE_HEAD_BYTES = 65 * MAX_COMMITS  # one SHA-256 name and a newline per head
 TRAILERS = {"signed-off-by", "migration"}
 FOOTER = re.compile(r"^\W*(generated with\b|co-authored-by\s*:)", re.IGNORECASE)
 FORGE_BOT = re.compile(
-    r"\d+\+[A-Za-z0-9][A-Za-z0-9-]{0,38}\[bot\]@users\.noreply\.github\.com", re.IGNORECASE
+    r"\d+\+[A-Za-z0-9][A-Za-z0-9-]{0,38}\[bot\]@users\.noreply\.github\.com",
+    re.ASCII | re.IGNORECASE,
 )
 SIGN_OFF_VALUE = re.compile(r"(?P<name>[^<>\n]*[^<>\s]) <(?P<email>[^<>\s@]+@[^<>\s@]+)>")
 ALONE = {
@@ -98,6 +99,11 @@ def trailer_keys(message: str, repo: Path | None = None) -> list[str]:
     return [key for key, _ in trailers(message, repo=repo)]
 
 
+def is_person_signer(email: str) -> bool:
+    """Fail closed on non-ASCII addresses and malformed bot logins for the bot exemption."""
+    return email.isascii() and not email.lower().endswith("[bot]@users.noreply.github.com")
+
+
 def foreign_sign_off(
     author: str, message: str, repo: Path | None = None, name: str | None = None
 ) -> list[str]:
@@ -119,7 +125,7 @@ def foreign_sign_off(
         return findings
     if author_signed(author, name, idents):
         return findings
-    if FORGE_BOT.fullmatch(author) and any(not FORGE_BOT.fullmatch(e) for e in emails):
+    if FORGE_BOT.fullmatch(author) and any(is_person_signer(email) for email in emails):
         return findings
     expected = author if name is None else f"{name} <{author}>"
     actual = emails if name is None else [f"{n} <{e}>" for n, e in idents]
