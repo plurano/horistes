@@ -23,6 +23,7 @@ as commands of their own, with a bounded queue.
 
 import ast
 import re
+import sys
 from pathlib import Path
 from typing import NamedTuple
 
@@ -52,6 +53,8 @@ SHELL_TOKEN = re.compile(
 # Inside double quotes a backslash escapes only these characters.
 DOUBLE_ESCAPES = set('$`"\\\n')
 MAX_SUBSTITUTIONS = 64
+# A `#` after one of these starts a comment.
+WORD_ENDS = set(" \t;&|()<>")
 MAX_FILES = 2000
 MAX_FINDINGS = 20
 
@@ -160,8 +163,8 @@ def _double(inner: str) -> tuple[str, bool]:
 def substitutions(line: str) -> list[str]:
     """Bodies of the outermost `$(...)` in a line, read with a stack of quote contexts.
 
-    An unclosed substitution raises ValueError, which fails the line; an unclosed
-    quote is left to the lexer, which raises too.
+    A comment ends the scan as it ends the line. An unclosed substitution raises
+    ValueError, which fails the line; an unclosed quote is left to the lexer.
     """
     bodies: list[str] = []
     stack: list[str] = []
@@ -176,6 +179,8 @@ def substitutions(line: str) -> list[str]:
                 stack.pop()
         elif char == "\\":
             skip = True
+        elif char == "#" and top != '"' and (index == 0 or line[index - 1] in WORD_ENDS):
+            break
         elif char == "$" and line.startswith("$(", index):
             start = index + 2 if "sub" not in stack else start
             stack.append("sub")
@@ -310,7 +315,7 @@ def _line_finding(line: str) -> bool:
             return True
         if any(_shell_finding(words) for words in commands):
             return True
-    return True
+    return bool(queue)
 
 
 def _files(dirs: tuple[str, ...], suffixes: set[str]) -> list[Path]:
@@ -448,6 +453,10 @@ def test_python_scanner(source: str, expected: list[int]) -> None:
         pytest.param("echo '$(git add -- $x)'", [], id="single-quoted-substitution"),
         pytest.param('echo "$(git add -- "$x""', [1], id="planted-unclosed-substitution"),
         pytest.param('git add -- "$x" &>/dev/null', [1], id="planted-and-redirect"),
+        pytest.param('# $(git add -- "$x")', [], id="comment-substitution"),
+        pytest.param('echo ok # $(git add -- "$x")', [], id="trailing-comment-substitution"),
+        pytest.param('echo ok;# $(git add -- "$x")', [], id="operator-comment-substitution"),
+        pytest.param('echo "# $(git add -- "$x")"', [1], id="planted-hash-in-quoted-text"),
     ],
 )
 def test_shell_scanner(line: str, expected: list[int]) -> None:
@@ -466,3 +475,10 @@ def test_tree_passes_paths_literally() -> None:
         f"add {OPTION} before the git subcommand, or a :(literal) prefix: "
         + ", ".join(findings[:MAX_FINDINGS])
     )
+
+
+@pytest.mark.parametrize(("bound", "expected"), [(1, True), (2, False), (3, False)])
+def test_substitution_bound(monkeypatch, bound: int, expected: bool) -> None:
+    """Boundary: the scan fails only when the bound leaves a substitution unscanned."""
+    monkeypatch.setattr(sys.modules[__name__], "MAX_SUBSTITUTIONS", bound)
+    assert _line_finding("echo $(echo ok)") is expected
