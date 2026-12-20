@@ -33,7 +33,7 @@ def _default_ruff_toml(tree):
     def write_and_track(files: dict[str, str]):
         orig_write(files)
         if files and (tree.root / ".git").exists():
-            tree.git("add", "--", *files.keys())
+            tree.git("--literal-pathspecs", "add", "--", *files.keys())
         return tree
 
     tree.write = write_and_track
@@ -376,7 +376,7 @@ def test_tree_git_add_ignores_inherited_git_index_file(tmp_path, monkeypatch):
     fresh = Tree(tmp_path / "fresh")
     fresh.git("init", "-b", "main")
     fresh.write({RUFF: '[lint]\nselect = ["E"]\n'})
-    fresh.git("add", "--", RUFF)
+    fresh.git("--literal-pathspecs", "add", "--", RUFF)
 
     assert (foreign.root / ".git" / "index").read_bytes() == index_bytes
     assert fresh.git("ls-files") == RUFF

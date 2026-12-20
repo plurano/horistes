@@ -104,7 +104,7 @@ def test_planted_historical_read_failure_is_not_absence(
 
     def fail_read(root, *args):
         """Return an opaque read failure with no absence-related stderr keywords."""
-        if args[0] == operation:
+        if operation in args:
             return subprocess.CompletedProcess(["git"], 128, "", "opaque historical failure")
         return original(root, *args)
 
@@ -386,7 +386,7 @@ def test_planted_base_name_is_resolved_once_for_all_reads(tree: Tree, monkeypatc
     assert invoke(root, "fix", (PIN,)) == 0
     assert calls == [
         ("rev-parse", "--verify", "--quiet", "HEAD^{commit}"),
-        ("ls-tree", "--name-only", resolved[0], "--", PIN.path),
+        ("--literal-pathspecs", "ls-tree", "--name-only", resolved[0], "--", PIN.path),
         ("show", f"{resolved[0]}:{PIN.path}"),
     ]
     assert path.read_bytes() == before.replace(b"#L2-L3", b"#L3-L4")
@@ -426,3 +426,11 @@ def test_planted_git_read_explicitly_uses_utf8(tree: Tree, monkeypatch) -> None:
             "env": {},
         }
     ]
+
+
+def test_planted_magic_pin_path_reads_no_history(tree: Tree) -> None:
+    """Planted: a pin path spelled as pathspec magic never reads another file's history."""
+    root = repository(tree, "one\ntwo\n", "{}\n")
+    oid = anchors._base_oid(root, "main")
+    assert anchors._historical_lines(root, oid, "tools/a.py", "main") == ["one", "two"]
+    assert anchors._historical_lines(root, oid, ":(literal)tools/a.py", "main") == []

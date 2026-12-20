@@ -346,7 +346,7 @@ def _base_oid(root: Path, base: str) -> str:
 
 def _historical_lines(root: Path, oid: str, path: str, base: str) -> list[str]:
     """Read a present historical file, treating only an empty tree listing as absence."""
-    listed = _git(root, "ls-tree", "--name-only", oid, "--", path)
+    listed = _git(root, "--literal-pathspecs", "ls-tree", "--name-only", oid, "--", path)
     if listed.returncode != 0:
         raise OSError(f"cannot list {path} at {base}: {listed.stderr.strip()}")
     if not listed.stdout:
