@@ -56,7 +56,8 @@ def module_values(tree: ast.Module) -> dict[str, ast.expr]:
 
 
 def exempt_constants(value: ast.expr, fragment: str) -> set[ast.Constant]:
-    """Exempt only constants whose drift disappears with the allowed fragment."""
+    """Exempt only constants that stop drifting after normalizing the mention."""
+    canonical_mention = fragment[: fragment.index(">") + 1] + LOGIN
     return {
         node
         for node in ast.walk(value)
@@ -64,7 +65,7 @@ def exempt_constants(value: ast.expr, fragment: str) -> set[ast.Constant]:
         and isinstance(node.value, str)
         and fragment in node.value
         and drifts(node.value)
-        and not drifts(node.value.replace(fragment, ""))
+        and not drifts(node.value.replace(fragment, canonical_mention))
     }
 
 
@@ -135,6 +136,11 @@ def test_exemption_covers_repeated_fragment():
         r'LIMIT_NOTICE_RE = re.compile(r"Hi @(\S+)" + r"[A-Za-z0-9][A-Za-z0-9-]*/x")',
         r'LIMIT_NOTICE_RE = re.compile(r"Sorry @(?P<budget>[^\s,]+)" + r"Hi @(\S+)")',
         r'LIMIT_NOTICE_RE = re.compile(r"Sorry @(?P<budget>[^\s,]+) Hi @(\S+)")',
+        # Deleting the second fragment would join the two halves of {0,38}.
+        (
+            r"LIMIT_NOTICE_RE = r'Sorry @(?P<budget>[^\s,]+, "
+            r"[A-Za-z0-9][A-Za-z0-9-]{0,@(?P<budget>[^\s,]+38}'"
+        ),
     ],
 )
 def test_exemption_refuses_other_drift_in_named_value(source):
