@@ -1018,6 +1018,17 @@ def adr114_coderabbit_head_review(when="2026-11-16T17:00:00Z"):
     }
 
 
+@pytest.mark.parametrize(
+    ("login", "valid"),
+    [("-x", False), ("x" * 40, False), ("A-" + "x" * 37, True), ("renovate[bot]", True)],
+)
+def test_budget_notice_login(login, valid):
+    """A budget notice holds the review only when it addresses a valid login."""
+    body = ADR114_BUDGET.replace("@person", f"@{login}")
+    pr = adr114_budget_pull(adr114_sourcery_comment(body))
+    assert bool(review_incomplete(pr)) is valid
+
+
 def test_adr114_p1_pass():
     pr = adr114_budget_pull(
         adr114_sourcery_comment(),

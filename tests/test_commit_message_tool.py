@@ -119,6 +119,17 @@ def test_author_ident_sign_off(author, name, value, findings):
     assert commit_message.foreign_sign_off(author, message, name=name) == findings
 
 
+@pytest.mark.parametrize(
+    ("login", "valid"), [("-x", False), ("x" * 40, False), ("A-" + "x" * 37, True)]
+)
+def test_forge_bot_login_for_person_sign_off(login, valid):
+    """Only a valid bot author can rely on another person's sign-off."""
+    author = f"123+{login}[bot]@users.noreply.github.com"
+    findings = commit_message.foreign_sign_off(author, CLEAN)
+    expected = [] if valid else [f"sign-off person@example.org is not the author {author}"]
+    assert findings == expected
+
+
 def tree_commit(repo, message=CLEAN, parents=(), **identity):
     tree = commit_message.git(repo, "mktree", text="", env=commit_message.ALONE).strip()
     options = [arg for parent in parents for arg in ("-p", parent)]

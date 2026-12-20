@@ -27,7 +27,9 @@ MESSAGE_BYTES = 4 * MAX_MESSAGE  # UTF-8 takes at most 4 bytes per character
 MERGE_HEAD_BYTES = 65 * MAX_COMMITS  # one SHA-256 name and a newline per head
 TRAILERS = {"signed-off-by", "migration"}
 FOOTER = re.compile(r"^\W*(generated with\b|co-authored-by\s*:)", re.IGNORECASE)
-FORGE_BOT = re.compile(r"\d+\+[a-z0-9-]+\[bot\]@users\.noreply\.github\.com", re.IGNORECASE)
+FORGE_BOT = re.compile(
+    r"\d+\+[A-Za-z0-9][A-Za-z0-9-]{0,38}\[bot\]@users\.noreply\.github\.com", re.IGNORECASE
+)
 SIGN_OFF_VALUE = re.compile(r"(?P<name>[^<>\n]*[^<>\s]) <(?P<email>[^<>\s@]+@[^<>\s@]+)>")
 ALONE = {
     "GIT_CONFIG_GLOBAL": os.devnull,

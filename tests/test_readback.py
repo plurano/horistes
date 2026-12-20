@@ -798,6 +798,20 @@ def test_parameter_file_that_does_not_say_what_to_verify_is_exit_three(read, par
     assert world.calls == []
 
 
+@pytest.mark.parametrize(
+    ("owner", "valid"), [("-x", False), ("x" * 40, False), ("A-" + "x" * 37, True)]
+)
+def test_repository_owner_login(owner, valid):
+    """Only a forge login can own the repository named in the parameter file."""
+    table = tomllib.loads(PARAMS)
+    table["repository"] = f"{owner}/tool"
+    if valid:
+        assert readback.parse(table).repository == table["repository"]
+    else:
+        with pytest.raises(readback.ParamError, match="owner/name"):
+            readback.parse(table)
+
+
 def test_parameter_file_that_is_missing_is_exit_three(tmp_path, capsys):
     code = readback.main(["check", "--params", str(tmp_path / "none.toml")])
     assert code == 3
