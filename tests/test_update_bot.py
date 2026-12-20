@@ -280,7 +280,7 @@ MAX_RULES = 50
 MAX_PATTERNS = 50
 
 # Fixed probes cover each manager, all non-major boundaries, and own releases.
-BATCH_SCHEDULE = ["* 0-3 * * 1"]
+MONDAY_WINDOW = ["* 0-3 * * 1"]
 BATCH_OUTSIDE = (
     ("github-actions", "github-tags", "actions/checkout", "digest"),
     ("pip-compile", "pypi", "ruff", "patch"),
@@ -304,7 +304,7 @@ BATCH_CASES = (
         (
             f"outside:{manager}:{kind}",
             (manager, source, package, kind),
-            (f"{manager} non-major", BATCH_SCHEDULE),
+            (f"{manager} non-major", None),
         )
         for manager, source, package, kind in BATCH_OUTSIDE
     ),
@@ -416,15 +416,13 @@ def _batch_rule_matches(
 def batch(
     preset: dict, manager: str, datasource: str, package: str, update_type: str
 ) -> tuple[str | None, list | None]:
-    """Emulate later matching rules overriding groupName and schedule.
-
-    Like release_age, skip rules carrying enabled: the preset uses it only
-    to switch updates off.
-    """
+    """Resolve effective groupName and schedule from top-level preset and matching rules."""
     rules = preset.get("packageRules", [])
     if len(rules) > MAX_RULES:
         raise ValueError(f"preset has {len(rules)} packageRules, at most {MAX_RULES} supported")
     current = {}
+    if "schedule" in preset:
+        current["schedule"] = preset["schedule"]
     for rule in rules[:MAX_RULES]:
         if "enabled" in rule:
             continue
@@ -444,6 +442,16 @@ def batch_problems(preset: dict) -> list[str]:
     return [
         name for name, dependency, expected in BATCH_CASES if batch(preset, *dependency) != expected
     ]
+
+
+def schedule_problems(preset: dict) -> list[str]:
+    """Named probes whose effective schedule is a non-empty list."""
+    problems: list[str] = []
+    for name, dependency, _ in BATCH_CASES[:MAX_RULES]:
+        _, schedule = batch(preset, *dependency)
+        if isinstance(schedule, list) and schedule:
+            problems.append(name)
+    return problems
 
 
 def _branch_defaults(update_type: str) -> dict:
@@ -515,21 +523,21 @@ def batch_branch(
 
 
 BATCH_BRANCH_POSITIVE = (
-    ("pin-npm", ("npm", "npm", "@types/node", "pin"), ("npm-non-major", False)),
+    ("pin-npm", ("npm", "npm", "@types/node", "pin"), ("npm-non-major", True)),
     (
         "pin-github-actions",
         ("github-actions", "github-tags", "actions/checkout", "pin"),
-        ("github-actions-non-major", False),
+        ("github-actions-non-major", True),
     ),
     (
         "pindigest-github-actions",
         ("github-actions", "github-tags", "actions/checkout", "pinDigest"),
-        ("github-actions-non-major", False),
+        ("github-actions-non-major", True),
     ),
     (
         "patch-pip-compile",
         ("pip-compile", "pypi", "ruff", "patch"),
-        ("pip-compile-non-major", False),
+        ("pip-compile-non-major", True),
     ),
 )
 
@@ -537,7 +545,7 @@ BATCH_BRANCH_OUTSIDE_FLAG = tuple(
     (
         f"outside-flag:{manager}:{kind}",
         (manager, source, package, kind),
-        (f"{manager}-non-major", False),
+        (f"{manager}-non-major", True),
     )
     for manager, source, package, kind in BATCH_OUTSIDE
 )
@@ -548,7 +556,7 @@ BATCH_BRANCH_BOUNDARY = (
         ("github-actions", "github-tags", "actions/checkout", "major"),
         (None, True),
     ),
-    ("own-pin-npm", ("npm", "npm", "@jellysin/pkg", "pin"), (None, False)),
+    ("own-pin-npm", ("npm", "npm", "@jellysin/pkg", "pin"), (None, True)),
 )
 
 BATCH_BRANCH_CASES = (
@@ -1846,11 +1854,10 @@ def test_batch_branch_own_release_schedule_empty(dependency):
 
 
 @pytest.mark.parametrize(
-    ("case", "field", "problems"),
+    ("case", "problems"),
     [
         (
             "no-group-slug",
-            "groupSlug",
             [
                 "pin-npm",
                 "pin-github-actions",
@@ -1860,8 +1867,7 @@ def test_batch_branch_own_release_schedule_empty(dependency):
             ],
         ),
         (
-            "no-update-not-scheduled",
-            "updateNotScheduled",
+            "update-not-scheduled-false",
             [
                 *[row[0] for row in BATCH_BRANCH_POSITIVE],
                 *[row[0] for row in BATCH_BRANCH_OUTSIDE_FLAG],
@@ -1869,12 +1875,50 @@ def test_batch_branch_own_release_schedule_empty(dependency):
             ],
         ),
     ],
-    ids=["no-group-slug", "no-update-not-scheduled"],
+    ids=["no-group-slug", "update-not-scheduled-false"],
 )
-def test_planted_batch_branch_defect_is_refused(case, field, problems):
+def test_planted_batch_branch_defect_is_refused(case, problems):
+    """Missing batch groupSlug or planted updateNotScheduled false is refused."""
     planted = copy.deepcopy(PRESET)
-    planted["packageRules"][1].pop(field)
+    match case:
+        case "no-group-slug":
+            planted["packageRules"][1].pop("groupSlug")
+        case "update-not-scheduled-false":
+            planted["packageRules"][1]["updateNotScheduled"] = False
+        case _:
+            pytest.fail(f"unknown planted case: {case}")
     assert batch_branch_problems(planted) == problems
+
+
+def test_preset_proposes_every_update_at_any_time():
+    """The preset imposes no schedule window on outside, major, or own updates."""
+    assert schedule_problems(PRESET) == []
+
+
+@pytest.mark.parametrize(
+    ("case", "problems"),
+    [
+        ("batch-monday-window", [row[0] for row in BATCH_CASES[:7]]),
+        ("top-level-monday-window", [row[0] for row in BATCH_CASES[:13]]),
+        ("major-rule-window", [row[0] for row in BATCH_CASES[7:13]]),
+    ],
+    ids=["batch-monday-window", "top-level-monday-window", "major-rule-window"],
+)
+def test_planted_preset_schedule_window_is_refused(case, problems):
+    """Any preset schedule window on batches, top level, or majors is refused."""
+    planted = copy.deepcopy(PRESET)
+    match case:
+        case "batch-monday-window":
+            planted["packageRules"][1]["schedule"] = MONDAY_WINDOW
+        case "top-level-monday-window":
+            planted["schedule"] = MONDAY_WINDOW
+        case "major-rule-window":
+            planted["packageRules"].append(
+                {"matchUpdateTypes": ["major"], "schedule": MONDAY_WINDOW}
+            )
+        case _:
+            pytest.fail(f"unknown planted case: {case}")
+    assert schedule_problems(planted) == problems
 
 
 @pytest.mark.parametrize(
@@ -1885,17 +1929,18 @@ def test_batch_positive_negative_and_boundary_cases(name, dependency, expected):
 
 
 def test_two_managers_have_different_batch_groups():
+    """Each manager resolves to its own non-major batch group with no schedule."""
     first = batch(PRESET, *BATCH_OUTSIDE[0])
     second = batch(PRESET, *BATCH_OUTSIDE[1])
-    assert first == ("github-actions non-major", BATCH_SCHEDULE)
-    assert second == ("pip-compile non-major", BATCH_SCHEDULE)
+    assert first == ("github-actions non-major", None)
+    assert second == ("pip-compile non-major", None)
     assert first[0] != second[0]
 
 
 @pytest.mark.parametrize(
     ("case", "problems"),
     [
-        ("a-no-schedule", [row[0] for row in BATCH_CASES[:7]]),
+        ("a-monday-window", [row[0] for row in BATCH_CASES[:7]]),
         ("b-one-group", [row[0] for row in BATCH_CASES[:7]]),
         ("c-majors-grouped", [row[0] for row in BATCH_CASES[7:13]]),
         ("d-own-group-inherited", [BATCH_CASES[13][0], BATCH_CASES[17][0]]),
@@ -1905,11 +1950,12 @@ def test_two_managers_have_different_batch_groups():
     ids=lambda value: value if isinstance(value, str) else None,
 )
 def test_planted_batch_defect_is_refused(case, problems):
+    """Planted batch grouping or schedule regressions are refused."""
     planted = copy.deepcopy(PRESET)
     rules = planted["packageRules"]
     match case:
-        case "a-no-schedule":
-            rules[1].pop("schedule")
+        case "a-monday-window":
+            rules[1]["schedule"] = MONDAY_WINDOW
         case "b-one-group":
             rules[1]["groupName"] = "non-major"
         case "c-majors-grouped":
@@ -1945,12 +1991,14 @@ def test_batch_skips_enabled_rules():
 
 
 def test_batch_rule_count_boundaries():
+    """Batch resolution handles 0, 49, and 50 packageRules and rejects 51."""
     assert batch({}, *BATCH_OUTSIDE[0]) == (None, None)
     rules = [{} for _ in range(MAX_RULES - 1)]
-    rules.append({"groupName": "{{manager}} non-major", "schedule": BATCH_SCHEDULE})
+    assert batch({"packageRules": rules}, *BATCH_OUTSIDE[0]) == (None, None)
+    rules.append({"groupName": "{{manager}} non-major", "schedule": MONDAY_WINDOW})
     assert batch({"packageRules": rules}, *BATCH_OUTSIDE[0]) == (
         "github-actions non-major",
-        BATCH_SCHEDULE,
+        MONDAY_WINDOW,
     )
     with pytest.raises(ValueError, match="preset has 51 packageRules, at most 50 supported"):
         batch({"packageRules": [*rules, {}]}, *BATCH_OUTSIDE[0])
@@ -2405,9 +2453,11 @@ def test_planted_preset_key_fails_unless_listed(where, key, found):
 
 def test_planted_list_without_the_a54cadd_key_names_it_and_its_consumers():
     """The key list as it stood before a54cadd: updateNotScheduled is named with SnatchArr."""
+    planted = copy.deepcopy(PRESET)
+    planted["packageRules"][1]["updateNotScheduled"] = False
     listed = copy.deepcopy(PRESET_KEYS["keys"])
     listed["packageRules[*]"].remove("updateNotScheduled")
-    unlisted = unlisted_preset_keys(PRESET, listed)
+    unlisted = unlisted_preset_keys(planted, listed)
     assert unlisted == ["packageRules[*].updateNotScheduled"]
     text = preset_key_failure(unlisted)
     assert "lusoris/SnatchArr tools/ci/renovate_presets_judge.py" in text
