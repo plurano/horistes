@@ -5,7 +5,7 @@ SPDX-License-Identifier: EUPL-1.2
 
 # ADR-0099: Non-major updates wait for a weekly batch per manager
 
-- **Status**: Accepted
+- **Status**: Accepted; [ADR-0127](0127-non-major-batches-carry-no-schedule.md) supersedes the weekly schedule and the updateNotScheduled clauses
 - **Date**: 2026-11-20
 - **Authors**: Lusoris
 
