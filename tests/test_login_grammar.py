@@ -5,8 +5,10 @@
 An isolated tool cannot import a shared validator. Check every string constant
 under tools/ and .config/ after Python joins adjacent literals, including login
 heads, bot suffixes and mentions. Exempt only named module-level assignment
-values where hold triggers stay wide to fail closed. Tests and workflow YAML
-run scripts are out of scope.
+values where hold triggers stay wide to fail closed. The scan can miss lowercase
+or \\w login heads, @ after non-whitespace, patterns split across + operands or
+f-string fields, and bytes literals. Tests and workflow YAML run scripts are
+out of scope.
 """
 
 import ast
@@ -23,7 +25,8 @@ MENTION = re.compile(r"(?<!\S)@(?=[(\[\\])(?:\(\?P<\w+>|\(\?:|\()?")
 MAX_FINDINGS = 20
 EXEMPTIONS = {
     ("tools/review_state.py", "LIMIT_NOTICE_RE"): (
-        "hold trigger: a wider login match holds more reviews (fail-closed)"
+        r"@(?P<budget>[^\s,]+",
+        "hold trigger: a wider login match holds more reviews (fail-closed)",
     ),
 }
 
@@ -52,6 +55,19 @@ def module_values(tree: ast.Module) -> dict[str, ast.expr]:
     return values
 
 
+def exempt_constants(value: ast.expr, fragment: str) -> set[ast.Constant]:
+    """Exempt only constants whose drift disappears with the allowed fragment."""
+    return {
+        node
+        for node in ast.walk(value)
+        if isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and fragment in node.value
+        and drifts(node.value)
+        and not drifts(node.value.replace(fragment, ""))
+    }
+
+
 def drift_lines(source: str, path: str = "") -> list[int]:
     """Report the first lines of offending string constants, bounded for diagnostics."""
     tree = ast.parse(source)
@@ -59,8 +75,7 @@ def drift_lines(source: str, path: str = "") -> list[int]:
         node
         for name, value in module_values(tree).items()
         if (path, name) in EXEMPTIONS
-        for node in ast.walk(value)
-        if isinstance(node, ast.Constant)
+        for node in exempt_constants(value, EXEMPTIONS[path, name][0])
     }
     lines = (
         node.lineno
@@ -70,7 +85,7 @@ def drift_lines(source: str, path: str = "") -> list[int]:
         and node not in exempt
         and drifts(node.value)
     )
-    return list(islice(lines, MAX_FINDINGS))
+    return list(dict.fromkeys(islice(lines, MAX_FINDINGS)))
 
 
 @pytest.fixture(scope="module")
@@ -84,26 +99,64 @@ def login_scan() -> dict[str, list[int]]:
     return results
 
 
+def exemption_is_stale(source: str, path: str, name: str) -> bool:
+    """Check whether the named hold trigger still needs its exemption."""
+    value = module_values(ast.parse(source)).get(name)
+    fragment, _ = EXEMPTIONS[path, name]
+    return value is None or not exempt_constants(value, fragment)
+
+
 @pytest.mark.parametrize(("path", "name"), EXEMPTIONS)
-def test_exemption_names_existing_assignment(path, name):
-    """Fail if a hold trigger moves or disappears."""
-    tree = ast.parse((ROOT / path).read_text(encoding="utf-8"))
-    assert name in module_values(tree)
+def test_exemption_still_needed(path, name):
+    """Fail if a hold trigger moves, disappears or stops drifting."""
+    source = (ROOT / path).read_text(encoding="utf-8")
+    assert not exemption_is_stale(source, path, name)
 
 
 def test_exemption_only_skips_named_value():
     """Refuse the same drifting literal in a sibling assignment or another file."""
-    source = r"""LIMIT_NOTICE_RE = re.compile(r"Hi @(\S+)")
-OTHER_RE = re.compile(r"Hi @(\S+)")"""
+    source = r"""LIMIT_NOTICE_RE = re.compile(r"Sorry @(?P<budget>[^\s,]+)")
+OTHER_RE = re.compile(r"Sorry @(?P<budget>[^\s,]+)")"""
     assert drift_lines(source, "tools/review_state.py") == [2]
     assert drift_lines(source, "tools/readback.py") == [1, 2]
+
+
+def test_exemption_covers_repeated_fragment():
+    """Allow every occurrence when the fragment accounts for all drift."""
+    pattern = r"Sorry @(?P<budget>[^\s,]+)"
+    source = f"LIMIT_NOTICE_RE = {pattern + ' or ' + pattern!r}"
+    assert drift_lines(source) == [1]
+    assert drift_lines(source, "tools/review_state.py") == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        r'LIMIT_NOTICE_RE = re.compile(r"Hi @(\S+)" + r"[A-Za-z0-9][A-Za-z0-9-]*/x")',
+        r'LIMIT_NOTICE_RE = re.compile(r"Sorry @(?P<budget>[^\s,]+)" + r"Hi @(\S+)")',
+        r'LIMIT_NOTICE_RE = re.compile(r"Sorry @(?P<budget>[^\s,]+) Hi @(\S+)")',
+    ],
+)
+def test_exemption_refuses_other_drift_in_named_value(source):
+    """Catch extra drift in the exempt literal or another operand."""
+    assert drift_lines(source, "tools/review_state.py") == [1]
+
+
+@pytest.mark.parametrize(
+    "pattern",
+    [f"Sorry @(?P<budget>{LOGIN})", r"Hi @(\S+)", r"x@(?P<budget>[^\s,]+)"],
+)
+def test_stale_exemption_after_pattern_change(pattern):
+    """Reject missing fragments and fragments that no longer trigger drift."""
+    source = f"LIMIT_NOTICE_RE = re.compile({pattern!r})"
+    assert exemption_is_stale(source, "tools/review_state.py", "LIMIT_NOTICE_RE")
 
 
 def test_nested_assignment_cannot_keep_exemption_alive():
     """A local binding cannot replace a missing module-level hold trigger."""
     source = r"""def local():
-    LIMIT_NOTICE_RE = re.compile(r"Hi @(\S+)")"""
-    assert "LIMIT_NOTICE_RE" not in module_values(ast.parse(source))
+    LIMIT_NOTICE_RE = re.compile(r"Sorry @(?P<budget>[^\s,]+)")"""
+    assert exemption_is_stale(source, "tools/review_state.py", "LIMIT_NOTICE_RE")
     assert drift_lines(source, "tools/review_state.py") == [2]
 
 
