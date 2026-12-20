@@ -6,22 +6,24 @@
 `:(literal)planted.txt` names `planted.txt`. In PR 231 a fixture relied on `--`
 alone, and the reply assumed `--` turned magic off. A Python git argument list
 passes only when every path after `--` is a constant without a leading colon,
-an f-string that opens with `:(literal)`, or the list holds the global
-`--literal-pathspecs` option before `--`. A git argument list is a list or tuple
-literal that starts with "git", or the arguments of a call to `git` or a
-`*_git` helper. Shell lines under actions/, hooks/, templates/, tools/, .config/
-and .github/ fail when a `$` expansion follows ` -- ` on a git line without the
-option among its global options; the shell scan cuts comments, splits commands
-at `;`, `&` and `|`, and skips words after a redirect. A shell line it cannot
-tokenize fails. The scan can miss argument lists built in steps, helpers named
-any other way, constants bound to names, a subcommand held in a variable, and
-shell commands split across lines.
+an f-string that opens with `:(literal)`, or the list holds the
+`--literal-pathspecs` option among its global options, not undone by a later
+`--no-literal-pathspecs`. A git argument list is a list or tuple literal that
+starts with "git", or the arguments of a call to `git` or a `*_git` helper.
+Shell lines under actions/, hooks/, templates/, tools/, .config/ and .github/
+fail when an unquoted or double-quoted `$` follows `--` in a git command under
+the same rule. The shell lexer keeps quoting: only unquoted operators split
+commands or start redirects, a redirect drops only its target, and a comment
+starts at an unquoted `#` that begins a word. A line it cannot tokenize fails.
+The scan can miss argument lists built in steps, helpers named any other way,
+constants bound to names, a subcommand held in a variable, and shell commands
+split across lines.
 """
 
 import ast
 import re
-import shlex
 from pathlib import Path
+from typing import NamedTuple
 
 import pytest
 from conftest import ROOT
@@ -30,11 +32,22 @@ PY_DIRS = ("tools", "tests", ".config", "hooks", "apps", "actions")
 SHELL_DIRS = ("actions", "hooks", "templates", "tools", ".config", ".github")
 SHELL_SUFFIXES = {".sh", ".yml", ".yaml"}
 HELPER = re.compile(r"(?:^|_)git$")
-SHELL_CANDIDATE = re.compile(r"(?<![\w-])git\s.*\s--\s.*\$")
 OPTION = "--literal-pathspecs"
+# Options after which git no longer reads paths literally: the negation, and
+# the other magic settings git refuses next to literal (fail closed).
+UNSET = {"--no-literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs"}
 GLOBAL_WITH_ARGUMENT = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"}
-SEPARATOR_CHARS = set(";&|()")
-REDIRECT_CHARS = set("<>")
+SHELL_TOKEN = re.compile(
+    r"""(?P<space>\s+)
+    |(?P<op>[;&|()<>]+)
+    |(?P<hash>\#)
+    |(?P<single>'[^']*')
+    |(?P<double>"(?:[^"\\]|\\.)*")
+    |(?P<escape>\\.?)
+    |(?P<plain>[^\s;&|()<>'"\\\#]+)""",
+    re.VERBOSE,
+)
+UNESCAPED_DOLLAR = re.compile(r"(?<!\\)\$")
 MAX_FILES = 2000
 MAX_FINDINGS = 20
 
@@ -73,24 +86,27 @@ def _literal_path(node: ast.expr) -> bool:
     return False
 
 
-def _global_option(words: list[str | None]) -> bool:
-    """Whether the option sits among git's global options, before the subcommand.
+def _literal_at_subcommand(words: list[str | None]) -> bool:
+    """Whether literal pathspecs hold once git has read its global options.
 
-    None stands for a value the scan cannot read (a helper's root, a starred list);
-    it is skipped, so a subcommand held in a variable can hide a later option.
+    The last of `--literal-pathspecs` and an UNSET option wins. None stands for a
+    value the scan cannot read (a helper's root, a starred list); it is skipped,
+    so a subcommand held in a variable can hide a later option.
     """
+    literal = False
     skip = False
     for index, word in enumerate(words):
-        if skip or word is None or (index == 0 and word == "git"):
+        if skip:
             skip = False
+        elif word is None or (index == 0 and word == "git"):
             continue
-        if word == OPTION:
-            return True
-        if word in GLOBAL_WITH_ARGUMENT:
+        elif word in {OPTION, *UNSET}:
+            literal = word == OPTION
+        elif word in GLOBAL_WITH_ARGUMENT:
             skip = True
         elif not word.startswith("-"):
-            return False
-    return False
+            break
+    return literal
 
 
 def _word(node: ast.expr) -> str | None:
@@ -105,66 +121,122 @@ def python_findings(source: str) -> list[int]:
         if not ends:
             continue
         head, paths = elts[: ends[0]], elts[ends[0] + 1 :]
-        if _global_option([_word(node) for node in head]):
+        if _literal_at_subcommand([_word(node) for node in head]):
             continue
         lines.extend(node.lineno for node in paths if not _literal_path(node))
     return sorted(set(lines))
 
 
-def _code(line: str) -> str:
-    """Cut a shell comment: an unquoted `#` that starts a word."""
-    quote = ""
-    escaped = False
-    for index, char in enumerate(line):
-        if escaped:
-            escaped = False
-        elif char == "\\" and quote != "'":
-            escaped = True
-        elif quote:
-            quote = "" if char == quote else quote
-        elif char in "'\"":
-            quote = char
-        elif char == "#" and (index == 0 or line[index - 1].isspace()):
-            return line[:index]
-    return line
+class Word(NamedTuple):
+    """One shell word or operator; `expands` marks an unquoted or double-quoted `$`."""
+
+    text: str
+    expands: bool = False
+    operator: bool = False
 
 
-def _commands(code: str) -> list[list[str]]:
-    """Split a shell line into the words of each command."""
-    lexer = shlex.shlex(code, posix=True, punctuation_chars=True)
-    lexer.commenters = ""
-    lexer.whitespace_split = True
-    commands: list[list[str]] = [[]]
-    for token in lexer:
-        if set(token) <= SEPARATOR_CHARS:
+class _Lexer:
+    """Split one shell line into words and operators, keeping what quoting hides."""
+
+    def __init__(self) -> None:
+        self.words: list[Word] = []
+        self.text: list[str] = []
+        self.started = False
+        self.expands = False
+        self.quoted = False
+
+    def flush(self) -> None:
+        if self.started:
+            self.words.append(Word("".join(self.text), self.expands))
+        self.text, self.started, self.expands, self.quoted = [], False, False, False
+
+    def add(self, text: str, expands: bool = False, quoted: bool = False) -> None:
+        self.text.append(text)
+        self.started = True
+        self.expands = self.expands or expands
+        self.quoted = self.quoted or quoted
+
+    def operator(self, text: str) -> None:
+        """An fd number written right before a redirect belongs to the operator."""
+        fd = self.started and not self.quoted and "".join(self.text).isdigit()
+        if fd and text[0] in "<>":
+            self.text, self.started, self.expands = [], False, False
+        self.flush()
+        self.words.append(Word(text, operator=True))
+
+    def piece(self, kind: str, text: str) -> bool:
+        """Take one matched piece; False ends the line at a comment."""
+        if kind == "hash" and not self.started:
+            return False
+        if kind == "space":
+            self.flush()
+        elif kind == "op":
+            self.operator(text)
+        elif kind == "single":
+            self.add(text[1:-1], quoted=True)
+        elif kind == "double":
+            inner = text[1:-1]
+            self.add(re.sub(r"\\(.)", r"\1", inner), bool(UNESCAPED_DOLLAR.search(inner)), True)
+        elif kind == "escape":
+            self.add(text[1:], quoted=True)
+        else:
+            self.add(text, "$" in text)
+        return True
+
+
+def shell_words(line: str) -> list[Word]:
+    """Words and operators of one shell line; an unterminated quote raises ValueError."""
+    lexer = _Lexer()
+    position = 0
+    for _ in range(len(line)):
+        if position >= len(line):
+            break
+        match = SHELL_TOKEN.match(line, position)
+        if match is None:
+            raise ValueError(f"unterminated quote at column {position}")
+        if not lexer.piece(match.lastgroup or "", match.group()):
+            break
+        position = match.end()
+    lexer.flush()
+    return lexer.words
+
+
+def _commands(words: list[Word]) -> list[list[Word]]:
+    """Arguments of each command: split at control operators, drop redirects and targets."""
+    commands: list[list[Word]] = [[]]
+    target = False
+    for word in words:
+        if target and not word.operator:
+            target = False
+        elif word.operator and any(char in word.text for char in "<>"):
+            target = True
+        elif word.operator:
             commands.append([])
         else:
-            commands[-1].append(token)
+            commands[-1].append(word)
     return commands
 
 
-def _shell_finding(words: list[str]) -> bool:
-    """A git command whose words after `--` expand a variable without the option."""
-    starts = [i for i, word in enumerate(words) if word == "git" or word.endswith("/git")]
-    if not starts:
+def _shell_finding(words: list[Word]) -> bool:
+    """A git command whose words after `--` expand a variable while magic stays on."""
+    texts = [word.text for word in words]
+    starts = [i for i, text in enumerate(texts) if text == "git" or text.endswith("/git")]
+    if not starts or "--" not in texts[starts[0] :]:
         return False
-    words = words[starts[0] :]
-    if "--" not in words or _global_option(list(words[: words.index("--")])):
+    end = texts.index("--", starts[0])
+    if _literal_at_subcommand(["git", *texts[starts[0] + 1 : end]]):
         return False
-    tail = words[words.index("--") + 1 :]
-    redirects = [i for i, word in enumerate(tail) if set(word) <= REDIRECT_CHARS]
-    return any("$" in word for word in tail[: redirects[0] if redirects else len(tail)])
+    return any(word.expands for word in words[end + 1 :])
 
 
 def shell_findings(text: str) -> list[int]:
     """Lines where a shell git call expands a variable after `--`; unparsable lines fail."""
     found = []
     for number, line in enumerate(text.splitlines(), 1):
-        code = _code(line)
-        if not SHELL_CANDIDATE.search(code):
+        if not all(part in line for part in ("git", "--", "$")):
             continue
         try:
-            commands = _commands(code)
+            commands = _commands(shell_words(line))
         except ValueError:
             found.append(number)
             continue
@@ -233,6 +305,11 @@ subprocess.run(
         pytest.param(
             '["git", "-C", "--literal-pathspecs", "add", "--", p]\n', [1], id="option-as-c-argument"
         ),
+        pytest.param(
+            '["git", "--literal-pathspecs", "--no-literal-pathspecs", "add", "--", p]\n',
+            [1],
+            id="planted-option-negated",
+        ),
     ],
 )
 def test_python_scanner(source: str, expected: list[int]) -> None:
@@ -267,6 +344,26 @@ def test_python_scanner(source: str, expected: list[int]) -> None:
         pytest.param('git -C "$d" --literal-pathspecs add -- "$path"', [], id="option-after-c"),
         pytest.param('/usr/bin/git add -- "$path"', [1], id="planted-absolute-git"),
         pytest.param('git add -- "$path', [1], id="planted-unparsable"),
+        pytest.param(
+            'git --literal-pathspecs --no-literal-pathspecs add -- "$path"',
+            [1],
+            id="planted-option-negated",
+        ),
+        pytest.param(
+            'git --no-literal-pathspecs --literal-pathspecs add -- "$path"',
+            [],
+            id="option-last-wins",
+        ),
+        pytest.param('true;# git add -- "$path"', [], id="comment-after-operator"),
+        pytest.param("true;# it's git add -- $x", [], id="comment-after-operator-apostrophe"),
+        pytest.param('git add -- ";" "$path"', [1], id="planted-quoted-semicolon"),
+        pytest.param('git add -- \\; "$path"', [1], id="planted-escaped-semicolon"),
+        pytest.param('git add -- ">" "$path"', [1], id="planted-quoted-redirect"),
+        pytest.param('git add -- > "$out" "$path"', [1], id="planted-argument-after-redirect"),
+        pytest.param('git add -- "$path" 2>/dev/null', [1], id="planted-fd-redirect"),
+        pytest.param("git add -- '$path'", [], id="single-quoted-dollar"),
+        pytest.param('git add -- "\\$path"', [], id="escaped-dollar"),
+        pytest.param('git add -- "a#$b"', [1], id="planted-hash-inside-word"),
     ],
 )
 def test_shell_scanner(line: str, expected: list[int]) -> None:
