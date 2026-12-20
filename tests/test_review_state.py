@@ -1018,6 +1018,16 @@ def adr114_coderabbit_head_review(when="2026-11-16T17:00:00Z"):
     }
 
 
+@pytest.mark.parametrize(
+    "login", ["-x", "x" * 40, "octo_corp", "renovate[bot]", "A-xxx", "A-" + "x" * 37]
+)
+def test_budget_notice_holds_for_any_login_text(login):
+    """A budget notice holds the review for any login text."""
+    body = ADR114_BUDGET.replace("@person", f"@{login}")
+    pr = adr114_budget_pull(adr114_sourcery_comment(body))
+    assert bool(review_incomplete(pr))
+
+
 def test_adr114_p1_pass():
     pr = adr114_budget_pull(
         adr114_sourcery_comment(),
