@@ -170,8 +170,10 @@ def substitutions(line: str) -> list[str]:
     stack: list[str] = []
     start = 0
     skip = False  # take the next character as is: after a backslash or the `$` of `$(`
+    boundary = True  # the previous character ended a word: line start, or unescaped WORD_ENDS
     for index, char in enumerate(line):
         top = stack[-1] if stack else ""
+        word_start, boundary = boundary, char in WORD_ENDS and not skip
         if skip:
             skip = False
         elif top == "'":
@@ -179,7 +181,7 @@ def substitutions(line: str) -> list[str]:
                 stack.pop()
         elif char == "\\":
             skip = True
-        elif char == "#" and top != '"' and (index == 0 or line[index - 1] in WORD_ENDS):
+        elif char == "#" and top != '"' and word_start:
             break
         elif char == "$" and line.startswith("$(", index):
             start = index + 2 if "sub" not in stack else start
@@ -457,6 +459,8 @@ def test_python_scanner(source: str, expected: list[int]) -> None:
         pytest.param('echo ok # $(git add -- "$x")', [], id="trailing-comment-substitution"),
         pytest.param('echo ok;# $(git add -- "$x")', [], id="operator-comment-substitution"),
         pytest.param('echo "# $(git add -- "$x")"', [1], id="planted-hash-in-quoted-text"),
+        pytest.param('echo a\\ #"$(git add -- $x)"', [1], id="planted-escaped-space-hash"),
+        pytest.param('echo a\\\\ #"$(git add -- $x)"', [], id="escaped-backslash-space-comment"),
     ],
 )
 def test_shell_scanner(line: str, expected: list[int]) -> None:
