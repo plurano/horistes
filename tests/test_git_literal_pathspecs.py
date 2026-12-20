@@ -17,7 +17,8 @@ commands or start redirects, a redirect drops only its target, and a comment
 starts at an unquoted `#` that begins a word. A line it cannot tokenize fails.
 The scan can miss argument lists built in steps, helpers named any other way,
 constants bound to names, a subcommand held in a variable, and shell commands
-split across lines.
+split across lines, and backquote substitutions. `$(...)` bodies are scanned
+as commands of their own, with a bounded queue.
 """
 
 import ast
@@ -39,7 +40,8 @@ UNSET = {"--no-literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--
 GLOBAL_WITH_ARGUMENT = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"}
 SHELL_TOKEN = re.compile(
     r"""(?P<space>\s+)
-    |(?P<op>[;&|()<>]+)
+    |(?P<redirect>&?[<>]+[&|]?)
+    |(?P<op>[;&|()]+)
     |(?P<hash>\#)
     |(?P<single>'[^']*')
     |(?P<double>"(?:[^"\\]|\\.)*")
@@ -47,7 +49,9 @@ SHELL_TOKEN = re.compile(
     |(?P<plain>[^\s;&|()<>'"\\\#]+)""",
     re.VERBOSE,
 )
-UNESCAPED_DOLLAR = re.compile(r"(?<!\\)\$")
+# Inside double quotes a backslash escapes only these characters.
+DOUBLE_ESCAPES = set('$`"\\\n')
+MAX_SUBSTITUTIONS = 64
 MAX_FILES = 2000
 MAX_FINDINGS = 20
 
@@ -133,6 +137,61 @@ class Word(NamedTuple):
     text: str
     expands: bool = False
     operator: bool = False
+    redirect: bool = False
+
+
+def _double(inner: str) -> tuple[str, bool]:
+    """Text and expansion of a double-quoted body, taking escape pairs first."""
+    text = []
+    expands = False
+    escaped = False
+    for char in inner:
+        if escaped:
+            text.append(char if char in DOUBLE_ESCAPES else "\\" + char)
+            escaped = False
+        elif char == "\\":
+            escaped = True
+        else:
+            expands = expands or char == "$"
+            text.append(char)
+    return "".join(text), expands
+
+
+def substitutions(line: str) -> list[str]:
+    """Bodies of the outermost `$(...)` in a line, read with a stack of quote contexts.
+
+    An unclosed substitution raises ValueError, which fails the line; an unclosed
+    quote is left to the lexer, which raises too.
+    """
+    bodies: list[str] = []
+    stack: list[str] = []
+    start = 0
+    skip = False  # take the next character as is: after a backslash or the `$` of `$(`
+    for index, char in enumerate(line):
+        top = stack[-1] if stack else ""
+        if skip:
+            skip = False
+        elif top == "'":
+            if char == "'":
+                stack.pop()
+        elif char == "\\":
+            skip = True
+        elif char == "$" and line.startswith("$(", index):
+            start = index + 2 if "sub" not in stack else start
+            stack.append("sub")
+            skip = True
+        elif top == '"':
+            if char == '"':
+                stack.pop()
+        elif char in "'\"(":
+            stack.append(char)
+        elif char == ")" and top in {"sub", "("}:
+            stack.pop()
+            if top == "sub" and "sub" not in stack:
+                bodies.append(line[start:index])
+    if "sub" in stack:
+        raise ValueError("unclosed command substitution")
+    return bodies
 
 
 class _Lexer:
@@ -156,13 +215,13 @@ class _Lexer:
         self.expands = self.expands or expands
         self.quoted = self.quoted or quoted
 
-    def operator(self, text: str) -> None:
+    def operator(self, text: str, redirect: bool = False) -> None:
         """An fd number written right before a redirect belongs to the operator."""
         fd = self.started and not self.quoted and "".join(self.text).isdigit()
-        if fd and text[0] in "<>":
+        if fd and redirect:
             self.text, self.started, self.expands = [], False, False
         self.flush()
-        self.words.append(Word(text, operator=True))
+        self.words.append(Word(text, operator=True, redirect=redirect))
 
     def piece(self, kind: str, text: str) -> bool:
         """Take one matched piece; False ends the line at a comment."""
@@ -170,13 +229,12 @@ class _Lexer:
             return False
         if kind == "space":
             self.flush()
-        elif kind == "op":
-            self.operator(text)
+        elif kind in {"op", "redirect"}:
+            self.operator(text, kind == "redirect")
         elif kind == "single":
             self.add(text[1:-1], quoted=True)
         elif kind == "double":
-            inner = text[1:-1]
-            self.add(re.sub(r"\\(.)", r"\1", inner), bool(UNESCAPED_DOLLAR.search(inner)), True)
+            self.add(*_double(text[1:-1]), quoted=True)
         elif kind == "escape":
             self.add(text[1:], quoted=True)
         else:
@@ -208,7 +266,7 @@ def _commands(words: list[Word]) -> list[list[Word]]:
     for word in words:
         if target and not word.operator:
             target = False
-        elif word.operator and any(char in word.text for char in "<>"):
+        elif word.redirect:
             target = True
         elif word.operator:
             commands.append([])
@@ -233,16 +291,26 @@ def shell_findings(text: str) -> list[int]:
     """Lines where a shell git call expands a variable after `--`; unparsable lines fail."""
     found = []
     for number, line in enumerate(text.splitlines(), 1):
-        if not all(part in line for part in ("git", "--", "$")):
-            continue
-        try:
-            commands = _commands(shell_words(line))
-        except ValueError:
-            found.append(number)
-            continue
-        if any(_shell_finding(words) for words in commands):
+        if all(part in line for part in ("git", "--", "$")) and _line_finding(line):
             found.append(number)
     return found
+
+
+def _line_finding(line: str) -> bool:
+    """Scan a line and every command substitution in it; unparsable text fails."""
+    queue = [line]
+    for _ in range(MAX_SUBSTITUTIONS):
+        if not queue:
+            return False
+        code = queue.pop()
+        try:
+            commands = _commands(shell_words(code))
+            queue.extend(substitutions(code))
+        except ValueError:
+            return True
+        if any(_shell_finding(words) for words in commands):
+            return True
+    return True
 
 
 def _files(dirs: tuple[str, ...], suffixes: set[str]) -> list[Path]:
@@ -364,6 +432,22 @@ def test_python_scanner(source: str, expected: list[int]) -> None:
         pytest.param("git add -- '$path'", [], id="single-quoted-dollar"),
         pytest.param('git add -- "\\$path"', [], id="escaped-dollar"),
         pytest.param('git add -- "a#$b"', [1], id="planted-hash-inside-word"),
+        pytest.param(
+            'git --literal-pathspecs status;>/dev/null git add -- "$x"',
+            [1],
+            id="planted-redirect-after-separator",
+        ),
+        pytest.param('git add -- fixed ;>/dev/null echo "$y"', [], id="separator-before-redirect"),
+        pytest.param('git add -- "\\\\$x"', [1], id="planted-escaped-backslash-dollar"),
+        pytest.param('echo "$(git add -- "$x")"', [1], id="planted-quoted-substitution"),
+        pytest.param('echo $(git add -- "$x")', [1], id="planted-substitution"),
+        pytest.param('echo "$(echo "$(git add -- "$x")")"', [1], id="planted-nested-substitution"),
+        pytest.param(
+            'echo "$(git --literal-pathspecs add -- "$x")"', [], id="substitution-with-option"
+        ),
+        pytest.param("echo '$(git add -- $x)'", [], id="single-quoted-substitution"),
+        pytest.param('echo "$(git add -- "$x""', [1], id="planted-unclosed-substitution"),
+        pytest.param('git add -- "$x" &>/dev/null', [1], id="planted-and-redirect"),
     ],
 )
 def test_shell_scanner(line: str, expected: list[int]) -> None:
