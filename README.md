@@ -410,9 +410,11 @@ For a single PR, a job that forwards `steps.release.outputs.pr` as `pr` can
 use `${{ fromJSON(needs.release-please.outputs.pr || '{}').headBranchName }}`
 instead.
 
-For each PR, the action polls until a run matches the commit and branch
-exactly and the repository owner and name case-insensitively, then approves
-only matching runs that need approval.
+On Bash 3.2 and newer, the action matches the commit and branch exactly
+and ignores case only in the repository owner and name.
+It polls each PR and approves only matching runs that need approval.
+If a run lookup exhausts its retries or an approval fails, the action reports
+the branch and commit, processes the remaining PRs and exits with status 1.
 A missing run produces a notice after the last attempt. The action warns once
 when the list reaches 30 labeled PRs and once per head that reaches 100 runs.
 
@@ -448,6 +450,8 @@ a pass leaves the files unchanged.
 Failure to settle, a deletion or an undeclared change fails the step.
 Because the train commits only file contents, existing outputs must keep
 their executable status from `HEAD` and new outputs must be non-executable.
+On filesystems that cannot represent executable bits, the action fails closed
+and rejects changes to outputs tracked as executable (`100755`).
 The manifest and files must fit the 16 MiB download limit
 with room for ZIP headers, names and compression overhead.
 An unchanged checkout produces no artifact. Set `upload: 'false'` to keep

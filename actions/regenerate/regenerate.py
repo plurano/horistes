@@ -18,12 +18,14 @@ import signal
 import subprocess
 import sys
 from contextlib import suppress
+from itertools import batched
 from pathlib import Path, PureWindowsPath
 from typing import NamedTuple
 
 DECLARED = ".github/generated-files"
 CONFIG = ".github/regenerate.json"
 MAX_ARTIFACT_BYTES = 16 * 1024 * 1024  # tools/merge_train.py check_zip_members
+TREE_BATCH_SIZE = 256
 
 
 class RefusedError(Exception):
@@ -190,19 +192,18 @@ def check_modes(root: Path, allowed: set[str]) -> None:
 
 
 def head_executables(root: Path, changed: list[str]) -> set[str]:
-    """Read executable paths in one call. New paths default to non-executable."""
-    if not changed:
-        return set()
-    raw = git(root, "--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", *changed)
+    """Bound each Git argument list. New paths default to non-executable."""
     executables = set()
-    for record in raw.decode("utf-8").split("\0"):
-        if not record:
-            break
-        header, _, path = record.partition("\t")
-        if not path:
-            raise ValueError("malformed git ls-tree record")
-        if header.startswith("100755 "):
-            executables.add(path)
+    for batch in batched(changed, TREE_BATCH_SIZE):
+        raw = git(root, "--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", *batch)
+        for record in raw.decode("utf-8").split("\0"):
+            if not record:
+                break
+            header, _, path = record.partition("\t")
+            if not path:
+                raise ValueError("malformed git ls-tree record")
+            if header.startswith("100755 "):
+                executables.add(path)
     return executables
 
 

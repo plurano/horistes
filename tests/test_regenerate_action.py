@@ -191,6 +191,37 @@ def test_truncated_mode_diff(regenerate_action, monkeypatch, tmp_path, raw):
         regenerate_action.check_modes(tmp_path, {GENERATED})
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX executable bits")
+def test_executable_batches(regenerate_action, monkeypatch, tmp_path):
+    """Read every batch and refuse a new executable in the final partial batch."""
+    paths = ["a", "b", "c", "d", "new"]
+    root = checkout(tmp_path, declared="\n".join(paths))
+    for path in paths[:-1]:
+        (root / path).touch()
+    for path in ("a", "d"):
+        (root / path).chmod(0o755)
+    git(root, "add", ".")
+    git(root, "commit", "-m", "executable in each full batch")
+    for path in paths:
+        (root / path).write_bytes(b"changed")
+    git(root, "add", "-u")
+    (root / "new").chmod(0o755)
+    batches = []
+
+    def record_git(cwd, *args):
+        """Record path arguments while keeping Git inside the isolated fixture."""
+        if "ls-tree" in args:
+            assert args[:5] == ("--literal-pathspecs", "ls-tree", "-z", "HEAD", "--")
+            batches.append(args[5:])
+        return git(cwd, *args).encode()
+
+    monkeypatch.setattr(regenerate_action, "TREE_BATCH_SIZE", 2)
+    monkeypatch.setattr(regenerate_action, "git", record_git)
+    with pytest.raises(regenerate_action.RefusedError, match="changed mode: 'new'"):
+        regenerate_action.snapshot(root, set(paths))
+    assert batches == [("a", "b"), ("c", "d"), ("new",)]
+
+
 def test_truncated_mode_tree(regenerate_action, monkeypatch, tmp_path):
     """A malformed HEAD entry must not make an executable look like a new path."""
     (tmp_path / GENERATED).write_bytes(b"changed")

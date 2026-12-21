@@ -140,21 +140,34 @@ runs_on() {
 		--jq '.workflow_runs[] | "\(.id) \(.conclusion // "none") \(.head_branch) \(.head_repository.full_name)"'
 }
 
+# Scope case folding to the repository comparison, including on Bash 3.2.
+same_repository() (
+	shopt -s nocasematch
+	[[ "$1" == "$REPO" ]]
+)
+
+head_error() {
+	echo "::error title=release-pr-ci::Failure on $branch at $sha: $1" >&2
+}
+
 # Count the whole page, but only a matching run ends the poll.
 approve_runs() {
 	local row id conclusion run_branch run_repo
 	for ((row = 0; row < RUN_LIMIT; row++)); do
 		read -r id conclusion run_branch run_repo || break
 		if [[ ! "$id" =~ ^[0-9]+$ ]]; then
-			echo "error: unexpected run on $sha: $id" >&2
-			exit 1
+			head_error "unexpected run ID: $id"
+			return 1
 		fi
-		if [ "$run_branch" != "$branch" ] || [ "${run_repo,,}" != "${REPO,,}" ]; then
+		if [ "$run_branch" != "$branch" ] || ! same_repository "$run_repo"; then
 			continue
 		fi
 		matched=1
 		[ "$conclusion" = action_required ] || continue
-		forge api --method POST "repos/$REPO/actions/runs/$id/approve" > /dev/null
+		if ! forge api --method POST "repos/$REPO/actions/runs/$id/approve" > /dev/null; then
+			head_error "could not approve run $id"
+			return 1
+		fi
 		echo "Approved run $id on $branch at $sha."
 	done <<< "$1"
 	if ((row == RUN_LIMIT && !run_warned)); then
@@ -163,30 +176,34 @@ approve_runs() {
 	fi
 }
 
+poll_head() {
+	local try runs matched=0 run_warned=0
+	if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+		head_error "unexpected head"
+		return 1
+	fi
+	for ((try = 1; try <= TRIES; try++)); do
+		if runs="$(runs_on "$sha")"; then
+			if [ -n "$runs" ]; then
+				approve_runs "$runs" || return 1
+				((matched)) && return 0
+			fi
+		elif ((try == TRIES)); then
+			head_error "could not list runs after $TRIES tries"
+			return 1
+		fi
+		if [ "$try" -lt "$TRIES" ]; then
+			sleep "$WAIT" || return 1
+		fi
+	done
+	echo "::notice title=release-pr-ci late run::no pull request run on $branch at $sha after $TRIES tries; none approved here, the next release-please run approves one still waiting"
+}
+
+failed=0
 for ((head = 0; head < PR_LIMIT; head++)); do
 	read -r branch sha || break
 	[ -n "$branch" ] || break
-	if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-		echo "error: unexpected head for $branch: $sha" >&2
-		exit 1
-	fi
-	matched=0
-	run_warned=0
-	for ((try = 1; try <= TRIES; try++)); do
-		runs="$(runs_on "$sha")"
-		if [ -n "$runs" ]; then
-			approve_runs "$runs"
-		fi
-		if ((matched)); then
-			break
-		fi
-		if [ "$try" -lt "$TRIES" ]; then
-			sleep "$WAIT"
-		fi
-	done
-	if ((!matched)); then
-		echo "::notice title=release-pr-ci late run::no pull request run on $branch at $sha after $TRIES tries; none approved here, the next release-please run approves one still waiting"
-	fi
+	poll_head || failed=1
 done <<< "$HEADS"
 
 if [ -n "$missing" ]; then
@@ -200,3 +217,4 @@ if [ -z "$HEADS" ]; then
 	fi
 	echo "No open release pull request."
 fi
+exit "$failed"

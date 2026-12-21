@@ -20,6 +20,10 @@ POST = f"api --method POST repos/{REPO}/actions/runs/17/approve"
 STUB = """#!/usr/bin/env bash
 set -euo pipefail
 echo "$*" >> calls
+if [[ -f fail-request && "$*" == *"$(<fail-request)"* ]]; then
+  cat runs
+  exit 1
+fi
 answer() {
   if [[ -f "first-$1" ]]; then
     cat "first-$1"
@@ -49,6 +53,7 @@ esac
 def release(
     root: Path,
     *,
+    bash: str = "bash",
     repository: str = REPO,
     heads: str = HEAD,
     runs: str = WAITING,
@@ -72,7 +77,7 @@ def release(
         **settings,
     }
     done = subprocess.run(
-        ["bash", str(ACTION / "release-pr-ci.sh"), repository],
+        [bash, str(ACTION / "release-pr-ci.sh"), repository],
         cwd=root,
         env=env,
         text=True,
@@ -96,8 +101,17 @@ def test_approve_waiting_run(tmp_path):
     assert post == POST
 
 
-def test_repository_case_insensitive(tmp_path):
+@pytest.mark.parametrize("bash", ["bash", "/bin/bash"], ids=["default", "bash-3.2"])
+def test_repository_case_insensitive(tmp_path, bash):
     """Only the repository comparison ignores case, including both owner and name."""
+    if bash == "/bin/bash":
+        if not Path(bash).is_file():
+            pytest.skip("Bash 3.2 unavailable at /bin/bash")
+        version = subprocess.run(
+            [bash, "--version"], capture_output=True, text=True, timeout=5, check=True
+        ).stdout.splitlines()[0]
+        if " 3.2." not in version:
+            pytest.skip(f"Bash 3.2 unavailable, /bin/bash reports {version}")
     repository = "EXAMPLE/Project"
     other_branch = BRANCH.replace("main", "Main")
     waiting = WAITING.replace(REPO, "Example/PROJECT")
@@ -105,7 +119,7 @@ def test_repository_case_insensitive(tmp_path):
         f"18 action_required {BRANCH} EXAMPLE/Other\n"
         f"19 action_required {other_branch} {repository}\n{waiting}"
     )
-    done, calls = release(tmp_path, repository=repository, runs=runs)
+    done, calls = release(tmp_path, bash=bash, repository=repository, runs=runs)
     assert done.returncode == 0, done.stderr
     assert [call for call in calls if "POST" in call] == [POST.replace(REPO, repository)]
 
@@ -118,6 +132,28 @@ def test_multiple_release_heads(tmp_path):
     done, calls = release(tmp_path, heads=heads, runs=runs)
     assert done.returncode == 0, done.stderr
     assert [call for call in calls if "POST" in call] == [POST, POST.replace("/17/", "/21/")]
+
+
+@pytest.mark.parametrize("failure", ["lookup", "approval"])
+@pytest.mark.parametrize("missing", ["", BRANCH + "-absent"], ids=["listed", "missing"])
+def test_continue_after_head_failure(tmp_path, failure, missing):
+    """Exhaust failed lookups or fail one POST, then still approve the next head."""
+    other = BRANCH + "-other"
+    heads = f"{HEAD}\n{other} {'b' * 40} false"
+    runs = f"{WAITING}\n21 action_required {other} {REPO}"
+    query = f"head_sha={SHA}&"
+    (tmp_path / "fail-request").write_text(query if failure == "lookup" else POST)
+    done, calls = release(tmp_path, heads=heads, runs=runs, RELEASE_PR_EXPECTED_BRANCHES=missing)
+    assert done.returncode == 1, done.stderr
+    assert calls[-1] == POST.replace("/17/", "/21/")
+    assert "Approved run 21" in done.stdout and "Approved run 17" not in done.stdout
+    assert calls.count(POST) == int(failure == "approval")
+    assert sum(query in call for call in calls) == (2 if failure == "lookup" else 1)
+    (error,) = [line for line in done.stderr.splitlines() if line.startswith("::error")]
+    assert BRANCH in error.split() and SHA in error
+    if missing:
+        assert done.stderr.endswith(f"missing release branches after 2 tries: {missing}\n")
+    assert "::notice" not in done.stdout
 
 
 @pytest.mark.parametrize("count", [29, 30, 31])

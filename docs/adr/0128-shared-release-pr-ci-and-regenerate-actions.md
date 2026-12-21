@@ -30,9 +30,11 @@ Publish two composite actions alongside the [shared installers](0058-shared-inst
   eligible PR satisfies the wait. With `expected-branches` (up to 30
   whitespace-separated release branch names), the action processes all
   listed heads before failing with the names still missing after polling.
-  Even when branches share a commit, the action matches the commit and branch
-  exactly and ignores case only in the repository owner and name.
+  To support Bash 3.2, the action scopes `nocasematch` to the repository owner
+  and name, keeping commit and branch matches exact even on a shared commit.
   Only matching `action_required` runs receive approval.
+  If a run lookup exhausts its retries or an approval fails, the action reports
+  the branch and commit and finishes the other heads before exiting with status 1.
   A missing run produces a notice and can be approved on the next invocation.
 - [regenerate](../../actions/regenerate/action.yml) runs a consumer's ordered
   argument lists from a clean checkout. Before starting, it compares
@@ -46,8 +48,11 @@ Publish two composite actions alongside the [shared installers](0058-shared-inst
   Only changed regular files declared in `.github/generated-files` enter
   the artifact. Because the train commits only file contents, the action
   rejects staged or unstaged executable-bit changes relative to `HEAD`
-  and any new executable, including untracked files. It reserves space
-  for ZIP metadata and DEFLATE expansion within the 16 MiB download cap.
+  and any new executable, including untracked files.
+  On filesystems without executable bits, the comparison fails closed and
+  rejects changes to outputs tracked as `100755`.
+  The action reserves space for ZIP metadata and DEFLATE expansion within
+  the 16 MiB download cap.
   The [train reader](../../tools/merge_train.py) independently checks the head,
   paths, lengths and digests against the default branch's declaration.
 
