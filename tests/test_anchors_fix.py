@@ -386,7 +386,7 @@ def test_planted_base_name_is_resolved_once_for_all_reads(tree: Tree, monkeypatc
     assert invoke(root, "fix", (PIN,)) == 0
     assert calls == [
         ("rev-parse", "--verify", "--quiet", "HEAD^{commit}"),
-        ("--literal-pathspecs", "ls-tree", "--name-only", resolved[0], "--", PIN.path),
+        ("ls-tree", "--name-only", resolved[0], "--", f":(literal){PIN.path}"),
         ("show", f"{resolved[0]}:{PIN.path}"),
     ]
     assert path.read_bytes() == before.replace(b"#L2-L3", b"#L3-L4")

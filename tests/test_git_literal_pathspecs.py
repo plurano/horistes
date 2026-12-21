@@ -79,8 +79,10 @@ def _literal_at_subcommand(words: list[object]) -> bool:
 
     The last of `--literal-pathspecs` and an UNSET option wins. UNREAD stands for
     one value the scan cannot read (a helper's root, a call), STARRED for a starred
-    list of any length. At index 0 UNREAD is a helper's receiver and is skipped.
-    As the value of an option that takes one, UNREAD is one word and harmless.
+    list of any length. Helpers differ in whether a root comes first, so an unread
+    first argument is not skipped as a receiver: pass paths with a `:(literal)`
+    prefix to such helpers. As the value of an option that takes one, UNREAD is
+    one word and harmless.
     Anywhere else either may be an option, or an option that takes the next word,
     so the positions after it are unknown and the scan fails closed. A subcommand
     held in a variable after a readable head still hides a later option.
@@ -88,7 +90,7 @@ def _literal_at_subcommand(words: list[object]) -> bool:
     literal = False
     skip = False
     for index, word in enumerate(words):
-        if index == 0 and (word is UNREAD or word == "git"):
+        if index == 0 and word == "git":
             continue
         if word is STARRED or (word is UNREAD and not skip):
             return False
@@ -162,7 +164,20 @@ subprocess.run(
             '["git", "--literal-pathspecs", "ls-files", "--", *sorted(new)]\n', [], id="option"
         ),
         pytest.param(
-            '_git(root, "--literal-pathspecs", "ls-tree", "--", p)\n', [], id="helper-option"
+            'tree.git("--literal-pathspecs", "ls-tree", "--", p)\n', [], id="helper-option"
+        ),
+        pytest.param(
+            '_git(root, "--literal-pathspecs", "ls-tree", "--", p)\n',
+            [1],
+            id="planted-helper-root-unread",
+        ),
+        pytest.param(
+            'tree.git(flag, "--literal-pathspecs", "add", "--", p)\n',
+            [1],
+            id="planted-helper-unread-first",
+        ),
+        pytest.param(
+            '_git(root, "ls-tree", "--", f":(literal){p}")\n', [], id="helper-root-literal-prefix"
         ),
         pytest.param('["git", "ls-files", "--", f":(literal){name}"]\n', [], id="literal-prefix"),
         pytest.param('tree.git("add", "--", "tools/a.py")\n', [], id="plain-constant"),
