@@ -95,7 +95,7 @@ def _literal_path(node: ast.expr) -> bool:
     """A path git cannot read as magic."""
     match node:
         case ast.Constant(value=str(value)):
-            return not value.startswith(":")
+            return not value.startswith(":") or value.startswith(":(literal)")
         case ast.JoinedStr(values=[ast.Constant(value=str(head)), *_]):
             return head.startswith(":(literal)")
     return False
@@ -155,10 +155,7 @@ def _word(node: ast.expr) -> object:
 def _visible_magic(node: ast.expr) -> bool:
     """A constant path that opens with pathspec magic other than `:(literal)`."""
     return (
-        isinstance(node, ast.Constant)
-        and isinstance(node.value, str)
-        and node.value.startswith(":")
-        and not node.value.startswith(":(literal)")
+        isinstance(node, ast.Constant) and isinstance(node.value, str) and not _literal_path(node)
     )
 
 
@@ -330,6 +327,10 @@ subprocess.run(
             '["git", *opts, "add", *["--"], ":(literal)a.py"]\n', [], id="starred-separator-literal"
         ),
         pytest.param('["git", *identity, *arguments]\n', [], id="pass-through-wrapper"),
+        pytest.param('["git", "add", "--", ":(literal)a.py"]\n', [], id="literal-prefix-constant"),
+        pytest.param(
+            '["git", "add", "--", ":(glob)*.py"]\n', [1], id="planted-magic-constant-glob"
+        ),
         pytest.param(
             '["git", "--literal-pathspecs", "--attr-source", "HEAD",'
             ' "--no-literal-pathspecs", "add", "--", p]\n',
