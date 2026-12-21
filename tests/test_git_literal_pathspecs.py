@@ -76,15 +76,18 @@ def _literal_at_subcommand(words: list[str | None]) -> bool:
     """Whether literal pathspecs hold once git has read its global options.
 
     The last of `--literal-pathspecs` and an UNSET option wins. None stands for a
-    value the scan cannot read (a helper's root, a starred list); it is skipped,
-    so a subcommand held in a variable can hide a later option.
+    value the scan cannot read (a helper's root, a starred list); it may hold an
+    UNSET option, so it clears the setting (fail closed), and a subcommand held in
+    a variable can hide a later option.
     """
     literal = False
     skip = False
     for index, word in enumerate(words):
         if skip:
             skip = False
-        elif word is None or (index == 0 and word == "git"):
+        elif word is None:
+            literal = False
+        elif index == 0 and word == "git":
             continue
         elif word in {OPTION, *UNSET}:
             literal = word == OPTION
@@ -177,6 +180,16 @@ subprocess.run(
             '["git", "--literal-pathspecs", "--no-literal-pathspecs", "add", "--", p]\n',
             [1],
             id="planted-option-negated",
+        ),
+        pytest.param(
+            '["git", "--literal-pathspecs", *opts, "add", "--", p]\n',
+            [1],
+            id="planted-unread-word-after-option",
+        ),
+        pytest.param(
+            '["git", *opts, "--literal-pathspecs", "add", "--", p]\n',
+            [],
+            id="unread-word-before-option",
         ),
     ],
 )
