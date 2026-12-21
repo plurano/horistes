@@ -123,15 +123,22 @@ missing_branches() {
 
 # A pull request release-please has just opened can be missing from the list for a moment.
 pr_warned=0
+failed=0
 for ((try = 1; try <= TRIES; try++)); do
-	release_heads
-	missing="$(missing_branches)"
-	if [[ -z "$missing" && ( -n "$HEADS" || "$EXPECTED" != true ) ]]; then
+	if ! release_heads; then
+		if ((try == 1)); then
+			exit 1
+		fi
+		# HEADS and missing still describe the last successful listing.
+		echo "::error title=release-pr-ci::Could not list open release pull requests on try $try. Processing the last successful list." >&2
+		failed=1
 		break
 	fi
-	if [ "$try" -lt "$TRIES" ]; then
-		sleep "$WAIT"
+	missing="$(missing_branches)"
+	if ((try == TRIES)) || [[ -z "$missing" && ( -n "$HEADS" || "$EXPECTED" != true ) ]]; then
+		break
 	fi
+	sleep "$WAIT"
 done
 
 # Prints "ID CONCLUSION BRANCH REPOSITORY" for every pull request run on a head.
@@ -152,7 +159,7 @@ head_error() {
 
 # Count the whole page, but only a matching run ends the poll.
 approve_runs() {
-	local row id conclusion run_branch run_repo
+	local row id conclusion run_branch run_repo page_failed=0
 	for ((row = 0; row < RUN_LIMIT; row++)); do
 		read -r id conclusion run_branch run_repo || break
 		if [[ ! "$id" =~ ^[0-9]+$ ]]; then
@@ -166,7 +173,8 @@ approve_runs() {
 		[ "$conclusion" = action_required ] || continue
 		if ! forge api --method POST "repos/$REPO/actions/runs/$id/approve" > /dev/null; then
 			head_error "could not approve run $id"
-			return 1
+			page_failed=1
+			continue
 		fi
 		echo "Approved run $id on $branch at $sha."
 	done <<< "$1"
@@ -174,6 +182,7 @@ approve_runs() {
 		echo "::warning title=release-pr-ci limit::Only the first $RUN_LIMIT runs were checked for $branch at $sha. More may be pending." >&2
 		run_warned=1
 	fi
+	return "$page_failed"
 }
 
 poll_head() {
@@ -199,7 +208,6 @@ poll_head() {
 	echo "::notice title=release-pr-ci late run::no pull request run on $branch at $sha after $TRIES tries; none approved here, the next release-please run approves one still waiting"
 }
 
-failed=0
 for ((head = 0; head < PR_LIMIT; head++)); do
 	read -r branch sha || break
 	[ -n "$branch" ] || break
@@ -207,12 +215,12 @@ for ((head = 0; head < PR_LIMIT; head++)); do
 done <<< "$HEADS"
 
 if [ -n "$missing" ]; then
-	echo "error: missing release branches after $TRIES tries: $missing" >&2
+	echo "error: missing release branches after $try tries: $missing" >&2
 	exit 1
 fi
 if [ -z "$HEADS" ]; then
 	if [ "$EXPECTED" = true ]; then
-		echo "error: release-please reported a pull request, none listed after $TRIES tries" >&2
+		echo "error: release-please reported a pull request, none listed after $try tries" >&2
 		exit 1
 	fi
 	echo "No open release pull request."

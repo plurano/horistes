@@ -414,7 +414,9 @@ On Bash 3.2 and newer, the action matches the commit and branch exactly
 and ignores case only in the repository owner and name.
 It polls each PR and approves only matching runs that need approval.
 If a run lookup exhausts its retries or an approval fails, the action reports
-the branch and commit, processes the remaining PRs and exits with status 1.
+the branch and commit, finishes the remaining runs and PRs, and exits with status 1.
+If a later PR listing fails, the action stops waiting, processes the last
+successful list, reports any missing branches and exits with status 1.
 A missing run produces a notice after the last attempt. The action warns once
 when the list reaches 30 labeled PRs and once per head that reaches 100 runs.
 

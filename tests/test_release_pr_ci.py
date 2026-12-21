@@ -3,6 +3,7 @@
 """Exercise the release action with only the local GH_BIN stand-in."""
 
 import os
+import re
 import subprocess
 from pathlib import Path
 
@@ -34,7 +35,7 @@ answer() {
 }
 case "$1 $2" in
   'pr list')
-    if [[ -s failure ]]; then
+    if [[ -s failure && ! -f first-heads ]]; then
       cat failure >&2
       if [[ ! -e permanent ]]; then
         : > failure
@@ -53,7 +54,6 @@ esac
 def release(
     root: Path,
     *,
-    bash: str = "bash",
     repository: str = REPO,
     heads: str = HEAD,
     runs: str = WAITING,
@@ -77,7 +77,7 @@ def release(
         **settings,
     }
     done = subprocess.run(
-        [bash, str(ACTION / "release-pr-ci.sh"), repository],
+        ["bash", str(ACTION / "release-pr-ci.sh"), repository],
         cwd=root,
         env=env,
         text=True,
@@ -101,17 +101,41 @@ def test_approve_waiting_run(tmp_path):
     assert post == POST
 
 
-@pytest.mark.parametrize("bash", ["bash", "/bin/bash"], ids=["default", "bash-3.2"])
-def test_repository_case_insensitive(tmp_path, bash):
+@pytest.mark.parametrize(
+    "syntax",
+    [
+        "${name,,}",
+        "${name^^}",
+        "${name,}",
+        "${name^}",
+        "declare -A",
+        "local -A",
+        "mapfile",
+        "readarray",
+        "&>>",
+        "|&",
+        "${arr[-1]}",
+        "declare -n",
+        "local -n",
+        "${name@Q}",
+    ],
+)
+def test_bash_32_syntax(tmp_path, syntax):
+    """Reject newer Bash constructs and detect each one in a temporary script copy."""
+    newer_bash = re.compile(
+        r"\$\{\w+(?:\[[^\]\n]+\])?[,^@]|\$\{\w+\[\s*-\d+\s*\]"
+        r"|\b(?:declare|local)\s+-[a-zA-Z]*[An]|\b(?:mapfile|readarray)\b|&>>|\|&"
+    )
+    script = ACTION / "release-pr-ci.sh"
+    source = script.read_text(encoding="utf-8")
+    assert not newer_bash.search(source)
+    planted = tmp_path / script.name
+    planted.write_text(f"{source}\n{syntax}\n", encoding="utf-8")
+    assert newer_bash.search(planted.read_text(encoding="utf-8"))
+
+
+def test_repository_case_insensitive(tmp_path):
     """Only the repository comparison ignores case, including both owner and name."""
-    if bash == "/bin/bash":
-        if not Path(bash).is_file():
-            pytest.skip("Bash 3.2 unavailable at /bin/bash")
-        version = subprocess.run(
-            [bash, "--version"], capture_output=True, text=True, timeout=5, check=True
-        ).stdout.splitlines()[0]
-        if " 3.2." not in version:
-            pytest.skip(f"Bash 3.2 unavailable, /bin/bash reports {version}")
     repository = "EXAMPLE/Project"
     other_branch = BRANCH.replace("main", "Main")
     waiting = WAITING.replace(REPO, "Example/PROJECT")
@@ -119,7 +143,7 @@ def test_repository_case_insensitive(tmp_path, bash):
         f"18 action_required {BRANCH} EXAMPLE/Other\n"
         f"19 action_required {other_branch} {repository}\n{waiting}"
     )
-    done, calls = release(tmp_path, bash=bash, repository=repository, runs=runs)
+    done, calls = release(tmp_path, repository=repository, runs=runs)
     assert done.returncode == 0, done.stderr
     assert [call for call in calls if "POST" in call] == [POST.replace(REPO, repository)]
 
@@ -132,6 +156,17 @@ def test_multiple_release_heads(tmp_path):
     done, calls = release(tmp_path, heads=heads, runs=runs)
     assert done.returncode == 0, done.stderr
     assert [call for call in calls if "POST" in call] == [POST, POST.replace("/17/", "/21/")]
+
+
+def test_continue_after_failed_approval_on_same_head(tmp_path):
+    """A failed POST must not strand the next waiting run on the same head."""
+    (tmp_path / "fail-request").write_text(POST, encoding="utf-8")
+    done, calls = release(tmp_path, runs=f"{WAITING}\n21 action_required {BRANCH} {REPO}")
+    assert done.returncode == 1
+    assert [call for call in calls if "POST" in call] == [POST, POST.replace("/17/", "/21/")]
+    assert "Approved run 21" in done.stdout and "Approved run 17" not in done.stdout
+    error = f"Failure on {BRANCH} at {SHA}: could not approve run 17"
+    assert f"::error title=release-pr-ci::{error}" in done.stderr
 
 
 @pytest.mark.parametrize("failure", ["lookup", "approval"])
@@ -271,6 +306,27 @@ def test_approve_before_reporting_missing_branch(tmp_path):
     assert done.returncode == 1
     assert done.stderr.strip() == f"error: missing release branches after 2 tries: {missing}"
     assert calls[0] == calls[1] and calls[-1] == POST
+
+
+def test_approve_last_good_heads_after_listing_failure(tmp_path):
+    """Stop discovery after exhausted retries, process known heads and report missing names."""
+    missing = BRANCH + "-new"
+    (tmp_path / "first-heads").write_text(HEAD, encoding="utf-8")
+    (tmp_path / "permanent").touch()
+    done, calls = release(
+        tmp_path,
+        failure="HTTP 503",
+        RELEASE_PR_CI_TRIES="3",
+        RELEASE_PR_EXPECTED_BRANCHES=f"{BRANCH} {missing}",
+    )
+    assert done.returncode == 1
+    assert len(calls) == 6 and calls[:4] == [calls[0]] * 4
+    assert calls[4].startswith(f"api repos/{REPO}/actions/runs?event=pull_request&head_sha={SHA}&")
+    assert calls[5] == POST
+    assert "Approved run 17" in done.stdout
+    error = "Could not list open release pull requests on try 2"
+    assert f"::error title=release-pr-ci::{error}" in done.stderr
+    assert done.stderr.endswith(f"missing release branches after 2 tries: {missing}\n")
 
 
 def test_full_pr_pages_warn_once(tmp_path):

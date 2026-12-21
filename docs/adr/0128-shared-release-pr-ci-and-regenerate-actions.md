@@ -34,7 +34,11 @@ Publish two composite actions alongside the [shared installers](0058-shared-inst
   and name, keeping commit and branch matches exact even on a shared commit.
   Only matching `action_required` runs receive approval.
   If a run lookup exhausts its retries or an approval fails, the action reports
-  the branch and commit and finishes the other heads before exiting with status 1.
+  the branch and commit and finishes the remaining runs on the page and the
+  other heads before exiting with status 1.
+  A failed initial PR listing stops the action immediately, while a later
+  failure ends the wait and preserves the last successful list for approvals
+  and missing-branch reporting before the action exits with status 1.
   A missing run produces a notice and can be approved on the next invocation.
 - [regenerate](../../actions/regenerate/action.yml) runs a consumer's ordered
   argument lists from a clean checkout. Before starting, it compares
