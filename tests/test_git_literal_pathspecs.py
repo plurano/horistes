@@ -24,6 +24,7 @@ import ast
 import re
 from pathlib import Path
 
+import ciwf
 import pytest
 from conftest import ROOT
 
@@ -257,3 +258,13 @@ def test_tree_passes_paths_literally() -> None:
         f"add {OPTION} before the git subcommand, or a :(literal) prefix: "
         + ", ".join(findings[:MAX_FINDINGS])
     )
+
+
+@pytest.mark.parametrize("name", sorted(ciwf.PATHSPEC_ENV))
+def test_git_env_drops_inherited_pathspec_settings(monkeypatch, name: str) -> None:
+    """Planted: an exported pathspec setting never reaches the `:(literal)` git calls."""
+    monkeypatch.setenv(name, "1")
+    monkeypatch.setenv("HORISTES_UNRELATED", "kept")
+    env = ciwf.git_env()
+    assert name not in env
+    assert env["HORISTES_UNRELATED"] == "kept"

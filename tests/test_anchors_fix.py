@@ -434,3 +434,13 @@ def test_planted_magic_pin_path_reads_no_history(tree: Tree) -> None:
     oid = anchors._base_oid(root, "main")
     assert anchors._historical_lines(root, oid, "tools/a.py", "main") == ["one", "two"]
     assert anchors._historical_lines(root, oid, ":(literal)tools/a.py", "main") == []
+
+
+@pytest.mark.parametrize("name", ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS"])
+def test_planted_inherited_pathspec_env_keeps_history(tree: Tree, monkeypatch, name: str) -> None:
+    """Planted: an exported pathspec setting cannot hide a pin's history."""
+    root = repository(tree, "one\ntwo\n", "{}\n")
+    oid = anchors._base_oid(root, "main")
+    monkeypatch.setenv(name, "1")
+    assert anchors._historical_lines(root, oid, "tools/a.py", "main") == ["one", "two"]
+    assert anchors._historical_lines(root, oid, ":(literal)tools/a.py", "main") == []
