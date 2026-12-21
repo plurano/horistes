@@ -165,7 +165,7 @@ def test_discovery_scope(
     """Other tracked formats stay outside discovery and the job says so once."""
     names = ("App.deps.json", "packages.App.lock.json", "Cargo.lock", "yarn.lock")
     checkout.write(dict.fromkeys(names, "unread"))
-    checkout.git("add", "--", *names)
+    checkout.git("--literal-pathspecs", "add", "--", *names)
     assert (
         osv_scan.scan(
             offline_scanner, checkout.root, Path("absent.toml"), ["requirements/tools.txt"], TODAY
@@ -211,7 +211,7 @@ def test_tracked_lock_names_and_vendored_paths(checkout: Tree) -> None:
         "line\nbreak/requirements.txt",
     )
     checkout.write(dict.fromkeys(paths, "planted"))
-    checkout.git("add", "--", *paths)
+    checkout.git("--literal-pathspecs", "add", "--", *paths)
     locks = ["requirements.txt:requirements/tools.txt"]
     with pytest.raises(osv_locks.ScanError, match="unlisted") as caught:
         osv_scan.scan(stub(checkout.root), checkout.root, Path("absent.toml"), locks, TODAY)
@@ -248,7 +248,7 @@ def test_requirements_paths_share_discovery_and_parsing(checkout: Tree) -> None:
     """Discover each path and check its version even without a parser prefix."""
     names = ("dev-requirements.txt", "requirements-dev.txt", "requirements/x.txt")
     checkout.write(dict.fromkeys(names, "demo==1\n"))
-    checkout.git("add", "--", *names)
+    checkout.git("--literal-pathspecs", "add", "--", *names)
     with pytest.raises(osv_locks.ScanError, match="unlisted") as caught:
         osv_locks.require_listed_locks(
             [osv_locks.Lockfile(checkout.root / "requirements/tools.txt")]

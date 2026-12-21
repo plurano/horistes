@@ -185,7 +185,7 @@ def test_preserve_executable_and_add_regular_file(tmp_path):
 )
 def test_truncated_mode_diff(regenerate_action, monkeypatch, tmp_path, raw):
     """A missing path or mode is a Git output error, even with a trailing NUL."""
-    monkeypatch.setattr(regenerate_action, "git", lambda *_: raw)
+    monkeypatch.setattr(regenerate_action, "git", lambda *_, root: raw)
     with pytest.raises(ValueError, match="git diff"):
         regenerate_action.check_modes(tmp_path, {GENERATED})
 
@@ -207,12 +207,12 @@ def test_executable_batches(regenerate_action, monkeypatch, tmp_path):
     (root / "new").chmod(0o755)
     batches = []
 
-    def record_git(cwd, *args):
+    def record_git(*args, root):
         """Record path arguments while keeping Git inside the isolated fixture."""
         if "ls-tree" in args:
             assert args[:5] == ("--literal-pathspecs", "ls-tree", "-z", "HEAD", "--")
             batches.append(args[5:])
-        return git(cwd, *args).encode()
+        return git(root, *args).encode()
 
     monkeypatch.setattr(regenerate_action, "TREE_BATCH_SIZE", 2)
     monkeypatch.setattr(regenerate_action, "git", record_git)
@@ -226,7 +226,9 @@ def test_truncated_mode_tree(regenerate_action, monkeypatch, tmp_path):
     (tmp_path / GENERATED).write_bytes(b"changed")
     raw = b"100755 blob abcdef0\0"
     monkeypatch.setattr(regenerate_action, "status", lambda _: f" M {GENERATED}\0".encode())
-    monkeypatch.setattr(regenerate_action, "git", lambda *args: raw if "ls-tree" in args else b"")
+    monkeypatch.setattr(
+        regenerate_action, "git", lambda *args, root: raw if "ls-tree" in args else b""
+    )
     with pytest.raises(ValueError, match="git ls-tree"):
         regenerate_action.snapshot(tmp_path, {GENERATED})
 
