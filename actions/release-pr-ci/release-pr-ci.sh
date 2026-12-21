@@ -133,18 +133,6 @@ for ((try = 1; try <= TRIES; try++)); do
 		sleep "$WAIT"
 	fi
 done
-if [ -n "$missing" ]; then
-	echo "error: missing release branches after $TRIES tries: $missing" >&2
-	exit 1
-fi
-if [ -z "$HEADS" ]; then
-	if [ "$EXPECTED" = true ]; then
-		echo "error: release-please reported a pull request, none listed after $TRIES tries" >&2
-		exit 1
-	fi
-	echo "No open release pull request."
-	exit 0
-fi
 
 # Prints "ID CONCLUSION BRANCH REPOSITORY" for every pull request run on a head.
 runs_on() {
@@ -161,7 +149,7 @@ approve_runs() {
 			echo "error: unexpected run on $sha: $id" >&2
 			exit 1
 		fi
-		if [ "$run_branch" != "$branch" ] || [ "$run_repo" != "$REPO" ]; then
+		if [ "$run_branch" != "$branch" ] || [ "${run_repo,,}" != "${REPO,,}" ]; then
 			continue
 		fi
 		matched=1
@@ -177,6 +165,7 @@ approve_runs() {
 
 for ((head = 0; head < PR_LIMIT; head++)); do
 	read -r branch sha || break
+	[ -n "$branch" ] || break
 	if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
 		echo "error: unexpected head for $branch: $sha" >&2
 		exit 1
@@ -199,3 +188,15 @@ for ((head = 0; head < PR_LIMIT; head++)); do
 		echo "::notice title=release-pr-ci late run::no pull request run on $branch at $sha after $TRIES tries; none approved here, the next release-please run approves one still waiting"
 	fi
 done <<< "$HEADS"
+
+if [ -n "$missing" ]; then
+	echo "error: missing release branches after $TRIES tries: $missing" >&2
+	exit 1
+fi
+if [ -z "$HEADS" ]; then
+	if [ "$EXPECTED" = true ]; then
+		echo "error: release-please reported a pull request, none listed after $TRIES tries" >&2
+		exit 1
+	fi
+	echo "No open release pull request."
+fi

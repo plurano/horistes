@@ -27,11 +27,12 @@ Publish two composite actions alongside the [shared installers](0058-shared-inst
   caller's repository. It warns once per invocation when the list reaches
   30 labeled PRs and once per head that reaches 100 runs.
   The author varies with the release token. With `expected: true`, any
-  eligible PR satisfies the wait. An optional `expected-branches` list of
-  up to 30 whitespace-separated release branch names requires every named
-  PR to appear and reports missing names on failure. Run polling continues
-  until the commit, branch and repository all match, even when branches
-  share a commit. Only matching `action_required` runs receive approval.
+  eligible PR satisfies the wait. With `expected-branches` (up to 30
+  whitespace-separated release branch names), the action processes all
+  listed heads before failing with the names still missing after polling.
+  Even when branches share a commit, the action matches the commit and branch
+  exactly and ignores case only in the repository owner and name.
+  Only matching `action_required` runs receive approval.
   A missing run produces a notice and can be approved on the next invocation.
 - [regenerate](../../actions/regenerate/action.yml) runs a consumer's ordered
   argument lists from a clean checkout. Before starting, it compares

@@ -49,6 +49,7 @@ esac
 def release(
     root: Path,
     *,
+    repository: str = REPO,
     heads: str = HEAD,
     runs: str = WAITING,
     failure: str = "",
@@ -71,7 +72,7 @@ def release(
         **settings,
     }
     done = subprocess.run(
-        ["bash", str(ACTION / "release-pr-ci.sh"), REPO],
+        ["bash", str(ACTION / "release-pr-ci.sh"), repository],
         cwd=root,
         env=env,
         text=True,
@@ -93,6 +94,20 @@ def test_approve_waiting_run(tmp_path):
     assert "--author" not in listing
     assert query.startswith(f"api repos/{REPO}/actions/runs?event=pull_request&head_sha={SHA}&")
     assert post == POST
+
+
+def test_repository_case_insensitive(tmp_path):
+    """Only the repository comparison ignores case, including both owner and name."""
+    repository = "EXAMPLE/Project"
+    other_branch = BRANCH.replace("main", "Main")
+    waiting = WAITING.replace(REPO, "Example/PROJECT")
+    runs = (
+        f"18 action_required {BRANCH} EXAMPLE/Other\n"
+        f"19 action_required {other_branch} {repository}\n{waiting}"
+    )
+    done, calls = release(tmp_path, repository=repository, runs=runs)
+    assert done.returncode == 0, done.stderr
+    assert [call for call in calls if "POST" in call] == [POST.replace(REPO, repository)]
 
 
 def test_multiple_release_heads(tmp_path):
@@ -206,7 +221,20 @@ def test_named_heads_missing(tmp_path):
     assert done.returncode == 1 and "after 2 tries" in done.stderr
     assert missing in done.stderr.split() and fork in done.stderr.split()
     assert BRANCH not in done.stderr.split()
-    assert len(calls) == 2 and calls[0] == calls[1]
+    assert calls[0] == calls[1]
+    assert [call for call in calls if "POST" in call] == [POST]
+    assert f"no pull request run on {missing}-extra " in done.stdout
+
+
+def test_approve_before_reporting_missing_branch(tmp_path):
+    """A missing expected branch must not leave the listed head waiting for approval."""
+    missing = BRANCH + "-new"
+    done, calls = release(
+        tmp_path, RELEASE_PR_EXPECTED="true", RELEASE_PR_EXPECTED_BRANCHES=f"{BRANCH} {missing}"
+    )
+    assert done.returncode == 1
+    assert done.stderr.strip() == f"error: missing release branches after 2 tries: {missing}"
+    assert calls[0] == calls[1] and calls[-1] == POST
 
 
 def test_full_pr_pages_warn_once(tmp_path):

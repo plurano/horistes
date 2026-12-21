@@ -535,28 +535,37 @@ class FakeProcess:
         self.killed = True
 
 
-@pytest.mark.parametrize(
-    ("pid", "groups", "group_kill"),
-    [
-        ("own", True, False),
-        (1, True, False),
-        (0, True, False),
-        (True, True, False),
-        ("12345", True, False),
-        (424242, False, False),
-        (424242, True, True),
-    ],
-)
-def test_stop_guards_group_kill(monkeypatch, pid, groups, group_kill):
-    """The group kill never reaches pid 0/1, a non-int pid or this process's own group."""
+@pytest.fixture
+def regenerate_action():
+    """Load a fresh action module so each test can isolate its process APIs."""
     spec = importlib.util.spec_from_file_location("regenerate_action", SCRIPT)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    return module
+
+
+def test_stop_without_process_groups(regenerate_action):
+    """Without group support, stop must kill the child without consulting POSIX APIs."""
+    regenerate_action.os = object()
+    regenerate_action.signal = object()
+    process = FakeProcess(424242)
+    regenerate_action.stop(process, groups=False)
+    assert process.killed
+
+
+@pytest.mark.skipif(not hasattr(os, "killpg"), reason="requires POSIX process groups")
+@pytest.mark.parametrize(
+    ("pid", "group_kill"),
+    [("own", False), (1, False), (0, False), (True, False), ("12345", False), (424242, True)],
+)
+def test_stop_guards_group_kill(regenerate_action, monkeypatch, pid, group_kill):
+    """The group kill never reaches pid 0/1, a non-int pid or this process's own group."""
+    module = regenerate_action
     signalled = []
     monkeypatch.setattr(module.os, "killpg", lambda target, sig: signalled.append((target, sig)))
     monkeypatch.setattr(module.os, "getpgrp", lambda: 777)
     process = FakeProcess(777 if pid == "own" else pid)
-    module.stop(process, groups)
+    module.stop(process, groups=True)
     if group_kill:
         assert signalled == [(424242, module.signal.SIGKILL)] and not process.killed
     else:

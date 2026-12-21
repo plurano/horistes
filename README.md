@@ -393,8 +393,9 @@ After the `release-please` job, run this step in a dependent job with
 
 With `expected: true`, any eligible PR satisfies the wait. To wait for specific
 PRs, pass up to 30 whitespace-separated `release-please--` branch names in
-`expected-branches`. The action fails after `tries` and lists any names still
-missing, even when `expected` is false.
+`expected-branches`. If any names are still missing after `tries`, the action
+processes the listed PRs first, then fails and lists the missing names even
+when `expected` is false.
 
 The [reusable workflow](.github/workflows/release-please.yml) exposes only
 `prs_created`. If your job calls release-please directly with step ID `release`,
@@ -409,10 +410,11 @@ For a single PR, a job that forwards `steps.release.outputs.pr` as `pr` can
 use `${{ fromJSON(needs.release-please.outputs.pr || '{}').headBranchName }}`
 instead.
 
-For each PR, polling continues until a run matches its commit, branch and
-repository, then approves only runs awaiting approval. A missing run produces
-a notice after the last attempt. The action warns once when the list reaches
-30 labeled PRs and once per head that reaches 100 runs.
+For each PR, the action polls until a run matches the commit and branch
+exactly and the repository owner and name case-insensitively, then approves
+only matching runs that need approval.
+A missing run produces a notice after the last attempt. The action warns once
+when the list reaches 30 labeled PRs and once per head that reaches 100 runs.
 
 For regeneration, check out the dependency branch at the push SHA with
 `persist-credentials: false` in a separate `contents: read` job. The action
