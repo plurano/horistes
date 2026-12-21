@@ -30,7 +30,8 @@ from conftest import ROOT
 PY_DIRS = ("tools", "tests", ".config", "hooks", "apps", "actions")
 HELPER = re.compile(r"(?:^|_)git$")
 OPTION = "--literal-pathspecs"
-STARRED = "*"  # stands for a starred list in a git argument list
+UNREAD = object()  # one argument the scan cannot read; equals no real argument
+STARRED = object()  # a starred list of any length
 # Options after which git no longer reads paths literally: the negation, and
 # the other magic settings git refuses next to literal (fail closed).
 UNSET = {"--no-literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs"}
@@ -73,38 +74,42 @@ def _literal_path(node: ast.expr) -> bool:
     return False
 
 
-def _literal_at_subcommand(words: list[str | None]) -> bool:
+def _literal_at_subcommand(words: list[object]) -> bool:
     """Whether literal pathspecs hold once git has read its global options.
 
-    The last of `--literal-pathspecs` and an UNSET option wins. None stands for one
-    value the scan cannot read (a helper's root, a call), STARRED for a starred list
-    of any length. Either may hold an UNSET option, so it clears the setting (fail
-    closed); as the value of an option that takes one, only STARRED clears it, as
-    it can add words. A subcommand held in a variable can hide a later option.
+    The last of `--literal-pathspecs` and an UNSET option wins. UNREAD stands for
+    one value the scan cannot read (a helper's root, a call), STARRED for a starred
+    list of any length. At index 0 UNREAD is a helper's receiver and is skipped.
+    As the value of an option that takes one, UNREAD is one word and harmless.
+    Anywhere else either may be an option, or an option that takes the next word,
+    so the positions after it are unknown and the scan fails closed. A subcommand
+    held in a variable after a readable head still hides a later option.
     """
     literal = False
     skip = False
     for index, word in enumerate(words):
+        if index == 0 and (word is UNREAD or word == "git"):
+            continue
+        if word is STARRED or (word is UNREAD and not skip):
+            return False
         if skip:
             skip = False
-            literal = literal and word != STARRED
-        elif word is None or word == STARRED:
-            literal = False
-        elif index == 0 and word == "git":
-            continue
         elif word in {OPTION, *UNSET}:
             literal = word == OPTION
         elif word in GLOBAL_WITH_ARGUMENT:
             skip = True
-        elif not word.startswith("-"):
+        elif not str(word).startswith("-"):
             break
     return literal
 
 
-def _word(node: ast.expr) -> str | None:
+def _word(node: ast.expr) -> object:
+    """A constant string as itself, a starred list as STARRED, anything else as UNREAD."""
     if isinstance(node, ast.Starred):
         return STARRED
-    return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
+    if isinstance(node, ast.Constant) and isinstance(node.value, str):
+        return node.value
+    return UNREAD
 
 
 def python_findings(source: str) -> list[int]:
@@ -203,8 +208,23 @@ subprocess.run(
         ),
         pytest.param(
             '["git", *opts, "--literal-pathspecs", "add", "--", p]\n',
+            [1],
+            id="planted-starred-before-option",
+        ),
+        pytest.param(
+            '["git", flag, "--literal-pathspecs", "add", "--", p]\n',
+            [1],
+            id="planted-unread-word-before-option",
+        ),
+        pytest.param(
+            '["git", "--namespace", *extra, "--literal-pathspecs", "add", "--", p]\n',
+            [1],
+            id="planted-starred-shifts-option",
+        ),
+        pytest.param(
+            '["git", "--literal-pathspecs", "--namespace", "*", "add", "--", p]\n',
             [],
-            id="unread-word-before-option",
+            id="constant-star-option-value",
         ),
     ],
 )
