@@ -120,8 +120,12 @@ def declared_paths(root: Path) -> set[str]:
     return paths
 
 
-def git(root: Path, *args: str) -> bytes:
-    """Read Git output without quoting, trimming or translating filenames."""
+def git(*args: str, root: Path) -> bytes:
+    """Read Git output without quoting, trimming or translating filenames.
+
+    `root` is keyword-only, so global options keep the first place in every call,
+    where the literal-pathspec scan can read them.
+    """
     return subprocess.run(
         ["git", *args], cwd=root, stdout=subprocess.PIPE, timeout=60, check=True
     ).stdout
@@ -129,7 +133,7 @@ def git(root: Path, *args: str) -> bytes:
 
 def status(root: Path) -> bytes:
     """List individual new files even in a wholly untracked directory."""
-    return git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    return git("status", "--porcelain=v1", "-z", "--untracked-files=all", root=root)
 
 
 def check_ignored(root: Path, allowed: set[str]) -> None:
@@ -178,7 +182,9 @@ def check_modes(root: Path, allowed: set[str]) -> None:
     # Disabling rename detection gives one path per raw record. Check both
     # diffs so staging a mode change cannot hide it from the worktree diff.
     for options in ((), ("--cached",)):
-        raw = git(root, "-c", "core.filemode=true", "diff", "--raw", "--no-renames", "-z", *options)
+        raw = git(
+            "-c", "core.filemode=true", "diff", "--raw", "--no-renames", "-z", *options, root=root
+        )
         records = iter(raw.decode("utf-8").split("\0"))
         for header in records:
             if not header:
@@ -195,7 +201,7 @@ def head_executables(root: Path, changed: list[str]) -> set[str]:
     """Bound each Git argument list. New paths default to non-executable."""
     executables = set()
     for batch in batched(changed, TREE_BATCH_SIZE):
-        raw = git(root, "--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", *batch)
+        raw = git("--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", *batch, root=root)
         for record in raw.decode("utf-8").split("\0"):
             if not record:
                 break
@@ -323,9 +329,9 @@ def write_artifact(out: Path, head: str, files: dict[str, bytes]) -> None:
 
 def checkout_head(root: Path, expect_head: str | None) -> str:
     """Verify the checkout matches the commit used to name the artifact."""
-    if git(root, "rev-parse", "--show-prefix").rstrip(b"\n"):
+    if git("rev-parse", "--show-prefix", root=root).rstrip(b"\n"):
         raise ValueError(f"--root must be the repository root: {root}")
-    head = git(root, "rev-parse", "HEAD").decode("ascii").strip()
+    head = git("rev-parse", "HEAD", root=root).decode("ascii").strip()
     if not re.fullmatch("[0-9a-f]{40}", head):
         raise ValueError(f"invalid git HEAD: {head!r}")
     if expect_head is not None:
@@ -353,7 +359,7 @@ def write(
     files = generate(root, commands, passes, allowed)
     check_ignored(root, allowed)
     check_output(out)
-    if git(root, "rev-parse", "HEAD").decode("ascii").strip() != head:
+    if git("rev-parse", "HEAD", root=root).decode("ascii").strip() != head:
         raise RefusedError("HEAD changed during regeneration")
     if not files:
         return "nothing to regenerate"
