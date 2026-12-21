@@ -11,7 +11,9 @@ an f-string that opens with `:(literal)`, or the list holds the
 `--no-literal-pathspecs`. Global options are read from an allow-list: an option
 the scan does not know, or an argument it cannot read before the subcommand,
 may take the next word, so the call fails closed and every `--` after it may
-start the paths. A git argument list is a list or tuple literal that
+start the paths. With no constant `--`, a starred list may hide one: a
+constant path after it that shows magic other than `:(literal)` is flagged.
+A git argument list is a list or tuple literal that
 starts with "git", or the arguments of a call to `git` or a `*_git` helper.
 The scan can miss argument lists built in steps, helpers named any other way,
 constants bound to names, and a subcommand held in a variable.
@@ -150,12 +152,37 @@ def _word(node: ast.expr) -> object:
     return UNREAD
 
 
+def _visible_magic(node: ast.expr) -> bool:
+    """A constant path that opens with pathspec magic other than `:(literal)`."""
+    return (
+        isinstance(node, ast.Constant)
+        and isinstance(node.value, str)
+        and node.value.startswith(":")
+        and not node.value.startswith(":(literal)")
+    )
+
+
+def _hidden_separator_lines(elts: list[ast.expr], words: list[object]) -> list[int]:
+    """With no constant `--`, a starred list may hold one: flag visible magic after it.
+
+    Unread paths there stay unchecked; a pass-through wrapper shows none.
+    """
+    starred = next((index for index, word in enumerate(words) if word is STARRED), None)
+    if starred is None:
+        return []
+    return [node.lineno for node in elts[starred + 1 :] if _visible_magic(node)]
+
+
 def python_findings(source: str) -> list[int]:
     """Lines of git argument lists that pass a magic-readable path after `--`."""
     lines = []
     for elts in _argument_lists(ast.parse(source)):
-        literal, end = _walk([_word(node) for node in elts])
-        if literal or end is None:
+        words = [_word(node) for node in elts]
+        literal, end = _walk(words)
+        if literal:
+            continue
+        if end is None:
+            lines.extend(_hidden_separator_lines(elts, words))
             continue
         paths = elts[end + 1 :]
         lines.extend(node.lineno for node in paths if not _literal_path(node))
@@ -289,6 +316,20 @@ subprocess.run(
         pytest.param(
             '["git", *["diff"], "-C", "--", p]\n', [1], id="planted-starred-subcommand-separator"
         ),
+        pytest.param(
+            '["git", *opts, "add", *["--"], ":(glob)*.py"]\n',
+            [1],
+            id="planted-starred-separator-magic",
+        ),
+        pytest.param(
+            '["git", "--unknown-global", "add", *["--"], ":(glob)*.py"]\n',
+            [1],
+            id="planted-unknown-option-starred-separator",
+        ),
+        pytest.param(
+            '["git", *opts, "add", *["--"], ":(literal)a.py"]\n', [], id="starred-separator-literal"
+        ),
+        pytest.param('["git", *identity, *arguments]\n', [], id="pass-through-wrapper"),
         pytest.param(
             '["git", "--literal-pathspecs", "--attr-source", "HEAD",'
             ' "--no-literal-pathspecs", "add", "--", p]\n',
