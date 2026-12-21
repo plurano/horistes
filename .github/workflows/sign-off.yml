@@ -1,8 +1,9 @@
 # SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
 ---
-# Sign-off (reusable): judge every pull-request commit against its author's
-# name and email, with bot and clean merge exemptions (ADR-0095).
+# Sign-off (reusable) checks each pull-request commit for tool credit and
+# matches sign-offs to the author's name and email (ADR-0095, ADR-0129).
+# Bot and clean merge exemptions apply only to sign-offs.
 # The self-test proves acceptance and refusal before the caller is judged.
 # The check is reported as "<calling job> / Sign-off".
 name: Sign-off
@@ -46,7 +47,7 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
 
-      - name: Check out the sign-off judge
+      - name: Check out the commit message judge
         if: github.event.pull_request.draft != true
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -58,7 +59,7 @@ jobs:
             tools/commit_message.py
           sparse-checkout-cone-mode: false
 
-      - name: Self-test sign-off on planted commits
+      - name: Test sign-off and credit rules on planted commits
         if: github.event.pull_request.draft != true
         run: python3 -I -B sign-off-source/tools/commit_message.py self-test
 
@@ -66,7 +67,7 @@ jobs:
       # head as parent 2. Parent 1..parent 2 excludes base-branch commits taken
       # by a merge, whatever base the event recorded. The expected-head check
       # refuses a checkout that is not this event's merge.
-      - name: Judge pull-request sign-offs
+      - name: Judge pull-request sign-offs and credit
         if: github.event_name == 'pull_request' && github.event.pull_request.draft != true
         env:
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
@@ -74,6 +75,6 @@ jobs:
           python3 -I -B sign-off-source/tools/commit_message.py
           range --merge HEAD --expect-head "$HEAD_SHA"
 
-      - name: Report sign-offs are judged on the pull request
+      - name: Report when pull-request commits are checked
         if: github.event_name != 'pull_request'
         run: echo "::notice::Commit sign-offs are judged on the pull request."

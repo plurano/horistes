@@ -164,9 +164,10 @@ def tree_commit(repo, message=CLEAN, parents=(), **identity):
 
 
 def sign_off_range(tmp_path):
+    """Put one wrong-name sign-off between two clean commits."""
     repo = git_repo(tmp_path)
     base = tree_commit(repo)
-    good = tree_commit(repo, CLEAN + CO_AUTHOR + "\n", (base,))
+    good = tree_commit(repo, CLEAN, (base,))
     bad = tree_commit(repo, CLEAN.replace("A Person <", "Other Person <"), (good,))
     head = tree_commit(repo, CLEAN, (bad,))
     commit_message.git(repo, "update-ref", "HEAD", head, env=commit_message.ALONE)
@@ -174,8 +175,9 @@ def sign_off_range(tmp_path):
 
 
 def test_sign_off_range_only_refuses_planted_commit(tmp_path):
+    """Only the commit with the wrong signer name fails."""
     repo, base, _, bad, head = sign_off_range(tmp_path)
-    assert commit_message.sign_offs_refused(repo, base, head) == {
+    assert commit_message.range_refused(repo, base, head) == {
         bad: [
             (
                 "sign-off Other Person <person@example.org> is not the author "
@@ -186,16 +188,18 @@ def test_sign_off_range_only_refuses_planted_commit(tmp_path):
 
 
 def test_sign_off_range_explicit_head_without_checkout(tmp_path):
+    """Judging an earlier head leaves the checkout alone."""
     repo, base, good, _, head = sign_off_range(tmp_path)
-    assert commit_message.sign_offs_refused(repo, base, good) == {}
+    assert commit_message.range_refused(repo, base, good) == {}
     assert commit_message.git(repo, "rev-parse", "HEAD").strip() == head
 
 
 def test_sign_off_range_matches_author_only(tmp_path):
+    """The committer's sign-off cannot stand in for the author's."""
     repo = git_repo(tmp_path)
     base = tree_commit(repo)
     head = tree_commit(repo, parents=(base,), GIT_AUTHOR_NAME="Other Person")
-    assert commit_message.sign_offs_refused(repo, base, head) == {
+    assert commit_message.range_refused(repo, base, head) == {
         head: [
             (
                 "sign-off A Person <person@example.org> is not the author "
@@ -205,28 +209,71 @@ def test_sign_off_range_matches_author_only(tmp_path):
     }
 
 
+def test_range_refuses_co_author(tmp_path):
+    """A matching sign-off leaves only the forbidden trailer finding."""
+    repo = git_repo(tmp_path)
+    base = tree_commit(repo)
+    head = tree_commit(repo, PLANTED, (base,))
+    assert commit_message.range_refused(repo, base, head) == {head: ["trailer Co-authored-by"]}
+
+
+def test_range_refuses_generated_body_line(tmp_path):
+    """A credit line in the body fails even with a clean trailer block."""
+    repo = git_repo(tmp_path)
+    base = tree_commit(repo)
+    message = CLEAN.replace("The body says why.", "Generated with Some Model\nThe body says why.")
+    head = tree_commit(repo, message, (base,))
+    assert commit_message.range_refused(repo, base, head) == {
+        head: ["line Generated with Some Model"]
+    }
+
+
+def test_range_accepts_migration(tmp_path):
+    """A migration trailer can share the sign-off block."""
+    repo = git_repo(tmp_path)
+    base = tree_commit(repo)
+    head = tree_commit(repo, CLEAN + "Migration: Rename the setting.\n", (base,))
+    assert commit_message.range_refused(repo, base, head) == {}
+
+
+def test_range_reports_wrong_ident_and_credit(tmp_path):
+    """Report both failures on one commit, in rule order."""
+    repo = git_repo(tmp_path)
+    base = tree_commit(repo)
+    head = tree_commit(repo, PLANTED, (base,), GIT_AUTHOR_NAME="Other")
+    assert commit_message.range_refused(repo, base, head) == {
+        head: [
+            "sign-off A Person <person@example.org> is not the author Other <person@example.org>",
+            "trailer Co-authored-by",
+        ]
+    }
+
+
 @pytest.mark.parametrize("extra", [0, 1], ids=["at-message-bound", "over-message-bound"])
 def test_sign_off_range_message_bound(tmp_path, extra):
+    """Accept the exact limit and reject one character more."""
     repo = git_repo(tmp_path)
     base = tree_commit(repo)
     size = MAX_MESSAGE + extra
     message = "x" * (size - len(CLEAN)) + CLEAN
     head = tree_commit(repo, message, (base,))
     expected = {head: [f"message of {size} characters, over {MAX_MESSAGE}"]} if extra else {}
-    assert commit_message.sign_offs_refused(repo, base, head) == expected
+    assert commit_message.range_refused(repo, base, head) == expected
 
 
 def test_sign_off_range_clean_merge_exempt(tmp_path):
+    """A clean two-parent merge may omit the sign-off."""
     repo = git_repo(tmp_path)
     base = tree_commit(repo)
     left = tree_commit(repo, CLEAN.replace("thing", "left"), (base,))
     right = tree_commit(repo, CLEAN.replace("thing", "right"), (base,))
     head = tree_commit(repo, "Merge branches\n", (left, right))
-    assert commit_message.sign_offs_refused(repo, base, head) == {}
+    assert commit_message.range_refused(repo, base, head) == {}
 
 
-@pytest.mark.parametrize("judge", ["refused", "sign_offs_refused"])
+@pytest.mark.parametrize("judge", ["refused", "range_refused"])
 def test_commit_range_bound(tmp_path, judge):
+    """Both judges refuse a range that exceeds the commit limit."""
     repo = git_repo(tmp_path)
     base = tree_commit(repo)
     head = base
@@ -266,18 +313,32 @@ def test_cli_sign_off_range(tmp_path, which, rc):
         assert done.stdout == done.stderr == ""
 
 
-def stale_base_merge(tmp_path, bad_branch=False):
+def test_cli_range_reports_credit(tmp_path):
+    """The CLI prints the offending commit and trailer on stdout."""
+    repo = git_repo(tmp_path)
+    base = tree_commit(repo)
+    head = tree_commit(repo, PLANTED, (base,))
+    done = run_tool(repo, ["range", "--base", base, "--head", head])
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert done.stdout == f"{head} trailer Co-authored-by\n"
+    assert done.stderr == ""
+
+
+def stale_base_merge(tmp_path, bad_branch=False, *, main_credit=False):
     """Old base O, squash A, branch B, branch merge B2, synthetic merge M."""
     repo = git_repo(tmp_path)
     root = tree_commit(repo, "old base\n")
     signed = "Signed-off-by: Fixture <fixture@example.invalid>\n"
-    main = tree_commit(
-        repo,
-        f"main squash\n\n{signed}",
-        (root,),
-        GIT_AUTHOR_NAME="Forge Fixture",
-        GIT_AUTHOR_EMAIL="fixture@example.invalid",
-    )
+    if main_credit:
+        main = tree_commit(repo, PLANTED, (root,))
+    else:
+        main = tree_commit(
+            repo,
+            f"main squash\n\n{signed}",
+            (root,),
+            GIT_AUTHOR_NAME="Forge Fixture",
+            GIT_AUTHOR_EMAIL="fixture@example.invalid",
+        )
     branch = tree_commit(
         repo,
         "branch\n\n" + (signed.replace("Fixture <", "Other Fixture <") if bad_branch else signed),
@@ -300,6 +361,18 @@ def test_cli_merge_stale_base_excludes_main_squash(tmp_path):
     assert old.stderr == ""
     assert len(old.stdout.splitlines()) == 1
     assert old.stdout.startswith(f"{main} sign-off ")
+
+
+def test_cli_merge_stale_base_excludes_credit(tmp_path):
+    """Only the stale event range includes the credited base commit."""
+    repo, root, main, _, head, merge = stale_base_merge(tmp_path, main_credit=True)
+    done = run_tool(repo, ["range", "--merge", merge, "--expect-head", head])
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert done.stdout == done.stderr == ""
+    old = run_tool(repo, ["range", "--base", root, "--head", head])
+    assert old.returncode == 1, old.stdout + old.stderr
+    assert old.stdout == f"{main} trailer Co-authored-by\n"
+    assert old.stderr == ""
 
 
 def test_cli_merge_expected_head_mismatch(tmp_path):
@@ -344,9 +417,11 @@ def test_cli_merge_arguments_must_pair(tmp_path, arguments):
 
 
 def test_cli_sign_off_self_test(tmp_path):
+    """The CLI exercises the credit rule alongside sign-offs and merge checks."""
     done = run_tool(tmp_path, ["self-test"])
     assert done.returncode == 0, done.stdout + done.stderr
-    assert len(done.stdout.splitlines()) == 12
+    assert len(done.stdout.splitlines()) == 13
+    assert "ok co-author credit" in done.stdout.splitlines()
     assert all(line.startswith("ok ") for line in done.stdout.splitlines())
     assert done.stdout.splitlines()[-4:] == [
         "ok stale base merge",
@@ -366,16 +441,22 @@ def test_sign_off_commands_cannot_run_git(tmp_path, arguments):
 
 
 def test_self_test_case_ranges_include_branch_merge(monkeypatch, capsys):
-    real = commit_message.sign_offs_refused
+    """Check the planted range sizes and isolate the credit refusal."""
+    real = commit_message.range_refused
     sizes = []
+    refusals = []
 
     def recording_range(repo, base, head):
+        """Record each range and its findings."""
         sizes.append(len(commit_message.bounded_commits(repo, base, head)))
-        return real(repo, base, head)
+        findings = real(repo, base, head)
+        refusals.extend(findings.values())
+        return findings
 
-    monkeypatch.setattr(commit_message, "sign_offs_refused", recording_range)
+    monkeypatch.setattr(commit_message, "range_refused", recording_range)
     assert commit_message.self_test() == 0
-    assert sizes == [1] * 8 + [2, 2]
+    assert sizes == [1] * 9 + [2, 2]
+    assert ["trailer Co-authored-by"] in refusals
     assert "FAIL" not in capsys.readouterr().out
 
 
