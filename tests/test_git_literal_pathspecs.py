@@ -115,15 +115,40 @@ def _word(node: ast.expr) -> object:
     return UNREAD
 
 
+def _separator(words: list[object]) -> int | None:
+    """Index of the `--` that ends the options, skipping a global option's value.
+
+    Among the global options a `--` after `-C` and the like is that option's
+    value (a directory named `--`), not the separator.
+    """
+    skip = False
+    in_globals = True
+    for index, word in enumerate(words):
+        if skip:
+            skip = False
+        elif word == "--":
+            return index
+        elif in_globals and word in GLOBAL_WITH_ARGUMENT:
+            skip = True
+        elif (
+            isinstance(word, str)
+            and not word.startswith("-")
+            and not (index == 0 and word == "git")
+        ):
+            in_globals = False
+    return None
+
+
 def python_findings(source: str) -> list[int]:
     """Lines of git argument lists that pass a magic-readable path after `--`."""
     lines = []
     for elts in _argument_lists(ast.parse(source)):
-        ends = [index for index, node in enumerate(elts) if _is_const(node, "--")]
-        if not ends:
+        words = [_word(node) for node in elts]
+        end = _separator(words)
+        if end is None:
             continue
-        head, paths = elts[: ends[0]], elts[ends[0] + 1 :]
-        if _literal_at_subcommand([_word(node) for node in head]):
+        paths = elts[end + 1 :]
+        if _literal_at_subcommand(words[:end]):
             continue
         lines.extend(node.lineno for node in paths if not _literal_path(node))
     return sorted(set(lines))
@@ -242,6 +267,17 @@ subprocess.run(
             [],
             id="constant-star-option-value",
         ),
+        pytest.param(
+            '["git", "--literal-pathspecs", "-C", "--", "--no-literal-pathspecs",'
+            ' "add", "--", p]\n',
+            [1],
+            id="planted-separator-as-option-value",
+        ),
+        pytest.param(
+            '["git", "--literal-pathspecs", "-C", "--", "add", "--", p]\n',
+            [],
+            id="separator-as-option-value-literal",
+        ),
     ],
 )
 def test_python_scanner(source: str, expected: list[int]) -> None:
@@ -260,7 +296,10 @@ def test_tree_passes_paths_literally() -> None:
     )
 
 
-@pytest.mark.parametrize("name", sorted(ciwf.PATHSPEC_ENV))
+@pytest.mark.parametrize(
+    "name",
+    ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"],
+)
 def test_git_env_drops_inherited_pathspec_settings(monkeypatch, name: str) -> None:
     """Planted: an exported pathspec setting never reaches the `:(literal)` git calls."""
     monkeypatch.setenv(name, "1")
