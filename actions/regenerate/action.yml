@@ -1,0 +1,61 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+---
+name: Regenerate files
+description: Run the checkout's generators and package declared changes for the merge train.
+inputs:
+  config:
+    description: Command configuration relative to the repository root.
+    default: .github/regenerate.json
+  out:
+    description: Fresh directory for the manifest and changed files.
+    default: ${{ runner.temp }}/regenerated
+  upload:
+    description: Upload the artifact when files changed.
+    default: 'true'
+  retention-days:
+    description: Days to retain the artifact.
+    default: '7'
+
+outputs:
+  regenerated:
+    description: Whether any files changed.
+    value: ${{ steps.generate.outputs.regenerated }}
+  manifest:
+    description: Path to the generated manifest, empty when nothing changed.
+    value: ${{ steps.generate.outputs.manifest }}
+
+runs:
+  using: composite
+  steps:
+    - id: generate
+      shell: bash
+      env:
+        CONFIG: ${{ inputs.config }}
+        OUT: ${{ inputs.out }}
+      run: |
+        # upload-artifact accepts multiple lines and glob patterns. Require one literal directory.
+        case "$OUT" in
+          ''|*$'\n'*|*$'\r'*|*'*'*|*'?'*|*'['*|[![:graph:]]*|*[![:graph:]])
+            echo 'out must name a single literal directory' >&2
+            exit 2 ;;
+        esac
+        python3 -B "$GITHUB_ACTION_PATH/regenerate.py" write --config "$CONFIG" --out "$OUT" \
+          --expect-head "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+        if [[ -f "$OUT/manifest.json" ]]; then
+          echo 'regenerated=true' >> "$GITHUB_OUTPUT"
+          printf 'manifest=%s/manifest.json\n' "$OUT" >> "$GITHUB_OUTPUT"
+        else
+          echo 'regenerated=false' >> "$GITHUB_OUTPUT"
+          echo 'manifest=' >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Upload regenerated files
+      if: inputs.upload == 'true' && steps.generate.outputs.regenerated == 'true'
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: regenerated-${{ github.sha }}
+        path: ${{ inputs.out }}
+        if-no-files-found: error
+        include-hidden-files: 'true'
+        retention-days: ${{ inputs.retention-days }}
