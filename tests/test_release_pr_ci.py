@@ -96,6 +96,23 @@ def test_multiple_release_heads(tmp_path):
     assert [call for call in calls if "POST" in call] == [POST, POST.replace("/17/", "/21/")]
 
 
+@pytest.mark.parametrize("count", [29, 30, 31])
+def test_release_pr_limit(tmp_path, count):
+    """Count all listed rows, approve the last in scope and skip any overflow."""
+    rows = [HEAD.replace(BRANCH, "main")] * (min(count, 30) - 1) + [HEAD]
+    if count > 30:
+        rows.append(HEAD.replace(SHA, "invalid"))
+    done, calls = release(tmp_path, heads="\n".join(rows))
+    assert done.returncode == 0, done.stderr
+    assert "--limit 30 " in calls[0] and calls[-1] == POST
+    warnings = [line for line in done.stderr.splitlines() if line.startswith("::warning")]
+    if count < 30:
+        assert not warnings
+    else:
+        (warning,) = warnings
+        assert warning.startswith("::warning title=release-pr-ci limit::") and "30" in warning
+
+
 @pytest.mark.parametrize(
     "run",
     [

@@ -40,7 +40,8 @@ runs:
             echo 'out must name a single literal directory' >&2
             exit 2 ;;
         esac
-        python3 -B "$GITHUB_ACTION_PATH/regenerate.py" write --config "$CONFIG" --out "$OUT" >> "$GITHUB_STEP_SUMMARY"
+        python3 -B "$GITHUB_ACTION_PATH/regenerate.py" write --config "$CONFIG" --out "$OUT" \
+          --expect-head "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
         if [[ -f "$OUT/manifest.json" ]]; then
           echo 'regenerated=true' >> "$GITHUB_OUTPUT"
           printf 'manifest=%s/manifest.json\n' "$OUT" >> "$GITHUB_OUTPUT"

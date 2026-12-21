@@ -392,8 +392,10 @@ After the `release-please` job, run this step in a dependent job with
 ```
 
 For regeneration, check out the dependency branch at the push SHA with
-`persist-credentials: false` in a separate `contents: read` job. Install the
-consumer toolchain and Python 3.12 or newer, then run this step.
+`persist-credentials: false` in a separate `contents: read` job. The action
+stops before running generators if `HEAD` differs from `GITHUB_SHA` or Git
+ignore rules exclude a declared output. Install the consumer toolchain and
+Python 3.12 or newer, then run this step.
 
 ```yaml
 - uses: plurano/horistes/actions/regenerate@<sha> # vX.Y.Z

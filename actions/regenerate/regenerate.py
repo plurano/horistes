@@ -127,6 +127,27 @@ def status(root: Path) -> bytes:
     return git(root, "status", "--porcelain=v1", "-z", "--untracked-files=all")
 
 
+def check_ignored(root: Path, allowed: set[str]) -> None:
+    """Reject declarations that ignore rules could hide from Git status."""
+    if not allowed:
+        return
+    # A leading ./ keeps a filename starting with : literal for check-ignore.
+    result = subprocess.run(
+        ["git", "check-ignore", "--no-index", "--stdin", "-z"],
+        cwd=root,
+        input="".join(f"./{path}\0" for path in sorted(allowed)).encode(),
+        stdout=subprocess.PIPE,
+        timeout=60,
+        check=False,
+    )
+    if result.returncode == 1:  # No paths ignored.
+        return
+    result.check_returncode()
+    if result.stdout:
+        ignored = result.stdout.decode("utf-8").removesuffix("\0").split("\0")
+        raise ValueError(f"{DECLARED}: ignored paths: {ignored}")
+
+
 def changed_paths(raw: bytes, allowed: set[str]) -> set[str]:
     """Read NUL records. Renames include a second path and delete their source."""
     records = iter(raw.decode("utf-8").split("\0"))
@@ -204,13 +225,32 @@ def write_artifact(out: Path, head: str, files: dict[str, bytes]) -> None:
     (out / "manifest.json").write_bytes(encoded)
 
 
-def write(root: Path, out: Path, commands: list[Command], passes: int, allowed: set[str]) -> str:
-    """Require a clean checkout and a fresh destination before running generators."""
+def checkout_head(root: Path, expect_head: str | None) -> str:
+    """Verify the checkout matches the commit used to name the artifact."""
     if git(root, "rev-parse", "--show-prefix").rstrip(b"\n"):
         raise ValueError(f"--root must be the repository root: {root}")
     head = git(root, "rev-parse", "HEAD").decode("ascii").strip()
     if not re.fullmatch("[0-9a-f]{40}", head):
         raise ValueError(f"invalid git HEAD: {head!r}")
+    if expect_head is not None:
+        if not re.fullmatch("[0-9a-fA-F]{40}", expect_head):
+            raise ValueError(f"invalid --expect-head: {expect_head!r} (expected 40 hex digits)")
+        if head != expect_head.lower():
+            raise ValueError(f"checkout HEAD {head} differs from --expect-head {expect_head}")
+    return head
+
+
+def write(
+    root: Path,
+    out: Path,
+    commands: list[Command],
+    passes: int,
+    allowed: set[str],
+    expect_head: str | None = None,
+) -> str:
+    """Require a clean checkout and a fresh destination before running generators."""
+    head = checkout_head(root, expect_head)
+    check_ignored(root, allowed)
     if status(root):
         raise ValueError("working tree is dirty before regeneration")
     check_output(out)
@@ -234,13 +274,14 @@ def main() -> int:
         sub.add_argument("--config", type=Path, default=Path(CONFIG))
         if name == "write":
             sub.add_argument("--out", type=Path, required=True)
+            sub.add_argument("--expect-head", metavar="SHA", help="Require this checkout commit")
     args = parser.parse_args()
     try:
         root = args.root.resolve()
         passes, commands = read_config(root / args.config)
         allowed = declared_paths(root)
         if args.command == "write":
-            summary = write(root, args.out, commands, passes, allowed)
+            summary = write(root, args.out, commands, passes, allowed, args.expect_head)
             sys.stdout.write(summary + "\n")
         return 0
     except RefusedError as error:

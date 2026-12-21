@@ -6,7 +6,7 @@
 # Ported from plurano/golusoris scripts/ci/release-pr-ci.sh (commit 604bda3),
 # originally plurano/goenvoy tools/release-pr-ci.sh (commit 7b77e31).
 # Caller permissions: actions: write, pull-requests: read.
-# Approve waiting CI runs on every release pull request head; notice late runs and continue successfully.
+# Approve waiting CI runs on listed release pull request heads and report late runs.
 # The runs of a pull request opened with the repository token wait for an
 # approval and report no check until then, and main requires the CI success
 # check.
@@ -89,6 +89,9 @@ release_heads() {
 			printf '%s %s\n' "$branch" "$sha"
 		fi
 	done <<< "$listed"
+	if ((row == PR_LIMIT)); then
+		echo "::warning title=release-pr-ci limit::Only the first $PR_LIMIT pull requests were checked. More may be pending." >&2
+	fi
 }
 
 # A pull request release-please has just opened can be missing from the list for a moment.

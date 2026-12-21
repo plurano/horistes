@@ -172,6 +172,51 @@ def test_dirty_before(tmp_path):
     assert (root / GENERATED).read_bytes() == b"old"
 
 
+def set_ignore_rules(root: Path, rules: str) -> None:
+    """Keep the fixture clean while changing which paths Git ignores."""
+    (root / ".gitignore").write_text(rules, encoding="utf-8")
+    git(root, "add", ".gitignore")
+    git(root, "commit", "-m", "set ignore rules")
+
+
+def test_ignored_declared_paths(tmp_path):
+    """Report both tracked and new ignored paths before the generator runs."""
+    new = "new output.txt"
+    root = checkout(tmp_path, command(f"Path({new!r}).touch()"), declared=f"{GENERATED}\n{new}")
+    set_ignore_rules(root, "*.txt\n")
+    done = invoke(root)
+    assert done.returncode == 2, done.stderr
+    assert "ignored" in done.stderr and GENERATED in done.stderr and new in done.stderr
+    assert not (root / new).exists()
+
+
+def test_unignored_declared_path(tmp_path):
+    """A negated ignore rule leaves the declared output eligible for upload."""
+    root = checkout(tmp_path, declared=f"{GENERATED}\n:(glob)other")
+    set_ignore_rules(root, f"*.txt\n!{GENERATED}\n")
+    done = invoke(root)
+    assert done.returncode == 0, done.stderr
+    assert (tmp_path / "out/files" / GENERATED).read_bytes() == b"changed\x00\xff"
+
+
+def test_expected_head_matches(tmp_path):
+    """Accept the full commit ID and record the checkout's SHA in the manifest."""
+    root = checkout(tmp_path)
+    head = git(root, "rev-parse", "HEAD")
+    done = invoke(root, "write", "--expect-head", head.upper())
+    assert done.returncode == 0, done.stderr
+    assert json.loads((tmp_path / "out/manifest.json").read_bytes())["head"] == head
+
+
+@pytest.mark.parametrize("sha", ["", "a" * 39, "a" * 41, "g" * 40])
+def test_malformed_expected_head(tmp_path, sha):
+    """Reject malformed input separately from a well-formed but mismatched commit."""
+    root = checkout(tmp_path)
+    done = invoke(root, "write", "--expect-head", sha)
+    assert done.returncode == 2 and "invalid --expect-head" in done.stderr
+    assert (root / GENERATED).read_bytes() == b"old"
+
+
 def test_stale_output(tmp_path):
     """A previous artifact cannot masquerade as fresh output."""
     root = checkout(tmp_path)
@@ -340,7 +385,7 @@ def test_action_contract():
     }
 
 
-def run_step(root: Path, out: Path) -> subprocess.CompletedProcess[str]:
+def run_step(root: Path, out: Path, sha: str | None = None) -> subprocess.CompletedProcess[str]:
     """Run the composite shell script with fixture paths for runner files."""
     tmp_path = root.parent
     (tmp_path / "python3").symlink_to(sys.executable)
@@ -349,6 +394,7 @@ def run_step(root: Path, out: Path) -> subprocess.CompletedProcess[str]:
         **isolated_env(),
         "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
         "GITHUB_ACTION_PATH": str(ACTION),
+        "GITHUB_SHA": git(root, "rev-parse", "HEAD") if sha is None else sha,
         "GITHUB_OUTPUT": str(tmp_path / "outputs"),
         "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
         "CONFIG": "my config.json",
@@ -363,6 +409,15 @@ def run_step(root: Path, out: Path) -> subprocess.CompletedProcess[str]:
         text=True,
         timeout=15,
     )
+
+
+def test_expected_head_mismatch(tmp_path):
+    """The composite step must reject another checkout before the first command."""
+    root = checkout(tmp_path, command("Path('../marker').touch()"), config="my config.json")
+    done = run_step(root, tmp_path / "out", sha="0" * 40)
+    assert not (tmp_path / "marker").exists()
+    assert done.returncode == 2 and "HEAD" in done.stderr and "0" * 40 in done.stderr
+    assert not (tmp_path / "outputs").exists()
 
 
 @pytest.mark.parametrize("name", ["out*", "out\nother"])
