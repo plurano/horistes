@@ -16,7 +16,11 @@ constant path after it that shows magic other than `:(literal)` is flagged.
 A git argument list is a list or tuple literal that
 starts with "git", or the arguments of a call to `git` or a `*_git` helper.
 The scan can miss argument lists built in steps, helpers named any other way,
-constants bound to names, and a subcommand held in a variable.
+constants bound to names (a `--` held in one included), a subcommand held in a
+variable, and a path between a starred list that hides a `--` and a later
+constant `--`. It checks that git reads no magic, not that the path is right:
+`--literal-pathspecs` with a `:(literal)` path passes, though git then takes
+the prefix as part of the file name.
 
 Shell scripts and workflow run steps are out of scope: telling a path after
 `--` from quoting, comments, redirects and substitutions takes a full shell
@@ -34,6 +38,9 @@ import pytest
 from conftest import ROOT
 
 PY_DIRS = ("tools", "tests", ".config", "hooks", "apps", "actions")
+# Files with git calls the tree scan must have read, so that it cannot pass on
+# an empty or shrunken file list.
+ANCHOR_FILES = {"tools/anchors.py", "actions/regenerate/regenerate.py", "tests/conftest.py"}
 HELPER = re.compile(r"(?:^|_)git$")
 OPTION = "--literal-pathspecs"
 UNREAD = object()  # one argument the scan cannot read; equals no real argument
@@ -356,9 +363,13 @@ def test_python_scanner(source: str, expected: list[int]) -> None:
 
 def test_tree_passes_paths_literally() -> None:
     """Every git call in the tree passes paths after `--` literally."""
+    files = _files(PY_DIRS, {".py"})
+    read = {path.relative_to(ROOT).as_posix() for path in files}
+    assert read >= ANCHOR_FILES, f"the scan did not read {sorted(ANCHOR_FILES - read)}"
     findings = []
-    for path in _files(PY_DIRS, {".py"}):
-        findings += [f"{path.relative_to(ROOT)}:{n}" for n in python_findings(path.read_text())]
+    for path in files:
+        source = path.read_text(encoding="utf-8")
+        findings += [f"{path.relative_to(ROOT)}:{n}" for n in python_findings(source)]
     assert not findings, (
         f"add {OPTION} before the git subcommand, or a :(literal) prefix: "
         + ", ".join(findings[:MAX_FINDINGS])
