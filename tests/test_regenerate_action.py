@@ -1,0 +1,392 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+"""Exercise regeneration in isolated Git repositories and replay the train reader."""
+
+import importlib
+import io
+import json
+import os
+import subprocess
+import sys
+import zipfile
+from pathlib import Path
+
+import ciwf
+import pytest
+from conftest import ROOT, assert_action_pin
+
+ACTION = ROOT / "actions/regenerate"
+SCRIPT = ACTION / "regenerate.py"
+CONFIG = ".github/regenerate.json"
+DECLARED = ".github/generated-files"
+GENERATED = "output with spaces.txt"
+SCHEMA = "horistes.regenerate.v1"
+UPDATE = "p.write_bytes(b'changed\\x00\\xff')"
+
+
+def command(code: str = UPDATE, timeout: int = 10) -> dict:
+    """Supply the same generated path to each small fixture program."""
+    program = f"from pathlib import Path\np = Path({GENERATED!r})\n{code}"
+    return {"argv": [sys.executable, "-B", "-c", program], "timeout": timeout}
+
+
+def isolated_env() -> dict[str, str]:
+    """Keep host Git settings and the surrounding worktree out of the fixture."""
+    env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+    return {**env, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+
+
+def git(root: Path, *args: str) -> str:
+    """Operate only on the fixture, using an identity local to this invocation."""
+    identity = ["-c", "user.name=fixture", "-c", "user.email=fixture@example.invalid"]
+    return subprocess.run(
+        ["git", *identity, *args],
+        cwd=root,
+        env=isolated_env(),
+        check=True,
+        text=True,
+        capture_output=True,
+        timeout=15,
+    ).stdout.strip()
+
+
+def checkout(
+    base: Path,
+    *commands: dict,
+    passes: int = 1,
+    declared: str = GENERATED,
+    config: str = CONFIG,
+) -> Path:
+    """Commit a clean starting point with its command list and declaration."""
+    root = base / "checkout"
+    (root / ".github").mkdir(parents=True)
+    (root / DECLARED).write_text(f"# generated\n\n{declared} # keep\n", encoding="utf-8")
+    (root / GENERATED).write_bytes(b"old")
+    (root / "tracked").write_bytes(b"old")
+    data = {"schema": SCHEMA, "commands": commands or [command()]}
+    if passes != 1:
+        data["passes"] = passes
+    (root / config).write_text(json.dumps(data), encoding="utf-8")
+    git(root, "init", "-b", "main")
+    git(root, "add", ".")
+    git(root, "commit", "-m", "fixture")
+    return root
+
+
+def invoke(root: Path, mode: str = "write", *extra: str) -> subprocess.CompletedProcess[str]:
+    """Invoke the CLI outside the checkout to exercise --root and command cwd."""
+    args = [sys.executable, "-B", str(SCRIPT), mode, "--root", str(root), *extra]
+    if mode == "write":
+        args.extend(["--out", str(root.parent / "out")])
+    return subprocess.run(
+        args,
+        cwd=root.parent,
+        env=isolated_env(),
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+
+
+def train_reader(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Supply the rules module the workflow writes before importing the offline reader."""
+    workflow = ciwf.load(ROOT / ".github/workflows/merge-train.yml")
+    steps = workflow["jobs"]["train"]["steps"]
+    (step,) = [step for step in steps if step.get("name") == "Write the train rules module"]
+    lines = step["run"].splitlines()
+    assert lines[0] == """cat > "$RUNNER_TEMP/train_rules.py" <<'PY'""" and lines[-1] == "PY"
+    (tmp_path / "train_rules.py").write_text("\n".join(lines[1:-1]), encoding="utf-8")
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    monkeypatch.syspath_prepend(str(tmp_path))
+    return importlib.import_module("merge_train")
+
+
+def test_round_trip_through_train(tmp_path, monkeypatch):
+    """Zip the whole directory, including hidden paths, and validate real binary bytes."""
+    hidden = ".cache/new"
+    create = command("Path('.cache').mkdir()\nPath('.cache/new').write_bytes(b'')")
+    root = checkout(tmp_path, command(), create, declared=f"{GENERATED}\n{hidden}")
+    head = git(root, "rev-parse", "HEAD")
+    done = invoke(root)
+    assert done.returncode == 0, done.stderr
+    out = tmp_path / "out"
+    data = io.BytesIO()
+    with zipfile.ZipFile(data, "w") as archive:
+        for path in out.rglob("*"):
+            if path.is_file():
+                archive.write(path, path.relative_to(out))
+    train = train_reader(tmp_path, monkeypatch)
+    manifest, files = train.validate_artifact(
+        {"GITHUB_REPOSITORY": "example/project"},
+        {"number": 1, "headRefOid": head},
+        data.getvalue(),
+        {GENERATED, hidden},
+    )
+    assert files == {GENERATED: b"changed\x00\xff", hidden: b""}
+    assert [entry["path"] for entry in manifest["files"]] == sorted(files)
+    assert set(manifest) == {"head", "schema", "files"}
+
+
+def test_nothing_changed(tmp_path):
+    """A no-op must leave no artifact directory."""
+    done = invoke(checkout(tmp_path, command("pass")))
+    assert done.returncode == 0 and done.stdout == "nothing to regenerate\n"
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [
+        ("Path('tracked').write_bytes(b'bad')", "tracked"),
+        ("Path('extra').touch()", "extra"),
+        ("p.unlink()", "deleted"),
+        ("p.unlink()\np.symlink_to('tracked')", "regular file"),
+        ("p.write_bytes(bytes(16 * 1024 * 1024))", "size limit"),
+        ("p.write_bytes(bytes(16 * 1024 * 1024 + 1))", "size limit"),
+    ],
+    ids=["undeclared", "untracked", "deleted", "symlink", "manifest-overflow", "file-overflow"],
+)
+def test_refuse_changes(tmp_path, code, reason):
+    """An unexpected change prevents publishing even valid changes beside it."""
+    done = invoke(checkout(tmp_path, command(), command(code)))
+    assert done.returncode == 1, done.stderr
+    assert reason in done.stderr
+    assert not (tmp_path / "out").exists()
+
+
+def test_rename_between_declared_paths(tmp_path):
+    """A staged rename deletes its source even if the destination is allowed."""
+    move = {"argv": ["git", "mv", GENERATED, "new"], "timeout": 10}
+    done = invoke(checkout(tmp_path, move, declared=f"{GENERATED}\nnew"))
+    assert done.returncode == 1 and GENERATED in done.stderr
+    assert not (tmp_path / "out").exists()
+
+
+def test_dirty_before(tmp_path):
+    """Do not start a generator on a dirty tree."""
+    root = checkout(tmp_path)
+    (root / "extra").touch()
+    done = invoke(root)
+    assert done.returncode == 2 and "dirty" in done.stderr
+    assert (root / GENERATED).read_bytes() == b"old"
+
+
+def test_stale_output(tmp_path):
+    """A previous artifact cannot masquerade as fresh output."""
+    root = checkout(tmp_path)
+    out = tmp_path / "out"
+    out.mkdir()
+    (out / "manifest.json").touch()
+    done = invoke(root)
+    assert done.returncode == 2 and "not empty" in done.stderr
+    assert (root / GENERATED).read_bytes() == b"old"
+
+
+def test_generator_cannot_supply_manifest(tmp_path):
+    """Even on a clean final tree, reject a manifest written by a command."""
+    plant = command("Path('../out').mkdir()\nPath('../out/manifest.json').touch()")
+    done = invoke(checkout(tmp_path, plant))
+    assert done.returncode == 2 and "not empty" in done.stderr
+
+
+def test_head_change(tmp_path):
+    """A generator cannot hide undeclared changes by committing them."""
+    commit = {
+        "argv": [
+            "git",
+            "-c",
+            "user.name=fixture",
+            "-c",
+            "user.email=fixture@example.invalid",
+            "commit",
+            "-am",
+            "unexpected",
+        ],
+        "timeout": 10,
+    }
+    done = invoke(checkout(tmp_path, command(), commit))
+    assert done.returncode == 1 and "HEAD changed" in done.stderr
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(
+    ("cmd", "reason"),
+    [
+        (command("raise SystemExit(4)"), "exit status 4"),
+        (command("import time\ntime.sleep(30)", 1), "timed out"),
+        ({"argv": ["./nonexistent"], "timeout": 1}, "nonexistent"),
+    ],
+)
+def test_command_error(tmp_path, cmd, reason):
+    """Stop at a failed or timed-out command and leave later commands untouched."""
+    root = checkout(tmp_path, cmd, command())
+    done = invoke(root)
+    assert done.returncode == 2 and reason in done.stderr
+    assert (root / GENERATED).read_bytes() == b"old"
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize(
+    ("override", "field"),
+    [
+        ({"extra": 0}, "extra"),
+        ({"schema": "wrong"}, "schema"),
+        ({"passes": 0}, "passes"),
+        ({"passes": 9}, "passes"),
+        ({"passes": True}, "passes"),
+        ({"passes": 1.0}, "passes"),
+        ({"commands": None}, "commands"),
+        ({"commands": []}, "commands"),
+        ({"commands": [command()] * 65}, "commands"),
+        ({"commands": ["shell"]}, "commands[0]"),
+        ({"commands": [{**command(), "shell": True}]}, "shell"),
+        ({"commands": [{"argv": ["tool"]}]}, "timeout"),
+        ({"commands": [command(timeout=0)]}, "timeout"),
+        ({"commands": [command(timeout=3601)]}, "timeout"),
+        ({"commands": [command(timeout=True)]}, "timeout"),
+        ({"commands": [command(timeout="1")]}, "timeout"),
+        ({"commands": [{"argv": [], "timeout": 1}]}, "argv"),
+        ({"commands": [{"argv": ["tool", 1], "timeout": 1}]}, "argv"),
+        ({"commands": [{"argv": "tool", "timeout": 1}]}, "argv"),
+        ({"commands": [{"argv": [""], "timeout": 1}]}, "argv"),
+    ],
+)
+def test_bad_config(tmp_path, override, field):
+    """Identify the bad field before any command runs."""
+    root = checkout(tmp_path)
+    data = {"schema": SCHEMA, "commands": [command()], **override}
+    (root / CONFIG).write_text(json.dumps(data), encoding="utf-8")
+    done = invoke(root, "check")
+    assert done.returncode == 2 and field in done.stderr
+    assert (root / GENERATED).read_bytes() == b"old"
+
+
+def test_duplicate_key(tmp_path):
+    """A second commands field must not shadow the first one."""
+    root = checkout(tmp_path)
+    (root / CONFIG).write_text('{"commands": [], "commands": []}', encoding="utf-8")
+    done = invoke(root, "check")
+    assert done.returncode == 2 and "duplicate key 'commands'" in done.stderr
+
+
+def test_config_boundaries(tmp_path):
+    """Check all inclusive upper bounds without running the generators."""
+    root = checkout(tmp_path, *([command(timeout=3600)] * 64), passes=8, config="other.json")
+    done = invoke(root, "check", "--config", "other.json")
+    assert done.returncode == 0, done.stderr
+    assert (root / GENERATED).read_bytes() == b"old"
+
+
+@pytest.mark.parametrize(
+    "path", ["../x", "a..b", "/abs", "a\\b", "dir/", "./x", "x\nx", "C:/file", ".github"]
+)
+def test_bad_declared_path(tmp_path, path):
+    """Reject paths the train cannot accept, directories and duplicate declarations."""
+    done = invoke(checkout(tmp_path, declared=path), "check")
+    assert done.returncode == 2 and DECLARED in done.stderr
+
+
+@pytest.mark.parametrize(("passes", "result"), [(3, 0), (2, 1)])
+def test_settles_on_third_pass(tmp_path, passes, result):
+    """Rerun the whole list in order until the bytes, not just status codes, agree."""
+    first = command("p.write_bytes({b'old': b'a', b'b': b'c'}.get(p.read_bytes(), b'c'))")
+    second = command("if p.read_bytes() == b'a': p.write_bytes(b'b')")
+    root = checkout(tmp_path, first, second, passes=passes, config="other.json")
+    done = invoke(root, "write", "--config", "other.json")
+    assert done.returncode == result, done.stderr
+    if result == 0:
+        assert (tmp_path / "out/files" / GENERATED).read_bytes() == b"c"
+    else:
+        assert "did not settle" in done.stderr and not (tmp_path / "out").exists()
+
+
+def test_never_settles(tmp_path):
+    """An append on every pass must fail even at the maximum budget."""
+    root = checkout(tmp_path, command("p.write_bytes(p.read_bytes() + b'x')"), passes=8)
+    done = invoke(root)
+    assert done.returncode == 1 and "did not settle" in done.stderr
+    assert (root / GENERATED).read_bytes() == b"oldxxxxxxxx"
+    assert not (tmp_path / "out").exists()
+
+
+def test_action_contract():
+    """Check the input bindings, output references and conditional upload pin."""
+    action = ciwf.load(ACTION / "action.yml")
+    assert {key: spec["default"] for key, spec in action["inputs"].items()} == {
+        "config": CONFIG,
+        "out": "${{ runner.temp }}/regenerated",
+        "upload": "true",
+        "retention-days": "7",
+    }
+    assert {key: spec["value"] for key, spec in action["outputs"].items()} == {
+        "regenerated": "${{ steps.generate.outputs.regenerated }}",
+        "manifest": "${{ steps.generate.outputs.manifest }}",
+    }
+    assert action["runs"]["using"] == "composite"
+    step, upload = action["runs"]["steps"]
+    assert step["id"] == "generate" and step["shell"] == "bash"
+    assert step["env"] == {"CONFIG": "${{ inputs.config }}", "OUT": "${{ inputs.out }}"}
+    assert "${{" not in step["run"]
+    assert upload["if"] == "inputs.upload == 'true' && steps.generate.outputs.regenerated == 'true'"
+    assert_action_pin(upload["uses"], "actions/upload-artifact")
+    assert upload["uses"] == "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+    assert upload["with"] == {
+        "name": "regenerated-${{ github.sha }}",
+        "path": "${{ inputs.out }}",
+        "if-no-files-found": "error",
+        "include-hidden-files": "true",
+        "retention-days": "${{ inputs.retention-days }}",
+    }
+
+
+def run_step(root: Path, out: Path) -> subprocess.CompletedProcess[str]:
+    """Run the composite shell script with fixture paths for runner files."""
+    tmp_path = root.parent
+    (tmp_path / "python3").symlink_to(sys.executable)
+    step = ciwf.load(ACTION / "action.yml")["runs"]["steps"][0]
+    env = {
+        **isolated_env(),
+        "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+        "GITHUB_ACTION_PATH": str(ACTION),
+        "GITHUB_OUTPUT": str(tmp_path / "outputs"),
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "summary"),
+        "CONFIG": "my config.json",
+        "OUT": str(out),
+    }
+    return subprocess.run(
+        ["bash", "-ec", step["run"]],
+        cwd=root,
+        env=env,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=15,
+    )
+
+
+@pytest.mark.parametrize("name", ["out*", "out\nother"])
+def test_single_upload_directory(tmp_path, name):
+    """A wildcard or additional line must not select other files for upload."""
+    root = checkout(tmp_path, config="my config.json")
+    done = run_step(root, tmp_path / name)
+    assert done.returncode == 2 and "directory" in done.stderr
+    assert not (tmp_path / "outputs").exists()
+
+
+@pytest.mark.parametrize("changed", [True, False])
+def test_action_outputs(tmp_path, changed):
+    """Run the actual shell step for both output states with spaces in the paths."""
+    root = checkout(tmp_path, command() if changed else command("pass"), config="my config.json")
+    out = tmp_path / "out dir"
+    done = run_step(root, out)
+    assert done.returncode == 0, done.stderr
+    manifest = str(out / "manifest.json") if changed else ""
+    assert (tmp_path / "outputs").read_text().splitlines() == [
+        f"regenerated={str(changed).lower()}",
+        f"manifest={manifest}",
+    ]
+    summary = (
+        f"{git(root, 'rev-parse', 'HEAD')}: {GENERATED}" if changed else "nothing to regenerate"
+    )
+    assert (tmp_path / "summary").read_text() == summary + "\n"

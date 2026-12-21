@@ -28,6 +28,59 @@
         "path"
       ]
     },
+    "actions/regenerate/action.yml": {
+      "inputs": {
+        "config": {
+          "default": ".github/regenerate.json",
+          "required": false
+        },
+        "out": {
+          "default": "${{ runner.temp }}/regenerated",
+          "required": false
+        },
+        "retention-days": {
+          "default": "7",
+          "required": false
+        },
+        "upload": {
+          "default": "true",
+          "required": false
+        }
+      },
+      "outputs": [
+        "manifest",
+        "regenerated"
+      ]
+    },
+    "actions/release-pr-ci/action.yml": {
+      "inputs": {
+        "expected": {
+          "default": "false",
+          "required": false
+        },
+        "list-backoff": {
+          "default": "2",
+          "required": false
+        },
+        "repository": {
+          "default": "${{ github.repository }}",
+          "required": false
+        },
+        "token": {
+          "default": "${{ github.token }}",
+          "required": false
+        },
+        "tries": {
+          "default": "18",
+          "required": false
+        },
+        "wait": {
+          "default": "10",
+          "required": false
+        }
+      },
+      "outputs": []
+    },
     "actions/rust-mutation/action.yml": {
       "inputs": {
         "base-sha": {

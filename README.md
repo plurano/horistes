@@ -375,6 +375,48 @@ the landing, and the queue holds each pull request on its own only with its
 | `actions/install-gitleaks/action.yml` | installs pinned Gitleaks release binary after SHA-256 verification on Linux/x86_64 ([ADR-0058](docs/adr/0058-shared-installer-actions.md), [ADR-0071](docs/adr/0071-a-failed-release-download-falls-back-to-the-forge-api.md)) | `version` (required, no leading `v`); `sha256` (required); `install-dir` (required) | `path` (absolute path of installed `gitleaks` binary) | `github.com`; `api.github.com` on the fallback |
 | `actions/rust-mutation/action.yml` | runs the installed `cargo-mutants` on changed Rust lines and writes the counts and missed mutants to the step summary | `base-sha` and `head-sha` (required; both commits and their merge base must be available in the checkout) | none | Cargo dependency sources used by the consumer build |
 | `actions/docker-hub-mirror/action.yml` | merges a pull-through mirror into `/etc/docker/daemon.json` and restarts Docker so `docker.io` pulls go through the mirror, preserving existing daemon settings | `mirror` (default empty: the script's default `https://mirror.gcr.io`) | none | host of `mirror` and the runner's Docker daemon (`sudo`, Linux only; skips on other runners or without `docker`) |
+| `actions/release-pr-ci/action.yml` | approves waiting CI runs on release PR heads ([ADR-0128](docs/adr/0128-shared-release-pr-ci-and-regenerate-actions.md)) | `repository` (current repository), `token` (job token), `expected` (`false`), `tries` (`18`), `wait` (`10` seconds), `list-backoff` (`2` seconds) | none | none |
+| `actions/regenerate/action.yml` | runs consumer generators and packages declared changes for the merge train ([ADR-0128](docs/adr/0128-shared-release-pr-ci-and-regenerate-actions.md)) | `config` (`.github/regenerate.json`), `out` (`${{ runner.temp }}/regenerated`), `upload` (`true`), `retention-days` (`7`) | `regenerated` (`true` or `false`), `manifest` (path or empty) | artifact storage and hosts used by consumer commands |
+
+Pin each action to a full commit. Until the first release, pin a commit of
+`main` and leave the version comment out
+([ADR-0024](docs/adr/0024-public-before-the-first-release.md)); afterwards pin
+the release commit and record the tag in the comment.
+After the `release-please` job, run this step in a dependent job with
+`actions: write`, `pull-requests: read` and the GitHub CLI available.
+
+```yaml
+- uses: plurano/horistes/actions/release-pr-ci@<sha> # vX.Y.Z
+  with:
+    expected: ${{ needs.release-please.outputs.prs_created == 'true' }}
+```
+
+For regeneration, check out the dependency branch at the push SHA with
+`persist-credentials: false` in a separate `contents: read` job. Install the
+consumer toolchain and Python 3.12 or newer, then run this step.
+
+```yaml
+- uses: plurano/horistes/actions/regenerate@<sha> # vX.Y.Z
+```
+
+List one repository-relative output path per line in `.github/generated-files`
+on the default branch and in the checkout. A `#` starts a comment. Configure
+the commands in `.github/regenerate.json`. This example runs Go module tidying.
+
+```json
+{
+  "schema": "horistes.regenerate.v1",
+  "passes": 3,
+  "commands": [{"argv": ["go", "mod", "tidy"], "timeout": 300}]
+}
+```
+
+The action runs 1–64 commands in order from the repository root without a
+shell. Each timeout is 1–3600 seconds. A single pass is the default. With
+2–8 passes, the whole list repeats until a pass leaves the files unchanged.
+Failure to settle, a deletion or an undeclared change fails the step.
+An unchanged checkout produces no artifact. Set `upload: 'false'` to keep
+the manifest and files on the runner only.
 
 ## Layout
 
