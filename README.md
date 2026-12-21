@@ -440,13 +440,15 @@ the commands in `.github/regenerate.json`. This example runs Go module tidying.
 ```
 
 The action runs 1–64 commands in order from the repository root without a
-shell. Each timeout is 1–3600 seconds. A timeout kills the generator's process
-group on POSIX and only the direct child where process groups are unavailable.
+shell. Each timeout is 1–3600 seconds. On POSIX the action stops the generator's
+process group on exit or timeout, while platforms without process groups can
+stop only the direct child on timeout.
 A single pass is the default. With 2–8 passes, the whole list repeats until
 a pass leaves the files unchanged.
 Failure to settle, a deletion or an undeclared change fails the step.
-The action refuses executable-bit changes because the train commits file
-contents only. The manifest and files must fit the 16 MiB download limit
+Because the train commits only file contents, existing outputs must keep
+their executable status from `HEAD` and new outputs must be non-executable.
+The manifest and files must fit the 16 MiB download limit
 with room for ZIP headers, names and compression overhead.
 An unchanged checkout produces no artifact. Set `upload: 'false'` to keep
 the manifest and files on the runner only.

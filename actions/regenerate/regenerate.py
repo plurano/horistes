@@ -17,6 +17,7 @@ import re
 import signal
 import subprocess
 import sys
+from contextlib import suppress
 from pathlib import Path, PureWindowsPath
 from typing import NamedTuple
 
@@ -180,21 +181,44 @@ def check_modes(root: Path, allowed: set[str]) -> None:
         for header in records:
             if not header:
                 break
-            path = next(records)
-            before, after = header[1:].split()[:2]
-            if path in allowed and {before, after} == {"100644", "100755"}:
+            path = next(records, None)
+            modes = header[1:].split()[:2]
+            if not path or len(modes) != 2:
+                raise ValueError("malformed git diff --raw record")
+            if path in allowed and set(modes) == {"100644", "100755"}:
                 raise RefusedError(f"generated path changed mode: {path!r}")
+
+
+def head_executables(root: Path, changed: list[str]) -> set[str]:
+    """Read executable paths in one call. New paths default to non-executable."""
+    if not changed:
+        return set()
+    raw = git(root, "--literal-pathspecs", "ls-tree", "-z", "HEAD", "--", *changed)
+    executables = set()
+    for record in raw.decode("utf-8").split("\0"):
+        if not record:
+            break
+        header, _, path = record.partition("\t")
+        if not path:
+            raise ValueError("malformed git ls-tree record")
+        if header.startswith("100755 "):
+            executables.add(path)
+    return executables
 
 
 def snapshot(root: Path, allowed: set[str]) -> dict[str, bytes]:
     """Compare actual bytes across passes, even when the status codes stay fixed."""
     check_modes(root, allowed)
+    changed = sorted(changed_paths(status(root), allowed))
+    executables = head_executables(root, changed)
     files = {}
     remaining = MAX_ARTIFACT_BYTES
-    for path in sorted(changed_paths(status(root), allowed)):
+    for path in changed:
         source = root / path
         if source.resolve() != source or not source.is_file():
             raise RefusedError(f"expected a regular file at generated path {path!r}")
+        if bool(source.stat().st_mode & 0o111) != (path in executables):
+            raise RefusedError(f"generated path changed mode: {path!r}")
         with source.open("rb") as stream:
             data = stream.read(remaining + 1)
         remaining -= len(data)
@@ -219,7 +243,8 @@ def stop(process: subprocess.Popen, groups: bool) -> None:
         # HISS-21: without POSIX process groups only the direct child can be killed.
         process.kill()
         return
-    os.killpg(pid, signal.SIGKILL)
+    with suppress(ProcessLookupError):  # The last group member may already have exited.
+        os.killpg(pid, signal.SIGKILL)
 
 
 def run_command(root: Path, cmd: Command) -> None:
@@ -239,6 +264,8 @@ def run_command(root: Path, cmd: Command) -> None:
         stop(process, groups)
         process.wait(timeout=5)
         raise
+    if groups:
+        stop(process, groups)
     if code:
         raise subprocess.CalledProcessError(code, cmd.argv)
 

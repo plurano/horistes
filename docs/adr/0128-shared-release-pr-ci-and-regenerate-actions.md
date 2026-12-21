@@ -39,12 +39,14 @@ Publish two composite actions alongside the [shared installers](0058-shared-inst
   `HEAD` with the `GITHUB_SHA` used to name the artifact and rejects paths
   excluded by Git ignore rules, even if already tracked. The `check` command
   applies the same ignore check and `write` repeats it after generation.
-  A timeout kills the generator's process group on POSIX and only the
-  direct child on platforms without group signaling.
+  To prevent late writes, the action kills the POSIX process group on
+  exit or timeout, while platforms without group signaling can kill only
+  the direct child on timeout.
   An optional pass budget lets dependent outputs converge.
   Only changed regular files declared in `.github/generated-files` enter
-  the artifact. The action refuses staged and unstaged executable-bit
-  changes because the train compares blob contents. It reserves space
+  the artifact. Because the train commits only file contents, the action
+  rejects staged or unstaged executable-bit changes relative to `HEAD`
+  and any new executable, including untracked files. It reserves space
   for ZIP metadata and DEFLATE expansion within the 16 MiB download cap.
   The [train reader](../../tools/merge_train.py) independently checks the head,
   paths, lengths and digests against the default branch's declaration.

@@ -152,6 +152,55 @@ def test_refuse_mode_change(tmp_path, stage):
     assert not (tmp_path / "out").exists()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX executable bits")
+@pytest.mark.parametrize("stage", [False, True], ids=["untracked", "staged"])
+def test_refuse_new_executable(tmp_path, stage):
+    """The train cannot create an executable even if the generator stages it."""
+    commands = [command("new = Path('new')\nnew.write_bytes(b'new')\nnew.chmod(0o755)")]
+    if stage:
+        commands.append({"argv": ["git", "add", "new"], "timeout": 10})
+    done = invoke(checkout(tmp_path, *commands, declared="new"))
+    assert done.returncode == 1 and "mode" in done.stderr and "new" in done.stderr
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX executable bits")
+def test_preserve_executable_and_add_regular_file(tmp_path):
+    """Compare each path literally with HEAD, including a new non-executable."""
+    new = ":(glob)other"
+    create = command(f"Path({new!r}).write_bytes(b'new')")
+    root = checkout(tmp_path, command(), create, declared=f"{GENERATED}\n{new}")
+    (root / GENERATED).chmod(0o755)
+    git(root, "add", GENERATED)
+    git(root, "commit", "-m", "executable output")
+    done = invoke(root)
+    assert done.returncode == 0, done.stderr
+    assert (tmp_path / "out/files" / GENERATED).read_bytes() == b"changed\x00\xff"
+    assert (tmp_path / "out/files" / new).read_bytes() == b"new"
+
+
+@pytest.mark.parametrize(
+    "raw",
+    [b":100644 100755 abcdef0 abcdef0 M", b":100644 100755 abcdef0 abcdef0 M\0", b":100644\0x\0"],
+    ids=["missing-path", "empty-path", "missing-mode"],
+)
+def test_truncated_mode_diff(regenerate_action, monkeypatch, tmp_path, raw):
+    """A missing path or mode is a Git output error, even with a trailing NUL."""
+    monkeypatch.setattr(regenerate_action, "git", lambda *_: raw)
+    with pytest.raises(ValueError, match="git diff"):
+        regenerate_action.check_modes(tmp_path, {GENERATED})
+
+
+def test_truncated_mode_tree(regenerate_action, monkeypatch, tmp_path):
+    """A malformed HEAD entry must not make an executable look like a new path."""
+    (tmp_path / GENERATED).write_bytes(b"changed")
+    raw = b"100755 blob abcdef0\0"
+    monkeypatch.setattr(regenerate_action, "status", lambda _: f" M {GENERATED}\0".encode())
+    monkeypatch.setattr(regenerate_action, "git", lambda *args: raw if "ls-tree" in args else b"")
+    with pytest.raises(ValueError, match="git ls-tree"):
+        regenerate_action.snapshot(tmp_path, {GENERATED})
+
+
 @pytest.mark.parametrize("delta", [-1, 0, 1], ids=["under", "exact", "over"])
 def test_zip_budget(tmp_path, delta):
     """Exercise the raw boundary with incompressible input and a real deflated ZIP."""
@@ -310,6 +359,25 @@ def test_head_change(tmp_path):
     done = invoke(checkout(tmp_path, command(), commit))
     assert done.returncode == 1 and "HEAD changed" in done.stderr
     assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "killpg"), reason="requires POSIX process groups")
+@pytest.mark.parametrize("code", [0, 4], ids=["success", "failure"])
+def test_exit_stops_descendants(tmp_path, code):
+    """A background writer must stop when its parent exits, even on success."""
+    child = "from pathlib import Path; import time; time.sleep(2); Path('../late').touch()"
+    cmd = command(
+        "import subprocess, sys\n"
+        f"subprocess.Popen([sys.executable, '-c', {child!r}], "
+        "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        f"raise SystemExit({code})"
+    )
+    done = invoke(checkout(tmp_path, cmd))
+    assert done.returncode == (2 if code else 0), done.stderr
+    if code:
+        assert f"exit status {code}" in done.stderr
+    time.sleep(2.5)
+    assert not (tmp_path / "late").exists()
 
 
 @pytest.mark.skipif(not hasattr(os, "killpg"), reason="requires POSIX process groups")
