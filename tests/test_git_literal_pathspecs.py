@@ -8,7 +8,10 @@ alone, and the reply assumed `--` turned magic off. A Python git argument list
 passes only when every path after `--` is a constant without a leading colon,
 an f-string that opens with `:(literal)`, or the list holds the
 `--literal-pathspecs` option among its global options, not undone by a later
-`--no-literal-pathspecs`. A git argument list is a list or tuple literal that
+`--no-literal-pathspecs`. Global options are read from an allow-list: an option
+the scan does not know, or an argument it cannot read before the subcommand,
+may take the next word, so the call fails closed and every `--` after it may
+start the paths. A git argument list is a list or tuple literal that
 starts with "git", or the arguments of a call to `git` or a `*_git` helper.
 The scan can miss argument lists built in steps, helpers named any other way,
 constants bound to names, and a subcommand held in a variable.
@@ -36,7 +39,28 @@ STARRED = object()  # a starred list of any length
 # Options after which git no longer reads paths literally: the negation, and
 # the other magic settings git refuses next to literal (fail closed).
 UNSET = {"--no-literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs"}
-GLOBAL_WITH_ARGUMENT = {"-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env"}
+# Allow-lists from git(1): global options that take the next word as their
+# value, and global flags that take none. Any other option fails closed.
+GLOBAL_WITH_ARGUMENT = {
+    "-C",
+    "-c",
+    "--git-dir",
+    "--work-tree",
+    "--namespace",
+    "--config-env",
+    "--attr-source",
+}
+GLOBAL_FLAGS = {
+    "-p",
+    "--paginate",
+    "-P",
+    "--no-pager",
+    "--bare",
+    "--no-replace-objects",
+    "--no-lazy-fetch",
+    "--no-optional-locks",
+    "--no-advice",
+}
 MAX_FILES = 2000
 MAX_FINDINGS = 20
 
@@ -75,18 +99,27 @@ def _literal_path(node: ast.expr) -> bool:
     return False
 
 
-def _literal_at_subcommand(words: list[object]) -> bool:
-    """Whether literal pathspecs hold once git has read its global options.
+def _next_separator(words: list[object], start: int) -> int | None:
+    """Index of the first `--` at or after start."""
+    return next((index for index in range(start, len(words)) if words[index] == "--"), None)
 
-    The last of `--literal-pathspecs` and an UNSET option wins. UNREAD stands for
-    one value the scan cannot read (a helper's root, a call), STARRED for a starred
-    list of any length. Helpers differ in whether a root comes first, so an unread
-    first argument is not skipped as a receiver: pass paths with a `:(literal)`
-    prefix to such helpers. As the value of an option that takes one, UNREAD is
-    one word and harmless.
-    Anywhere else either may be an option, or an option that takes the next word,
-    so the positions after it are unknown and the scan fails closed. A subcommand
-    held in a variable after a readable head still hides a later option.
+
+def _known_global(word: object) -> bool:
+    """A flag from GLOBAL_FLAGS, or a value option written as one `--name=value` word."""
+    return word in GLOBAL_FLAGS or (
+        isinstance(word, str) and word.split("=", 1)[0] in GLOBAL_WITH_ARGUMENT and "=" in word
+    )
+
+
+def _walk(words: list[object]) -> tuple[bool, int | None]:
+    """Whether literal pathspecs hold at the subcommand, and where the paths start.
+
+    The last of `--literal-pathspecs` and an UNSET option wins. A value option
+    from GLOBAL_WITH_ARGUMENT consumes the next word, which may be UNREAD (one
+    word) but not STARRED. A starred list, an unread word in option position or
+    an option outside the allow-lists may shift what git reads next: the walk
+    fails closed, and the first `--` from there on starts the paths. Once the
+    subcommand is read, the first `--` after it starts the paths.
     """
     literal = False
     skip = False
@@ -94,16 +127,18 @@ def _literal_at_subcommand(words: list[object]) -> bool:
         if index == 0 and word == "git":
             continue
         if word is STARRED or (word is UNREAD and not skip):
-            return False
+            return False, _next_separator(words, index)
         if skip:
             skip = False
         elif word in {OPTION, *UNSET}:
             literal = word == OPTION
         elif word in GLOBAL_WITH_ARGUMENT:
             skip = True
+        elif str(word).startswith("-") and not _known_global(word):
+            return False, _next_separator(words, index)
         elif not str(word).startswith("-"):
-            break
-    return literal
+            return literal, _next_separator(words, index + 1)
+    return False, None
 
 
 def _word(node: ast.expr) -> object:
@@ -115,41 +150,14 @@ def _word(node: ast.expr) -> object:
     return UNREAD
 
 
-def _separator(words: list[object]) -> int | None:
-    """Index of the `--` that ends the options, skipping a global option's value.
-
-    Among the global options a `--` after `-C` and the like is that option's
-    value (a directory named `--`), not the separator.
-    """
-    skip = False
-    in_globals = True
-    for index, word in enumerate(words):
-        if skip:
-            skip = False
-        elif word == "--":
-            return index
-        elif in_globals and word in GLOBAL_WITH_ARGUMENT:
-            skip = True
-        elif (
-            isinstance(word, str)
-            and not word.startswith("-")
-            and not (index == 0 and word == "git")
-        ):
-            in_globals = False
-    return None
-
-
 def python_findings(source: str) -> list[int]:
     """Lines of git argument lists that pass a magic-readable path after `--`."""
     lines = []
     for elts in _argument_lists(ast.parse(source)):
-        words = [_word(node) for node in elts]
-        end = _separator(words)
-        if end is None:
+        literal, end = _walk([_word(node) for node in elts])
+        if literal or end is None:
             continue
         paths = elts[end + 1 :]
-        if _literal_at_subcommand(words[:end]):
-            continue
         lines.extend(node.lineno for node in paths if not _literal_path(node))
     return sorted(set(lines))
 
@@ -277,6 +285,25 @@ subprocess.run(
             '["git", "--literal-pathspecs", "-C", "--", "add", "--", p]\n',
             [],
             id="separator-as-option-value-literal",
+        ),
+        pytest.param(
+            '["git", *["diff"], "-C", "--", p]\n', [1], id="planted-starred-subcommand-separator"
+        ),
+        pytest.param(
+            '["git", "--literal-pathspecs", "--attr-source", "HEAD",'
+            ' "--no-literal-pathspecs", "add", "--", p]\n',
+            [1],
+            id="planted-attr-source-value",
+        ),
+        pytest.param(
+            '["git", "--literal-pathspecs", "--unknown-global", "add", "--", p]\n',
+            [1],
+            id="planted-unknown-global-option",
+        ),
+        pytest.param(
+            '["git", "--no-pager", "--literal-pathspecs", "--git-dir=x", "add", "--", p]\n',
+            [],
+            id="known-flag-and-joined-value",
         ),
     ],
 )
