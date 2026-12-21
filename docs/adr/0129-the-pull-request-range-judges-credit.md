@@ -31,9 +31,10 @@ apply only to sign-offs.
 
 ## Consequences
 
-For consumers of `Sign-off`, a pull request now fails if a commit contains
-a tool-credit trailer, any trailer key other than `Signed-off-by` or
-`Migration`, or a line that starts with `Generated with`. The workflow
+For consumers of `Sign-off`, a pull request now fails if git reads a trailer
+key other than `Signed-off-by` or `Migration` in a commit message, or if any
+line starts with `Generated with` or `Co-authored-by:`. This includes a
+co-author line that names a person. The workflow
 reports the commit ID and each finding. A valid sign-off and a `Migration`
 trailer can still share a trailer block.
 
