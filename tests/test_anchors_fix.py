@@ -104,7 +104,7 @@ def test_planted_historical_read_failure_is_not_absence(
 
     def fail_read(root, *args):
         """Return an opaque read failure with no absence-related stderr keywords."""
-        if operation in args:
+        if args[0] == operation:
             return subprocess.CompletedProcess(["git"], 128, "", "opaque historical failure")
         return original(root, *args)
 

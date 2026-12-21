@@ -12,7 +12,8 @@ an f-string that opens with `:(literal)`, or the list holds the
 the scan does not know, or an argument it cannot read before the subcommand,
 may take the next word, so the call fails closed and every `--` after it may
 start the paths. With no constant `--`, a starred list may hide one: a
-constant path after it that shows magic other than `:(literal)` is flagged.
+constant or f-string after it that opens with magic other than `:(literal)` is
+flagged.
 A git argument list is a list or tuple literal that
 starts with "git", or the arguments of a call to `git` or a `*_git` helper.
 The scan can miss argument lists built in steps, helpers named any other way,
@@ -40,7 +41,12 @@ from conftest import ROOT
 PY_DIRS = ("tools", "tests", ".config", "hooks", "apps", "actions")
 # Files with git calls the tree scan must have read, so that it cannot pass on
 # an empty or shrunken file list.
-ANCHOR_FILES = {"tools/anchors.py", "actions/regenerate/regenerate.py", "tests/conftest.py"}
+ANCHOR_FILES = {
+    "tools/anchors.py",
+    "actions/regenerate/regenerate.py",
+    "tests/conftest.py",
+    ".config/lefthook/scripts/common.py",
+}
 HELPER = re.compile(r"(?:^|_)git$")
 OPTION = "--literal-pathspecs"
 UNREAD = object()  # one argument the scan cannot read; equals no real argument
@@ -160,10 +166,10 @@ def _word(node: ast.expr) -> object:
 
 
 def _visible_magic(node: ast.expr) -> bool:
-    """A constant path that opens with pathspec magic other than `:(literal)`."""
-    return (
-        isinstance(node, ast.Constant) and isinstance(node.value, str) and not _literal_path(node)
-    )
+    """A constant or f-string that opens with pathspec magic other than `:(literal)`."""
+    head = node.values[0] if isinstance(node, ast.JoinedStr) and node.values else node
+    word = _word(head)
+    return isinstance(word, str) and word.startswith(":") and not word.startswith(":(literal)")
 
 
 def _hidden_separator_lines(elts: list[ast.expr], words: list[object]) -> list[int]:
@@ -333,6 +339,11 @@ subprocess.run(
         pytest.param(
             '["git", *opts, "add", *["--"], ":(literal)a.py"]\n', [], id="starred-separator-literal"
         ),
+        pytest.param(
+            '["git", *opts, "add", f":(glob){x}"]\n', [1], id="planted-starred-magic-fstring"
+        ),
+        pytest.param('["git", *opts, "add", f":(literal){x}"]\n', [], id="starred-literal-fstring"),
+        pytest.param('["git", *opts, "add", f"{x}:(glob)"]\n', [], id="starred-plain-fstring"),
         pytest.param('["git", *identity, *arguments]\n', [], id="pass-through-wrapper"),
         pytest.param('["git", "add", "--", ":(literal)a.py"]\n', [], id="literal-prefix-constant"),
         pytest.param(
@@ -371,7 +382,8 @@ def test_tree_passes_paths_literally() -> None:
         source = path.read_text(encoding="utf-8")
         findings += [f"{path.relative_to(ROOT)}:{n}" for n in python_findings(source)]
     assert not findings, (
-        f"add {OPTION} before the git subcommand, or a :(literal) prefix: "
+        f"add {OPTION} before the git subcommand, or a :(literal) prefix to each path "
+        "(only the prefix works for a helper that takes another argument first): "
         + ", ".join(findings[:MAX_FINDINGS])
     )
 
