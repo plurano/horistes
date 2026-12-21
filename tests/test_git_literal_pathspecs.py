@@ -30,6 +30,7 @@ from conftest import ROOT
 PY_DIRS = ("tools", "tests", ".config", "hooks", "apps", "actions")
 HELPER = re.compile(r"(?:^|_)git$")
 OPTION = "--literal-pathspecs"
+STARRED = "*"  # stands for a starred list in a git argument list
 # Options after which git no longer reads paths literally: the negation, and
 # the other magic settings git refuses next to literal (fail closed).
 UNSET = {"--no-literal-pathspecs", "--glob-pathspecs", "--noglob-pathspecs", "--icase-pathspecs"}
@@ -75,17 +76,19 @@ def _literal_path(node: ast.expr) -> bool:
 def _literal_at_subcommand(words: list[str | None]) -> bool:
     """Whether literal pathspecs hold once git has read its global options.
 
-    The last of `--literal-pathspecs` and an UNSET option wins. None stands for a
-    value the scan cannot read (a helper's root, a starred list); it may hold an
-    UNSET option, so it clears the setting (fail closed), and a subcommand held in
-    a variable can hide a later option.
+    The last of `--literal-pathspecs` and an UNSET option wins. None stands for one
+    value the scan cannot read (a helper's root, a call), STARRED for a starred list
+    of any length. Either may hold an UNSET option, so it clears the setting (fail
+    closed); as the value of an option that takes one, only STARRED clears it, as
+    it can add words. A subcommand held in a variable can hide a later option.
     """
     literal = False
     skip = False
     for index, word in enumerate(words):
         if skip:
             skip = False
-        elif word is None:
+            literal = literal and word != STARRED
+        elif word is None or word == STARRED:
             literal = False
         elif index == 0 and word == "git":
             continue
@@ -99,6 +102,8 @@ def _literal_at_subcommand(words: list[str | None]) -> bool:
 
 
 def _word(node: ast.expr) -> str | None:
+    if isinstance(node, ast.Starred):
+        return STARRED
     return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
 
 
@@ -185,6 +190,16 @@ subprocess.run(
             '["git", "--literal-pathspecs", *opts, "add", "--", p]\n',
             [1],
             id="planted-unread-word-after-option",
+        ),
+        pytest.param(
+            '["git", "--literal-pathspecs", "-C", *extra, "add", "--", p]\n',
+            [1],
+            id="planted-unread-option-value",
+        ),
+        pytest.param(
+            '["git", "--literal-pathspecs", "-C", str(root), "add", "--", p]\n',
+            [],
+            id="readable-call-option-value",
         ),
         pytest.param(
             '["git", *opts, "--literal-pathspecs", "add", "--", p]\n',
