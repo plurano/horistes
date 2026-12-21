@@ -3,11 +3,14 @@
 """Exercise regeneration in isolated Git repositories and replay the train reader."""
 
 import importlib
+import importlib.util
 import io
 import json
 import os
 import subprocess
 import sys
+import tempfile
+import time
 import zipfile
 from pathlib import Path
 
@@ -78,7 +81,9 @@ def invoke(root: Path, mode: str = "write", *extra: str) -> subprocess.Completed
     args = [sys.executable, "-B", str(SCRIPT), mode, "--root", str(root), *extra]
     if mode == "write":
         args.extend(["--out", str(root.parent / "out")])
+    # nosemgrep: dangerous-subprocess-use-audit expires 2027-04-03 category D: fixed test script
     return subprocess.run(
+        # nosemgrep: dangerous-subprocess-use-tainted-env-args expires 2027-04-03 category D: fixed
         args,
         cwd=root.parent,
         env=isolated_env(),
@@ -135,6 +140,46 @@ def test_nothing_changed(tmp_path):
     assert not (tmp_path / "out").exists()
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires POSIX executable bits")
+@pytest.mark.parametrize("stage", [False, True], ids=["worktree", "staged"])
+def test_refuse_mode_change(tmp_path, stage):
+    """Identical bytes cannot carry an executable-bit change through the train."""
+    commands = [command("p.chmod(0o755)")]
+    if stage:
+        commands.append({"argv": ["git", "add", GENERATED], "timeout": 10})
+    done = invoke(checkout(tmp_path, *commands))
+    assert done.returncode == 1 and "mode" in done.stderr and GENERATED in done.stderr
+    assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("delta", [-1, 0, 1], ids=["under", "exact", "over"])
+def test_zip_budget(tmp_path, delta):
+    """Exercise the raw boundary with incompressible input and a real deflated ZIP."""
+    cap = 16 * 1024 * 1024
+    names = ["manifest.json", f"files/{GENERATED}"]
+    reserve = 22 + 1024 + 5 * (cap // 16384)
+    reserve += sum(30 + 46 + 16 + 2 * len(name.encode()) + 5 for name in names)
+    # All near-limit lengths have eight digits. Hash and commit lengths are fixed.
+    record = {"path": GENERATED, "bytes": cap, "sha256": "0" * 64}
+    manifest = {"schema": "horistes.generated-files.v1", "head": "0" * 40, "files": [record]}
+    size = cap - reserve - len(json.dumps(manifest, indent=2).encode()) - 1 + delta
+    # Release both copies immediately, even when pytest retains earlier runs.
+    with tempfile.TemporaryDirectory(dir=tmp_path) as work:
+        root = checkout(Path(work), command(f"import os\np.write_bytes(os.urandom({size}))"))
+        done = invoke(root)
+        out = Path(work) / "out"
+        if delta > 0:
+            assert done.returncode == 1 and "size limit" in done.stderr
+            assert not out.exists()
+            return
+        assert done.returncode == 0, done.stderr
+        data = io.BytesIO()
+        with zipfile.ZipFile(data, "w", zipfile.ZIP_DEFLATED, compresslevel=6) as archive:
+            for name in names:
+                archive.write(out / name, name)
+    assert size <= data.tell() <= cap
+
+
 @pytest.mark.parametrize(
     ("code", "reason"),
     [
@@ -179,15 +224,27 @@ def set_ignore_rules(root: Path, rules: str) -> None:
     git(root, "commit", "-m", "set ignore rules")
 
 
-def test_ignored_declared_paths(tmp_path):
+@pytest.mark.parametrize("mode", ["write", "check"])
+def test_ignored_declared_paths(tmp_path, mode):
     """Report both tracked and new ignored paths before the generator runs."""
     new = "new output.txt"
     root = checkout(tmp_path, command(f"Path({new!r}).touch()"), declared=f"{GENERATED}\n{new}")
     set_ignore_rules(root, "*.txt\n")
-    done = invoke(root)
+    done = invoke(root, mode)
     assert done.returncode == 2, done.stderr
     assert "ignored" in done.stderr and GENERATED in done.stderr and new in done.stderr
     assert not (root / new).exists()
+
+
+def test_generator_hides_output(tmp_path):
+    """A new exclusion can hide an untracked file from the final status."""
+    hide = command(
+        "Path('.git/info/exclude').write_text('hidden.txt\\n')\n"
+        "Path('hidden.txt').write_bytes(b'changed')"
+    )
+    done = invoke(checkout(tmp_path, hide, declared="hidden.txt"))
+    assert done.returncode == 2 and "ignored" in done.stderr and "hidden.txt" in done.stderr
+    assert not (tmp_path / "out").exists()
 
 
 def test_unignored_declared_path(tmp_path):
@@ -253,6 +310,26 @@ def test_head_change(tmp_path):
     done = invoke(checkout(tmp_path, command(), commit))
     assert done.returncode == 1 and "HEAD changed" in done.stderr
     assert not (tmp_path / "out").exists()
+
+
+@pytest.mark.skipif(not hasattr(os, "killpg"), reason="requires POSIX process groups")
+def test_timeout_stops_descendants(tmp_path):
+    """A grandchild that outlives the deadline would write a second marker."""
+    child = (
+        "from pathlib import Path; import time; Path('started').touch(); "
+        "time.sleep(2); Path('late').touch()"
+    )
+    cmd = command(
+        f"import subprocess, sys, time\nsubprocess.Popen([sys.executable, '-c', {child!r}])\n"
+        "time.sleep(30)",
+        timeout=1,
+    )
+    root = checkout(tmp_path, cmd)
+    done = invoke(root)
+    assert done.returncode == 2 and "timed out" in done.stderr
+    assert (root / "started").exists()
+    time.sleep(2.1)
+    assert not (root / "late").exists()
 
 
 @pytest.mark.parametrize(
@@ -445,3 +522,42 @@ def test_action_outputs(tmp_path, changed):
         f"{git(root, 'rev-parse', 'HEAD')}: {GENERATED}" if changed else "nothing to regenerate"
     )
     assert (tmp_path / "summary").read_text() == summary + "\n"
+
+
+class FakeProcess:
+    """A process stand-in that records kill() instead of signalling anything."""
+
+    def __init__(self, pid):
+        self.pid = pid
+        self.killed = False
+
+    def kill(self):
+        self.killed = True
+
+
+@pytest.mark.parametrize(
+    ("pid", "groups", "group_kill"),
+    [
+        ("own", True, False),
+        (1, True, False),
+        (0, True, False),
+        (True, True, False),
+        ("12345", True, False),
+        (424242, False, False),
+        (424242, True, True),
+    ],
+)
+def test_stop_guards_group_kill(monkeypatch, pid, groups, group_kill):
+    """The group kill never reaches pid 0/1, a non-int pid or this process's own group."""
+    spec = importlib.util.spec_from_file_location("regenerate_action", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    signalled = []
+    monkeypatch.setattr(module.os, "killpg", lambda target, sig: signalled.append((target, sig)))
+    monkeypatch.setattr(module.os, "getpgrp", lambda: 777)
+    process = FakeProcess(777 if pid == "own" else pid)
+    module.stop(process, groups)
+    if group_kill:
+        assert signalled == [(424242, module.signal.SIGKILL)] and not process.killed
+    else:
+        assert signalled == [] and process.killed

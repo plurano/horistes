@@ -14,7 +14,8 @@
 #   needs: gh with a token that may read pull requests and write actions
 #   env:   RELEASE_PR_CI_TRIES (default 18), RELEASE_PR_CI_WAIT seconds (default 10),
 #          RELEASE_PR_CI_LIST_BACKOFF seconds (default 2),
-#          RELEASE_PR_EXPECTED=true when release-please reported a pull request
+#          RELEASE_PR_EXPECTED=true when release-please reported a pull request,
+#          RELEASE_PR_EXPECTED_BRANCHES (optional whitespace-separated release branches)
 set -euo pipefail
 
 if [ $# -ne 1 ]; then
@@ -50,6 +51,19 @@ if [ "$EXPECTED" != true ] && [ "$EXPECTED" != false ]; then
 fi
 
 readonly LIST_ATTEMPTS=3 PR_LIMIT=30 RUN_LIMIT=100
+readonly RELEASE_BRANCH='^release-please--[A-Za-z0-9._/-]+$'
+names="${RELEASE_PR_EXPECTED_BRANCHES:-}"
+read -r -a wanted <<< "${names//[[:space:]]/ }"
+if ((${#wanted[@]} > PR_LIMIT)); then
+	echo "error: RELEASE_PR_EXPECTED_BRANCHES accepts at most $PR_LIMIT names" >&2
+	exit 2
+fi
+for ((index = 0; index < ${#wanted[@]}; index++)); do
+	if [[ ! "${wanted[index]}" =~ $RELEASE_BRANCH ]]; then
+		echo "error: invalid branch in RELEASE_PR_EXPECTED_BRANCHES: ${wanted[index]}" >&2
+		exit 2
+	fi
+done
 
 # Keep partial output from failed requests out of the list.
 list_prs() {
@@ -83,28 +97,46 @@ list_prs() {
 release_heads() {
 	local listed row branch sha cross
 	listed="$(list_prs)" || return 1
+	HEADS=""
 	for ((row = 0; row < PR_LIMIT; row++)); do
 		read -r branch sha cross || break
-		if [[ "$branch" =~ ^release-please--[A-Za-z0-9._/-]+$ ]] && [ "$cross" = false ]; then
-			printf '%s %s\n' "$branch" "$sha"
+		if [[ "$branch" =~ $RELEASE_BRANCH ]] && [ "$cross" = false ]; then
+			HEADS+="${HEADS:+$'\n'}$branch $sha"
 		fi
 	done <<< "$listed"
-	if ((row == PR_LIMIT)); then
+	if ((row == PR_LIMIT && !pr_warned)); then
 		echo "::warning title=release-pr-ci limit::Only the first $PR_LIMIT pull requests were checked. More may be pending." >&2
+		pr_warned=1
 	fi
 }
 
+# Match a whole branch field in the current page, including its first row.
+missing_branches() {
+	local index name
+	for ((index = 0; index < ${#wanted[@]}; index++)); do
+		name="${wanted[index]}"
+		if [[ $'\n'$HEADS != *$'\n'"$name "* ]]; then
+			printf '%s\n' "$name"
+		fi
+	done
+}
+
 # A pull request release-please has just opened can be missing from the list for a moment.
-HEADS=""
+pr_warned=0
 for ((try = 1; try <= TRIES; try++)); do
-	HEADS="$(release_heads)"
-	if [ -n "$HEADS" ] || [ "$EXPECTED" != true ]; then
+	release_heads
+	missing="$(missing_branches)"
+	if [[ -z "$missing" && ( -n "$HEADS" || "$EXPECTED" != true ) ]]; then
 		break
 	fi
 	if [ "$try" -lt "$TRIES" ]; then
 		sleep "$WAIT"
 	fi
 done
+if [ -n "$missing" ]; then
+	echo "error: missing release branches after $TRIES tries: $missing" >&2
+	exit 1
+fi
 if [ -z "$HEADS" ]; then
 	if [ "$EXPECTED" = true ]; then
 		echo "error: release-please reported a pull request, none listed after $TRIES tries" >&2
@@ -120,38 +152,50 @@ runs_on() {
 		--jq '.workflow_runs[] | "\(.id) \(.conclusion // "none") \(.head_branch) \(.head_repository.full_name)"'
 }
 
-for ((head = 0; head < PR_LIMIT; head++)); do
-	read -r branch sha || break
-	if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
-		echo "error: unexpected head for $branch: $sha" >&2
-		exit 1
-	fi
-	# The runs appear a moment after release-please has pushed the branch.
-	runs=""
-	for ((try = 1; try <= TRIES; try++)); do
-		runs="$(runs_on "$sha")"
-		if [ -n "$runs" ]; then
-			break
-		fi
-		if [ "$try" -lt "$TRIES" ]; then
-			sleep "$WAIT"
-		fi
-	done
-	if [ -z "$runs" ]; then
-		echo "::notice title=release-pr-ci late run::no pull request run on $branch at $sha after $TRIES tries; none approved here, the next release-please run approves one still waiting"
-		continue
-	fi
+# Count the whole page, but only a matching run ends the poll.
+approve_runs() {
+	local row id conclusion run_branch run_repo
 	for ((row = 0; row < RUN_LIMIT; row++)); do
 		read -r id conclusion run_branch run_repo || break
 		if [[ ! "$id" =~ ^[0-9]+$ ]]; then
 			echo "error: unexpected run on $sha: $id" >&2
 			exit 1
 		fi
-		# Only a run of this repository's own release branch is approved.
-		if [ "$conclusion" != action_required ] || [ "$run_branch" != "$branch" ] || [ "$run_repo" != "$REPO" ]; then
+		if [ "$run_branch" != "$branch" ] || [ "$run_repo" != "$REPO" ]; then
 			continue
 		fi
+		matched=1
+		[ "$conclusion" = action_required ] || continue
 		forge api --method POST "repos/$REPO/actions/runs/$id/approve" > /dev/null
 		echo "Approved run $id on $branch at $sha."
-	done <<< "$runs"
+	done <<< "$1"
+	if ((row == RUN_LIMIT && !run_warned)); then
+		echo "::warning title=release-pr-ci limit::Only the first $RUN_LIMIT runs were checked for $branch at $sha. More may be pending." >&2
+		run_warned=1
+	fi
+}
+
+for ((head = 0; head < PR_LIMIT; head++)); do
+	read -r branch sha || break
+	if [[ ! "$sha" =~ ^[0-9a-f]{40}$ ]]; then
+		echo "error: unexpected head for $branch: $sha" >&2
+		exit 1
+	fi
+	matched=0
+	run_warned=0
+	for ((try = 1; try <= TRIES; try++)); do
+		runs="$(runs_on "$sha")"
+		if [ -n "$runs" ]; then
+			approve_runs "$runs"
+		fi
+		if ((matched)); then
+			break
+		fi
+		if [ "$try" -lt "$TRIES" ]; then
+			sleep "$WAIT"
+		fi
+	done
+	if ((!matched)); then
+		echo "::notice title=release-pr-ci late run::no pull request run on $branch at $sha after $TRIES tries; none approved here, the next release-please run approves one still waiting"
+	fi
 done <<< "$HEADS"

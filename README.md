@@ -375,7 +375,7 @@ the landing, and the queue holds each pull request on its own only with its
 | `actions/install-gitleaks/action.yml` | installs pinned Gitleaks release binary after SHA-256 verification on Linux/x86_64 ([ADR-0058](docs/adr/0058-shared-installer-actions.md), [ADR-0071](docs/adr/0071-a-failed-release-download-falls-back-to-the-forge-api.md)) | `version` (required, no leading `v`); `sha256` (required); `install-dir` (required) | `path` (absolute path of installed `gitleaks` binary) | `github.com`; `api.github.com` on the fallback |
 | `actions/rust-mutation/action.yml` | runs the installed `cargo-mutants` on changed Rust lines and writes the counts and missed mutants to the step summary | `base-sha` and `head-sha` (required; both commits and their merge base must be available in the checkout) | none | Cargo dependency sources used by the consumer build |
 | `actions/docker-hub-mirror/action.yml` | merges a pull-through mirror into `/etc/docker/daemon.json` and restarts Docker so `docker.io` pulls go through the mirror, preserving existing daemon settings | `mirror` (default empty: the script's default `https://mirror.gcr.io`) | none | host of `mirror` and the runner's Docker daemon (`sudo`, Linux only; skips on other runners or without `docker`) |
-| `actions/release-pr-ci/action.yml` | approves waiting CI runs on release PR heads ([ADR-0128](docs/adr/0128-shared-release-pr-ci-and-regenerate-actions.md)) | `repository` (current repository), `token` (job token), `expected` (`false`), `tries` (`18`), `wait` (`10` seconds), `list-backoff` (`2` seconds) | none | none |
+| `actions/release-pr-ci/action.yml` | approves waiting CI runs on release PR heads ([ADR-0128](docs/adr/0128-shared-release-pr-ci-and-regenerate-actions.md)) | `repository` (current repository), `token` (job token), `expected` (`false`), `expected-branches` (empty), `tries` (`18`), `wait` (`10` seconds), `list-backoff` (`2` seconds) | none | none |
 | `actions/regenerate/action.yml` | runs consumer generators and packages declared changes for the merge train ([ADR-0128](docs/adr/0128-shared-release-pr-ci-and-regenerate-actions.md)) | `config` (`.github/regenerate.json`), `out` (`${{ runner.temp }}/regenerated`), `upload` (`true`), `retention-days` (`7`) | `regenerated` (`true` or `false`), `manifest` (path or empty) | artifact storage and hosts used by consumer commands |
 
 Pin each action to a full commit. Until the first release, pin a commit of
@@ -391,11 +391,35 @@ After the `release-please` job, run this step in a dependent job with
     expected: ${{ needs.release-please.outputs.prs_created == 'true' }}
 ```
 
+With `expected: true`, any eligible PR satisfies the wait. To wait for specific
+PRs, pass up to 30 whitespace-separated `release-please--` branch names in
+`expected-branches`. The action fails after `tries` and lists any names still
+missing, even when `expected` is false.
+
+The [reusable workflow](.github/workflows/release-please.yml) exposes only
+`prs_created`. If your job calls release-please directly with step ID `release`,
+forward `steps.release.outputs.prs` as the job output `prs` and add this input
+under `with` (an absent output means no PRs).
+
+```yaml
+expected-branches: ${{ join(fromJSON(needs.release-please.outputs.prs || '[]').*.headBranchName, ' ') }}
+```
+
+For a single PR, a job that forwards `steps.release.outputs.pr` as `pr` can
+use `${{ fromJSON(needs.release-please.outputs.pr || '{}').headBranchName }}`
+instead.
+
+For each PR, polling continues until a run matches its commit, branch and
+repository, then approves only runs awaiting approval. A missing run produces
+a notice after the last attempt. The action warns once when the list reaches
+30 labeled PRs and once per head that reaches 100 runs.
+
 For regeneration, check out the dependency branch at the push SHA with
 `persist-credentials: false` in a separate `contents: read` job. The action
 stops before running generators if `HEAD` differs from `GITHUB_SHA` or Git
-ignore rules exclude a declared output. Install the consumer toolchain and
-Python 3.12 or newer, then run this step.
+ignore rules exclude a declared output. The `check` command also checks ignore
+rules, and `write` checks them again after generation. Install the consumer
+toolchain and Python 3.12 or newer, then run this step.
 
 ```yaml
 - uses: plurano/horistes/actions/regenerate@<sha> # vX.Y.Z
@@ -414,9 +438,14 @@ the commands in `.github/regenerate.json`. This example runs Go module tidying.
 ```
 
 The action runs 1–64 commands in order from the repository root without a
-shell. Each timeout is 1–3600 seconds. A single pass is the default. With
-2–8 passes, the whole list repeats until a pass leaves the files unchanged.
+shell. Each timeout is 1–3600 seconds. A timeout kills the generator's process
+group on POSIX and only the direct child where process groups are unavailable.
+A single pass is the default. With 2–8 passes, the whole list repeats until
+a pass leaves the files unchanged.
 Failure to settle, a deletion or an undeclared change fails the step.
+The action refuses executable-bit changes because the train commits file
+contents only. The manifest and files must fit the 16 MiB download limit
+with room for ZIP headers, names and compression overhead.
 An unchanged checkout produces no artifact. Set `upload: 'false'` to keep
 the manifest and files on the runner only.
 

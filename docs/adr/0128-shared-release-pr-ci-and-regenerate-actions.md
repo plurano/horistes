@@ -24,20 +24,28 @@ Publish two composite actions alongside the [shared installers](0058-shared-inst
 
 - [release-pr-ci](../../actions/release-pr-ci/action.yml) selects open PRs with
   the `autorelease: pending` label and a `release-please--` branch in the
-  caller's repository. It checks the first 30 labeled PRs and warns when
-  the list reaches that limit because more PRs may be pending.
-  The author varies with the release token. Approval
-  requires an `action_required` pull request run on the listed commit, branch
-  and repository. Missing expected PRs fail after polling. A missing run
-  produces a notice and can be approved on the next invocation.
+  caller's repository. It warns once per invocation when the list reaches
+  30 labeled PRs and once per head that reaches 100 runs.
+  The author varies with the release token. With `expected: true`, any
+  eligible PR satisfies the wait. An optional `expected-branches` list of
+  up to 30 whitespace-separated release branch names requires every named
+  PR to appear and reports missing names on failure. Run polling continues
+  until the commit, branch and repository all match, even when branches
+  share a commit. Only matching `action_required` runs receive approval.
+  A missing run produces a notice and can be approved on the next invocation.
 - [regenerate](../../actions/regenerate/action.yml) runs a consumer's ordered
   argument lists from a clean checkout. Before starting, it compares
   `HEAD` with the `GITHUB_SHA` used to name the artifact and rejects paths
-  excluded by Git ignore rules, even if already tracked. Each command has
-  a deadline. An optional pass budget lets dependent outputs converge.
+  excluded by Git ignore rules, even if already tracked. The `check` command
+  applies the same ignore check and `write` repeats it after generation.
+  A timeout kills the generator's process group on POSIX and only the
+  direct child on platforms without group signaling.
+  An optional pass budget lets dependent outputs converge.
   Only changed regular files declared in `.github/generated-files` enter
-  the artifact. The
-  [train reader](../../tools/merge_train.py) independently checks the head,
+  the artifact. The action refuses staged and unstaged executable-bit
+  changes because the train compares blob contents. It reserves space
+  for ZIP metadata and DEFLATE expansion within the 16 MiB download cap.
+  The [train reader](../../tools/merge_train.py) independently checks the head,
   paths, lengths and digests against the default branch's declaration.
 
 ## Consequences

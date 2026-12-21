@@ -20,6 +20,14 @@ POST = f"api --method POST repos/{REPO}/actions/runs/17/approve"
 STUB = """#!/usr/bin/env bash
 set -euo pipefail
 echo "$*" >> calls
+answer() {
+  if [[ -f "first-$1" ]]; then
+    cat "first-$1"
+    rm "first-$1"
+  else
+    cat "$1"
+  fi
+}
 case "$1 $2" in
   'pr list')
     if [[ -s failure ]]; then
@@ -29,10 +37,10 @@ case "$1 $2" in
       fi
       exit 1
     fi
-    cat heads ;;
+    answer heads ;;
   'api --method')
     [[ "$3" == POST && "$4" == repos/*/actions/runs/*/approve ]] ;;
-  'api repos/'*'/actions/runs?'*) cat runs ;;
+  'api repos/'*'/actions/runs?'*) answer runs ;;
   *) exit 99 ;;
 esac
 """
@@ -59,6 +67,7 @@ def release(
         "RELEASE_PR_CI_WAIT": "0",
         "RELEASE_PR_CI_LIST_BACKOFF": "0",
         "RELEASE_PR_EXPECTED": "false",
+        "RELEASE_PR_EXPECTED_BRANCHES": "",
         **settings,
     }
     done = subprocess.run(
@@ -113,22 +122,42 @@ def test_release_pr_limit(tmp_path, count):
         assert warning.startswith("::warning title=release-pr-ci limit::") and "30" in warning
 
 
-@pytest.mark.parametrize(
-    "run",
-    [
-        WAITING.replace("action_required", "success"),
-        WAITING.replace("action_required", "none"),
-        WAITING.replace(BRANCH, "release-please--other"),
-        WAITING.replace(REPO, "fork/project"),
-    ],
-    ids=["completed", "pending", "other-branch", "other-repo"],
-)
-def test_skip_unrelated_run(tmp_path, run):
-    """Matching the SHA alone never permits approval."""
-    done, calls = release(tmp_path, runs=run)
+@pytest.mark.parametrize("conclusion", ["success", "none"])
+def test_skip_matching_run(tmp_path, conclusion):
+    """A completed or pending run ends the poll without approval."""
+    done, calls = release(tmp_path, runs=WAITING.replace("action_required", conclusion))
     assert done.returncode == 0, done.stderr
     assert len(calls) == 2
     assert not any("POST" in call for call in calls)
+    assert "::notice" not in done.stdout
+
+
+@pytest.mark.parametrize(
+    "other",
+    [WAITING.replace(BRANCH, BRANCH + "-old"), WAITING.replace(REPO, "fork/project")],
+    ids=["branch", "repo"],
+)
+def test_poll_past_unrelated_run(tmp_path, other):
+    """An unrelated run on the same SHA must not end the poll."""
+    (tmp_path / "first-runs").write_text(other, encoding="utf-8")
+    done, calls = release(tmp_path)
+    assert done.returncode == 0, done.stderr
+    assert len(calls) == 4 and calls[1] == calls[2] and calls[3] == POST
+    assert "::notice" not in done.stdout
+
+
+@pytest.mark.parametrize("count", [99, 100, 101])
+def test_run_limit(tmp_path, count):
+    """Warn once per head across retries and ignore matches beyond the page."""
+    rows = [WAITING.replace(REPO, "fork/project")] * min(count, 100)
+    if count > 100:
+        rows.append(WAITING)
+    done, calls = release(tmp_path, runs="\n".join(rows))
+    assert done.returncode == 0 and "::notice" in done.stdout
+    assert len(calls) == 3 and calls[1] == calls[2] and "per_page=100" in calls[1]
+    assert done.stderr.count("::warning") == int(count >= 100)
+    if count >= 100:
+        assert BRANCH in done.stderr and SHA in done.stderr and "100" in done.stderr
 
 
 @pytest.mark.parametrize("head", [HEAD.replace("false", "true"), HEAD.replace(BRANCH, "main"), ""])
@@ -146,6 +175,54 @@ def test_expected_pr_missing(tmp_path):
     assert done.returncode == 1
     assert "after 2 tries" in done.stderr
     assert len(calls) == 2 and calls[0] == calls[1]
+
+
+def test_wait_for_named_heads(tmp_path):
+    """An older PR on the same commit cannot satisfy the new branch expectation."""
+    other = BRANCH + "/old"
+    old_head = HEAD.replace(BRANCH, other)
+    (tmp_path / "first-heads").write_text(old_head, encoding="utf-8")
+    done, calls = release(
+        tmp_path,
+        heads=f"{old_head}\n{HEAD}",
+        runs=f"{WAITING}\n21 success {other} {REPO}",
+        RELEASE_PR_EXPECTED="true",
+        RELEASE_PR_EXPECTED_BRANCHES=f" {other}\t\n{BRANCH} ",
+    )
+    assert done.returncode == 0, done.stderr
+    assert calls[0] == calls[1] and calls[-1] == POST
+    assert calls.count(POST) == 1
+
+
+def test_named_heads_missing(tmp_path):
+    """Only eligible exact matches count, even without the boolean expectation."""
+    missing = BRANCH + "-new"
+    fork = BRANCH + "-fork"
+    done, calls = release(
+        tmp_path,
+        heads=f"{HEAD}\n{missing}-extra {SHA} false\n{fork} {SHA} true",
+        RELEASE_PR_EXPECTED_BRANCHES=f"{BRANCH} {missing} {fork}",
+    )
+    assert done.returncode == 1 and "after 2 tries" in done.stderr
+    assert missing in done.stderr.split() and fork in done.stderr.split()
+    assert BRANCH not in done.stderr.split()
+    assert len(calls) == 2 and calls[0] == calls[1]
+
+
+def test_full_pr_pages_warn_once(tmp_path):
+    """A full page on each attempt warrants just one PR warning."""
+    heads = "\n".join([HEAD.replace(BRANCH, "main")] * 30)
+    done, calls = release(tmp_path, heads=heads, RELEASE_PR_EXPECTED="true")
+    assert done.returncode == 1 and len(calls) == 2
+    assert done.stderr.count("::warning") == 1
+
+
+def test_named_heads_limit(tmp_path):
+    """Exactly 30 expected names fit in a single list response."""
+    names = [f"{BRANCH}-{index}" for index in range(30)]
+    done, calls = release(tmp_path, heads="", RELEASE_PR_EXPECTED_BRANCHES=" ".join(names))
+    assert done.returncode == 1 and len(calls) == 2
+    assert all(name in done.stderr.split() for name in names)
 
 
 def test_transient_list_error(tmp_path):
@@ -173,6 +250,9 @@ def test_list_failure(tmp_path, error, count):
         ("RELEASE_PR_CI_WAIT", "1000"),
         ("RELEASE_PR_CI_LIST_BACKOFF", "100"),
         ("RELEASE_PR_EXPECTED", "maybe"),
+        ("RELEASE_PR_EXPECTED_BRANCHES", f"{BRANCH}\nmain"),
+        ("RELEASE_PR_EXPECTED_BRANCHES", "release-please--*"),
+        ("RELEASE_PR_EXPECTED_BRANCHES", " ".join([BRANCH] * 31)),
     ],
 )
 def test_refuse_bad_inputs(tmp_path, key, value):
@@ -190,9 +270,10 @@ def test_decimal_delays(tmp_path):
     assert calls[-1] == POST
 
 
-def test_late_run(tmp_path):
+@pytest.mark.parametrize("runs", ["", WAITING.replace(BRANCH, BRANCH + "-old")])
+def test_late_run(tmp_path, runs):
     """A late run gets a notice after the final poll."""
-    done, calls = release(tmp_path, runs="")
+    done, calls = release(tmp_path, runs=runs)
     assert done.returncode == 0, done.stderr
     assert "::notice" in done.stdout and SHA in done.stdout
     assert len(calls) == 3 and calls[1] == calls[2]
@@ -215,10 +296,12 @@ def test_invalid_run(tmp_path):
 def test_action_contract():
     """Pass all inputs through the environment and expose no outputs."""
     action = ciwf.load(ACTION / "action.yml")
-    assert {key: spec["default"] for key, spec in action["inputs"].items()} == {
+    defaults = {key: spec["default"] for key, spec in action["inputs"].items()}
+    assert defaults.pop("token") == "${{ github.token }}"
+    assert defaults == {
         "repository": "${{ github.repository }}",
-        "token": "${{ github.token }}",
         "expected": "false",
+        "expected-branches": "",
         "tries": "18",
         "wait": "10",
         "list-backoff": "2",
@@ -227,10 +310,12 @@ def test_action_contract():
     assert action["runs"]["using"] == "composite"
     (step,) = action["runs"]["steps"]
     assert step["shell"] == "bash"
-    assert step["env"] == {
+    bindings = step["env"].copy()
+    assert bindings.pop("GH_TOKEN") == "${{ inputs.token }}"
+    assert bindings == {
         "REPOSITORY": "${{ inputs.repository }}",
-        "GH_TOKEN": "${{ inputs.token }}",
         "RELEASE_PR_EXPECTED": "${{ inputs.expected }}",
+        "RELEASE_PR_EXPECTED_BRANCHES": "${{ inputs.expected-branches }}",
         "RELEASE_PR_CI_TRIES": "${{ inputs.tries }}",
         "RELEASE_PR_CI_WAIT": "${{ inputs.wait }}",
         "RELEASE_PR_CI_LIST_BACKOFF": "${{ inputs.list-backoff }}",

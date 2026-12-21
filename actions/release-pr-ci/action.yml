@@ -14,6 +14,9 @@ inputs:
   expected:
     description: Whether release-please reported a pull request.
     default: 'false'
+  expected-branches:
+    description: Wait for all named release branches (up to 30 whitespace-separated names).
+    default: ''
   tries:
     description: Poll attempts for expected pull requests and runs (1 to 99).
     default: '18'
@@ -33,6 +36,7 @@ runs:
         REPOSITORY: ${{ inputs.repository }}
         GH_TOKEN: ${{ inputs.token }}
         RELEASE_PR_EXPECTED: ${{ inputs.expected }}
+        RELEASE_PR_EXPECTED_BRANCHES: ${{ inputs.expected-branches }}
         RELEASE_PR_CI_TRIES: ${{ inputs.tries }}
         RELEASE_PR_CI_WAIT: ${{ inputs.wait }}
         RELEASE_PR_CI_LIST_BACKOFF: ${{ inputs.list-backoff }}

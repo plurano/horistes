@@ -58,6 +58,10 @@
           "default": "false",
           "required": false
         },
+        "expected-branches": {
+          "default": "",
+          "required": false
+        },
         "list-backoff": {
           "default": "2",
           "required": false

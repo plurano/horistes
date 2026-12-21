@@ -12,7 +12,9 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import re
+import signal
 import subprocess
 import sys
 from pathlib import Path, PureWindowsPath
@@ -55,7 +57,7 @@ def fields(value: object, name: str, allowed: set[str]) -> dict:
 
 def bounded(value: object, name: str, maximum: int) -> int:
     """Require a positive JSON integer, excluding booleans."""
-    if type(value) is not int or not 1 <= value <= maximum:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= maximum:
         raise ValueError(f"{name} must be an integer from 1 to {maximum}")
     return value
 
@@ -168,8 +170,25 @@ def changed_paths(raw: bytes, allowed: set[str]) -> set[str]:
     return changed
 
 
+def check_modes(root: Path, allowed: set[str]) -> None:
+    """Reject executable-bit changes both before and after staging."""
+    # Disabling rename detection gives one path per raw record. Check both
+    # diffs so staging a mode change cannot hide it from the worktree diff.
+    for options in ((), ("--cached",)):
+        raw = git(root, "-c", "core.filemode=true", "diff", "--raw", "--no-renames", "-z", *options)
+        records = iter(raw.decode("utf-8").split("\0"))
+        for header in records:
+            if not header:
+                break
+            path = next(records)
+            before, after = header[1:].split()[:2]
+            if path in allowed and {before, after} == {"100644", "100755"}:
+                raise RefusedError(f"generated path changed mode: {path!r}")
+
+
 def snapshot(root: Path, allowed: set[str]) -> dict[str, bytes]:
     """Compare actual bytes across passes, even when the status codes stay fixed."""
+    check_modes(root, allowed)
     files = {}
     remaining = MAX_ARTIFACT_BYTES
     for path in sorted(changed_paths(status(root), allowed)):
@@ -185,6 +204,45 @@ def snapshot(root: Path, allowed: set[str]) -> dict[str, bytes]:
     return files
 
 
+def stop(process: subprocess.Popen, groups: bool) -> None:
+    """Kill the command's process group, or only the command where no group is safe."""
+    pid = process.pid
+    # Never signal pid 0/1 or this process's own group; the session started for the
+    # command makes its pid the group id.
+    if (
+        not groups
+        or not isinstance(pid, int)
+        or isinstance(pid, bool)
+        or pid <= 1
+        or pid == os.getpgrp()
+    ):
+        # HISS-21: without POSIX process groups only the direct child can be killed.
+        process.kill()
+        return
+    os.killpg(pid, signal.SIGKILL)
+
+
+def run_command(root: Path, cmd: Command) -> None:
+    """Run the consumer's validated argv directly, reserving stdout for the summary."""
+    groups = hasattr(os, "killpg")
+    # nosemgrep: dangerous-subprocess-use-audit expires 2027-04-03 category D: consumer argv only
+    process = subprocess.Popen(
+        # nosemgrep: dangerous-subprocess-use-tainted-env-args expires 2027-04-03 category D: direct
+        cmd.argv,
+        cwd=root,
+        stdout=sys.stderr,
+        start_new_session=groups,
+    )
+    try:
+        code = process.wait(timeout=cmd.timeout)
+    except subprocess.TimeoutExpired:
+        stop(process, groups)
+        process.wait(timeout=5)
+        raise
+    if code:
+        raise subprocess.CalledProcessError(code, cmd.argv)
+
+
 def generate(
     root: Path, commands: list[Command], passes: int, allowed: set[str]
 ) -> dict[str, bytes]:
@@ -192,8 +250,7 @@ def generate(
     previous = {}
     for _ in range(passes):
         for cmd in commands:
-            # Reserve stdout for the action summary.
-            subprocess.run(cmd.argv, cwd=root, timeout=cmd.timeout, check=True, stdout=sys.stderr)
+            run_command(root, cmd)
         current = snapshot(root, allowed)
         if passes == 1 or current == previous:
             return current
@@ -207,6 +264,17 @@ def check_output(out: Path) -> None:
         raise ValueError(f"output directory is not empty: {out}")
 
 
+def artifact_limit(files: dict[str, bytes]) -> int:
+    """Reserve enough of the download cap for a streaming ZIP of incompressible data."""
+    # End record + fixed margin + 5 bytes per started 16 KiB DEFLATE block.
+    # Each entry adds local and central headers, a data descriptor, two UTF-8
+    # names and one extra block allowance for rounding each stream separately.
+    reserve = 22 + 1024 + 5 * ((MAX_ARTIFACT_BYTES + 16383) // 16384)
+    names = len(b"manifest.json") + sum(len(b"files/") + len(path.encode()) for path in files)
+    reserve += (len(files) + 1) * (30 + 46 + 16 + 5) + 2 * names
+    return MAX_ARTIFACT_BYTES - reserve
+
+
 def write_artifact(out: Path, head: str, files: dict[str, bytes]) -> None:
     """Write only the train's manifest and the exact bytes used for each digest."""
     records = [
@@ -215,7 +283,7 @@ def write_artifact(out: Path, head: str, files: dict[str, bytes]) -> None:
     ]
     manifest = {"schema": "horistes.generated-files.v1", "head": head, "files": records}
     encoded = (json.dumps(manifest, indent=2, sort_keys=True) + "\n").encode()
-    if len(encoded) + sum(map(len, files.values())) > MAX_ARTIFACT_BYTES:
+    if len(encoded) + sum(map(len, files.values())) > artifact_limit(files):
         raise RefusedError("manifest and files exceed the train's artifact size limit")
     out.mkdir(parents=True, exist_ok=True)
     for path, data in files.items():
@@ -255,6 +323,7 @@ def write(
         raise ValueError("working tree is dirty before regeneration")
     check_output(out)
     files = generate(root, commands, passes, allowed)
+    check_ignored(root, allowed)
     check_output(out)
     if git(root, "rev-parse", "HEAD").decode("ascii").strip() != head:
         raise RefusedError("HEAD changed during regeneration")
@@ -283,6 +352,8 @@ def main() -> int:
         if args.command == "write":
             summary = write(root, args.out, commands, passes, allowed, args.expect_head)
             sys.stdout.write(summary + "\n")
+        else:
+            check_ignored(root, allowed)
         return 0
     except RefusedError as error:
         sys.stderr.write(f"refused: {error}\n")
