@@ -34,3 +34,10 @@ A caller with another producer file name must set `regenerate_workflows`.
 A newer upload from another workflow cannot hide an allowed match on the
 same page. A failed run read stops selection for that pull request. The
 [train tests](../../tests/test_merge_train.py) cover both outcomes.
+
+The check names the workflow file and does not judge its content. Whoever can
+push to the dependency branch can edit an allowed workflow there, or add one
+under an allowed path, and choose what it uploads. A run started by a caller
+workflow carries the path of the caller, so an allowed caller also vouches for
+the reusable workflows it calls. The file list on the default branch remains
+the limit on what such a run can change.
