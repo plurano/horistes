@@ -970,6 +970,10 @@ GITLEAKS_LINUX_X64_SHA256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
 
 Renovate updates every occurrence of the version in the matched lines.
 This keeps a URL in a `# sha256-of:` comment in sync with the pin.
+It also rewrites any other comment there that contains the version, so keep
+version history out of these lines.
+If one file pins the same tool twice, put a blank line or a comment line
+between the two pairs. Without it Renovate reads only the first pair.
 Your repository's regenerate workflow must recompute the archive digests
 for every platform on the proposal.
 Without that workflow the old digests remain and the checksum check fails.

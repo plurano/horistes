@@ -47,6 +47,15 @@ the pin. The repository's regenerate workflow recomputes all platform digests.
 
 Renovate updates every occurrence of the version in the matched lines.
 This keeps a repeated version in a `# sha256-of:` URL in sync with the pin.
+It also rewrites the version in any other comment on those lines.
+
+Each match includes the line break after the checksum, and the next match
+needs a line break before it. Two pairs of the same tool with nothing between
+them therefore yield only the first pair. A blank line or a comment line
+between them makes both visible. Renovate compiles the patterns with RE2,
+which has no lookahead or backreference. The patterns therefore cannot leave
+that line break unread or exclude comments that repeat the version.
+
 A new package rule key would break consumers that allow-list rule keys,
 so the preset adds none.
 
