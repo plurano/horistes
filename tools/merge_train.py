@@ -112,6 +112,11 @@ MAX_PAGES = 20
 JWT_SECONDS = 540
 RELEASE_OFF_NOT_FOUND = object()
 MAX_RELEASE_OFF = 50
+MAX_REGENERATE_WORKFLOWS = 10
+DEFAULT_REGENERATE_WORKFLOWS = (
+    ".github/workflows/regenerate.yml .github/workflows/generated-files.yml"
+)
+ARTIFACT_PAGE = 100
 MAX_ARTIFACT_BYTES = 16 * 1024 * 1024
 # NIST SP 800-57 Part 1: 112-bit security is 2048-bit RSA; OpenSSF Best Practices crypto_keylength.
 MIN_KEY_BITS = 2048
@@ -665,6 +670,19 @@ def check_regenerate_label(raw, error_cls=InvalidSettingError):
     return raw
 
 
+def check_regenerate_workflows(raw):
+    """Validate full producer paths, counting duplicate entries toward the limit."""
+    paths = raw.split(maxsplit=MAX_REGENERATE_WORKFLOWS)
+    if len(paths) > MAX_REGENERATE_WORKFLOWS:
+        raise InvalidSettingError(
+            f"regenerate_workflows accepts at most {MAX_REGENERATE_WORKFLOWS} entries"
+        )
+    for path in paths:
+        if not re.fullmatch(r"\.github/workflows/[A-Za-z0-9._-]+\.ya?ml", path):
+            raise InvalidSettingError(f"regenerate_workflows has invalid path {path!r}")
+    return frozenset(paths)
+
+
 def check_onboarding_branches(raw):
     """Exact head names of update-bot onboarding pull requests."""
     return tuple(name for name in raw.split() if name)
@@ -746,6 +764,9 @@ def settings(env):
         "ready_batch": ready_batch,
         "regenerate": check_regenerate_label(
             env.get("TRAIN_REGENERATE_LABEL", "rebase"), InvalidSettingError
+        ),
+        "regenerate_workflows": check_regenerate_workflows(
+            env.get("TRAIN_REGENERATE_WORKFLOWS", DEFAULT_REGENERATE_WORKFLOWS)
         ),
         "onboarding": check_onboarding_branches(
             env.get("TRAIN_ONBOARDING_BRANCHES", "renovate/configure")
@@ -1797,18 +1818,29 @@ def allowlist_paths(env, default_branch):
     return frozenset(p for p in lines if p)
 
 
-def find_artifact(env, pull):
-    """The newest unexpired regenerated artifact matching the head commit and branch, or None."""
+def artifact_producer(env, run_id):
+    """Read the producing workflow path and run link. Let a refused read stop selection."""
+    if isinstance(run_id, bool) or not isinstance(run_id, int):
+        return None, None
+    api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
+    run = call(f"{api}/actions/runs/{run_id}", env["TRAIN_TOKEN"], "GET")
+    if not isinstance(run, dict) or not isinstance(run.get("path"), str):
+        return None, None
+    return run["path"].partition("@")[0], run.get("html_url")
+
+
+def find_artifact(env, conf, pull):
+    """Select the newest matching artifact from an allowed workflow before downloading."""
     head_sha = pull["headRefOid"]
     head_branch = pull["headRefName"]
     url = (
         f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/"
-        f"actions/artifacts?name=regenerated-{head_sha}&per_page=10"
+        f"actions/artifacts?name=regenerated-{head_sha}&per_page={ARTIFACT_PAGE}"
     )
     answer = call(url, env["TRAIN_TOKEN"], "GET")
     artifacts = answer.get("artifacts", [])
     matching = []
-    for art in artifacts:
+    for art in artifacts[:ARTIFACT_PAGE]:
         if art.get("expired"):
             continue
         run = art.get("workflow_run") or {}
@@ -1817,7 +1849,15 @@ def find_artifact(env, pull):
     if not matching:
         return None
     matching.sort(key=lambda a: (a.get("created_at") or "", a.get("id") or 0), reverse=True)
-    return matching[0]
+    refusal = ""
+    for art in matching[:ARTIFACT_PAGE]:
+        run = art["workflow_run"]
+        path, html_url = artifact_producer(env, run.get("id"))
+        if path in conf["regenerate_workflows"]:
+            return {**art, "workflow_run": {**run, "html_url": html_url}}
+        if not refusal:
+            refusal = f"artifact {art['id']} from unapproved workflow {path or 'unknown'}"
+    raise RefusedError(refusal)
 
 
 def download_artifact(env, art):
@@ -2062,7 +2102,7 @@ def regenerate(env, conf, repo, rows, notes):
             notes[pull["number"]] = f"regenerate waits: #{armed[0]['number']} is armed"
             continue
         try:
-            art = find_artifact(env, pull)
+            art = find_artifact(env, conf, pull)
             if not art:
                 continue
             data = download_artifact(env, art)

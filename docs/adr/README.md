@@ -122,3 +122,4 @@ record that supersedes it.
 | [0127](0127-non-major-batches-carry-no-schedule.md) | 2026-12-20 | Non-major batches carry no schedule | Accepted |
 | [0128](0128-shared-release-pr-ci-and-regenerate-actions.md) | 2026-12-21 | Shared release PR CI and regeneration actions | Accepted |
 | [0129](0129-the-pull-request-range-judges-credit.md) | 2026-12-21 | The pull-request range judges credit | Accepted |
+| [0130](0130-the-train-checks-the-artifact-producer.md) | 2026-12-22 | The train checks the artifact producer | Accepted |

@@ -528,6 +528,7 @@ class Forge:
         self.workdir = Path()
         self.contents: dict[tuple[str, str, str], tuple[int, dict]] = {}
         self.artifacts: dict[tuple[str, str], list[dict]] = {}
+        self.artifact_runs: dict[tuple[str, int], dict] = {}
         self.storage: dict[int, bytes] = {}
         self.storage_cut: dict[int, int] = {}
         # Downloads of an artifact still to cut; absent, every download is cut.
@@ -631,8 +632,15 @@ class Forge:
         created_at: str | None = None,
         workflow_run_id: int = 12345,
         html_url: str | None = None,
+        workflow_path: str = ".github/workflows/regenerate.yml",
     ) -> None:
+        """Store the artifact and its producer as separate forge responses."""
         self.storage[artifact_id] = zip_bytes
+        self.artifact_runs[repo, workflow_run_id] = {
+            "id": workflow_run_id,
+            "path": workflow_path,
+            "html_url": html_url or f"https://github.com/{repo}/actions/runs/{workflow_run_id}",
+        }
         art = {
             "id": artifact_id,
             "name": name,
@@ -644,7 +652,6 @@ class Forge:
                 "id": workflow_run_id,
                 "head_sha": head_sha,
                 "head_branch": head_branch,
-                "html_url": html_url or f"https://github.com/{repo}/actions/runs/{workflow_run_id}",
             },
         }
         self.artifacts.setdefault((repo, name), []).append(art)
@@ -1133,7 +1140,7 @@ class Forge:
         }
 
     def action_run(self, header: str, full: str, run_id: int) -> tuple[int, dict]:
-        """Read one workflow run's current status, recording the read."""
+        """Read an artifact producer or a queued run's status, recording the read."""
         token_repo, rights = self.repo_of(header)
         assert token_repo == full and rights.get("actions") in ("read", "write"), (
             token_repo,
@@ -1141,6 +1148,8 @@ class Forge:
             full,
         )
         self.run_reads.append(run_id)
+        if (full, run_id) in self.artifact_runs:
+            return 200, self.artifact_runs[full, run_id]
         for run in self.runs:
             if run.get("repo", "fleet/app") == full and run.get("id") == run_id:
                 attempt = self.run_attempts.get(run_id, run.get("run_attempt", 1))
@@ -1683,16 +1692,17 @@ class Handler(BaseHTTPRequestHandler):
         full_repo = path.removeprefix("/repos/").removesuffix("/actions/artifacts")
         query = parse_qs(urlsplit(self.path).query)
         name = query.get("name", [""])[0]
+        assert query.get("per_page") == ["100"]
         arts = self.server.forge.artifacts.get((full_repo, name), [])
         host = self.headers.get("Host", "127.0.0.1")
         arts_copy = []
-        for art in arts:
+        for art in arts[:100]:
             item = dict(art)
             item["archive_download_url"] = (
                 f"http://{host}/repos/{full_repo}/actions/artifacts/{art['id']}/zip"
             )
             arts_copy.append(item)
-        self.answer(200, {"total_count": len(arts_copy), "artifacts": arts_copy})
+        self.answer(200, {"total_count": len(arts), "artifacts": arts_copy})
 
     def _get_artifact_zip(self, path: str) -> None:
         _, _, tail = path.removeprefix("/repos/").partition("/actions/artifacts/")
@@ -2211,6 +2221,9 @@ TRAIN_DEFAULTS = {
     "TRAIN_HOLD_LABELS": "hold,do-not-merge,planted",
     "TRAIN_DEPENDENCY_BRANCHES": "renovate/ dependabot/",
     "TRAIN_REGENERATE_LABEL": "rebase",
+    "TRAIN_REGENERATE_WORKFLOWS": (
+        ".github/workflows/regenerate.yml .github/workflows/generated-files.yml"
+    ),
     "TRAIN_ONBOARDING_BRANCHES": "renovate/configure",
     "TRAIN_PERSON_BRANCHES": "release-please--",
     "TRAIN_RELEASE_OFF": "",
@@ -4843,6 +4856,9 @@ def test_switched_off_writes_nothing(tmp_path):
         ("required_status", "-lead"),
         ("required_status", "x" * 101),
         ("regenerate_label", "a,b"),
+        ("regenerate_workflows", "regenerate.yml"),
+        ("regenerate_workflows", ".github/workflows/../x.yml"),
+        ("regenerate_workflows", " ".join([".github/workflows/regenerate.yml"] * 11)),
     ],
 )
 def test_invalid_setting_stops_before_any_call(tmp_path, key, value):
@@ -7179,6 +7195,133 @@ def test_dependency_pull_with_valid_artifact_commits_generated_files(tmp_path):
     assert "| fleet | 1 | 0 | 1 | 0 |" in summary
 
 
+def producer_forge(*paths):
+    """Matching artifacts listed oldest first, with distinct runs and download IDs."""
+    dep = pull(1, "BLOCKED", headRefName="renovate/demo-dep")
+    head = dep["headRefOid"]
+    forge = Forge(repository(dep))
+    forge.set_allowlist("fleet/app", "main", ["notices.txt"])
+    assert len(paths) <= 100
+    for offset, path in enumerate(paths):
+        forge.add_artifact(
+            "fleet/app",
+            101 + offset,
+            f"regenerated-{head}",
+            make_artifact_zip(head, {"notices.txt": b"licenses"}),
+            head_sha=head,
+            head_branch=dep["headRefName"],
+            created_at=(NOW + timedelta(seconds=offset)).isoformat(),
+            workflow_run_id=401 + offset,
+            workflow_path=path,
+        )
+    return forge
+
+
+def test_regenerate_workflows_defaults_and_limit(tmp_path, monkeypatch):
+    """The workflow and standalone sweep agree, and ten entries fit."""
+    mod = load_train(tmp_path, monkeypatch)
+    spec = ciwf.load(TRAIN)["on"]["workflow_call"]["inputs"]["regenerate_workflows"]
+    default = TRAIN_DEFAULTS["TRAIN_REGENERATE_WORKFLOWS"]
+    assert spec["default"] == default == mod.DEFAULT_REGENERATE_WORKFLOWS
+    paths = [f".github/workflows/build_{i}.yaml" for i in range(10)]
+    assert mod.check_regenerate_workflows(" ".join(paths)) == frozenset(paths)
+    assert mod.check_regenerate_workflows("") == frozenset()
+
+
+@pytest.mark.parametrize(
+    ("path", "settings"),
+    [
+        (".github/workflows/generated-files.yml", {}),
+        (".github/workflows/regenerate.yml@refs/heads/x", {}),
+        (
+            ".github/workflows/Build_v2.yaml",
+            {"regenerate_workflows": ".github/workflows/Build_v2.yaml"},
+        ),
+    ],
+)
+def test_artifact_from_allowed_workflow_committed(tmp_path, path, settings):
+    """Both defaults and an explicitly configured producer can supply generated files."""
+    forge = producer_forge(path)
+    done, _ = train(tmp_path, forge, **settings)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.storage_reads == [101]
+    assert [write[0] for write in forge.writes] == ["commit"]
+
+
+@pytest.mark.parametrize(
+    ("path", "settings"),
+    [
+        (".github/workflows/other.yml", {}),
+        ("evil/.github/workflows/regenerate.yml", {}),
+        (".github/workflows/regenerate.yml.yml", {}),
+        (".github/workflows/regenerate.yml", {"regenerate_workflows": ".github/workflows/x.yml"}),
+        (".github/workflows/regenerate.yml", {"regenerate_workflows": ""}),
+    ],
+)
+def test_planted_foreign_workflow_artifact_refused(tmp_path, path, settings):
+    """A matching name, commit and branch cannot authorize a different workflow."""
+    forge = producer_forge(path)
+    done, summary = train(tmp_path, forge, **settings)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == forge.storage_reads == []
+    assert f"generated files refused: artifact 101 from unapproved workflow {path}" in summary
+
+
+@pytest.mark.parametrize("run_id", [None, "401", True])
+def test_artifact_invalid_run_id_refused(tmp_path, run_id):
+    """Missing and non-integer IDs cannot trigger a run request."""
+    forge = producer_forge(".github/workflows/regenerate.yml")
+    run = next(iter(forge.artifacts.values()))[0]["workflow_run"]
+    if run_id is None:
+        del run["id"]
+    else:
+        run["id"] = run_id
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.run_reads == forge.writes == forge.storage_reads == []
+    assert "generated files refused: artifact 101 from unapproved workflow unknown" in summary
+
+
+@pytest.mark.parametrize("metadata", [{}, {"path": [".github/workflows/regenerate.yml"]}])
+def test_artifact_unknown_producer_refused(tmp_path, metadata):
+    """Missing and non-string paths never authorize a download."""
+    forge = producer_forge(".github/workflows/regenerate.yml")
+    forge.artifact_runs["fleet/app", 401] = {"id": 401, **metadata}
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.run_reads == [401]
+    assert forge.writes == forge.storage_reads == []
+    assert "generated files refused: artifact 101 from unapproved workflow unknown" in summary
+
+
+@pytest.mark.parametrize("foreign_count", [1, 98])
+def test_newer_foreign_artifact_does_not_hide_allowed_producer(tmp_path, foreign_count):
+    """Skip foreign uploads and download only the newest allowed artifact."""
+    forge = producer_forge(
+        ".github/workflows/regenerate.yml",
+        ".github/workflows/generated-files.yml",
+        *([".github/workflows/other.yml"] * foreign_count),
+    )
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.run_reads == list(range(402 + foreign_count, 401, -1))
+    assert forge.storage_reads == [102]
+    assert [write[0] for write in forge.writes] == ["commit"]
+    assert "https://github.com/fleet/app/actions/runs/402," in forge.writes[0][-1]
+
+
+def test_artifact_run_404_stops_before_older_match(tmp_path):
+    """A failed run read stops selection even when an older producer would pass."""
+    forge = producer_forge(".github/workflows/regenerate.yml", ".github/workflows/other.yml")
+    del forge.artifact_runs["fleet/app", 402]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.run_reads == [402]
+    assert forge.writes == forge.storage_reads == []
+    assert "generated files refused: GET " in summary
+    assert "/actions/runs/402: HTTP 404" in summary
+
+
 def test_negative_no_allowlist_file(tmp_path):
     """Regeneration is refused when no allowlist file exists on the default branch."""
     head = f"{1:040x}"
@@ -7257,8 +7400,10 @@ def test_negative_artifact_from_another_head_branch(tmp_path):
         head_sha=head,
         head_branch="renovate/other-dep",
     )
-    done, _ = train(tmp_path, forge)
+    done, summary = train(tmp_path, forge)
     assert done.returncode == 0
+    assert forge.run_reads == []
+    assert "generated files refused:" not in summary
     assert not any(w[0] == "commit" for w in forge.writes)
 
 
@@ -15282,6 +15427,7 @@ FAULT_SCENARIOS = {
     **dict.fromkeys(
         (
             ARTIFACTS_ROUTE,
+            f"{RUN_ROUTE} [artifact_producer]",
             ALLOWLIST_ROUTE,
             ARCHIVE_ROUTE,
             STORAGE_CASE,
@@ -15308,7 +15454,10 @@ FAULT_SCENARIOS = {
         ("Draft", f"{ADD_LABEL_ROUTE} [apply_dependency_holds]"), dependency_hold_fault_forge
     ),
     **dict.fromkeys(("Ready", f"{REMOVE_LABEL_ROUTE} [apply_hold_removals]"), HELD_DRAFT_SCENARIO),
-    **dict.fromkeys((RUNS_ROUTE, RUN_ROUTE, CANCEL_ROUTE, PULL_ROUTE), held_draft_runs_fault_forge),
+    **dict.fromkeys(
+        (RUNS_ROUTE, f"{RUN_ROUTE} [cancel_run]", CANCEL_ROUTE, PULL_ROUTE),
+        held_draft_runs_fault_forge,
+    ),
     ISSUES_ROUTE: window_held_fault_forge,
     "Dequeue": functools.partial(pull_fault_forge, queue=True, isInMergeQueue=True),
     "Disarm": functools.partial(
@@ -15533,6 +15682,7 @@ FAULT_NOTES = {
     "FileModes": ("BEHIND", "held for retry: history unreadable: "),
     COMPARE_ROUTE: ("BEHIND", "held for retry: history unreadable: "),
     PERMISSION_ROUTE: ("CLEAN", "review body: cannot read the right of maintainer: "),
+    f"{RUN_ROUTE} [artifact_producer]": ("BLOCKED", "generated files refused: "),
     **dict.fromkeys(
         (ARTIFACTS_ROUTE, ARCHIVE_ROUTE, STORAGE_ROUTE, FILE_CONTENTS_ROUTE),
         ("BLOCKED", "generated files refused: "),
@@ -15638,10 +15788,11 @@ def assert_fault_disposition(case, forge, code, refusals, output, origin):
     """Check the scenario's exit, writes, exact diagnostics and release destinations."""
     route = case.partition(" [")[0]
     reason = fault_reason(route, forge, origin)
-    if route in FAULT_NOTES or case in RELEASE_FAULTS or case == REVOKE_ROUTE:
+    note_key = case if case in FAULT_NOTES else route
+    if note_key in FAULT_NOTES or case in RELEASE_FAULTS or case == REVOKE_ROUTE:
         assert code == 0 and refusals == [], output
-        if route in FAULT_NOTES:
-            assert_note_disposition(route, forge, reason, output)
+        if note_key in FAULT_NOTES:
+            assert_note_disposition(note_key, forge, reason, output)
         else:
             assert_fault_warning(case, forge, reason, output)
     else:
