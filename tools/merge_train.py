@@ -1818,15 +1818,30 @@ def allowlist_paths(env, default_branch):
     return frozenset(p for p in lines if p)
 
 
-def artifact_producer(env, run_id):
-    """Read the producing workflow path and run link. Let a refused read stop selection."""
+def artifact_producer(env, run_id, artifact_id):
+    """Read the producing workflow path and run link.
+
+    Treat a YAML file name as complete. Otherwise strip only the last @ref.
+    Refs containing @ or ending in .yml or .yaml fail closed against the allowlist.
+    """
     if isinstance(run_id, bool) or not isinstance(run_id, int):
         return None, None
     api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
-    run = call(f"{api}/actions/runs/{run_id}", env["TRAIN_TOKEN"], "GET")
+    url = f"{api}/actions/runs/{run_id}"
+    prefix = f"artifact {artifact_id}: "
+    try:
+        run = call(url, env["TRAIN_TOKEN"], "GET")
+    except RefusedError as err:
+        err.args = (prefix + str(err),)
+        raise
+    except ValueError as err:
+        raise RefusedError(f"{prefix}GET {url}: {err}") from err
     if not isinstance(run, dict) or not isinstance(run.get("path"), str):
         return None, None
-    return run["path"].partition("@")[0], run.get("html_url")
+    path = run["path"]
+    if not path.endswith((".yml", ".yaml")):
+        path = path.rsplit("@", 1)[0]
+    return path, run.get("html_url")
 
 
 def find_artifact(env, conf, pull):
@@ -1852,7 +1867,12 @@ def find_artifact(env, conf, pull):
     refusal = ""
     for art in matching[:ARTIFACT_PAGE]:
         run = art["workflow_run"]
-        path, html_url = artifact_producer(env, run.get("id"))
+        if budget_spent(conf.get("sweep_started")):
+            raise RefusedError(
+                f"sweep budget of {SWEEP_SECONDS} s spent before the producer read "
+                f"of artifact {art['id']}"
+            )
+        path, html_url = artifact_producer(env, run.get("id"), art["id"])
         if path in conf["regenerate_workflows"]:
             return {**art, "workflow_run": {**run, "html_url": html_url}}
         if not refusal:

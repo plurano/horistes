@@ -21,8 +21,10 @@ It does not identify which workflow may supply those files.
 Extend [ADR-0032](0032-the-merge-train-commits-generated-files.md).
 The [train](../../tools/merge_train.py) requests up to 100 artifacts by name.
 It checks unexpired matches for the head commit and branch newest first.
-It reads each run, strips any `@ref` suffix and compares the full workflow path
-with the paths in `regenerate_workflows`. It downloads the first allowed match.
+It stops selection if the sweep budget is spent before a run read.
+It keeps paths ending in `.yml` or `.yaml` intact and otherwise strips the suffix
+starting at the last `@`. It compares the resulting path with the paths in
+`regenerate_workflows` and downloads the first allowed match.
 
 The input accepts up to ten space-separated paths. It defaults to
 `.github/workflows/regenerate.yml` and `.github/workflows/generated-files.yml`.

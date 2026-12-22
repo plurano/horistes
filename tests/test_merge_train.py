@@ -7233,6 +7233,7 @@ def test_regenerate_workflows_defaults_and_limit(tmp_path, monkeypatch):
     [
         (".github/workflows/generated-files.yml", {}),
         (".github/workflows/regenerate.yml@refs/heads/x", {}),
+        (".github/workflows/regenerate.yml@main", {}),
         (
             ".github/workflows/Build_v2.yaml",
             {"regenerate_workflows": ".github/workflows/Build_v2.yaml"},
@@ -7254,6 +7255,8 @@ def test_artifact_from_allowed_workflow_committed(tmp_path, path, settings):
         (".github/workflows/other.yml", {}),
         ("evil/.github/workflows/regenerate.yml", {}),
         (".github/workflows/regenerate.yml.yml", {}),
+        (".github/workflows/regenerate.yml@foreign.yml", {}),
+        (".github/workflows/regenerate.yml@foreign.yaml", {}),
         (".github/workflows/regenerate.yml", {"regenerate_workflows": ".github/workflows/x.yml"}),
         (".github/workflows/regenerate.yml", {"regenerate_workflows": ""}),
     ],
@@ -7265,6 +7268,17 @@ def test_planted_foreign_workflow_artifact_refused(tmp_path, path, settings):
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == forge.storage_reads == []
     assert f"generated files refused: artifact 101 from unapproved workflow {path}" in summary
+
+
+@pytest.mark.parametrize(("file_suffix", "ref"), [("foreign.yml", "main"), ("refs/heads/x", "y")])
+def test_artifact_producer_with_multiple_at_signs_refused(tmp_path, file_suffix, ref):
+    """Only the final suffix is stripped, leaving a path outside the allowlist."""
+    path = f".github/workflows/regenerate.yml@{file_suffix}"
+    forge = producer_forge(f"{path}@{ref}")
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == forge.storage_reads == []
+    assert f"artifact 101 from unapproved workflow {path} |" in summary
 
 
 @pytest.mark.parametrize("run_id", [None, "401", True])
@@ -7310,6 +7324,63 @@ def test_newer_foreign_artifact_does_not_hide_allowed_producer(tmp_path, foreign
     assert "https://github.com/fleet/app/actions/runs/402," in forge.writes[0][-1]
 
 
+@pytest.mark.parametrize(("reads", "artifact_id"), [([], 102), ([402], 101)])
+def test_artifact_producer_stops_at_sweep_budget(tmp_path, monkeypatch, reads, artifact_id):
+    """Expire the budget after listing or after reading the newer foreign producer."""
+    mod = load_train(tmp_path, monkeypatch)
+    forge = producer_forge(".github/workflows/regenerate.yml", ".github/workflows/other.yml")
+    listed = fault_request_key(ARTIFACTS_ROUTE)
+    monkeypatch.setattr(
+        mod,
+        "over_budget",
+        lambda started: listed in forge.request_ledger and len(forge.run_reads) >= len(reads),
+    )
+    with train_environment(tmp_path, forge, {}) as env:
+        assert mod.main(env) == 0
+    assert forge.run_reads == reads
+    assert forge.writes == forge.storage_reads == []
+    summary = (tmp_path / "summary.md").read_text(encoding="utf-8")
+    assert pull_note_cell(summary, 1, "BLOCKED") == (
+        f"generated files refused: sweep budget of {mod.SWEEP_SECONDS} s spent "
+        f"before the producer read of artifact {artifact_id}"
+    )
+
+
+@pytest.mark.parametrize("body", [b"not JSON", b"\xff"], ids=["non-json", "non-utf8"])
+def test_undecodable_artifact_producer_stays_on_pull(tmp_path, body):
+    """A bad run response stops selection on this pull and leaves the next repo readable."""
+    forge = producer_forge(".github/workflows/regenerate.yml", ".github/workflows/other.yml")
+    forge.rest_faults[RUN_ROUTE] = [(200, body)]
+    forge.install(9, "other", b=[repository(pull(2, "BLOCKED", labels=("hold",)))])
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.rest_faults[RUN_ROUTE] == []
+    assert forge.run_reads == forge.writes == forge.storage_reads == []
+    note = pull_note_cell(summary, 1, "BLOCKED")
+    assert note.startswith("generated files refused: artifact 102: GET ")
+    assert "/actions/runs/402: " in note
+    assert "### other/b:" in summary
+    assert "| #2 | BLOCKED |" in summary
+
+
+def test_artifact_producer_preserves_unread_error(tmp_path, monkeypatch):
+    """Prefixing the artifact ID preserves the exhausted read and its cause."""
+    mod = load_train(tmp_path, monkeypatch)
+    cause = ConnectionResetError("disconnected")
+
+    def unread(url, token, method):
+        """Plant an exhausted read at the producer request."""
+        raise mod.UnreadError(f"{method} {url}: {cause}") from cause
+
+    monkeypatch.setattr(mod, "call", unread)
+    with pytest.raises(mod.UnreadError) as caught:
+        mod.artifact_producer(CANCEL_ENV, 402, 102)
+    assert str(caught.value) == (
+        "artifact 102: GET fixture/repos/fleet/app/actions/runs/402: disconnected"
+    )
+    assert caught.value.__cause__ is cause
+
+
 def test_artifact_run_404_stops_before_older_match(tmp_path):
     """A failed run read stops selection even when an older producer would pass."""
     forge = producer_forge(".github/workflows/regenerate.yml", ".github/workflows/other.yml")
@@ -7318,8 +7389,10 @@ def test_artifact_run_404_stops_before_older_match(tmp_path):
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.run_reads == [402]
     assert forge.writes == forge.storage_reads == []
-    assert "generated files refused: GET " in summary
-    assert "/actions/runs/402: HTTP 404" in summary
+    note = pull_note_cell(summary, 1, "BLOCKED")
+    assert len(note) <= 200
+    assert note.startswith("generated files refused: artifact 102: GET ")
+    assert "/actions/runs/402: HTTP 404" in note
 
 
 def test_negative_no_allowlist_file(tmp_path):
@@ -15682,7 +15755,7 @@ FAULT_NOTES = {
     "FileModes": ("BEHIND", "held for retry: history unreadable: "),
     COMPARE_ROUTE: ("BEHIND", "held for retry: history unreadable: "),
     PERMISSION_ROUTE: ("CLEAN", "review body: cannot read the right of maintainer: "),
-    f"{RUN_ROUTE} [artifact_producer]": ("BLOCKED", "generated files refused: "),
+    f"{RUN_ROUTE} [artifact_producer]": ("BLOCKED", "generated files refused: artifact 101: "),
     **dict.fromkeys(
         (ARTIFACTS_ROUTE, ARCHIVE_ROUTE, STORAGE_ROUTE, FILE_CONTENTS_ROUTE),
         ("BLOCKED", "generated files refused: "),
