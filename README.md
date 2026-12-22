@@ -901,7 +901,7 @@ and reports to the forge's code scanning ([ADR-0043](docs/adr/0043-codeql-report
 | :--- | :--- |
 | base | `config:recommended` |
 | commits of the bot | carry the sign-off line (`:gitSignOff`) |
-| waiting time after a release | three days; none for a fix of a known vulnerability, own releases or container image digest updates; forks of outside projects keep three days |
+| waiting time after a release | three days; none for a fix of a known vulnerability, own releases, the Praetor engine pin or container image digest updates; forks of outside projects keep three days |
 | update batching | non-major updates (including pin updates) share one batch per manager and are proposed at any time; a repository rule that names its own group keeps its own branch; a rule with a templated group name such as `{{manager}} tooling` sets its own `groupSlug`. A major update and an own release stay their own proposals; a vulnerability fix stays its own proposal (`batch_problems`, `schedule_problems`, `consumer_group_problems`, `templated_group_slug_problems`, `test_planted_batch_f_vulnerability_group_is_refused`, and `test_a_vulnerability_fix_skips_the_waiting_time` in `tests/test_update_bot.py`; [ADR-0099](docs/adr/0099-non-major-updates-wait-for-a-weekly-batch-per-manager.md), [ADR-0127](docs/adr/0127-non-major-batches-carry-no-schedule.md)). |
 | merge by the bot | never |
 | after a Go module update | `go mod tidy` (`gomodTidy`) |
@@ -909,7 +909,11 @@ and reports to the forge's code scanning ([ADR-0043](docs/adr/0043-codeql-report
 | the machine a job runs on | not proposed |
 
 Own releases skip the waiting time; forks of outside projects keep three days
-([ADR-0054](docs/adr/0054-own-releases-skip-the-waiting-time.md)). A digest
+([ADR-0054](docs/adr/0054-own-releases-skip-the-waiting-time.md)). The Praetor
+engine pin on the `git-refs` datasource skips the waiting time as well, because
+`git-refs` supplies no release timestamp
+([ADR-0132](docs/adr/0132-the-engine-pin-skips-the-waiting-time.md)). Other
+`git-refs` packages keep the three-day hold. A digest
 update of a container image skips the waiting time too, because a re-pushed tag
 restarts it; version updates of outside images keep three days, and the last
 package rule keeps fork image digests at three days

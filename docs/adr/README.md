@@ -123,3 +123,4 @@ record that supersedes it.
 | [0128](0128-shared-release-pr-ci-and-regenerate-actions.md) | 2026-12-21 | Shared release PR CI and regeneration actions | Accepted |
 | [0129](0129-the-pull-request-range-judges-credit.md) | 2026-12-21 | The pull-request range judges credit | Accepted |
 | [0131](0131-the-preset-reads-tool-pins-with-digests.md) | 2026-12-22 | The preset reads tool pins with digests | Accepted |
+| [0132](0132-the-engine-pin-skips-the-waiting-time.md) | 2026-12-22 | The engine pin skips the waiting time | Accepted |
