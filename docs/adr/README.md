@@ -124,3 +124,4 @@ record that supersedes it.
 | [0129](0129-the-pull-request-range-judges-credit.md) | 2026-12-21 | The pull-request range judges credit | Accepted |
 | [0130](0130-the-train-checks-the-artifact-producer.md) | 2026-12-22 | The train checks the artifact producer | Accepted |
 | [0131](0131-the-preset-reads-tool-pins-with-digests.md) | 2026-12-22 | The preset reads tool pins with digests | Accepted |
+| [0132](0132-the-engine-pin-skips-the-waiting-time.md) | 2026-12-22 | The engine pin skips the waiting time | Accepted |

@@ -310,6 +310,7 @@ BATCH_OWN = (
     ("github-actions", "github-tags", "plurano/horistes", "digest"),
     ("gomod", "go", "github.com/golusoris/x", "minor"),
     ("dockerfile", "docker", "ghcr.io/vmafx/img", "digest"),
+    ("custom.regex", "git-refs", "https://github.com/cordanaLLM/praetor", "digest"),
     ("npm", "npm", "@jellysin/pkg", "patch"),
     ("github-actions", "github-tags", "lusoris/llama-swap", "minor"),
 )
@@ -802,6 +803,10 @@ def own_pattern_problems(preset: dict) -> list[str]:
         ("github-tags", "lusoris-x/repo"),
         ("go", "github.com/notplurano/repo"),
         ("docker", "ghcr.io/notplurano/repo"),
+        ("git-refs", "https://github.com/notcordanallm/praetor"),
+        ("git-refs", "https://github.com/cordanaLLM/praetor-x"),
+        ("git-refs", "https://github.com/cordanaLLM/other"),
+        ("git-refs", "https://example.com/cordanaLLM/praetor"),
         ("npm", "@notplurano/repo"),
     )
     return [
@@ -2132,8 +2137,8 @@ def test_two_managers_have_different_batch_groups():
         ("a-monday-window", [row[0] for row in BATCH_CASES[:7]]),
         ("b-one-group", [row[0] for row in BATCH_CASES[:7]]),
         ("c-majors-grouped", [row[0] for row in BATCH_CASES[7:13]]),
-        ("d-own-group-inherited", [BATCH_CASES[13][0], BATCH_CASES[17][0]]),
-        ("e-batch-after-own", [row[0] for row in BATCH_CASES[13:18]]),
+        ("d-own-group-inherited", [BATCH_CASES[13][0], BATCH_CASES[18][0]]),
+        ("e-batch-after-own", [row[0] for row in BATCH_CASES[13:19]]),
         ("g-no-batch", [row[0] for row in BATCH_CASES[:7]]),
     ],
     ids=lambda value: value if isinstance(value, str) else None,
@@ -2152,7 +2157,7 @@ def test_planted_batch_defect_is_refused(case, problems):
         case "d-own-group-inherited":
             rules[2].pop("groupName")
         case "e-batch-after-own":
-            rules.insert(5, rules.pop(1))
+            rules.insert(6, rules.pop(1))
         case "g-no-batch":
             rules.pop(1)
         case _:
@@ -2206,6 +2211,73 @@ def test_batch_rule_count_boundaries():
 def test_own_releases_skip_the_waiting_time(org, datasource, template):
     package = template.format(org=org)
     assert release_age(PRESET, datasource, package) is None
+
+
+ENGINE_OWNERS = ("cordanaLLM", "tekmora")
+ENGINE_SUFFIXES = ("", ".git")
+
+
+def without_engine_pin_rule(preset: dict) -> dict:
+    """Return a deep copy of the preset without the git-refs engine pin rule."""
+    planted = copy.deepcopy(preset)
+    rules = [r for r in planted["packageRules"] if r.get("matchDatasources") != ["git-refs"]]
+    planted["packageRules"] = rules
+    return planted
+
+
+@pytest.mark.parametrize("owner", ENGINE_OWNERS)
+@pytest.mark.parametrize("suffix", ENGINE_SUFFIXES, ids=["bare", "dot-git"])
+def test_engine_pin_skips_the_waiting_time(owner, suffix):
+    """The Praetor engine git-refs pin skips the three-day release age for both owners."""
+    package = f"https://github.com/{owner}/praetor{suffix}"
+    assert release_age(PRESET, "git-refs", package, "digest") is None
+    assert PRESET["packageRules"][-4]["matchDatasources"] == ["git-refs"]
+
+
+@pytest.mark.parametrize(
+    "package",
+    [
+        "https://github.com/notcordanallm/praetor",
+        "https://github.com/cordanaLLM/praetor-x",
+        "https://github.com/cordanaLLM/other",
+        "https://example.com/cordanaLLM/praetor",
+        "https://github.com/actions/checkout",
+        "https://github.com/plurano/praetor",
+        "https://github.com/tekmora/praetor/sub",
+        "http://github.com/cordanaLLM/praetor",
+    ],
+)
+def test_outside_git_refs_keep_the_waiting_time(package):
+    """Outside or non-engine git-refs packages keep the three-day release age."""
+    assert release_age(PRESET, "git-refs", package, "digest") == "3 days"
+
+
+@pytest.mark.parametrize("owner", ENGINE_OWNERS)
+@pytest.mark.parametrize("suffix", ENGINE_SUFFIXES, ids=["bare", "dot-git"])
+def test_engine_url_under_git_tags_keeps_the_waiting_time(owner, suffix):
+    """The engine URL under datasource git-tags still keeps the three-day release age."""
+    package = f"https://github.com/{owner}/praetor{suffix}"
+    assert release_age(PRESET, "git-tags", package, "digest") == "3 days"
+    assert release_age(PRESET, "git-tags", package) == "3 days"
+
+
+@pytest.mark.parametrize("owner", ENGINE_OWNERS)
+@pytest.mark.parametrize("suffix", ENGINE_SUFFIXES, ids=["bare", "dot-git"])
+def test_planted_preset_without_engine_pin_rule_holds_engine_pin(owner, suffix):
+    """Removing the git-refs engine rule restores the three-day hold on the engine pin."""
+    planted = without_engine_pin_rule(PRESET)
+    assert len(planted["packageRules"]) == len(PRESET["packageRules"]) - 1
+    package = f"https://github.com/{owner}/praetor{suffix}"
+    assert release_age(planted, "git-refs", package, "digest") == "3 days"
+
+
+def test_planted_broad_git_refs_rule_is_refused():
+    """An owner wildcard on the git-refs rule is caught by own_pattern_problems."""
+    planted = copy.deepcopy(PRESET)
+    pattern = r"/^https:\/\/github\.com\/[^/]+\/praetor(\.git)?$/i"
+    planted["packageRules"][-4]["matchPackageNames"] = [pattern]
+    problems = own_pattern_problems(planted)
+    assert "git-refs:https://github.com/notcordanallm/praetor" in problems
 
 
 @pytest.mark.parametrize(

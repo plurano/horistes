@@ -179,6 +179,18 @@
       "schedule": []
     },
     {
+      "description": "The Praetor engine pin waits for no release age and stays its own proposal at any time.",
+      "matchDatasources": [
+        "git-refs"
+      ],
+      "matchPackageNames": [
+        "/^https:\\/\\/github\\.com\\/(cordanallm|tekmora)\\/praetor(\\.git)?$/i"
+      ],
+      "minimumReleaseAge": null,
+      "groupName": null,
+      "schedule": []
+    },
+    {
       "description": "Own npm packages wait for no release age and stay their own proposals at any time.",
       "matchDatasources": [
         "npm"
