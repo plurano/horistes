@@ -5,7 +5,7 @@ SPDX-License-Identifier: EUPL-1.2
 
 # ADR-0095: Pull requests check the full sign-off ident
 
-- **Status**: Accepted
+- **Status**: Accepted; [ADR-0129](0129-the-pull-request-range-judges-credit.md) supersedes the clause that the command applies no tool-credit rules
 - **Date**: 2026-11-17
 - **Authors**: Lusoris
 

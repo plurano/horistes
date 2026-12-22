@@ -121,3 +121,4 @@ record that supersedes it.
 | [0126](0126-an-unread-repository-leaves-the-sweep-green.md) | 2026-12-16 | An unread repository leaves the sweep green | Accepted |
 | [0127](0127-non-major-batches-carry-no-schedule.md) | 2026-12-20 | Non-major batches carry no schedule | Accepted |
 | [0128](0128-shared-release-pr-ci-and-regenerate-actions.md) | 2026-12-21 | Shared release PR CI and regeneration actions | Accepted |
+| [0129](0129-the-pull-request-range-judges-credit.md) | 2026-12-21 | The pull-request range judges credit | Accepted |
