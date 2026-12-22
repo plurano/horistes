@@ -32,16 +32,23 @@ trivy and cargo-mutants. Each manager names one upstream repository and
 requires the same tool prefix on the version and checksum lines. This keeps
 image pins and standalone versions out of archive updates.
 
+The checksum key is `<TOOL>_SHA256`, `<TOOL>_SHA256_<PLATFORM>` or
+`<TOOL>_<PLATFORM>_SHA256`. The platform starts with `LINUX`, `MACOS`,
+`DARWIN` or `WINDOWS`. The only allowed suffixes are `_X64`, `_X86_64`,
+`_AMD64`, `_ARM64`, `_AARCH64`, `_GNU`, `_MUSL` and `_MSVC`. They can
+combine, as in `LINUX_X86_64_GNU`.
+Full-line `#` comments may separate the two assignments. Either assignment
+can end with a comment if a space or tab precedes `#`.
+
 The managers capture only the numeric `currentValue`. They strip an optional
 `v` from release tags so cargo-deny's bare tags and the other tools' prefixed
 tags both yield the version stored in the file. The first checksum identifies
 the pin. The repository's regenerate workflow recomputes all platform digests.
 
-A `# sha256-of:` comment between the lines can repeat the version in a URL.
-Renovate 45.39.0 [replaces every occurrence by default](https://github.com/renovatebot/renovate/blob/45.39.0/lib/workers/repository/update/branch/auto-replace.ts#L285-L301).
-The preset sets [`autoReplaceGlobalMatch`](https://docs.renovatebot.com/configuration-options/#autoreplaceglobalmatch)
-to `false` for these six packages under `custom.regex` and `github-releases`.
-The first occurrence is always the version assignment.
+Renovate updates every occurrence of the version in the matched lines.
+This keeps a repeated version in a `# sha256-of:` URL in sync with the pin.
+A new package rule key would break consumers that allow-list rule keys,
+so the preset adds none.
 
 ## Consequences
 
@@ -56,7 +63,7 @@ attachment managers from
 [The update bot tests](../../tests/test_update_bot.py) replay both file
 formats, remove each manager in turn and check that no shared manager
 claims a pin in this repository. The [preset key list](../../.config/preset-keys.json)
-records the new manager and package rule keys for consumers that validate them.
+records the new manager keys for consumers that validate them.
 
 ## Revisit trigger
 

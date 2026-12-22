@@ -39,7 +39,7 @@
         "/(^|/)tool-versions\\.env$/"
       ],
       "matchStrings": [
-        "(?:^|\\n)[ \\t]*CARGO_DENY_VERSION[ \\t]*[:=][ \\t]*[\"']?(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)[\"']?[ \\t]*\\r?\\n(?:[ \\t]*#[^\\r\\n]*\\r?\\n)*[ \\t]*CARGO_DENY_(?:SHA256(?:_[A-Z0-9_]+)?|[A-Z0-9_]+_SHA256)[ \\t]*[:=][ \\t]*[\"']?[0-9a-fA-F]{64}[\"']?[ \\t]*(?:\\r?\\n|$)"
+        "(?:^|\\n)[ \\t]*CARGO_DENY_VERSION[ \\t]*[:=][ \\t]*[\"']?(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)[\"']?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*\\r?\\n(?:[ \\t]*#[^\\r\\n]*\\r?\\n)*[ \\t]*CARGO_DENY_(?:SHA256(?:_(?:LINUX|MACOS|DARWIN|WINDOWS)(?:_(?:X64|X86_64|AMD64|ARM64|AARCH64|GNU|MUSL|MSVC))*)?|(?:LINUX|MACOS|DARWIN|WINDOWS)(?:_(?:X64|X86_64|AMD64|ARM64|AARCH64|GNU|MUSL|MSVC))*_SHA256)[ \\t]*[:=][ \\t]*[\"']?[0-9a-fA-F]{64}[\"']?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*(?:\\r?\\n|$)"
       ],
       "datasourceTemplate": "github-releases",
       "depNameTemplate": "EmbarkStudios/cargo-deny",
@@ -53,7 +53,7 @@
         "/(^|/)tool-versions\\.env$/"
       ],
       "matchStrings": [
-        "(?:^|\\n)[ \\t]*CARGO_SEMVER_CHECKS_VERSION[ \\t]*[:=][ \\t]*[\"']?(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)[\"']?[ \\t]*\\r?\\n(?:[ \\t]*#[^\\r\\n]*\\r?\\n)*[ \\t]*CARGO_SEMVER_CHECKS_(?:SHA256(?:_[A-Z0-9_]+)?|[A-Z0-9_]+_SHA256)[ \\t]*[:=][ \\t]*[\"']?[0-9a-fA-F]{64}[\"']?[ \\t]*(?:\\r?\\n|$)"
+        "(?:^|\\n)[ \\t]*CARGO_SEMVER_CHECKS_VERSION[ \\t]*[:=][ \\t]*[\"']?(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)[\"']?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*\\r?\\n(?:[ \\t]*#[^\\r\\n]*\\r?\\n)*[ \\t]*CARGO_SEMVER_CHECKS_(?:SHA256(?:_(?:LINUX|MACOS|DARWIN|WINDOWS)(?:_(?:X64|X86_64|AMD64|ARM64|AARCH64|GNU|MUSL|MSVC))*)?|(?:LINUX|MACOS|DARWIN|WINDOWS)(?:_(?:X64|X86_64|AMD64|ARM64|AARCH64|GNU|MUSL|MSVC))*_SHA256)[ \\t]*[:=][ \\t]*[\"']?[0-9a-fA-F]{64}[\"']?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*(?:\\r?\\n|$)"
       ],
       "datasourceTemplate": "github-releases",
       "depNameTemplate": "obi1kenobi/cargo-semver-checks",
@@ -67,7 +67,7 @@
         "/(^|/)tool-versions\\.env$/"
       ],
       "matchStrings": [
-        "(?:^|\\n)[ \\t]*GITLEAKS_VERSION[ \\t]*[:=][ \\t]*[\"']?(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)[\"']?[ \\t]*\\r?\\n(?:[ \\t]*#[^\\r\\n]*\\r?\\n)*[ \\t]*GITLEAKS_(?:SHA256(?:_[A-Z0-9_]+)?|[A-Z0-9_]+_SHA256)[ \\t]*[:=][ \\t]*[\"']?[0-9a-fA-F]{64}[\"']?[ \\t]*(?:\\r?\\n|$)"
+        "(?:^|\\n)[ \\t]*GITLEAKS_VERSION[ \\t]*[:=][ \\t]*[\"']?(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)[\"']?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*\\r?\\n(?:[ \\t]*#[^\\r\\n]*\\r?\\n)*[ \\t]*GITLEAKS_(?:SHA256(?:_(?:LINUX|MACOS|DARWIN|WINDOWS)(?:_(?:X64|X86_64|AMD64|ARM64|AARCH64|GNU|MUSL|MSVC))*)?|(?:LINUX|MACOS|DARWIN|WINDOWS)(?:_(?:X64|X86_64|AMD64|ARM64|AARCH64|GNU|MUSL|MSVC))*_SHA256)[ \\t]*[:=][ \\t]*[\"']?[0-9a-fA-F]{64}[\"']?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*(?:\\r?\\n|$)"
       ],
       "datasourceTemplate": "github-releases",
       "depNameTemplate": "gitleaks/gitleaks",
@@ -81,7 +81,7 @@
         "/(^|/)tool-versions\\.env$/"
       ],
       "matchStrings": [
-        "(?:^|\\n)[ \\t]*GOLANGCI_LINT_VERSION[ \\t]*[:=][ \\t]*[\"']?(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)[\"']?[ \\t]*\\r?\\n(?:[ \\t]*#[^\\r\\n]*\\r?\\n)*[ \\t]*GOLANGCI_LINT_(?:SHA256(?:_[A-Z0-9_]+)?|[A-Z0-9_]+_SHA256)[ \\t]*[:=][ \\t]*[\"']?[0-9a-fA-F]{64}[\"']?[ \\t]*(?:\\r?\\n|$)"
+        "(?:^|\\n)[ \\t]*GOLANGCI_LINT_VERSION[ \\t]*[:=][ \\t]*[\"']?(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)[\"']?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*\\r?\\n(?:[ \\t]*#[^\\r\\n]*\\r?\\n)*[ \\t]*GOLANGCI_LINT_(?:SHA256(?:_(?:LINUX|MACOS|DARWIN|WINDOWS)(?:_(?:X64|X86_64|AMD64|ARM64|AARCH64|GNU|MUSL|MSVC))*)?|(?:LINUX|MACOS|DARWIN|WINDOWS)(?:_(?:X64|X86_64|AMD64|ARM64|AARCH64|GNU|MUSL|MSVC))*_SHA256)[ \\t]*[:=][ \\t]*[\"']?[0-9a-fA-F]{64}[\"']?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*(?:\\r?\\n|$)"
       ],
       "datasourceTemplate": "github-releases",
       "depNameTemplate": "golangci/golangci-lint",
@@ -95,7 +95,7 @@
         "/(^|/)tool-versions\\.env$/"
       ],
       "matchStrings": [
-        "(?:^|\\n)[ \\t]*TRIVY_VERSION[ \\t]*[:=][ \\t]*[\"']?(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)[\"']?[ \\t]*\\r?\\n(?:[ \\t]*#[^\\r\\n]*\\r?\\n)*[ \\t]*TRIVY_(?:SHA256(?:_[A-Z0-9_]+)?|[A-Z0-9_]+_SHA256)[ \\t]*[:=][ \\t]*[\"']?[0-9a-fA-F]{64}[\"']?[ \\t]*(?:\\r?\\n|$)"
+        "(?:^|\\n)[ \\t]*TRIVY_VERSION[ \\t]*[:=][ \\t]*[\"']?(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)[\"']?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*\\r?\\n(?:[ \\t]*#[^\\r\\n]*\\r?\\n)*[ \\t]*TRIVY_(?:SHA256(?:_(?:LINUX|MACOS|DARWIN|WINDOWS)(?:_(?:X64|X86_64|AMD64|ARM64|AARCH64|GNU|MUSL|MSVC))*)?|(?:LINUX|MACOS|DARWIN|WINDOWS)(?:_(?:X64|X86_64|AMD64|ARM64|AARCH64|GNU|MUSL|MSVC))*_SHA256)[ \\t]*[:=][ \\t]*[\"']?[0-9a-fA-F]{64}[\"']?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*(?:\\r?\\n|$)"
       ],
       "datasourceTemplate": "github-releases",
       "depNameTemplate": "aquasecurity/trivy",
@@ -109,7 +109,7 @@
         "/(^|/)tool-versions\\.env$/"
       ],
       "matchStrings": [
-        "(?:^|\\n)[ \\t]*CARGO_MUTANTS_VERSION[ \\t]*[:=][ \\t]*[\"']?(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)[\"']?[ \\t]*\\r?\\n(?:[ \\t]*#[^\\r\\n]*\\r?\\n)*[ \\t]*CARGO_MUTANTS_(?:SHA256(?:_[A-Z0-9_]+)?|[A-Z0-9_]+_SHA256)[ \\t]*[:=][ \\t]*[\"']?[0-9a-fA-F]{64}[\"']?[ \\t]*(?:\\r?\\n|$)"
+        "(?:^|\\n)[ \\t]*CARGO_MUTANTS_VERSION[ \\t]*[:=][ \\t]*[\"']?(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)[\"']?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*\\r?\\n(?:[ \\t]*#[^\\r\\n]*\\r?\\n)*[ \\t]*CARGO_MUTANTS_(?:SHA256(?:_(?:LINUX|MACOS|DARWIN|WINDOWS)(?:_(?:X64|X86_64|AMD64|ARM64|AARCH64|GNU|MUSL|MSVC))*)?|(?:LINUX|MACOS|DARWIN|WINDOWS)(?:_(?:X64|X86_64|AMD64|ARM64|AARCH64|GNU|MUSL|MSVC))*_SHA256)[ \\t]*[:=][ \\t]*[\"']?[0-9a-fA-F]{64}[\"']?(?:[ \\t]+#[^\\r\\n]*)?[ \\t]*(?:\\r?\\n|$)"
       ],
       "datasourceTemplate": "github-releases",
       "depNameTemplate": "sourcefrog/cargo-mutants",
@@ -153,24 +153,6 @@
       "minimumReleaseAge": null,
       "groupName": null,
       "schedule": []
-    },
-    {
-      "description": "Replace only the version on the first line so archive URLs in checksum comments stay intact.",
-      "matchManagers": [
-        "custom.regex"
-      ],
-      "matchDatasources": [
-        "github-releases"
-      ],
-      "matchPackageNames": [
-        "EmbarkStudios/cargo-deny",
-        "obi1kenobi/cargo-semver-checks",
-        "gitleaks/gitleaks",
-        "golangci/golangci-lint",
-        "aquasecurity/trivy",
-        "sourcefrog/cargo-mutants"
-      ],
-      "autoReplaceGlobalMatch": false
     },
     {
       "description": "Own Go modules wait for no release age and stay their own proposals at any time.",

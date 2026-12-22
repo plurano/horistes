@@ -79,7 +79,6 @@ MANAGER = {
 }
 RULE = {
     "description",
-    "autoReplaceGlobalMatch",
     "matchManagers",
     "matchDepTypes",
     "enabled",
@@ -1507,21 +1506,13 @@ def test_preset_tool_managers_read_only_workflows_and_version_files():
             assert not any(pattern.search(path) for pattern in paths), path
 
 
-def test_preset_limits_replacement_to_the_first_version_in_archive_pins():
-    """A sha256-of URL can repeat the version inside the matched text."""
-    (rule,) = [rule for rule in PRESET["packageRules"] if "autoReplaceGlobalMatch" in rule]
-    assert rule["autoReplaceGlobalMatch"] is False
-    assert rule["matchManagers"] == ["custom.regex"]
-    assert rule["matchDatasources"] == ["github-releases"]
-    assert set(rule["matchPackageNames"]) == {dep for dep, _ in TOOL_PINS.values()}
-
-
 @pytest.mark.parametrize(
     ("path", "tools"), [(GATE, tuple(TOOL_PINS)), (PIN_ENV, ("GITLEAKS", "GOLANGCI_LINT"))]
 )
-def test_preset_reads_each_archive_pin_once_and_changes_only_the_version(path, tools):
-    """Check captures, release identity and the complete replacement in both file formats."""
+def test_preset_updates_every_version_occurrence_inside_each_archive_pin(path, tools):
+    """The archive URL follows the pin. Digests and versions outside the match stay put."""
     text = (PLANTED_PINS / path).read_text(encoding="utf-8")
+    text += "\n# Outside the pins: " + " ".join(TOOL_PINS[tool][1] for tool in tools)
     matches = manager_matches(PRESET_MANAGERS, path, text)
     assert len(matches) == len(tools)
     for tool, (manager, match) in zip(
@@ -1532,16 +1523,65 @@ def test_preset_reads_each_archive_pin_once_and_changes_only_the_version(path, t
         assert match.groupdict() == {"currentValue": version}
         line = f'  {tool}_VERSION: "{version}"' if path == GATE else f"{tool}_VERSION={version}"
         assert match[0].lstrip("\n").startswith(line + "\n")
-        (rule,) = [
-            rule
-            for rule in PRESET["packageRules"]
-            if "autoReplaceGlobalMatch" in rule
-            and _batch_rule_matches(rule, "custom.regex", "github-releases", dep, "patch")
-        ]
-        count = -1 if rule["autoReplaceGlobalMatch"] else 1
-        replaced = match[0].replace(version, "99.0.0", count)
+        expected = text.replace(line, line.replace(version, "99.0.0"))
+        if path == PIN_ENV and tool == "GITLEAKS":
+            base = f"# sha256-of: https://github.com/{dep}/releases/download"
+            url = f"{base}/v{version}/gitleaks_{version}_linux_x64.tar.gz"
+            assert url in match[0]
+            expected = expected.replace(url, url.replace(version, "99.0.0"))
+        replaced = match[0].replace(version, "99.0.0")
         updated = text[: match.start()] + replaced + text[match.end() :]
-        assert updated == text.replace(line, line.replace(version, "99.0.0"))
+        assert updated == expected
+
+
+@pytest.mark.parametrize("tool", TOOL_PINS)
+def test_preset_accepts_only_archive_checksum_names(tool):
+    """The platform can flank SHA256 on either side. Image keys never identify an archive."""
+    prefix = f"{tool}_VERSION=1.2.3\n{tool}_"
+    digest = "=" + "a" * 64
+    for name in (
+        "SHA256",
+        "SHA256_LINUX",
+        "MACOS_SHA256",
+        "SHA256_DARWIN_ARM64",
+        "WINDOWS_X64_MSVC_SHA256",
+        "SHA256_LINUX_X86_64_GNU",
+        "LINUX_AMD64_MUSL_SHA256",
+        "SHA256_MACOS_AARCH64",
+    ):
+        assert len(manager_matches(PRESET_MANAGERS, PIN_ENV, prefix + name + digest)) == 1, name
+    for name in (
+        "IMAGE_SHA256",
+        "SHA256_IMAGE",
+        "LINUX_IMAGE_SHA256",
+        "SHA256_LINUX_IMAGE",
+        "LINUX_X64_IMAGE_SHA256",
+        "SHA256_WINDOWS_ARM64_IMAGE",
+        "X64_SHA256",
+        "SHA256_LINUX_",
+    ):
+        assert not manager_matches(PRESET_MANAGERS, PIN_ENV, prefix + name + digest), name
+
+
+@pytest.mark.parametrize("tool", TOOL_PINS)
+@pytest.mark.parametrize("path", [GATE, PIN_ENV])
+@pytest.mark.parametrize("eol", ["\n", "\r\n"])
+def test_preset_trailing_comments_require_whitespace(tool, path, eol):
+    """Both assignments accept a separated comment and reject an attached hash."""
+    digest = "a" * 64
+    if path == GATE:
+        version = f'  {tool}_VERSION: "1.2.3"'
+        checksum = f'  {tool}_SHA256: "{digest}"'
+    else:
+        version = f"{tool}_VERSION=1.2.3"
+        checksum = f"{tool}_SHA256={digest}"
+    for first, last in ((" # release", ""), ("", "\t# archive"), ("\t# release", " # archive")):
+        text = version + first + eol + checksum + last + eol
+        ((_, match),) = manager_matches(PRESET_MANAGERS, path, text)
+        assert match[0] == text
+        assert match.groupdict() == {"currentValue": "1.2.3"}
+    for text in (version + "#x" + eol + checksum, version + eol + checksum + "#x"):
+        assert not manager_matches(PRESET_MANAGERS, path, text), text
 
 
 @pytest.mark.parametrize(("tool", "pin"), TOOL_PINS.items())
@@ -1556,7 +1596,7 @@ def test_removing_a_preset_manager_leaves_its_tool_unmatched(tool, pin):
 
 @pytest.mark.parametrize("tool", TOOL_PINS)
 def test_preset_requires_a_bare_version_and_its_own_complete_archive_digest(tool):
-    """A single comment may intervene. Other assignments and malformed pins break the pair."""
+    """Full-line comments may intervene. Other assignments and malformed pins break the pair."""
     version = f"{tool}_VERSION='1.2.3'\r\n"
     digest = f"{tool}_LINUX_X64_SHA256=" + "a" * 64
     good = version + "# archive\r\n" + digest
@@ -2112,8 +2152,7 @@ def test_planted_batch_defect_is_refused(case, problems):
         case "d-own-group-inherited":
             rules[2].pop("groupName")
         case "e-batch-after-own":
-            # Move past all own releases, immediately before the digest and fork rules.
-            rules.insert(-2, rules.pop(1))
+            rules.insert(5, rules.pop(1))
         case "g-no-batch":
             rules.pop(1)
         case _:

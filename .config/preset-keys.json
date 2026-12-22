@@ -28,7 +28,6 @@
     "gomod": ["vulnerabilityAlerts"],
     "gomod.vulnerabilityAlerts": ["rangeStrategy"],
     "packageRules[*]": [
-      "autoReplaceGlobalMatch",
       "description",
       "enabled",
       "groupName",
