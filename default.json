@@ -1,7 +1,7 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "description": [
-    "Defaults for every repository of the family: the recommended base, a sign-off line on the commits of the bot, non-major updates in one batch per manager, proposed at any time (pin updates on the same batch branch), major updates in their own proposals, vulnerability fixes and own releases in their own immediate proposals, three days of waiting after a release except for a fix of a known vulnerability, which carries the label security for the merge train and is rebased as soon as it falls behind and, for a Go module, may move the required version itself because go.mod holds no locked version, no edit mark for the generated-file commits of the merge-train app, no merge by the bot, go mod tidy after a Go module update, and no proposal for the machine a job runs on; own releases of the family's organisations wait for no release age; digest updates of container images wait for no release age; forks of outside projects keep three days.",
+    "Defaults for every repository of the family: the recommended base, a sign-off line on the commits of the bot, non-major updates in one batch per manager, proposed at any time (pin updates on the same batch branch), major updates in their own proposals, vulnerability fixes and own releases in their own immediate proposals, three days of waiting after a release except for a fix of a known vulnerability, which carries the label security for the merge train and is rebased as soon as it falls behind and, for a Go module, may move the required version itself because go.mod holds no locked version, no edit mark for the generated-file commits of the merge-train app, no merge by the bot, go mod tidy after a Go module update, updates to tool versions paired with archive checksums, and no proposal for the machine a job runs on; own releases of the family's organisations wait for no release age; digest updates of container images wait for no release age; forks of outside projects keep three days.",
     "The PR header carries the repository template's description and verification checklist, with every box unticked; CI runs the required checks."
   ],
   "extends": [
@@ -30,6 +30,92 @@
     "gomodTidy"
   ],
   "prHeader": "## Description\n\nRenovate proposes this dependency update under the family preset. The table below lists each package and its version change, and the release notes follow.\n\n## Pre-Merge Verification Checklist\n\nThe bot ticks nothing; CI runs the repository's required gate on this pull request; items no check decides still need a reviewer's look.\n\n- [ ] The repository's own verification passed\n- [ ] Tests cover the changed behaviour\n- [ ] Commit messages adhere to Conventional Commits format\n\n",
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "Update cargo-deny when its version precedes an archive checksum.",
+      "managerFilePatterns": [
+        "/(^|/)\\.github/workflows/[^/]+\\.ya?ml$/",
+        "/(^|/)tool-versions\\.env$/"
+      ],
+      "matchStrings": [
+        "(?:^|\\n)[ \\t]*CARGO_DENY_VERSION[ \\t]*[:=][ \\t]*[\"']?(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)[\"']?[ \\t]*\\r?\\n(?:[ \\t]*#[^\\r\\n]*\\r?\\n)*[ \\t]*CARGO_DENY_(?:SHA256(?:_[A-Z0-9_]+)?|[A-Z0-9_]+_SHA256)[ \\t]*[:=][ \\t]*[\"']?[0-9a-fA-F]{64}[\"']?[ \\t]*(?:\\r?\\n|$)"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "EmbarkStudios/cargo-deny",
+      "extractVersionTemplate": "^v?(?<version>.+)$"
+    },
+    {
+      "customType": "regex",
+      "description": "Update cargo-semver-checks when its version precedes an archive checksum.",
+      "managerFilePatterns": [
+        "/(^|/)\\.github/workflows/[^/]+\\.ya?ml$/",
+        "/(^|/)tool-versions\\.env$/"
+      ],
+      "matchStrings": [
+        "(?:^|\\n)[ \\t]*CARGO_SEMVER_CHECKS_VERSION[ \\t]*[:=][ \\t]*[\"']?(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)[\"']?[ \\t]*\\r?\\n(?:[ \\t]*#[^\\r\\n]*\\r?\\n)*[ \\t]*CARGO_SEMVER_CHECKS_(?:SHA256(?:_[A-Z0-9_]+)?|[A-Z0-9_]+_SHA256)[ \\t]*[:=][ \\t]*[\"']?[0-9a-fA-F]{64}[\"']?[ \\t]*(?:\\r?\\n|$)"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "obi1kenobi/cargo-semver-checks",
+      "extractVersionTemplate": "^v?(?<version>.+)$"
+    },
+    {
+      "customType": "regex",
+      "description": "Update gitleaks when its version precedes an archive checksum.",
+      "managerFilePatterns": [
+        "/(^|/)\\.github/workflows/[^/]+\\.ya?ml$/",
+        "/(^|/)tool-versions\\.env$/"
+      ],
+      "matchStrings": [
+        "(?:^|\\n)[ \\t]*GITLEAKS_VERSION[ \\t]*[:=][ \\t]*[\"']?(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)[\"']?[ \\t]*\\r?\\n(?:[ \\t]*#[^\\r\\n]*\\r?\\n)*[ \\t]*GITLEAKS_(?:SHA256(?:_[A-Z0-9_]+)?|[A-Z0-9_]+_SHA256)[ \\t]*[:=][ \\t]*[\"']?[0-9a-fA-F]{64}[\"']?[ \\t]*(?:\\r?\\n|$)"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "gitleaks/gitleaks",
+      "extractVersionTemplate": "^v?(?<version>.+)$"
+    },
+    {
+      "customType": "regex",
+      "description": "Update golangci-lint when its version precedes an archive checksum.",
+      "managerFilePatterns": [
+        "/(^|/)\\.github/workflows/[^/]+\\.ya?ml$/",
+        "/(^|/)tool-versions\\.env$/"
+      ],
+      "matchStrings": [
+        "(?:^|\\n)[ \\t]*GOLANGCI_LINT_VERSION[ \\t]*[:=][ \\t]*[\"']?(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)[\"']?[ \\t]*\\r?\\n(?:[ \\t]*#[^\\r\\n]*\\r?\\n)*[ \\t]*GOLANGCI_LINT_(?:SHA256(?:_[A-Z0-9_]+)?|[A-Z0-9_]+_SHA256)[ \\t]*[:=][ \\t]*[\"']?[0-9a-fA-F]{64}[\"']?[ \\t]*(?:\\r?\\n|$)"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "golangci/golangci-lint",
+      "extractVersionTemplate": "^v?(?<version>.+)$"
+    },
+    {
+      "customType": "regex",
+      "description": "Update trivy when its version precedes an archive checksum.",
+      "managerFilePatterns": [
+        "/(^|/)\\.github/workflows/[^/]+\\.ya?ml$/",
+        "/(^|/)tool-versions\\.env$/"
+      ],
+      "matchStrings": [
+        "(?:^|\\n)[ \\t]*TRIVY_VERSION[ \\t]*[:=][ \\t]*[\"']?(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)[\"']?[ \\t]*\\r?\\n(?:[ \\t]*#[^\\r\\n]*\\r?\\n)*[ \\t]*TRIVY_(?:SHA256(?:_[A-Z0-9_]+)?|[A-Z0-9_]+_SHA256)[ \\t]*[:=][ \\t]*[\"']?[0-9a-fA-F]{64}[\"']?[ \\t]*(?:\\r?\\n|$)"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "aquasecurity/trivy",
+      "extractVersionTemplate": "^v?(?<version>.+)$"
+    },
+    {
+      "customType": "regex",
+      "description": "Update cargo-mutants when its version precedes an archive checksum.",
+      "managerFilePatterns": [
+        "/(^|/)\\.github/workflows/[^/]+\\.ya?ml$/",
+        "/(^|/)tool-versions\\.env$/"
+      ],
+      "matchStrings": [
+        "(?:^|\\n)[ \\t]*CARGO_MUTANTS_VERSION[ \\t]*[:=][ \\t]*[\"']?(?<currentValue>[0-9]+\\.[0-9]+\\.[0-9]+)[\"']?[ \\t]*\\r?\\n(?:[ \\t]*#[^\\r\\n]*\\r?\\n)*[ \\t]*CARGO_MUTANTS_(?:SHA256(?:_[A-Z0-9_]+)?|[A-Z0-9_]+_SHA256)[ \\t]*[:=][ \\t]*[\"']?[0-9a-fA-F]{64}[\"']?[ \\t]*(?:\\r?\\n|$)"
+      ],
+      "datasourceTemplate": "github-releases",
+      "depNameTemplate": "sourcefrog/cargo-mutants",
+      "extractVersionTemplate": "^v?(?<version>.+)$"
+    }
+  ],
   "packageRules": [
     {
       "description": "Which release of a hosted machine a job runs on is decided in the repository, not proposed.",
@@ -67,6 +153,24 @@
       "minimumReleaseAge": null,
       "groupName": null,
       "schedule": []
+    },
+    {
+      "description": "Replace only the version on the first line so archive URLs in checksum comments stay intact.",
+      "matchManagers": [
+        "custom.regex"
+      ],
+      "matchDatasources": [
+        "github-releases"
+      ],
+      "matchPackageNames": [
+        "EmbarkStudios/cargo-deny",
+        "obi1kenobi/cargo-semver-checks",
+        "gitleaks/gitleaks",
+        "golangci/golangci-lint",
+        "aquasecurity/trivy",
+        "sourcefrog/cargo-mutants"
+      ],
+      "autoReplaceGlobalMatch": false
     },
     {
       "description": "Own Go modules wait for no release age and stay their own proposals at any time.",

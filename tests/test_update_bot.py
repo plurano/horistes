@@ -2,14 +2,14 @@
 # SPDX-License-Identifier: EUPL-1.2
 """Update bot: what `renovate.json` promises holds in the files it reads.
 
-Renovate reads three things here, and each can stop matching without any
-error: the command in the header of `requirements/tools.txt`, the comment
-above the image line of the licence workflow, and the list of managers that
-keeps it away from the files the Praetor engine writes.
+Renovate reads the compile command in `requirements/tools.txt`, the release
+comment above the licence image and the tool pins in workflows and the
+Makefile. The manager list keeps it away from files the Praetor engine writes.
 
 `default.json` is the preset other repositories extend. It holds what is the
-same in every repository, `renovate.json` extends it and holds the rest, and
-no value stands in both. `settings-sync.json` is a second preset, for a
+same in every repository, including managers for bare tool versions paired
+with archive checksums. `renovate.json` adds this repository's own managers
+for tagged releases. `settings-sync.json` is a second preset, for a
 repository whose toolchain file is held equal to a source elsewhere: it
 switches the managers of such files off and holds nothing else. No test asks a
 forge or starts the bot; a planted case shows what each check refuses.
@@ -24,12 +24,14 @@ import re
 import shlex
 from pathlib import Path
 
+import osv_locks
 import pytest
 from conftest import ROOT, TRAIN_BOT
 from renovate_defaults import MAX_FACTS
 
 CONFIG = json.loads((ROOT / "renovate.json").read_text(encoding="utf-8"))
 PRESET = json.loads((ROOT / "default.json").read_text(encoding="utf-8"))
+PRESET_MANAGERS = PRESET.get("customManagers", [])
 PR_TEMPLATE = (ROOT / ".github/pull_request_template.md").read_text(encoding="utf-8")
 PR_HEADINGS = re.findall(r"^## .+$", PR_TEMPLATE, re.MULTILINE)
 PR_CHECKBOX = re.compile(r"^- \[ \] [^\n]+(?:\n[ \t]+[^\n]+)*", re.MULTILINE)
@@ -50,9 +52,7 @@ PLANTED_SYNCED = "tests/fixtures/update-bot/planted-settings-sync.json"
 REFERENCE = "github>plurano/horistes"
 DIGEST_NOTE_PHRASES = ("digest", "no release age", "re-pushed tag", "fork")
 
-# What the preset may hold, and what one of its rules may hold. Allow-lists on
-# purpose: a key that names a manager, a file or a package of one repository
-# fails here before it reaches every repository that extends the preset.
+# Allow-lists keep repository-specific settings out of the shared preset.
 SHARED = {
     "$schema",
     "description",
@@ -66,9 +66,20 @@ SHARED = {
     "postUpdateOptions",
     "prHeader",
     "packageRules",
+    "customManagers",
+}
+MANAGER = {
+    "customType",
+    "description",
+    "managerFilePatterns",
+    "matchStrings",
+    "datasourceTemplate",
+    "depNameTemplate",
+    "extractVersionTemplate",
 }
 RULE = {
     "description",
+    "autoReplaceGlobalMatch",
     "matchManagers",
     "matchDepTypes",
     "enabled",
@@ -118,8 +129,8 @@ REBASE = "behind-base-branch"
 VULNERABILITY = {"minimumReleaseAge": None, "addLabels": [SECURITY_LABEL], "rebaseWhen": REBASE}
 # go.mod holds no locked version, so the block's default `update-lockfile` drops
 # a fix of a pseudo-version requirement with the skip reason `invalid-value`;
-# `auto` lets the fix move the requirement (ADR-0120). The only manager key the
-# preset holds: Renovate merges it onto the top-level block for Go modules alone.
+# `auto` lets the fix move the requirement (ADR-0120). Renovate merges the
+# gomod setting onto the top-level block for Go modules alone.
 # The validator warns about it in this file, not in a repository that extends the
 # preset; the README preset check takes out exactly this value before validating.
 GO_VULNERABILITY = {"vulnerabilityAlerts": {"rangeStrategy": "auto"}}
@@ -127,9 +138,9 @@ GO_VULNERABILITY = {"vulnerabilityAlerts": {"rangeStrategy": "auto"}}
 # (lib/modules/manager/gomod/artifacts.ts); without it a go.sum misses the hash
 # of a newly needed module.
 TIDY = "gomodTidy"
-# The keys both files may hold: Renovate appends these lists, the repository's
-# entries behind the preset's.
-APPENDED = {"$schema", "extends", "packageRules"}
+# Both files name their schema. Renovate appends repository entries to mergeable
+# lists (https://docs.renovatebot.com/configuration-options/#custommanagers).
+APPENDED = {"$schema", "extends", "packageRules", "customManagers"}
 # Keys a repository replaces with its own value; the same value in both files is still refused.
 REPLACED = {"prHeader"}
 COMMAND_CHECKLIST_ITEMS = (
@@ -216,6 +227,10 @@ def outside_the_preset(preset: dict) -> list[str]:
     out = sorted(set(preset) - SHARED)
     for number, rule in enumerate(preset.get("packageRules", [])):
         out += [f"packageRules[{number}].{key}" for key in sorted(set(rule) - RULE)]
+    managers = preset.get("customManagers", [])
+    assert len(managers) <= MAX_RULES
+    for number, manager in enumerate(managers):
+        out += [f"customManagers[{number}].{key}" for key in sorted(set(manager) - MANAGER)]
     alerts = preset.get("vulnerabilityAlerts", {})
     out += [f"vulnerabilityAlerts.{key}" for key in sorted(set(alerts) - set(VULNERABILITY))]
     gomod = preset.get("gomod", {})
@@ -831,17 +846,23 @@ def tool_managers() -> list[dict]:
     ]
 
 
-def tool_matches(path: str, text: str) -> list[tuple[dict, dict]]:
-    """What the custom tool managers read in one file."""
+def manager_matches(managers: list[dict], path: str, text: str) -> list[tuple[dict, re.Match]]:
+    """Apply each matching file's regexes to its full text, as Renovate does."""
     out = []
-    for manager in tool_managers():
+    assert len(managers) <= MAX_RULES
+    for manager in managers:
         if not any(pattern.search(path) for pattern in file_patterns(manager)):
             continue
+        assert len(manager["matchStrings"]) <= MAX_PATTERNS
         for expression in manager["matchStrings"]:
-            out += [
-                (manager, found.groupdict()) for found in python_pattern(expression).finditer(text)
-            ]
+            out.extend((manager, found) for found in python_pattern(expression).finditer(text))
     return out
+
+
+def tool_matches(path: str, text: str) -> list[tuple[dict, dict]]:
+    """What this repository's release attachment managers read in one file."""
+    matches = manager_matches(tool_managers(), path, text)
+    return [(manager, found.groupdict()) for manager, found in matches]
 
 
 def image_lines(text: str) -> list[str]:
@@ -1265,7 +1286,6 @@ def test_no_value_stands_in_both_files():
     [
         ("enabledManagers", ["github-actions"]),
         ("pip-compile", {"managerFilePatterns": ["/^requirements/tools\\.txt$/"]}),
-        ("customManagers", []),
         ("ignorePaths", [".devcontainer/**"]),
         ("minimumReleaseAgee", "3 days"),
         ("rust-toolchain", SWITCH),
@@ -1281,6 +1301,13 @@ def test_planted_rule_for_one_repository_is_refused_in_the_preset(key):
     preset = copy.deepcopy(PRESET)
     preset["packageRules"][0][key] = ["x"]
     assert outside_the_preset(preset) == [f"packageRules[0].{key}"]
+
+
+def test_planted_unknown_preset_manager_key_is_refused():
+    """Both the preset and the consumer key list refuse a misspelt template."""
+    preset = {"customManagers": [{"depNameTemplte": "other/tool"}]}
+    assert outside_the_preset(preset) == ["customManagers[0].depNameTemplte"]
+    assert unlisted_preset_keys(preset, PRESET_KEYS["keys"]) == ["customManagers[*].depNameTemplte"]
 
 
 def test_planted_preset_file_is_refused():
@@ -1442,6 +1469,128 @@ def test_actions_manager_proposes_no_image_and_no_machine(kind):
     rule = {"matchManagers": ["github-actions"], "matchDepTypes": [kind], "enabled": False}
     kept = [{key: entry[key] for key in rule if key in entry} for entry in rules()]
     assert rule in kept
+
+
+PLANTED_PINS = ROOT / "tests/fixtures/update-bot/planted-tool-pins"
+PIN_ENV = "tools/tool-versions.env"
+TOOL_PINS = {
+    "CARGO_DENY": ("EmbarkStudios/cargo-deny", "0.20.2"),
+    "CARGO_SEMVER_CHECKS": ("obi1kenobi/cargo-semver-checks", "0.40.0"),
+    "GITLEAKS": ("gitleaks/gitleaks", "8.20.0"),
+    "GOLANGCI_LINT": ("golangci/golangci-lint", "2.1.0"),
+    "TRIVY": ("aquasecurity/trivy", "0.60.0"),
+    "CARGO_MUTANTS": ("sourcefrog/cargo-mutants", "25.0.0"),
+}
+
+
+def test_preset_tool_managers_read_only_workflows_and_version_files():
+    """Each tool has one release manager and strips either spelling of the tag."""
+    assert len(PRESET_MANAGERS) == len(TOOL_PINS)
+    expected = {dep for dep, _ in TOOL_PINS.values()}
+    assert {m["depNameTemplate"] for m in PRESET_MANAGERS} == expected
+    for manager in PRESET_MANAGERS:
+        assert manager["customType"] == "regex"
+        assert manager["datasourceTemplate"] == "github-releases"
+        assert manager["description"].strip()
+        extract = python_pattern(manager["extractVersionTemplate"])
+        for tag in ("0.22.3", "v0.22.3"):
+            assert extract.fullmatch(tag)["version"] == "0.22.3"
+        paths = file_patterns(manager)
+        for path in (GATE, "sub/.github/workflows/build.yaml", PIN_ENV, "tool-versions.env"):
+            assert any(pattern.search(path) for pattern in paths), path
+        for path in (
+            "ci.yml",
+            GATE + ".bak",
+            ".github/workflows/sub/a.yml",
+            "my-tool-versions.env",
+        ):
+            assert not any(pattern.search(path) for pattern in paths), path
+
+
+def test_preset_limits_replacement_to_the_first_version_in_archive_pins():
+    """A sha256-of URL can repeat the version inside the matched text."""
+    (rule,) = [rule for rule in PRESET["packageRules"] if "autoReplaceGlobalMatch" in rule]
+    assert rule["autoReplaceGlobalMatch"] is False
+    assert rule["matchManagers"] == ["custom.regex"]
+    assert rule["matchDatasources"] == ["github-releases"]
+    assert set(rule["matchPackageNames"]) == {dep for dep, _ in TOOL_PINS.values()}
+
+
+@pytest.mark.parametrize(
+    ("path", "tools"), [(GATE, tuple(TOOL_PINS)), (PIN_ENV, ("GITLEAKS", "GOLANGCI_LINT"))]
+)
+def test_preset_reads_each_archive_pin_once_and_changes_only_the_version(path, tools):
+    """Check captures, release identity and the complete replacement in both file formats."""
+    text = (PLANTED_PINS / path).read_text(encoding="utf-8")
+    matches = manager_matches(PRESET_MANAGERS, path, text)
+    assert len(matches) == len(tools)
+    for tool, (manager, match) in zip(
+        tools, sorted(matches, key=lambda pair: pair[1].start()), strict=True
+    ):
+        dep, version = TOOL_PINS[tool]
+        assert manager["depNameTemplate"] == dep
+        assert match.groupdict() == {"currentValue": version}
+        line = f'  {tool}_VERSION: "{version}"' if path == GATE else f"{tool}_VERSION={version}"
+        assert match[0].lstrip("\n").startswith(line + "\n")
+        (rule,) = [
+            rule
+            for rule in PRESET["packageRules"]
+            if "autoReplaceGlobalMatch" in rule
+            and _batch_rule_matches(rule, "custom.regex", "github-releases", dep, "patch")
+        ]
+        count = -1 if rule["autoReplaceGlobalMatch"] else 1
+        replaced = match[0].replace(version, "99.0.0", count)
+        updated = text[: match.start()] + replaced + text[match.end() :]
+        assert updated == text.replace(line, line.replace(version, "99.0.0"))
+
+
+@pytest.mark.parametrize(("tool", "pin"), TOOL_PINS.items())
+def test_removing_a_preset_manager_leaves_its_tool_unmatched(tool, pin):
+    """No other manager reads the removed manager's version line."""
+    text = (PLANTED_PINS / GATE).read_text(encoding="utf-8")
+    others = [m for m in PRESET_MANAGERS if m["depNameTemplate"] != pin[0]]
+    matches = manager_matches(others, GATE, text)
+    assert len(matches) == len(TOOL_PINS) - 1
+    assert all(f"{tool}_VERSION:" not in match[0] for _, match in matches)
+
+
+@pytest.mark.parametrize("tool", TOOL_PINS)
+def test_preset_requires_a_bare_version_and_its_own_complete_archive_digest(tool):
+    """A single comment may intervene. Other assignments and malformed pins break the pair."""
+    version = f"{tool}_VERSION='1.2.3'\r\n"
+    digest = f"{tool}_LINUX_X64_SHA256=" + "a" * 64
+    good = version + "# archive\r\n" + digest
+    assert len(manager_matches(PRESET_MANAGERS, PIN_ENV, good)) == 1
+    for text in (
+        "PREFIX_" + version + digest,
+        version.replace("1.2.3", "v1.2.3") + digest,
+        version.replace("1.2.3", "1.2.3-rc1") + digest,
+        version + "OTHER=1\n" + digest,
+        version + digest.replace(tool, "OTHER"),
+        version + digest.replace("SHA256", "DIGEST"),
+        version + digest[:-1],
+        version + digest + "a",
+        version + digest[:-1] + "z",
+        version,
+    ):
+        assert not manager_matches(PRESET_MANAGERS, PIN_ENV, text), text
+
+
+def test_preset_leaves_this_repository_to_its_own_managers(monkeypatch):
+    """Scan tracked inputs outside the planted consumer, ignored by config:recommended."""
+    monkeypatch.chdir(ROOT)
+    paths = [pattern for manager in PRESET_MANAGERS for pattern in file_patterns(manager)]
+    for raw in osv_locks.tracked_files():
+        path = raw.decode("utf-8")
+        if not any(pattern.search(path) for pattern in paths):
+            continue
+        source = ROOT / path
+        if source.is_relative_to(PLANTED_PINS):
+            continue
+        assert not manager_matches(PRESET_MANAGERS, path, source.read_text(encoding="utf-8")), path
+    text = (ROOT / GATE).read_text(encoding="utf-8")
+    planted = text.replace('GITLEAKS_VERSION: "v', 'GITLEAKS_VERSION: "')
+    assert manager_matches(PRESET_MANAGERS, GATE, planted)
 
 
 def test_first_custom_manager_is_the_licence_manager():
@@ -1963,7 +2112,8 @@ def test_planted_batch_defect_is_refused(case, problems):
         case "d-own-group-inherited":
             rules[2].pop("groupName")
         case "e-batch-after-own":
-            rules.insert(5, rules.pop(1))
+            # Move past all own releases, immediately before the digest and fork rules.
+            rules.insert(-2, rules.pop(1))
         case "g-no-batch":
             rules.pop(1)
         case _:

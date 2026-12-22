@@ -945,8 +945,36 @@ After a Go module update Renovate runs `go mod tidy` (`postUpdateOptions`,
 [ADR-0051](docs/adr/0051-a-go-module-update-is-tidied.md)), so the proposal
 carries every module hash the build needs.
 
-A repository extends it by reference and keeps only what is its own (which
-managers run, which files they read):
+The preset also reads archive pins for `CARGO_DENY`, `CARGO_SEMVER_CHECKS`,
+`GITLEAKS`, `GOLANGCI_LINT`, `TRIVY` and `CARGO_MUTANTS` in
+`.github/workflows/*.yml`, `.github/workflows/*.yaml` and any
+`tool-versions.env` ([ADR-0131](docs/adr/0131-the-preset-reads-tool-pins-with-digests.md)).
+Use a numeric `X.Y.Z` without a leading `v`. The next line after any
+full-line `#` comments must give the same tool's SHA-256 checksum as 64 hex
+digits. Both `:` and `=` work, with or without quotes. For example, these
+two pins use different positions for the platform name.
+
+```text
+  CARGO_DENY_VERSION: "0.20.2"
+  CARGO_DENY_SHA256_LINUX: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+GITLEAKS_VERSION=8.20.0
+# Linux archive
+GITLEAKS_LINUX_X64_SHA256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+```
+
+Renovate changes only the version. Your repository's regenerate workflow
+must recompute the archive digests for every platform on the proposal.
+Without that workflow the old digests remain and the checksum check fails.
+An image digest such as `TRIVY_IMAGE_DIGEST=sha256:…` does not qualify.
+
+If you set `enabledManagers`, include `custom.regex`. Renovate appends your
+`customManagers` to the preset's list, so remove any local manager that
+reads the same line. Keep managers for other formats, such as the
+`v`-prefixed tags in this repository's workflows.
+
+A repository extends the preset by reference and keeps its own settings
+in `renovate.json`.
 
 ```json
 {
