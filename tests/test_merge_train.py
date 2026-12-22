@@ -1698,9 +1698,10 @@ class Handler(BaseHTTPRequestHandler):
         arts_copy = []
         for art in arts[:100]:
             item = dict(art)
-            item["archive_download_url"] = (
-                f"http://{host}/repos/{full_repo}/actions/artifacts/{art['id']}/zip"
-            )
+            url = item.get("archive_download_url")
+            if isinstance(url, str) and url.startswith("http://127.0.0.1/"):
+                tail = url.removeprefix("http://127.0.0.1/")
+                item["archive_download_url"] = f"http://{host}/{tail}"
             arts_copy.append(item)
         self.answer(200, {"total_count": len(arts), "artifacts": arts_copy})
 
@@ -7414,9 +7415,18 @@ def test_find_artifact_without_sweep_or_producer_budget(tmp_path, monkeypatch):
             forge.artifact_runs["fleet/app", 401],
         ]
     )
-    monkeypatch.setattr(mod, "call", lambda *_: next(answers))
+    deadlines = []
+
+    def stub_call(*_, deadline=None):
+        """Serve the next canned response and record any producer deadline."""
+        deadlines.append(deadline)
+        return next(answers)
+
+    monkeypatch.setattr(mod, "call", stub_call)
     dep = pull(1, "BLOCKED", headRefName="renovate/demo-dep")
-    assert mod.find_artifact(CANCEL_ENV, {"regenerate_workflows": {allowed}}, dep)["id"] == 101
+    env = {**CANCEL_ENV, "GITHUB_API_URL": "http://127.0.0.1"}
+    assert mod.find_artifact(env, {"regenerate_workflows": {allowed}}, dep)["id"] == 101
+    assert deadlines == [None, None, None]
 
 
 @pytest.mark.parametrize(("reads", "artifact_id"), [([], 102), ([402], 101)])
@@ -7441,19 +7451,38 @@ def test_artifact_producer_stops_at_sweep_budget(tmp_path, monkeypatch, reads, a
     )
 
 
+DEEP_JSON = b"[" * 500_000 + b"]" * 500_000
+MISSING_FIELD = object()
+
+
 @pytest.mark.parametrize(
     ("body", "reason"),
     [
-        (b"not JSON", "not valid JSON"),
-        (b"\xff", "not valid JSON"),
-        (b"[]", "no artifacts list"),
-        (b"{}", "no artifacts list"),
-        (b'{"artifacts": null}', "no artifacts list"),
-        (b'{"artifacts": {}}', "no artifacts list"),
-        (b'{"artifacts": [null]}', "malformed artifact entry"),
-        (b'{"artifacts": [{"name": "no id"}]}', "malformed artifact entry"),
-        (b'{"artifacts": [{"id": 1, "workflow_run": "401"}]}', "malformed artifact entry"),
-        (b'{"artifacts": [{"id": 1, "created_at": 5}]}', "malformed artifact entry"),
+        pytest.param(b"not JSON", "not valid JSON", id="non-json"),
+        pytest.param(b"\xff", "not valid JSON", id="non-utf8"),
+        pytest.param(DEEP_JSON, "not valid JSON", id="deep-json"),
+        pytest.param(b"[]", "no artifacts list", id="array-root"),
+        pytest.param(b"{}", "no artifacts list", id="empty-object"),
+        pytest.param(b'{"artifacts": null}', "no artifacts list", id="null-list"),
+        pytest.param(b'{"artifacts": {}}', "no artifacts list", id="object-list"),
+        pytest.param(b'{"artifacts": [null]}', "malformed artifact entry", id="null-entry"),
+        pytest.param(
+            b'{"artifacts": [{"name": "no id", "archive_download_url": "http://127.0.0.1/z"}]}',
+            "malformed artifact entry",
+            id="missing-id",
+        ),
+        pytest.param(
+            b'{"artifacts": [{"id": 1, "archive_download_url": "http://127.0.0.1/z", '
+            b'"workflow_run": "401"}]}',
+            "malformed artifact entry",
+            id="string-run",
+        ),
+        pytest.param(
+            b'{"artifacts": [{"id": 1, "archive_download_url": "http://127.0.0.1/z", '
+            b'"created_at": 5}]}',
+            "malformed artifact entry",
+            id="int-created-at",
+        ),
     ],
 )
 def test_unreadable_artifact_list_stays_on_pull(tmp_path, body, reason):
@@ -7469,6 +7498,115 @@ def test_unreadable_artifact_list_stays_on_pull(tmp_path, body, reason):
     assert note.startswith("generated files refused: GET ")
     assert "/repos/fleet/app/actions/artifacts?" in note
     assert reason in note
+    assert "### other/b:" in summary
+    assert "| #2 | BLOCKED |" in summary
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        pytest.param("workflow_run", [], id="run-list"),
+        pytest.param("workflow_run", False, id="run-false"),
+        pytest.param("workflow_run", True, id="run-true"),
+        pytest.param("workflow_run", 0, id="run-zero"),
+        pytest.param("workflow_run", "", id="run-empty-str"),
+        pytest.param("workflow_run", "402", id="run-str"),
+        pytest.param("created_at", [], id="created-list"),
+        pytest.param("created_at", {}, id="created-dict"),
+        pytest.param("created_at", False, id="created-false"),
+        pytest.param("created_at", True, id="created-true"),
+        pytest.param("created_at", 0, id="created-zero"),
+        pytest.param("created_at", 5, id="created-int"),
+        pytest.param("id", MISSING_FIELD, id="id-missing"),
+        pytest.param("id", None, id="id-null"),
+        pytest.param("id", True, id="id-true"),
+        pytest.param("id", False, id="id-false"),
+        pytest.param("id", "102", id="id-str"),
+        pytest.param("id", 102.0, id="id-float"),
+        pytest.param("id", [], id="id-list"),
+        pytest.param("id", {}, id="id-dict"),
+    ],
+)
+def test_artifact_list_bad_entry_refuses_even_with_older_allowed(tmp_path, field, value):
+    """Any malformed id, workflow_run or created_at refuses the pull without fallback."""
+    forge = producer_forge(".github/workflows/regenerate.yml", ".github/workflows/other.yml")
+    newest = next(iter(forge.artifacts.values()))[-1]
+    if value is MISSING_FIELD:
+        del newest[field]
+    else:
+        newest[field] = value
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.run_reads == forge.storage_reads == forge.writes == []
+    note = pull_note_cell(summary, 1, "BLOCKED")
+    assert note.startswith("generated files refused: GET ")
+    assert note.endswith("malformed artifact entry")
+
+
+@pytest.mark.parametrize(
+    ("run_value", "created_value"),
+    [
+        pytest.param(MISSING_FIELD, "2026-12-22T00:00:00+00:00", id="run-absent"),
+        pytest.param(None, "2026-12-22T00:00:00+00:00", id="run-null"),
+        pytest.param("keep", MISSING_FIELD, id="created-absent"),
+        pytest.param("keep", None, id="created-null"),
+    ],
+)
+def test_artifact_list_absent_and_null_optional_fields_accepted(tmp_path, run_value, created_value):
+    """Absent and null workflow_run or created_at values stay readable and allow commit."""
+    forge = producer_forge(".github/workflows/regenerate.yml", ".github/workflows/other.yml")
+    older, newer = next(iter(forge.artifacts.values()))
+    if run_value != "keep":
+        if run_value is MISSING_FIELD:
+            del newer["workflow_run"]
+        else:
+            newer["workflow_run"] = run_value
+    else:
+        forge.artifacts.clear()
+        forge = producer_forge(".github/workflows/regenerate.yml")
+        (older,) = next(iter(forge.artifacts.values()))
+        if created_value is MISSING_FIELD:
+            del older["created_at"]
+        else:
+            older["created_at"] = created_value
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.storage_reads == [101]
+    assert [write[0] for write in forge.writes] == ["commit"]
+    assert pull_note_cell(summary, 1, "BLOCKED") == "generated files committed"
+
+
+@pytest.mark.parametrize(
+    "download_url",
+    [
+        pytest.param(MISSING_FIELD, id="missing"),
+        pytest.param(None, id="null"),
+        pytest.param(7, id="int"),
+        pytest.param("", id="empty"),
+        pytest.param("x", id="not-url"),
+        pytest.param(
+            "https://127.0.0.1/repos/fleet/app/actions/artifacts/101/zip", id="wrong-scheme"
+        ),
+        pytest.param("http:///repos/fleet/app/actions/artifacts/101/zip", id="no-host"),
+        pytest.param("http://:80/repos/fleet/app/actions/artifacts/101/zip", id="port-only"),
+        pytest.param("http://[", id="bad-ipv6"),
+    ],
+)
+def test_artifact_list_bad_download_url_stays_on_pull(tmp_path, download_url):
+    """A missing, non-URL, wrong-scheme or unparseable download URL refuses only that pull."""
+    forge = producer_forge(".github/workflows/regenerate.yml")
+    (entry,) = next(iter(forge.artifacts.values()))
+    if download_url is MISSING_FIELD:
+        del entry["archive_download_url"]
+    else:
+        entry["archive_download_url"] = download_url
+    forge.install(9, "other", b=[repository(pull(2, "BLOCKED", labels=("hold",)))])
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.run_reads == forge.where == forge.storage_reads == []
+    note = pull_note_cell(summary, 1, "BLOCKED")
+    assert note.startswith("generated files refused: GET ")
+    assert note.endswith("malformed artifact entry")
     assert "### other/b:" in summary
     assert "| #2 | BLOCKED |" in summary
 
@@ -7490,7 +7628,9 @@ def test_artifact_list_stops_at_sweep_budget(tmp_path, monkeypatch):
     )
 
 
-@pytest.mark.parametrize("body", [b"not JSON", b"\xff"], ids=["non-json", "non-utf8"])
+@pytest.mark.parametrize(
+    "body", [b"not JSON", b"\xff", DEEP_JSON], ids=["non-json", "non-utf8", "deep-json"]
+)
 def test_undecodable_artifact_producer_stays_on_pull(tmp_path, body):
     """A bad run response stops selection on this pull and leaves the next repo readable."""
     forge = producer_forge(".github/workflows/regenerate.yml", ".github/workflows/other.yml")
@@ -7507,13 +7647,168 @@ def test_undecodable_artifact_producer_stays_on_pull(tmp_path, body):
     assert "| #2 | BLOCKED |" in summary
 
 
+def test_deep_json_recursion_error_chained_in_both_sites(tmp_path, monkeypatch):
+    """Both refuse_garbled and artifact_producer chain RecursionError into RefusedError."""
+    mod = load_train(tmp_path, monkeypatch)
+    with pytest.raises(mod.RefusedError) as list_err, mod.refuse_garbled("GET /artifacts"):
+        json.loads(DEEP_JSON.decode())
+    assert isinstance(list_err.value.__cause__, RecursionError)
+
+    def deep_call(*_, **__):
+        """Decode deeply nested JSON as request_once does."""
+        return json.loads(DEEP_JSON.decode())
+
+    monkeypatch.setattr(mod, "call", deep_call)
+    with pytest.raises(mod.RefusedError) as run_err:
+        mod.artifact_producer(CANCEL_ENV, 402, 102)
+    assert isinstance(run_err.value.__cause__, RecursionError)
+
+
+class _FakeClock:
+    """Monotonic fake clock recording sleep requests."""
+
+    def __init__(self, start=100.0, sleep_jitter=0.0):
+        """Initialize the fake clock with an optional sleep overshoot."""
+        self.now = start
+        self.jitter = sleep_jitter
+        self.sleeps: list[float] = []
+
+    def monotonic(self):
+        """Return the current fake monotonic timestamp."""
+        return self.now
+
+    def sleep(self, seconds):
+        """Record a backoff sleep and advance the fake clock."""
+        self.sleeps.append(seconds)
+        self.now += seconds + self.jitter
+
+
+def _install_timed_opener(mod, monkeypatch, clock, costs):
+    """Install a fake clock and an opener whose transient failures advance the clock."""
+    timeouts: list[float | None] = []
+    remaining_costs = iter(costs)
+
+    class TimedOpener:
+        """Opener recording per-attempt timeouts and raising transient timeouts."""
+
+        def open(self, request, timeout=None):
+            """Record the socket timeout, advance the fake clock and fail transiently."""
+            timeouts.append(timeout)
+            spent = next(remaining_costs, None)
+            clock.now += timeout if spent is None else spent
+            raise urllib.error.URLError(TimeoutError("timed out"))
+
+    monkeypatch.setattr(mod, "time", clock)
+    monkeypatch.setattr(mod.urllib.request, "build_opener", lambda *_: TimedOpener())
+    return timeouts
+
+
+def test_producer_deadline_shrinks_attempt_timeouts(tmp_path, monkeypatch):
+    """Each retry caps its socket wait to min(TIMEOUT, remaining producer allowance)."""
+    mod = load_train(tmp_path, monkeypatch)
+    clock = _FakeClock(start=200.0)
+    timeouts = _install_timed_opener(mod, monkeypatch, clock, [25.0, 4.0, 3.0])
+    conf = {"producer_reads": mod.ProducerReadBudget(spent=78.0)}
+    art = {"id": 101, "workflow_run": {"id": 401}}
+    env = {**CANCEL_ENV, "GITHUB_API_URL": "http://127.0.0.1"}
+    with pytest.raises(mod.UnreadError):
+        mod.read_artifact_producer(env, conf, art)
+    assert timeouts == [30, 12.0, 3.0]
+    assert clock.sleeps == [5, 5]
+    assert conf["producer_reads"].spent == 120.0
+
+
+@pytest.mark.parametrize(
+    ("spent", "attempt_cost", "jitter", "expected_timeouts", "expected_sleeps"),
+    [
+        pytest.param(100.0, 16.0, 0.0, [20.0], [], id="backoff-passes-deadline"),
+        pytest.param(100.0, 15.0, 0.0, [20.0], [], id="backoff-reaches-deadline"),
+        pytest.param(110.0, 10.0, 0.0, [10.0], [], id="attempt-reaches-deadline"),
+        pytest.param(100.0, 12.0, 4.0, [20.0], [5], id="sleep-overshoots-deadline"),
+    ],
+)
+def test_producer_deadline_skips_sleep_and_stops_at_deadline(
+    tmp_path, monkeypatch, spent, attempt_cost, jitter, expected_timeouts, expected_sleeps
+):
+    """No backoff runs past the deadline and no attempt starts once it is reached."""
+    mod = load_train(tmp_path, monkeypatch)
+    clock = _FakeClock(start=50.0, sleep_jitter=jitter)
+    timeouts = _install_timed_opener(mod, monkeypatch, clock, [attempt_cost])
+    conf = {"producer_reads": mod.ProducerReadBudget(spent=spent)}
+    art = {"id": 101, "workflow_run": {"id": 401}}
+    env = {**CANCEL_ENV, "GITHUB_API_URL": "http://127.0.0.1"}
+    with pytest.raises(mod.UnreadError):
+        mod.read_artifact_producer(env, conf, art)
+    assert timeouts == expected_timeouts
+    assert clock.sleeps == expected_sleeps
+
+
+@pytest.mark.parametrize("offset", [0.0, -1.0], ids=["at-deadline", "past-deadline"])
+def test_call_spent_deadline_before_first_attempt_refuses(tmp_path, monkeypatch, offset):
+    """A deadline already spent before attempt 1 raises RefusedError without opening."""
+    mod = load_train(tmp_path, monkeypatch)
+    clock = _FakeClock(start=50.0)
+    timeouts = _install_timed_opener(mod, monkeypatch, clock, [])
+    with pytest.raises(mod.RefusedError) as caught:
+        mod.call("http://127.0.0.1/run", "tok", "GET", deadline=clock.now + offset)
+    assert type(caught.value) is mod.RefusedError
+    assert timeouts == clock.sleeps == []
+
+
+def test_producer_deadline_summed_spent_stays_at_allowance(tmp_path, monkeypatch):
+    """A late producer read started at 119 s spends only 1 s instead of ~100 s."""
+    mod = load_train(tmp_path, monkeypatch)
+    clock = _FakeClock(start=10.0)
+    timeouts = _install_timed_opener(mod, monkeypatch, clock, [None, None, None])
+    budget = mod.ProducerReadBudget(spent=119.0)
+    conf = {"producer_reads": budget}
+    art = {"id": 101, "workflow_run": {"id": 401}}
+    env = {**CANCEL_ENV, "GITHUB_API_URL": "http://127.0.0.1"}
+    with pytest.raises(mod.UnreadError):
+        mod.read_artifact_producer(env, conf, art)
+    assert timeouts == [1.0]
+    assert clock.sleeps == []
+    assert budget.spent == mod.PRODUCER_READ_SECONDS
+    with pytest.raises(mod.RefusedError, match="repository producer read budget of 120 s spent"):
+        mod.read_artifact_producer(env, conf, {"id": 102, "workflow_run": {"id": 402}})
+    assert timeouts == [1.0]
+
+
+def test_call_without_deadline_keeps_timeout_and_three_attempts(tmp_path, monkeypatch):
+    """Callers without a deadline or repository budget keep TIMEOUT and READ_ATTEMPTS."""
+    mod = load_train(tmp_path, monkeypatch)
+    clock = _FakeClock(start=10.0)
+    timeouts = _install_timed_opener(mod, monkeypatch, clock, [40.0] * 7)
+    env = {**CANCEL_ENV, "GITHUB_API_URL": "http://127.0.0.1"}
+    with pytest.raises(mod.UnreadError):
+        mod.call("http://127.0.0.1/items", "tok", "GET")
+    assert timeouts == [mod.TIMEOUT] * mod.READ_ATTEMPTS
+    assert clock.sleeps == [mod.READ_BACKOFF_SECONDS] * (mod.READ_ATTEMPTS - 1)
+
+    timeouts.clear()
+    clock.sleeps.clear()
+    with pytest.raises(mod.UnreadError):
+        mod.read_artifact_producer(env, {}, {"id": 101, "workflow_run": {"id": 401}})
+    assert timeouts == [mod.TIMEOUT] * mod.READ_ATTEMPTS
+    assert clock.sleeps == [mod.READ_BACKOFF_SECONDS] * (mod.READ_ATTEMPTS - 1)
+
+    timeouts.clear()
+    clock.sleeps.clear()
+    with pytest.raises(mod.RefusedError) as post_err:
+        mod.call("http://127.0.0.1/items", "tok", "POST")
+    assert type(post_err.value) is mod.RefusedError
+    assert timeouts == [mod.TIMEOUT]
+    assert clock.sleeps == []
+
+
 def test_artifact_producer_preserves_unread_error(tmp_path, monkeypatch):
     """Prefixing the artifact ID preserves the exhausted read and its cause."""
     mod = load_train(tmp_path, monkeypatch)
     cause = ConnectionResetError("disconnected")
 
-    def unread(url, token, method):
+    def unread(url, token, method, *, deadline=None):
         """Plant an exhausted read at the producer request."""
+        assert deadline is None
         raise mod.UnreadError(f"{method} {url}: {cause}") from cause
 
     monkeypatch.setattr(mod, "call", unread)

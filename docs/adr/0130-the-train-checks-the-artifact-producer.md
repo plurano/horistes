@@ -20,16 +20,22 @@ It does not identify which workflow may supply those files.
 
 Extend [ADR-0032](0032-the-merge-train-commits-generated-files.md).
 The [train](../../tools/merge_train.py) requests up to 100 artifacts by name.
-It checks unexpired matches for the head commit and branch newest first.
-It checks the sweep budget before reading the artifact list and before each
-run read. An unreadable list or run stops selection for that pull request.
-Each matching artifact must have an integer run ID. The run must return a
-nonempty string path.
+Each listed entry must have an integer ID and a download address with a host
+and the API scheme. Its run object and creation time may be absent or null.
+Any other entry shape refuses the list as malformed. The train checks
+unexpired matches for the head commit and branch newest first. It checks the
+sweep budget before reading the artifact list and before each run read. An
+unreadable list or run stops selection for that pull request. Each matching
+artifact must have an integer run ID. The run must return a nonempty string
+path.
 
 Each repository gets 120 seconds for producer reads across all candidate
-pull requests. Failed reads count too. Once the allowance is spent, the train
-starts no more producer reads in that repository. This leaves time for later
-repositories when many runs are slow to read.
+pull requests. Failed reads count too. The remaining allowance also limits
+retries and the wait of each attempt inside a read. The timeout applies per
+socket wait, so a slowly dripping body can still pass the deadline. Once the
+allowance is spent, the train starts no more producer reads in that
+repository. This leaves time for later repositories when many runs are slow to
+read.
 
 The train keeps paths ending in `.yml` or `.yaml` intact. Otherwise it strips
 the suffix starting at the last `@`. It refuses paths with an appended ref

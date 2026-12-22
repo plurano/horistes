@@ -803,26 +803,48 @@ def transient(err):
     return isinstance(cause, (ConnectionError, TimeoutError, http.client.IncompleteRead))
 
 
-def call(url, token=None, method="POST", body=None, raw=False, redirect=True):
+def attempt_timeout(deadline):
+    """Socket wait for the next attempt, or None once a deadline is reached."""
+    if deadline is None:
+        return TIMEOUT
+    remaining = deadline - time.monotonic()
+    return min(TIMEOUT, remaining) if remaining > 0 else None
+
+
+def retry_timeout(deadline, err):
+    """Sleep before a GET retry and return the next timeout, or raise UnreadError."""
+    if deadline is not None and time.monotonic() + READ_BACKOFF_SECONDS >= deadline:
+        raise UnreadError(str(err)) from err.__cause__
+    time.sleep(READ_BACKOFF_SECONDS)
+    timeout = attempt_timeout(deadline)
+    if timeout is None:
+        raise UnreadError(str(err)) from err.__cause__
+    return timeout
+
+
+def call(url, token=None, method="POST", body=None, raw=False, redirect=True, *, deadline=None):
     """One request to the forge; a GET is tried again after a gateway error or a dropped
     connection, at most READ_ATTEMPTS times. Any other method runs once (record 0080)."""
+    timeout = attempt_timeout(deadline)
+    if timeout is None:
+        raise RefusedError(f"{method} {url}: read deadline spent")
     retries = READ_ATTEMPTS - 1 if method == "GET" else 0
     for _ in range(retries):
         try:
-            return request_once(url, token, method, body, raw, redirect)
+            return request_once(url, token, method, body, raw, redirect, timeout)
         except RefusedError as err:
             if not transient(err):
                 raise
-        time.sleep(READ_BACKOFF_SECONDS)
+            timeout = retry_timeout(deadline, err)
     try:
-        return request_once(url, token, method, body, raw, redirect)
+        return request_once(url, token, method, body, raw, redirect, timeout)
     except RefusedError as err:
         if method == "GET" and transient(err):
             raise UnreadError(str(err)) from err.__cause__
         raise
 
 
-def request_once(url, token, method, body, raw, redirect):
+def request_once(url, token, method, body, raw, redirect, timeout=TIMEOUT):
     """One request to the forge; the parsed answer, or RefusedError with what it said."""
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(url, data=data, method=method)
@@ -834,7 +856,7 @@ def request_once(url, token, method, body, raw, redirect):
         urllib.request.build_opener() if redirect else urllib.request.build_opener(NoRedirect)
     )
     try:
-        with forge_opener.open(request, timeout=TIMEOUT) as answer:
+        with forge_opener.open(request, timeout=timeout) as answer:
             content = answer.read(MAX_ARTIFACT_BYTES + 1)
             if len(content) > MAX_ARTIFACT_BYTES:
                 raise RefusedError(f"{method} {url}: response exceeds {MAX_ARTIFACT_BYTES} bytes")
@@ -936,7 +958,7 @@ def refuse_garbled(what):
     """Refuse a complete answer that cannot be decoded as UTF-8 JSON."""
     try:
         yield
-    except ValueError as err:
+    except (ValueError, RecursionError) as err:
         raise RefusedError(f"{what}: the answer is not valid JSON: {err}") from err
 
 
@@ -1820,7 +1842,7 @@ def allowlist_paths(env, default_branch):
     return frozenset(p for p in lines if p)
 
 
-def artifact_producer(env, run_id, artifact_id):
+def artifact_producer(env, run_id, artifact_id, *, deadline=None):
     """Read the producing workflow path and run link.
 
     Treat a YAML file name as complete. Otherwise strip only the last @ref.
@@ -1832,11 +1854,11 @@ def artifact_producer(env, run_id, artifact_id):
     api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
     url = f"{api}/actions/runs/{run_id}"
     try:
-        run = call(url, env["TRAIN_TOKEN"], "GET")
+        run = call(url, env["TRAIN_TOKEN"], "GET", deadline=deadline)
     except RefusedError as err:
         err.args = (prefix + str(err),)
         raise
-    except ValueError as err:
+    except (ValueError, RecursionError) as err:
         raise RefusedError(f"{prefix}GET {url}: {err}") from err
     path = run.get("path") if isinstance(run, dict) else None
     if not isinstance(path, str) or not path:
@@ -1856,7 +1878,7 @@ class ProducerReadBudget:
 def read_artifact_producer(env, conf, art):
     """Check both budgets before a run read and charge even a failed attempt."""
     artifact_id = art["id"]
-    run_id = art["workflow_run"].get("id")
+    run_id = (art.get("workflow_run") or {}).get("id")
     if budget_spent(conf.get("sweep_started")):
         raise RefusedError(
             f"sweep budget of {SWEEP_SECONDS} s spent before the producer read "
@@ -1871,19 +1893,39 @@ def read_artifact_producer(env, conf, art):
             f"{PRODUCER_READ_SECONDS} s spent"
         )
     started = time.monotonic()
+    deadline = started + (PRODUCER_READ_SECONDS - budget.spent)
     try:
-        return artifact_producer(env, run_id, artifact_id)
+        return artifact_producer(env, run_id, artifact_id, deadline=deadline)
     finally:
         budget.spent += time.monotonic() - started
 
 
-def readable_artifact(art):
-    """Check the fields selection reads; the forge may answer null for the last two."""
+def readable_download_url(env, url):
+    """Whether the artifact download address is parseable and has the API scheme and a host."""
+    if not isinstance(url, str):
+        return False
+    try:
+        expected_scheme = urllib.parse.urlsplit(env["GITHUB_API_URL"]).scheme
+        parsed = urllib.parse.urlsplit(url)
+        _ = parsed.port
+    except ValueError:
+        return False
+    return bool(expected_scheme) and parsed.scheme == expected_scheme and bool(parsed.hostname)
+
+
+def readable_artifact(env, art):
+    """Check the fields selection and download read; workflow_run and created_at may be null."""
+    if not isinstance(art, dict):
+        return False
+    art_id = art.get("id")
+    run = art.get("workflow_run")
+    created = art.get("created_at")
     return (
-        isinstance(art, dict)
-        and isinstance(art.get("id"), int)
-        and isinstance(art.get("workflow_run") or {}, dict)
-        and isinstance(art.get("created_at") or "", str)
+        isinstance(art_id, int)
+        and not isinstance(art_id, bool)
+        and (run is None or isinstance(run, dict))
+        and (created is None or isinstance(created, str))
+        and readable_download_url(env, art.get("archive_download_url"))
     )
 
 
@@ -1899,7 +1941,7 @@ def artifact_list(env, conf, head_sha):
         answer = call(url, env["TRAIN_TOKEN"], "GET")
     if not isinstance(answer, dict) or not isinstance(answer.get("artifacts"), list):
         raise RefusedError(f"GET {url}: no artifacts list")
-    if not all(readable_artifact(art) for art in answer["artifacts"][:ARTIFACT_PAGE]):
+    if not all(readable_artifact(env, art) for art in answer["artifacts"][:ARTIFACT_PAGE]):
         raise RefusedError(f"GET {url}: malformed artifact entry")
     return answer["artifacts"]
 
