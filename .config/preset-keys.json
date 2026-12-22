@@ -4,6 +4,7 @@
     "": [
       "$schema",
       "automerge",
+      "customManagers",
       "description",
       "extends",
       "gitIgnoredAuthors",
@@ -14,6 +15,15 @@
       "postUpdateOptions",
       "prHeader",
       "vulnerabilityAlerts"
+    ],
+    "customManagers[*]": [
+      "customType",
+      "datasourceTemplate",
+      "depNameTemplate",
+      "description",
+      "extractVersionTemplate",
+      "managerFilePatterns",
+      "matchStrings"
     ],
     "gomod": ["vulnerabilityAlerts"],
     "gomod.vulnerabilityAlerts": ["rangeStrategy"],

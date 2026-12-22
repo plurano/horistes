@@ -945,8 +945,47 @@ After a Go module update Renovate runs `go mod tidy` (`postUpdateOptions`,
 [ADR-0051](docs/adr/0051-a-go-module-update-is-tidied.md)), so the proposal
 carries every module hash the build needs.
 
-A repository extends it by reference and keeps only what is its own (which
-managers run, which files they read):
+The preset also reads archive pins for `CARGO_DENY`, `CARGO_SEMVER_CHECKS`,
+`GITLEAKS`, `GOLANGCI_LINT`, `TRIVY` and `CARGO_MUTANTS` in
+`.github/workflows/*.yml`, `.github/workflows/*.yaml` and any
+`tool-versions.env` ([ADR-0131](docs/adr/0131-the-preset-reads-tool-pins-with-digests.md)).
+Use a numeric `X.Y.Z` without a leading `v`. The next line after any
+full-line `#` comments must give the same tool's SHA-256 checksum as 64 hex
+digits. Both `:` and `=` work, with or without quotes. Either line can end
+with a comment. Leave a space or tab before `#`.
+
+Use `<TOOL>_SHA256`, `<TOOL>_SHA256_<PLATFORM>` or `<TOOL>_<PLATFORM>_SHA256`.
+Start the platform name with `LINUX`, `MACOS`, `DARWIN` or `WINDOWS`.
+You can append `X64`, `X86_64`, `AMD64`, `ARM64`, `AARCH64`, `GNU`, `MUSL`
+or `MSVC`. Separate each part with an underscore.
+
+```text
+  CARGO_DENY_VERSION: "0.20.2"
+  CARGO_DENY_SHA256_LINUX: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+GITLEAKS_VERSION=8.20.0
+# Linux archive
+GITLEAKS_LINUX_X64_SHA256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+```
+
+Renovate updates every occurrence of the version in the matched lines.
+This keeps a URL in a `# sha256-of:` comment in sync with the pin.
+It also rewrites any other comment there that contains the version, so keep
+version history out of these lines.
+If one file pins the same tool twice, put a blank line or a comment line
+between the two pairs. Without it Renovate reads only the first pair.
+Your repository's regenerate workflow must recompute the archive digests
+for every platform on the proposal.
+Without that workflow the old digests remain and the checksum check fails.
+An image digest such as `TRIVY_IMAGE_SHA256` does not qualify.
+
+If you set `enabledManagers`, include `custom.regex`. Renovate appends your
+`customManagers` to the preset's list, so remove any local manager that
+reads the same line. Keep managers for other formats, such as the
+`v`-prefixed tags in this repository's workflows.
+
+A repository extends the preset by reference and keeps its own settings
+in `renovate.json`.
 
 ```json
 {
