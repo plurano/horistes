@@ -1108,7 +1108,8 @@ class Forge:
             full,
         )
         self.jobs_calls.append(run_id)
-        return 200, {"jobs": self.jobs.get(run_id, [])}
+        jobs = self.jobs.get(run_id, [])
+        return 200, {"jobs": jobs, "total_count": len(jobs)}
 
     def action_runs(self, header: str, full: str, query: dict[str, list[str]]) -> tuple[int, dict]:
         """List one page of workflow runs in full filtered by status or head, recording it."""
@@ -19476,3 +19477,90 @@ def test_cancel_run_checks_the_budget_before_its_status_read(tmp_path, monkeypat
     outcome = mod.cancel_run(CANCEL_ENV, 77, 0.0)
     assert outcome == ("stopped" if spent else "cancelled")
     assert [call[1] for call in calls] == sent
+
+
+@pytest.mark.parametrize(
+    ("age", "jobs", "ready", "reads"),
+    [(OLD, [], 1, [601]), (YOUNG, [], 0, []), (OLD, [{"id": 7}], 0, [601])],
+    ids=["stale-empty", "recent-empty", "stale-with-job"],
+)
+def test_stale_dispatch_pressure(tmp_path, age, jobs, ready, reads):
+    """Only an old dispatch with a verified empty jobs page frees the one-slot batch."""
+    pulls = [
+        pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        for n in range(1, 18)
+    ]
+    forge = Forge(repository(*pulls, rules=LINEAR))
+    forge.runs = [
+        {
+            "id": 601,
+            "status": "queued",
+            "event": "workflow_dispatch",
+            "head_sha": "other-head",
+            "created_at": age,
+            "updated_at": age,
+        }
+    ]
+    forge.jobs[601] = jobs
+    done, summary = train(tmp_path, forge, session_authors="lusoris", ready_batch="1")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert sum(w[0] == "ready" for w in forge.writes) == ready
+    assert forge.jobs_calls == reads
+    assert summary.count("stale queued dispatch 601") == ready
+    assert forge.runs[0]["status"] == "queued"
+
+
+def test_dispatch_pressure_boundary(tmp_path, monkeypatch):
+    """Retries, fresh activity and unknown timestamps still cost a slot."""
+    mod = load_train(tmp_path, monkeypatch)
+    run = {
+        "event": "workflow_dispatch",
+        "status": "queued",
+        "id": 601,
+        "run_attempt": 1,
+        "created_at": OLD,
+        "updated_at": OLD,
+    }
+    assert mod.stale_dispatch(run, NOW)
+    for fields in (
+        {"id": True},
+        {"run_attempt": 2},
+        {"updated_at": (NOW - timedelta(hours=6)).isoformat()},
+        {"updated_at": "bad"},
+        {"created_at": NOW.replace(tzinfo=None).isoformat()},
+        {"event": "pull_request"},
+    ):
+        assert not mod.stale_dispatch(run | fields, NOW)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        None,
+        {},
+        {"total_count": 1, "jobs": []},
+        {"total_count": False, "jobs": []},
+        {"total_count": 0},
+    ],
+)
+def test_unproven_empty_jobs_keep_pressure(tmp_path, monkeypatch, response):
+    """An incomplete result never grants an extra ready write."""
+    mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "call", lambda *_args: response)
+    assert not mod.dispatch_without_jobs(CANCEL_ENV, 601)
+
+
+@pytest.mark.parametrize("status", [403, 404, 500])
+def test_dispatch_pressure_read_error(tmp_path, monkeypatch, status):
+    """Refused evidence keeps the slot and unexpected failures surface."""
+    mod = load_train(tmp_path, monkeypatch)
+
+    def refuse(*_args):
+        raise mod.RefusedError(f"HTTP {status}")
+
+    monkeypatch.setattr(mod, "call", refuse)
+    if status == 500:
+        with pytest.raises(mod.RefusedError, match="HTTP 500"):
+            mod.dispatch_without_jobs(CANCEL_ENV, 601)
+    else:
+        assert not mod.dispatch_without_jobs(CANCEL_ENV, 601)

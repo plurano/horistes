@@ -1397,11 +1397,16 @@ def advance(env, conf, repo, rows, notes, check_retry=None):
         notes[pull["number"]] = "conflicts with the default branch"
 
 
-def run_jobs(env, run_id):
-    """The jobs of one workflow run with their steps, at most 100."""
+def read_job_page(env, run_id):
+    """First page of job evidence, including the total across all pages."""
     api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
     url = f"{api}/actions/runs/{run_id}/jobs?per_page=100"
-    return call(url, env["TRAIN_TOKEN"], "GET")["jobs"]
+    return call(url, env["TRAIN_TOKEN"], "GET")
+
+
+def run_jobs(env, run_id):
+    """The jobs of one workflow run with their steps, at most 100."""
+    return read_job_page(env, run_id)["jobs"]
 
 
 def toggle_refresh(env, pull):
@@ -1503,6 +1508,36 @@ def budget_spent(started):
     return started is not None and over_budget(started)
 
 
+def stale_dispatch(run, now):
+    """Only probe unchanged first-attempt dispatches after six hours in the queue."""
+    if run.get("event") != "workflow_dispatch" or run.get("status") != "queued":
+        return False
+    if type(run.get("run_attempt")) is not int or run["run_attempt"] != 1:
+        return False
+    if type(run.get("id")) is not int or run["id"] <= 0:
+        return False
+    try:
+        created = datetime.fromisoformat(run.get("created_at"))
+        updated = datetime.fromisoformat(run.get("updated_at"))
+        return created <= updated < now - timedelta(hours=6)
+    except (TypeError, ValueError):
+        return False
+
+
+def dispatch_without_jobs(env, run_id):
+    """Missing, inconsistent or refused job evidence still consumes a slot."""
+    try:
+        result = read_job_page(env, run_id)
+    except RefusedError as err:
+        if not run_read_refused(err):
+            raise
+        return False
+    if not isinstance(result, dict):
+        return False
+    count = result.get("total_count")
+    return type(count) is int and count == 0 and result.get("jobs") == []
+
+
 def queued_run_count(env, started):
     """Queued runs in the repository; (count, note), count None when releases must wait."""
     if budget_spent(started):
@@ -1514,7 +1549,18 @@ def queued_run_count(env, started):
             raise
         return 0, f"{QUEUE_UNREAD_NOTE}: {str(err).splitlines()[0]}"
     runs = answer.get("workflow_runs") or []
-    return answer.get("total_count", len(runs)), ""
+    count = max(len(runs), answer.get("total_count", len(runs)))
+    now = datetime.now(UTC)
+    ignored = set()
+    for run in runs[:RUN_PAGE]:
+        if not stale_dispatch(run, now) or run["id"] in ignored:
+            continue
+        if budget_spent(started):
+            return None, RELEASE_BUDGET_NOTE
+        if dispatch_without_jobs(env, run["id"]):
+            ignored.add(run["id"])
+    note = ", ".join(f"stale queued dispatch {n} has no jobs" for n in sorted(ignored))
+    return count - len(ignored), note
 
 
 def release_wait(queued, readied, batch):
@@ -1541,6 +1587,12 @@ def apply_hold_removals(env, removals, remaining, drafts, changes, conf):
             started = conf.get("sweep_started")
             if queued is None:
                 queued = queued_run_count(env, started)
+                if (
+                    queued[0] is not None
+                    and queued[1]
+                    and not queued[1].startswith(QUEUE_UNREAD_NOTE)
+                ):
+                    changes.setdefault(number, []).append(queued[1])
             # Checked again before every READY write: the queue read or earlier writes may spend it.
             spent = budget_spent(started)
             wait = RELEASE_BUDGET_NOTE if spent else release_wait(queued, readied, batch)
@@ -1550,7 +1602,7 @@ def apply_hold_removals(env, removals, remaining, drafts, changes, conf):
             graphql(env, READY, {"id": pull["id"]})
             drafts.remove(number)
             readied += 1
-            if queued[1]:
+            if queued[1].startswith(QUEUE_UNREAD_NOTE):
                 changes.setdefault(number, []).append(queued[1])
         remaining[number].discard(label)
         name = urllib.parse.quote(label, safe="")
