@@ -21,10 +21,20 @@ It does not identify which workflow may supply those files.
 Extend [ADR-0032](0032-the-merge-train-commits-generated-files.md).
 The [train](../../tools/merge_train.py) requests up to 100 artifacts by name.
 It checks unexpired matches for the head commit and branch newest first.
-It stops selection if the sweep budget is spent before a run read.
-It keeps paths ending in `.yml` or `.yaml` intact and otherwise strips the suffix
-starting at the last `@`. It compares the resulting path with the paths in
-`regenerate_workflows` and downloads the first allowed match.
+It checks the sweep budget before reading the artifact list and before each
+run read. An unreadable list or run stops selection for that pull request.
+Each matching artifact must have an integer run ID. The run must return a
+nonempty string path.
+
+Each repository gets 120 seconds for producer reads across all candidate
+pull requests. Failed reads count too. Once the allowance is spent, the train
+starts no more producer reads in that repository. This leaves time for later
+repositories when many runs are slow to read.
+
+The train keeps paths ending in `.yml` or `.yaml` intact. Otherwise it strips
+the suffix starting at the last `@`. It refuses paths with an appended ref
+that contains `@` or ends in `.yml` or `.yaml`. It compares the resulting path
+with the paths in `regenerate_workflows` and downloads the first allowed match.
 
 The input accepts up to ten space-separated paths. It defaults to
 `.github/workflows/regenerate.yml` and `.github/workflows/generated-files.yml`.
@@ -33,9 +43,10 @@ An empty list accepts none.
 ## Consequences
 
 A caller with another producer file name must set `regenerate_workflows`.
-A newer upload from another workflow cannot hide an allowed match on the
-same page. A failed run read stops selection for that pull request. The
-[train tests](../../tests/test_merge_train.py) cover both outcomes.
+The train skips a readable but unapproved workflow and checks the next
+artifact on the page. It never falls back to an older artifact after an
+unreadable run. The [train tests](../../tests/test_merge_train.py) cover
+both outcomes.
 
 The check names the workflow file and does not judge its content. Whoever can
 push to the dependency branch can edit an allowed workflow there, or add one

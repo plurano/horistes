@@ -7198,23 +7198,28 @@ def test_dependency_pull_with_valid_artifact_commits_generated_files(tmp_path):
 def producer_forge(*paths):
     """Matching artifacts listed oldest first, with distinct runs and download IDs."""
     dep = pull(1, "BLOCKED", headRefName="renovate/demo-dep")
-    head = dep["headRefOid"]
     forge = Forge(repository(dep))
-    forge.set_allowlist("fleet/app", "main", ["notices.txt"])
+    add_producer_artifacts(forge, "fleet/app", dep, paths, 101)
+    return forge
+
+
+def add_producer_artifacts(forge, repo, dep, paths, first_id):
+    """Give one candidate a page of artifacts from the specified workflows."""
+    head = dep["headRefOid"]
+    forge.set_allowlist(repo, "main", ["notices.txt"])
     assert len(paths) <= 100
     for offset, path in enumerate(paths):
         forge.add_artifact(
-            "fleet/app",
-            101 + offset,
+            repo,
+            first_id + offset,
             f"regenerated-{head}",
             make_artifact_zip(head, {"notices.txt": b"licenses"}),
             head_sha=head,
             head_branch=dep["headRefName"],
             created_at=(NOW + timedelta(seconds=offset)).isoformat(),
-            workflow_run_id=401 + offset,
+            workflow_run_id=first_id + 300 + offset,
             workflow_path=path,
         )
-    return forge
 
 
 def test_regenerate_workflows_defaults_and_limit(tmp_path, monkeypatch):
@@ -7281,11 +7286,11 @@ def test_artifact_producer_with_multiple_at_signs_refused(tmp_path, file_suffix,
     assert f"artifact 101 from unapproved workflow {path} |" in summary
 
 
-@pytest.mark.parametrize("run_id", [None, "401", True])
+@pytest.mark.parametrize("run_id", [None, "402", True, 402.0])
 def test_artifact_invalid_run_id_refused(tmp_path, run_id):
-    """Missing and non-integer IDs cannot trigger a run request."""
-    forge = producer_forge(".github/workflows/regenerate.yml")
-    run = next(iter(forge.artifacts.values()))[0]["workflow_run"]
+    """Missing and non-integer IDs stop selection before any run request."""
+    forge = producer_forge(".github/workflows/regenerate.yml", ".github/workflows/other.yml")
+    run = next(iter(forge.artifacts.values()))[-1]["workflow_run"]
     if run_id is None:
         del run["id"]
     else:
@@ -7293,19 +7298,25 @@ def test_artifact_invalid_run_id_refused(tmp_path, run_id):
     done, summary = train(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.run_reads == forge.writes == forge.storage_reads == []
-    assert "generated files refused: artifact 101 from unapproved workflow unknown" in summary
+    note = pull_note_cell(summary, 1, "BLOCKED")
+    assert note == "generated files refused: artifact 102: no run id"
 
 
-@pytest.mark.parametrize("metadata", [{}, {"path": [".github/workflows/regenerate.yml"]}])
+@pytest.mark.parametrize(
+    "metadata",
+    [[], {}, {"path": None}, {"path": ""}, {"path": [".github/workflows/regenerate.yml"]}],
+)
 def test_artifact_unknown_producer_refused(tmp_path, metadata):
-    """Missing and non-string paths never authorize a download."""
-    forge = producer_forge(".github/workflows/regenerate.yml")
-    forge.artifact_runs["fleet/app", 401] = {"id": 401, **metadata}
+    """An unreadable run stops selection even with an older allowed artifact."""
+    forge = producer_forge(".github/workflows/regenerate.yml", ".github/workflows/other.yml")
+    forge.artifact_runs["fleet/app", 402] = metadata
     done, summary = train(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
-    assert forge.run_reads == [401]
+    assert forge.run_reads == [402]
     assert forge.writes == forge.storage_reads == []
-    assert "generated files refused: artifact 101 from unapproved workflow unknown" in summary
+    note = pull_note_cell(summary, 1, "BLOCKED")
+    assert note.startswith("generated files refused: artifact 102: GET ")
+    assert note.endswith("/repos/fleet/app/actions/runs/402: no string path")
 
 
 @pytest.mark.parametrize("foreign_count", [1, 98])
@@ -7322,6 +7333,90 @@ def test_newer_foreign_artifact_does_not_hide_allowed_producer(tmp_path, foreign
     assert forge.storage_reads == [102]
     assert [write[0] for write in forge.writes] == ["commit"]
     assert "https://github.com/fleet/app/actions/runs/402," in forge.writes[0][-1]
+
+
+def producer_sweep(tmp_path, monkeypatch, forge, seconds):
+    """Spend 150 seconds on the first list, then a fixed cost per run, including failures."""
+    mod = load_train(tmp_path, monkeypatch)
+    listed = fault_request_key(ARTIFACTS_ROUTE)
+
+    def elapsed():
+        """Only the run requests should count against the producer allowance."""
+        return (150 if listed in forge.request_ledger else 0) + len(forge.run_reads) * seconds
+
+    clock = types.SimpleNamespace(monotonic=elapsed, time=time.time, sleep=lambda _: None)
+    monkeypatch.setattr(mod, "time", clock)
+    with train_environment(tmp_path, forge, {}) as env:
+        assert mod.main(env) == 0
+    return (tmp_path / "summary.md").read_text(encoding="utf-8")
+
+
+def test_producer_budget_fresh_for_next_repository(tmp_path, monkeypatch):
+    """Slow foreign runs in one repository leave the next repository able to commit."""
+    allowed = ".github/workflows/regenerate.yml"
+    forge = producer_forge(allowed, ".github/workflows/other.yml", ".github/workflows/other.yml")
+    dep = pull(2, "BLOCKED", headRefName="renovate/second")
+    forge.installations[0]["repos"].append("second")
+    forge.reads["fleet/second"] = [repository(dep)]
+    add_producer_artifacts(forge, "fleet/second", dep, [allowed], 201)
+    summary = producer_sweep(tmp_path, monkeypatch, forge, 61)
+    assert forge.run_reads == [403, 402, 501]
+    assert forge.storage_reads == [201]
+    assert [(repo, write[0]) for repo, write in forge.where] == [("fleet/second", "commit")]
+    assert pull_note_cell(summary, 1, "BLOCKED") == (
+        "generated files refused: artifact 101: repository producer read budget of 120 s spent"
+    )
+    assert pull_note_cell(summary, 2, "BLOCKED") == "generated files committed"
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_producer_budget_sums_candidate_pulls(tmp_path, monkeypatch, failed):
+    """Two reads across two pulls exhaust the allowance even if the first read fails."""
+    first = pull(1, "BLOCKED", headRefName="renovate/one")
+    second = pull(2, "BLOCKED", headRefName="renovate/two")
+    forge = Forge(repository(first, second))
+    foreign = ".github/workflows/other.yml"
+    add_producer_artifacts(forge, "fleet/app", first, [foreign], 101)
+    paths = [".github/workflows/regenerate.yml", foreign]
+    add_producer_artifacts(forge, "fleet/app", second, paths, 102)
+    if failed:
+        del forge.artifact_runs["fleet/app", 401]
+    summary = producer_sweep(tmp_path, monkeypatch, forge, 60)
+    assert forge.run_reads == [401, 403]
+    assert forge.writes == forge.storage_reads == []
+    reason = "HTTP 404" if failed else "unapproved workflow"
+    assert reason in pull_note_cell(summary, 1, "BLOCKED")
+    assert pull_note_cell(summary, 2, "BLOCKED") == (
+        "generated files refused: artifact 102: repository producer read budget of 120 s spent"
+    )
+
+
+def test_producer_budget_allows_full_page_of_fast_reads(tmp_path, monkeypatch):
+    """An allowed producer in last place is reachable after 99 quick foreign reads."""
+    foreign = [".github/workflows/other.yml"] * 99
+    forge = producer_forge(".github/workflows/regenerate.yml", *foreign)
+    producer_sweep(tmp_path, monkeypatch, forge, 1)
+    assert forge.run_reads == list(range(500, 400, -1))
+    assert forge.storage_reads == [101]
+    assert [write[0] for write in forge.writes] == ["commit"]
+
+
+def test_find_artifact_without_sweep_or_producer_budget(tmp_path, monkeypatch):
+    """Direct callers can select a producer without installing either clock guard."""
+    mod = load_train(tmp_path, monkeypatch)
+    allowed = ".github/workflows/regenerate.yml"
+    forge = producer_forge(allowed, ".github/workflows/other.yml")
+    artifacts = next(iter(forge.artifacts.values()))
+    answers = iter(
+        [
+            {"artifacts": artifacts},
+            forge.artifact_runs["fleet/app", 402],
+            forge.artifact_runs["fleet/app", 401],
+        ]
+    )
+    monkeypatch.setattr(mod, "call", lambda *_: next(answers))
+    dep = pull(1, "BLOCKED", headRefName="renovate/demo-dep")
+    assert mod.find_artifact(CANCEL_ENV, {"regenerate_workflows": {allowed}}, dep)["id"] == 101
 
 
 @pytest.mark.parametrize(("reads", "artifact_id"), [([], 102), ([402], 101)])
@@ -7343,6 +7438,55 @@ def test_artifact_producer_stops_at_sweep_budget(tmp_path, monkeypatch, reads, a
     assert pull_note_cell(summary, 1, "BLOCKED") == (
         f"generated files refused: sweep budget of {mod.SWEEP_SECONDS} s spent "
         f"before the producer read of artifact {artifact_id}"
+    )
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        (b"not JSON", "not valid JSON"),
+        (b"\xff", "not valid JSON"),
+        (b"[]", "no artifacts list"),
+        (b"{}", "no artifacts list"),
+        (b'{"artifacts": null}', "no artifacts list"),
+        (b'{"artifacts": {}}', "no artifacts list"),
+        (b'{"artifacts": [null]}', "malformed artifact entry"),
+        (b'{"artifacts": [{"name": "no id"}]}', "malformed artifact entry"),
+        (b'{"artifacts": [{"id": 1, "workflow_run": "401"}]}', "malformed artifact entry"),
+        (b'{"artifacts": [{"id": 1, "created_at": 5}]}', "malformed artifact entry"),
+    ],
+)
+def test_unreadable_artifact_list_stays_on_pull(tmp_path, body, reason):
+    """A malformed list refuses only its pull and the sweep reaches the next repository."""
+    forge = producer_forge(".github/workflows/regenerate.yml")
+    forge.rest_faults[ARTIFACTS_ROUTE] = [(200, body)]
+    forge.install(9, "other", b=[repository(pull(2, "BLOCKED", labels=("hold",)))])
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.rest_faults[ARTIFACTS_ROUTE] == []
+    assert forge.run_reads == forge.where == forge.storage_reads == []
+    note = pull_note_cell(summary, 1, "BLOCKED")
+    assert note.startswith("generated files refused: GET ")
+    assert "/repos/fleet/app/actions/artifacts?" in note
+    assert reason in note
+    assert "### other/b:" in summary
+    assert "| #2 | BLOCKED |" in summary
+
+
+def test_artifact_list_stops_at_sweep_budget(tmp_path, monkeypatch):
+    """Expire the sweep after the allowlist and verify no artifact list was requested."""
+    mod = load_train(tmp_path, monkeypatch)
+    forge = producer_forge(".github/workflows/regenerate.yml")
+    allowed = fault_request_key(ALLOWLIST_ROUTE)
+    monkeypatch.setattr(mod, "over_budget", lambda started: allowed in forge.request_ledger)
+    with train_environment(tmp_path, forge, {}) as env:
+        assert mod.main(env) == 0
+    assert fault_request_key(ARTIFACTS_ROUTE) not in forge.request_ledger
+    assert forge.run_reads == forge.writes == forge.storage_reads == []
+    summary = (tmp_path / "summary.md").read_text(encoding="utf-8")
+    assert pull_note_cell(summary, 1, "BLOCKED") == (
+        f"generated files refused: sweep budget of {mod.SWEEP_SECONDS} s spent "
+        "before the artifact list read"
     )
 
 
