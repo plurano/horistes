@@ -288,6 +288,11 @@
           "required": false,
           "type": "string"
         },
+        "regenerate_workflows": {
+          "default": ".github/workflows/regenerate.yml .github/workflows/generated-files.yml",
+          "required": false,
+          "type": "string"
+        },
         "release_age_repositories": {
           "default": "",
           "required": false,

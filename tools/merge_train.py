@@ -108,10 +108,17 @@ READ_BACKOFF_SECONDS = 5
 # Gateway answers a read tries again (decision record 0080); a write never is.
 RETRY_CODES = (502, 503, 504)
 SWEEP_SECONDS = 1500
+# Leave time for later repositories even when many foreign producers are slow to read.
+PRODUCER_READ_SECONDS = 120
 MAX_PAGES = 20
 JWT_SECONDS = 540
 RELEASE_OFF_NOT_FOUND = object()
 MAX_RELEASE_OFF = 50
+MAX_REGENERATE_WORKFLOWS = 10
+DEFAULT_REGENERATE_WORKFLOWS = (
+    ".github/workflows/regenerate.yml .github/workflows/generated-files.yml"
+)
+ARTIFACT_PAGE = 100
 MAX_ARTIFACT_BYTES = 16 * 1024 * 1024
 # NIST SP 800-57 Part 1: 112-bit security is 2048-bit RSA; OpenSSF Best Practices crypto_keylength.
 MIN_KEY_BITS = 2048
@@ -665,6 +672,19 @@ def check_regenerate_label(raw, error_cls=InvalidSettingError):
     return raw
 
 
+def check_regenerate_workflows(raw):
+    """Validate full producer paths, counting duplicate entries toward the limit."""
+    paths = raw.split(maxsplit=MAX_REGENERATE_WORKFLOWS)
+    if len(paths) > MAX_REGENERATE_WORKFLOWS:
+        raise InvalidSettingError(
+            f"regenerate_workflows accepts at most {MAX_REGENERATE_WORKFLOWS} entries"
+        )
+    for path in paths:
+        if not re.fullmatch(r"\.github/workflows/[A-Za-z0-9._-]+\.ya?ml", path):
+            raise InvalidSettingError(f"regenerate_workflows has invalid path {path!r}")
+    return frozenset(paths)
+
+
 def check_onboarding_branches(raw):
     """Exact head names of update-bot onboarding pull requests."""
     return tuple(name for name in raw.split() if name)
@@ -747,6 +767,9 @@ def settings(env):
         "regenerate": check_regenerate_label(
             env.get("TRAIN_REGENERATE_LABEL", "rebase"), InvalidSettingError
         ),
+        "regenerate_workflows": check_regenerate_workflows(
+            env.get("TRAIN_REGENERATE_WORKFLOWS", DEFAULT_REGENERATE_WORKFLOWS)
+        ),
         "onboarding": check_onboarding_branches(
             env.get("TRAIN_ONBOARDING_BRANCHES", "renovate/configure")
         ),
@@ -780,26 +803,48 @@ def transient(err):
     return isinstance(cause, (ConnectionError, TimeoutError, http.client.IncompleteRead))
 
 
-def call(url, token=None, method="POST", body=None, raw=False, redirect=True):
+def attempt_timeout(deadline):
+    """Socket wait for the next attempt, or None once a deadline is reached."""
+    if deadline is None:
+        return TIMEOUT
+    remaining = deadline - time.monotonic()
+    return min(TIMEOUT, remaining) if remaining > 0 else None
+
+
+def retry_timeout(deadline, err):
+    """Sleep before a GET retry and return the next timeout, or raise UnreadError."""
+    if deadline is not None and time.monotonic() + READ_BACKOFF_SECONDS >= deadline:
+        raise UnreadError(str(err)) from err.__cause__
+    time.sleep(READ_BACKOFF_SECONDS)
+    timeout = attempt_timeout(deadline)
+    if timeout is None:
+        raise UnreadError(str(err)) from err.__cause__
+    return timeout
+
+
+def call(url, token=None, method="POST", body=None, raw=False, redirect=True, *, deadline=None):
     """One request to the forge; a GET is tried again after a gateway error or a dropped
     connection, at most READ_ATTEMPTS times. Any other method runs once (record 0080)."""
+    timeout = attempt_timeout(deadline)
+    if timeout is None:
+        raise RefusedError(f"{method} {url}: read deadline spent")
     retries = READ_ATTEMPTS - 1 if method == "GET" else 0
     for _ in range(retries):
         try:
-            return request_once(url, token, method, body, raw, redirect)
+            return request_once(url, token, method, body, raw, redirect, timeout)
         except RefusedError as err:
             if not transient(err):
                 raise
-        time.sleep(READ_BACKOFF_SECONDS)
+            timeout = retry_timeout(deadline, err)
     try:
-        return request_once(url, token, method, body, raw, redirect)
+        return request_once(url, token, method, body, raw, redirect, timeout)
     except RefusedError as err:
         if method == "GET" and transient(err):
             raise UnreadError(str(err)) from err.__cause__
         raise
 
 
-def request_once(url, token, method, body, raw, redirect):
+def request_once(url, token, method, body, raw, redirect, timeout=TIMEOUT):
     """One request to the forge; the parsed answer, or RefusedError with what it said."""
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(url, data=data, method=method)
@@ -811,7 +856,7 @@ def request_once(url, token, method, body, raw, redirect):
         urllib.request.build_opener() if redirect else urllib.request.build_opener(NoRedirect)
     )
     try:
-        with forge_opener.open(request, timeout=TIMEOUT) as answer:
+        with forge_opener.open(request, timeout=timeout) as answer:
             content = answer.read(MAX_ARTIFACT_BYTES + 1)
             if len(content) > MAX_ARTIFACT_BYTES:
                 raise RefusedError(f"{method} {url}: response exceeds {MAX_ARTIFACT_BYTES} bytes")
@@ -910,10 +955,10 @@ def read_graphql(env, query, variables, *, started=None):
 
 @contextlib.contextmanager
 def refuse_garbled(what):
-    """Refuse a complete answer of one of the two fleet reads that is no UTF-8 or no JSON."""
+    """Refuse a complete answer that cannot be decoded as UTF-8 JSON."""
     try:
         yield
-    except ValueError as err:
+    except (ValueError, RecursionError) as err:
         raise RefusedError(f"{what}: the answer is not valid JSON: {err}") from err
 
 
@@ -1797,18 +1842,117 @@ def allowlist_paths(env, default_branch):
     return frozenset(p for p in lines if p)
 
 
-def find_artifact(env, pull):
-    """The newest unexpired regenerated artifact matching the head commit and branch, or None."""
-    head_sha = pull["headRefOid"]
-    head_branch = pull["headRefName"]
+def artifact_producer(env, run_id, artifact_id, *, deadline=None):
+    """Read the producing workflow path and run link.
+
+    Treat a YAML file name as complete. Otherwise strip only the last @ref.
+    Refs containing @ or ending in .yml or .yaml fail closed against the allowlist.
+    """
+    prefix = f"artifact {artifact_id}: "
+    if isinstance(run_id, bool) or not isinstance(run_id, int):
+        raise RefusedError(f"{prefix}no run id")
+    api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
+    url = f"{api}/actions/runs/{run_id}"
+    try:
+        run = call(url, env["TRAIN_TOKEN"], "GET", deadline=deadline)
+    except RefusedError as err:
+        err.args = (prefix + str(err),)
+        raise
+    except (ValueError, RecursionError) as err:
+        raise RefusedError(f"{prefix}GET {url}: {err}") from err
+    path = run.get("path") if isinstance(run, dict) else None
+    if not isinstance(path, str) or not path:
+        raise RefusedError(f"{prefix}GET {url}: no string path")
+    if not path.endswith((".yml", ".yaml")):
+        path = path.rsplit("@", 1)[0]
+    return path, run.get("html_url")
+
+
+@dataclass
+class ProducerReadBudget:
+    """Elapsed producer read time across the candidate pulls of one repository."""
+
+    spent: float = 0.0
+
+
+def read_artifact_producer(env, conf, art):
+    """Check both budgets before a run read and charge even a failed attempt."""
+    artifact_id = art["id"]
+    run_id = (art.get("workflow_run") or {}).get("id")
+    if budget_spent(conf.get("sweep_started")):
+        raise RefusedError(
+            f"sweep budget of {SWEEP_SECONDS} s spent before the producer read "
+            f"of artifact {artifact_id}"
+        )
+    budget = conf.get("producer_reads")
+    if budget is None:
+        return artifact_producer(env, run_id, artifact_id)
+    if budget.spent >= PRODUCER_READ_SECONDS:
+        raise RefusedError(
+            f"artifact {artifact_id}: repository producer read budget of "
+            f"{PRODUCER_READ_SECONDS} s spent"
+        )
+    started = time.monotonic()
+    deadline = started + (PRODUCER_READ_SECONDS - budget.spent)
+    try:
+        return artifact_producer(env, run_id, artifact_id, deadline=deadline)
+    finally:
+        budget.spent += time.monotonic() - started
+
+
+def readable_download_url(env, url):
+    """Whether the artifact download address is parseable and has the API scheme and a host."""
+    if not isinstance(url, str):
+        return False
+    try:
+        expected_scheme = urllib.parse.urlsplit(env["GITHUB_API_URL"]).scheme
+        parsed = urllib.parse.urlsplit(url)
+        _ = parsed.port
+    except ValueError:
+        return False
+    return bool(expected_scheme) and parsed.scheme == expected_scheme and bool(parsed.hostname)
+
+
+def readable_artifact(env, art):
+    """Check the fields selection and download read; workflow_run and created_at may be null."""
+    if not isinstance(art, dict):
+        return False
+    art_id = art.get("id")
+    run = art.get("workflow_run")
+    created = art.get("created_at")
+    return (
+        isinstance(art_id, int)
+        and not isinstance(art_id, bool)
+        and (run is None or isinstance(run, dict))
+        and (created is None or isinstance(created, str))
+        and readable_download_url(env, art.get("archive_download_url"))
+    )
+
+
+def artifact_list(env, conf, head_sha):
+    """Read one page of named artifacts, refusing unreadable lists on this pull."""
+    if budget_spent(conf.get("sweep_started")):
+        raise RefusedError(f"sweep budget of {SWEEP_SECONDS} s spent before the artifact list read")
     url = (
         f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/"
-        f"actions/artifacts?name=regenerated-{head_sha}&per_page=10"
+        f"actions/artifacts?name=regenerated-{head_sha}&per_page={ARTIFACT_PAGE}"
     )
-    answer = call(url, env["TRAIN_TOKEN"], "GET")
-    artifacts = answer.get("artifacts", [])
+    with refuse_garbled(f"GET {url}"):
+        answer = call(url, env["TRAIN_TOKEN"], "GET")
+    if not isinstance(answer, dict) or not isinstance(answer.get("artifacts"), list):
+        raise RefusedError(f"GET {url}: no artifacts list")
+    if not all(readable_artifact(env, art) for art in answer["artifacts"][:ARTIFACT_PAGE]):
+        raise RefusedError(f"GET {url}: malformed artifact entry")
+    return answer["artifacts"]
+
+
+def find_artifact(env, conf, pull):
+    """Select the newest matching artifact from an allowed workflow before downloading."""
+    head_sha = pull["headRefOid"]
+    head_branch = pull["headRefName"]
+    artifacts = artifact_list(env, conf, head_sha)
     matching = []
-    for art in artifacts:
+    for art in artifacts[:ARTIFACT_PAGE]:
         if art.get("expired"):
             continue
         run = art.get("workflow_run") or {}
@@ -1817,7 +1961,15 @@ def find_artifact(env, pull):
     if not matching:
         return None
     matching.sort(key=lambda a: (a.get("created_at") or "", a.get("id") or 0), reverse=True)
-    return matching[0]
+    refusal = ""
+    for art in matching[:ARTIFACT_PAGE]:
+        run = art["workflow_run"]
+        path, html_url = read_artifact_producer(env, conf, art)
+        if path in conf["regenerate_workflows"]:
+            return {**art, "workflow_run": {**run, "html_url": html_url}}
+        if not refusal:
+            refusal = f"artifact {art['id']} from unapproved workflow {path}"
+    raise RefusedError(refusal)
 
 
 def download_artifact(env, art):
@@ -2062,7 +2214,7 @@ def regenerate(env, conf, repo, rows, notes):
             notes[pull["number"]] = f"regenerate waits: #{armed[0]['number']} is armed"
             continue
         try:
-            art = find_artifact(env, pull)
+            art = find_artifact(env, conf, pull)
             if not art:
                 continue
             data = download_artifact(env, art)
@@ -3164,7 +3316,12 @@ def one(env, conf, installation, target, now, started):
     rights = repository_rights(conf, installation)
     token = mint(env, conf, installation, rights, [target["name"]])
     local = {**env, "GITHUB_REPOSITORY": target["full_name"], "TRAIN_TOKEN": token}
-    conf = {**conf, "actions_write": rights.get("actions") == "write", "sweep_started": started}
+    conf = {
+        **conf,
+        "actions_write": rights.get("actions") == "write",
+        "sweep_started": started,
+        "producer_reads": ProducerReadBudget(),
+    }
     section_notes = []
     notes = {}
     reader = PullPageReader(started)
