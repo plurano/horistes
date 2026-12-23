@@ -28,10 +28,11 @@ all of these hold:
 - its event is `workflow_dispatch`, `push` or `dynamic`
 - it is on its first attempt and was last updated more than six hours ago
 - its jobs page shows a count of zero and an empty list
-- a second read of the run, after the jobs, shows it unchanged
+- a second read of the run, after the jobs, still shows a queued first attempt
+  that was last updated more than six hours ago
 
-Runs of other events always count. A new push to a pull request, or reopening
-it, queues new runs, so its old runs are not measured to block for good.
+Runs of other events always count. No run of another event was measured to stay
+queued without jobs. If one does, it still holds releases back.
 
 A read that is refused, fails or gives an unusable answer leaves the run in the
 count, and the summary names the run and the reason. The train reads jobs only

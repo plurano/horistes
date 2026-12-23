@@ -19858,6 +19858,7 @@ def test_dispatch_pressure_boundary(tmp_path, monkeypatch):
     [
         None,
         {},
+        {"jobs": []},
         {"total_count": 1, "jobs": []},
         {"total_count": False, "jobs": []},
         {"total_count": 0.0, "jobs": []},
@@ -20177,6 +20178,10 @@ def test_only_an_unchanged_dispatch_leaves_the_count(tmp_path, monkeypatch, fres
         stale_run() | {"updated_at": "bad"},
         stale_run() | {"created_at": None},
         stale_run() | {"updated_at": NOW.replace(tzinfo=None).isoformat()},
+        stale_run() | {"id": 601.0},
+        stale_run() | {"event": None},
+        stale_run() | {"event": 5},
+        stale_run() | {"created_at": YOUNG},
     ],
     ids=[
         "null",
@@ -20188,6 +20193,10 @@ def test_only_an_unchanged_dispatch_leaves_the_count(tmp_path, monkeypatch, fres
         "bad-time",
         "no-time",
         "time-without-zone",
+        "float-id",
+        "no-event",
+        "number-event",
+        "created-after-update",
     ],
 )
 def test_unusable_fresh_read_keeps_and_names_the_run(tmp_path, monkeypatch, answer):

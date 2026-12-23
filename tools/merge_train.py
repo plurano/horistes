@@ -115,7 +115,7 @@ SWEEP_SECONDS = 1500
 CANCEL_RESERVE_SECONDS = 300
 # Events whose old queued runs may leave the release count once they are proven to have no jobs.
 # Measured on push and dynamic (code scanning) runs too: the forge can keep one queued for weeks.
-# Pull request runs stay out: a push or a reopen of their head queues new ones.
+# Other events, such as pull requests, always count: none was measured to stay queued like that.
 STALE_EVENTS = ("workflow_dispatch", "push", "dynamic")
 # Leave time for later repositories even when many foreign producers are slow to read.
 PRODUCER_READ_SECONDS = 120
@@ -1559,7 +1559,7 @@ def dispatch_deadline(started):
 
 
 def unchanged_dispatch(env, run_id, deadline=None):
-    """Whether a fresh read still shows the run as stale; an answer without its state is refused.
+    """Whether a fresh read still shows the run as stale; an unusable answer is refused.
 
     A re-run keeps the run's id, so an empty jobs page can belong to an attempt newer than the
     one listed.
@@ -1567,11 +1567,17 @@ def unchanged_dispatch(env, run_id, deadline=None):
     url = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/actions/runs/{run_id}"
     with refuse_garbled(f"run {run_id}"):
         run = call(url, env["TRAIN_TOKEN"], "GET", deadline=deadline)
-    if not isinstance(run, dict) or run.get("id") != run_id:
+    if not isinstance(run, dict) or not dispatch_integer(run.get("id")) or run["id"] != run_id:
         raise RefusedError(f"run {run_id}: the answer is not this run")
-    readable = isinstance(run.get("status"), str) and dispatch_integer(run.get("run_attempt"))
-    if not readable or run_times(run) is None:
-        raise RefusedError(f"run {run_id}: the status, attempt or times are unusable")
+    named = all(isinstance(run.get(name), str) for name in ("event", "status"))
+    times = run_times(run)
+    if (
+        not named
+        or not dispatch_integer(run.get("run_attempt"))
+        or not times
+        or times[0] > times[1]
+    ):
+        raise RefusedError(f"run {run_id}: the event, status, attempt or times are unusable")
     return stale_dispatch(run, datetime.now(UTC))
 
 
