@@ -28,6 +28,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import NamedTuple
@@ -96,6 +97,7 @@ NO_CANCEL_RIGHT = "queued runs not cancelled: the installation has not accepted 
 MORE_RUNS_NOTE = f"more runs than {RUN_PAGES} pages read on a held head"
 CANCEL_BUDGET_NOTE = "run cancels stopped: the sweep budget is spent"
 RELEASE_BUDGET_NOTE = "release waits: the sweep budget is spent"
+RELEASE_RESERVE_NOTE = "release waits: the rest of the sweep budget is kept for run cancels"
 NOT_HELD_NOTE = "runs kept: no longer an open held draft on this head"
 QUEUE_UNREAD_NOTE = "released without the queue count"
 RUNS_REFUSED_NOTE = "held draft runs not yet cancelled left alone"
@@ -108,6 +110,9 @@ READ_BACKOFF_SECONDS = 5
 # Gateway answers a read tries again (decision record 0080); a write never is.
 RETRY_CODES = (502, 503, 504)
 SWEEP_SECONDS = 1500
+# Optional dispatch reads end this long before the budget does: the run cancels on held drafts
+# come after them and must not lose their time to them.
+CANCEL_RESERVE_SECONDS = 300
 # Leave time for later repositories even when many foreign producers are slow to read.
 PRODUCER_READ_SECONDS = 120
 MAX_PAGES = 20
@@ -934,7 +939,9 @@ def pull_page_budget_message(query):
 
 
 def add_refusal_context(err, context):
-    """Insert context after the operation name while preserving the exception and cause."""
+    """Insert context, if any, after the operation name; the exception and cause stay."""
+    if not context:
+        return
     message = str(err)
     if message.startswith("graphql "):
         operation, _, reason = message.partition(": ")
@@ -1403,11 +1410,16 @@ def advance(env, conf, repo, rows, notes, check_retry=None):
         notes[pull["number"]] = "conflicts with the default branch"
 
 
-def run_jobs(env, run_id):
-    """The jobs of one workflow run with their steps, at most 100."""
+def read_job_page(env, run_id, deadline=None):
+    """First page of job evidence, including the total across all pages."""
     api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
     url = f"{api}/actions/runs/{run_id}/jobs?per_page=100"
-    return call(url, env["TRAIN_TOKEN"], "GET")["jobs"]
+    return call(url, env["TRAIN_TOKEN"], "GET", deadline=deadline)
+
+
+def run_jobs(env, run_id):
+    """The jobs of one workflow run with their steps, at most 100."""
+    return read_job_page(env, run_id)["jobs"]
 
 
 def toggle_refresh(env, pull):
@@ -1509,63 +1521,179 @@ def budget_spent(started):
     return started is not None and over_budget(started)
 
 
-def queued_run_count(env, started):
-    """Queued runs in the repository; (count, note), count None when releases must wait."""
+def dispatch_integer(value):
+    """JSON booleans cannot prove a dispatch attempt, run ID or job count."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def stale_dispatch(run, now):
+    """Only probe unchanged first-attempt dispatches after six hours in the queue."""
+    if not isinstance(run, dict):
+        return False
+    if run.get("event") != "workflow_dispatch" or run.get("status") != "queued":
+        return False
+    if not dispatch_integer(run.get("run_attempt")) or run["run_attempt"] != 1:
+        return False
+    if not dispatch_integer(run.get("id")) or run["id"] <= 0:
+        return False
+    try:
+        created = datetime.fromisoformat(run.get("created_at"))
+        updated = datetime.fromisoformat(run.get("updated_at"))
+        return created <= updated < now - timedelta(hours=6)
+    except (TypeError, ValueError):
+        return False
+
+
+def dispatch_deadline(started):
+    """When the optional dispatch reads end; None for a sweep that records no start."""
+    return None if started is None else started + SWEEP_SECONDS - CANCEL_RESERVE_SECONDS
+
+
+def unchanged_dispatch(env, run_id, deadline=None):
+    """Whether a fresh read still shows the run as a stale dispatch.
+
+    A re-run keeps the run's id, so an empty jobs page can belong to an attempt newer than the
+    one listed.
+    """
+    url = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/actions/runs/{run_id}"
+    with refuse_garbled(f"run {run_id}"):
+        run = call(url, env["TRAIN_TOKEN"], "GET", deadline=deadline)
+    return stale_dispatch(run, datetime.now(UTC)) and run["id"] == run_id
+
+
+def dispatch_without_jobs(env, run_id, deadline=None):
+    """Whether the jobs page proves the run empty; missing or inconsistent evidence does not."""
+    with refuse_garbled(f"jobs of run {run_id}"):
+        result = read_job_page(env, run_id, deadline)
+    if not isinstance(result, dict):
+        return False
+    count = result.get("total_count")
+    return dispatch_integer(count) and count == 0 and result.get("jobs") == []
+
+
+@dataclass
+class ReleaseQueue:
+    """Queued runs one repository's releases compete with; count None when releases must wait."""
+
+    count: int | None
+    note: str = ""
+    stale: list[int] = dataclass_field(default_factory=list)
+    evidence: list[str] = dataclass_field(default_factory=list)
+
+
+def read_release_queue(env, started):
+    """Count the queued runs and list the stale dispatches whose jobs were not read yet."""
     if budget_spent(started):
-        return None, RELEASE_BUDGET_NOTE
+        return ReleaseQueue(None, RELEASE_BUDGET_NOTE)
     try:
         answer = read_runs(env, {"status": "queued"})
     except RefusedError as err:
         if not run_read_refused(err):
             raise
-        return 0, f"{QUEUE_UNREAD_NOTE}: {str(err).splitlines()[0]}"
+        return ReleaseQueue(0, f"{QUEUE_UNREAD_NOTE}: {str(err).splitlines()[0]}")
     runs = answer.get("workflow_runs") or []
-    return answer.get("total_count", len(runs)), ""
+    total = answer.get("total_count")
+    known = dispatch_integer(total) and total >= len(runs)
+    count = total if known else len(runs)
+    if not known and len(runs) >= RUN_PAGE:
+        # Later pages may hold more runs than the page shows, so no run leaves the count.
+        return ReleaseQueue(count)
+    now = datetime.now(UTC)
+    stale = sorted({run["id"] for run in list(runs)[:RUN_PAGE] if stale_dispatch(run, now)})
+    return ReleaseQueue(count, stale=stale)
 
 
-def release_wait(queued, readied, batch):
-    """Why a release waits this sweep; empty when it goes ahead."""
-    count, note = queued
-    if count is None:
-        return note
-    if readied >= max(0, batch - count):
-        return f"release waits: ready batch full ({readied} of {batch}, {count} runs queued)"
+def check_dispatch(env, queue, run_id, deadline=None):
+    """Take one stale dispatch out of the count when its jobs page proves it empty.
+
+    The run is read again after its jobs, so a re-run since the listing still counts. Both reads
+    are optional evidence: a refused, failed or undecodable answer leaves the run counted and
+    names it, and the sweep goes on.
+    """
+    try:
+        if dispatch_without_jobs(env, run_id, deadline) and unchanged_dispatch(
+            env, run_id, deadline
+        ):
+            queue.count -= 1
+            queue.evidence.append(f"stale queued dispatch {run_id} has no jobs")
+    except RefusedError as err:
+        queue.evidence.append(f"stale queued dispatch {run_id} still counts, not verified: {err}")
+
+
+def release_wait(env, queue, started, readied, batch):
+    """Why the next release waits this sweep; empty when it goes ahead.
+
+    Jobs are read one dispatch at a time, only while the batch is full and the dispatches left
+    could still open a slot. A release with a free slot therefore needs no jobs read. The reads
+    end CANCEL_RESERVE_SECONDS before the budget, so they cannot use up the time for run cancels.
+    """
+    if queue.count is None:
+        return queue.note
+    deadline = dispatch_deadline(started)
+    for run_id in list(queue.stale):
+        if not 0 < queue.count + readied + 1 - batch <= len(queue.stale):
+            break
+        if budget_spent(started):
+            return RELEASE_BUDGET_NOTE
+        if deadline is not None and time.monotonic() >= deadline:
+            return RELEASE_RESERVE_NOTE
+        queue.stale.remove(run_id)
+        check_dispatch(env, queue, run_id, deadline)
+    if readied >= max(0, batch - queue.count):
+        return f"release waits: ready batch full ({readied} of {batch}, {queue.count} runs queued)"
     return ""
 
 
-def apply_hold_removals(env, removals, remaining, drafts, changes, conf):
-    """Release holds within the repository's ready_batch budget."""
+def remove_release_label(env, number, label, readied):
+    """Remove one label; a refusal names a READY that this release already completed."""
     api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
+    name = urllib.parse.quote(label, safe="")
+    try:
+        call(f"{api}/issues/{number}/labels/{name}", env["TRAIN_TOKEN"], "DELETE")
+    except RefusedError as err:
+        if "HTTP 404" in str(err):
+            return
+        if readied:
+            add_refusal_context(err, f"PR {number} marked ready")
+        raise
+
+
+def apply_hold_removals(env, removals, remaining, drafts, changes, conf):
+    """Release holds within the repository's ready_batch budget.
+
+    The dispatch evidence also goes to conf["dispatch_notes"]: a refusal anywhere later in the
+    repository drops its section, and one() then names the evidence in that refusal.
+    """
     conf = conf or {}
     batch = conf.get("ready_batch", 1)
-    queued = None
+    started = conf.get("sweep_started")
+    queue = None
     readied = 0
     for pull, label, note in removals:
         number = pull["number"]
+        evidence = []
         would_ready = number in drafts and not (remaining[number] - {label}) & HOLD_LABELS
         if would_ready:
-            started = conf.get("sweep_started")
-            if queued is None:
-                queued = queued_run_count(env, started)
-            # Checked again before every READY write: the queue read or earlier writes may spend it.
-            spent = budget_spent(started)
-            wait = RELEASE_BUDGET_NOTE if spent else release_wait(queued, readied, batch)
+            if queue is None:
+                queue = read_release_queue(env, started)
+                queue.evidence = conf.get("dispatch_notes", queue.evidence)
+            reported = len(queue.evidence)
+            wait = release_wait(env, queue, started, readied, batch)
+            evidence = queue.evidence[reported:]
+            # Checked again before every READY write: the reads or earlier writes may spend it.
+            if not wait and budget_spent(started):
+                wait = RELEASE_BUDGET_NOTE
             if wait:
-                changes.setdefault(number, []).append(wait)
+                changes.setdefault(number, []).extend([wait, *evidence])
                 continue
             graphql(env, READY, {"id": pull["id"]})
             drafts.remove(number)
             readied += 1
-            if queued[1]:
-                changes.setdefault(number, []).append(queued[1])
+            if queue.note:
+                changes.setdefault(number, []).append(queue.note)
         remaining[number].discard(label)
-        name = urllib.parse.quote(label, safe="")
-        try:
-            call(f"{api}/issues/{number}/labels/{name}", env["TRAIN_TOKEN"], "DELETE")
-        except RefusedError as err:
-            if "HTTP 404" not in str(err):
-                raise
-        changes.setdefault(number, []).append(note)
+        remove_release_label(env, number, label, would_ready)
+        changes.setdefault(number, []).extend([note, *evidence])
 
 
 def head_runs(env, sha, started):
@@ -3374,6 +3502,7 @@ def one(env, conf, installation, target, now, started):
         "actions_write": rights.get("actions") == "write",
         "sweep_started": started,
         "producer_reads": ProducerReadBudget(),
+        "dispatch_notes": [],
     }
     section_notes = []
     notes = {}
@@ -3385,8 +3514,8 @@ def one(env, conf, installation, target, now, started):
             if conf["switch"] == "on":
                 section_notes.extend(close_issues(local, conf, installation, target, now))
     except RefusedError as err:
-        if split_note := reader.split_note():
-            add_refusal_context(err, split_note)
+        add_refusal_context(err, ", ".join(conf["dispatch_notes"]))
+        add_refusal_context(err, reader.split_note())
         err.unsigned_bots = unsigned_bot_entries(target, notes)
         raise
     finally:

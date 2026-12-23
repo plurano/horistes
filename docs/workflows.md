@@ -120,8 +120,17 @@ it when the repository is done; only when an issue is to be closed, a
 second token for that repository carries `issues: write` alone.
 When a hold releases drafts, `ready_batch` (default 1, whole number 1–100)
 caps the `READY` writes in a repository per sweep to `ready_batch` minus the
-repository's queued workflow runs, and the train cancels not-started workflow
-runs on held drafts
+repository's queued workflow runs. A first-attempt manual dispatch idle for
+more than six hours stops counting only when the jobs API confirms zero jobs and
+a fresh read of the run shows that nobody re-ran it. When one of these reads
+fails, the run still counts and the sweep goes on. The train checks one run at a
+time, and only while a release has no free slot and the runs left to check could
+still open one. These reads end five minutes before the sweep budget does, which
+leaves that time for the run cancels on held drafts. The summary names each run
+that left the count or could not be verified, also when the repository is
+refused later in the sweep. This accounting step never cancels
+a run. The separate cancellation rule still applies to not-started runs on held
+drafts
 ([ADR-0106](adr/0106-the-train-cancels-queued-runs-on-a-held-draft.md)).
 GITHUB_TOKEN gets `actions: write` only, to dispatch the release caller from the
 train job that already holds the app key. A run lands at most one pull request per
