@@ -784,6 +784,10 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class Redirect(dict):
+    """The unfollowed redirect of a request; a type no JSON answer can have."""
+
+
 def error_text(err):
     """At most ERROR_TEXT characters of a refused request's body, or why it could not be read."""
     try:
@@ -875,7 +879,7 @@ def request_once(url, token, method, body, raw, redirect, timeout=TIMEOUT):
         try:
             if not redirect and err.code in (301, 302, 303, 307, 308):
                 loc = err.headers.get("Location")
-                return {"location": urllib.parse.urljoin(url, loc) if loc else ""}
+                return Redirect(location=urllib.parse.urljoin(url, loc) if loc else "")
             raise RefusedError(f"{method} {url}: HTTP {err.code} {error_text(err)}") from err
         finally:
             err.close()
@@ -2003,9 +2007,9 @@ def download_artifact(env, art):
     url = art["archive_download_url"]
     with refuse_unreadable_download(url):
         redirect = call(url, env["TRAIN_TOKEN"], "GET", redirect=False)
-    if not isinstance(redirect, dict) or not redirect.get("location"):
+    if not isinstance(redirect, Redirect) or not redirect["location"]:
         raise RefusedError(f"GET {url}: expected 302 redirect to storage URL")
-    storage_url = redirect.get("location")
+    storage_url = redirect["location"]
     storage = split_address(storage_url)
     if storage is None:
         raise RefusedError(f"GET {url}: unreadable storage URL")
@@ -3211,13 +3215,13 @@ def release_off_get(url, token):
 def release_off_repository_id(api, token, entry):
     """Resolve an entry's ID, following at most one allow-listed redirect on the API origin."""
     answer = release_off_get(f"{api}/repos/{urllib.parse.quote(entry, safe='/')}", token)
-    if isinstance(answer, dict) and "location" in answer:
+    if isinstance(answer, Redirect):
         location = answer["location"]
         allowed = rf"{re.escape(api)}/(?:repositories/[0-9]+|repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)"
         if not isinstance(location, str) or not re.fullmatch(allowed, location):
             raise ValueError("unsafe repository redirect")
         answer = release_off_get(location, token)
-        if isinstance(answer, dict) and "location" in answer:
+        if isinstance(answer, Redirect):
             raise ValueError("second repository redirect")
     if answer is RELEASE_OFF_NOT_FOUND:
         return None

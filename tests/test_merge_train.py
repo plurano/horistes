@@ -2542,6 +2542,7 @@ def test_call_http_error_redirect_closed(tmp_path, monkeypatch):
     monkeypatch.setattr(merge_train.urllib.request, "build_opener", lambda *h: _raising_opener(err))
     res = merge_train.call("https://api.github.test/call", redirect=False)
     assert res == {"location": "https://api.github.test/redirected"}
+    assert isinstance(res, merge_train.Redirect)
     assert err.closed
 
 
@@ -7636,7 +7637,10 @@ def assert_download_refused(tmp_path, forge, reason):
         pytest.param(b"7", "expected 302 redirect", id="number"),
         pytest.param(b"null", "expected 302 redirect", id="null"),
         pytest.param(b"{}", "expected 302 redirect", id="no-location"),
-        pytest.param(b'{"location": 7}', "unreadable storage URL", id="int-location"),
+        pytest.param(b'{"location": 7}', "expected 302 redirect", id="int-location"),
+        pytest.param(
+            b'{"location": "http://127.0.0.1:1/z"}', "expected 302 redirect", id="named-location"
+        ),
         pytest.param(b"PK not JSON", "unreadable download answer", id="non-json"),
         pytest.param(b"\xff", "unreadable download answer", id="non-utf8"),
         pytest.param(DEEP_JSON, "unreadable download answer", id="deep-json"),
@@ -7760,6 +7764,9 @@ def test_readable_expired_values_choose_the_artifact(tmp_path, expired, read):
         ("https://api.github.com", "https://api.github.com@example.net/r/zip", False),
         ("https://api.github.com", "https://api.github.com\\@example.net/r/zip", False),
         ("https://api.github.com", "https://token@api.github.com/r/zip", False),
+        ("https://api.github.com", "https://api.github.com/r/\xe9", False),
+        ("https://api.github.com", "https://api.github.com/r/a b", False),
+        ("https://api.github.com", "https://api.github.com/r/a\tb", False),
         ("//api.github.com", "//api.github.com/r/zip", False),
         ("https://[", "https://api.github.com/r/zip", False),
     ],
@@ -7796,7 +7803,7 @@ def test_storage_on_another_host_is_read_without_token(tmp_path, monkeypatch):
     mod = load_train(tmp_path, monkeypatch)
     address = "https://api.github.com/repos/fleet/app/actions/artifacts/101/zip"
     storage = "https://storage.example/blob?sig=a%2Bb"
-    answers = {address: {"location": storage}, storage: b"zip"}
+    answers = {address: mod.Redirect(location=storage), storage: b"zip"}
     tokens = {}
 
     def stub_call(url, token=None, *_, **__):
@@ -15533,7 +15540,7 @@ CANCEL_ROUTE = "POST /repos/{owner}/{repo}/actions/runs/{id}/cancel"
 
 FORGE_ISSUED_URLS = {
     ("download_artifact", "art['archive_download_url']"): (ARCHIVE_ROUTE,),
-    ("download_artifact", "redirect.get('location')"): (STORAGE_CASE,),
+    ("download_artifact", "redirect['location']"): (STORAGE_CASE,),
     ("release_off_repository_id", "answer['location']"): (RELEASE_RENAMED_CASE, RELEASE_ID_CASE),
 }
 TRANSPORT_URL = {
