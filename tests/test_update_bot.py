@@ -950,6 +950,18 @@ def test_planted_extra_key_in_the_vulnerability_block_is_refused():
     assert outside_the_preset(preset) == ["vulnerabilityAlerts.automerge"]
 
 
+@pytest.mark.parametrize("block", ["vulnerabilityAlerts", "gomod.vulnerabilityAlerts"])
+@pytest.mark.parametrize("value", [True, False])
+def test_planted_switch_in_a_vulnerability_block_is_refused(block, value):
+    """With `enabled: true` Renovate opens security updates that a consumer's rule disables."""
+    preset = copy.deepcopy(PRESET)
+    target = preset
+    for key in block.split("."):
+        target = target[key]
+    target["enabled"] = value
+    assert outside_the_preset(preset) == [f"{block}.enabled"]
+
+
 def without_go_block() -> dict:
     """A copy of the preset without its `gomod` block."""
     return {key: copy.deepcopy(value) for key, value in PRESET.items() if key != "gomod"}
