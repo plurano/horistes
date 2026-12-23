@@ -116,7 +116,7 @@ def hook(
 def test_job_reads_the_message_file_from_a_quoted_here_document():
     """The hook job sets MESSAGE_FILE from a quoted here-document before running make."""
     assert RUN == (
-        "MESSAGE_FILE=$(cat <<'GIT_ARGUMENT'\n{1}\nGIT_ARGUMENT\n"
+        "LEFTHOOK_MESSAGE=1 MESSAGE_FILE=$(cat <<'GIT_ARGUMENT'\n{1}\nGIT_ARGUMENT\n"
         ") make --no-print-directory check-message\n"
     )
 
@@ -142,6 +142,28 @@ def test_planted_pasted_file_runs_shell_syntax_in_the_name(tmp_path, name, value
     done = hook(tree, CLEAN, name=name)
     assert done.returncode != 0, done.stdout + done.stderr
     assert (tree.root / "planted").exists()
+
+
+@POSIX_SHELL
+@pytest.mark.parametrize("name", [SPACED, HOSTILE, BARE])
+def test_escaped_argument_reads_the_actual_message(tmp_path, name):
+    """Replay the 2.3.3 representation even on releases that paste raw paths."""
+    tree = planted(tmp_path, RUN.replace("{1}", shlex.quote(name)))
+    done = hook(tree, PLANTED, name=name)
+    assert done.returncode != 0
+    assert "trailer Co-authored-by" in done.stdout + done.stderr
+    assert not (tree.root / "planted").exists()
+
+
+@POSIX_SHELL
+def test_ambiguous_hook_argument_is_refused(tmp_path):
+    """A clean, literally quoted decoy must never mask a rejected message."""
+    quoted = shlex.quote(SPACED)
+    tree = planted(tmp_path, RUN.replace("{1}", quoted))
+    tree.write({quoted: CLEAN})
+    done = hook(tree, PLANTED)
+    assert done.returncode != 0
+    assert "ambiguous Lefthook message filename" in done.stdout + done.stderr
 
 
 @POSIX_SHELL

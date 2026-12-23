@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -472,6 +473,24 @@ def below_floor(version: tuple[int, ...]) -> str | None:
     )
 
 
+def _hook_message(name: str) -> str:
+    """Accept raw arguments and Lefthook 2.3.3's exact POSIX quoting without a shell."""
+    if not name.startswith("'") or not name.endswith("'"):
+        return message_text(name)
+    decoded = name[1:-1].replace("'\"'\"'", "'")
+    if shlex.quote(decoded) != name:
+        return message_text(name)
+    # Earlier releases pass literal filenames. Refuse ambiguous paths and
+    # keep both reads under the regular-file and deadline checks.
+    try:
+        message_text(name)
+    except JudgeError as err:
+        if not isinstance(err.__cause__, FileNotFoundError):
+            raise
+        return message_text(decoded)
+    raise JudgeError("ambiguous Lefthook message filename")
+
+
 def _message_findings(message_file: str) -> list[str]:
     """Findings on one message file, judged as the commit git is about to make here."""
     refusal = below_floor(tuple(sys.version_info))
@@ -481,7 +500,10 @@ def _message_findings(message_file: str) -> list[str]:
     if top.returncode != 0:
         raise JudgeError(f"{Path.cwd()}: not a git repository")
     repo = Path(top.stdout.strip())
-    message = message_text(message_file)
+    if os.environ.get("LEFTHOOK_MESSAGE") == "1":
+        message = _hook_message(message_file)
+    else:
+        message = message_text(message_file)
     parents, tree = pending(repo)
     return judged(repo, tree, author_email(repo), parents, message)
 
