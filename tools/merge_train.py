@@ -120,6 +120,7 @@ DEFAULT_REGENERATE_WORKFLOWS = (
 )
 ARTIFACT_PAGE = 100
 MAX_ARTIFACT_BYTES = 16 * 1024 * 1024
+DEFAULT_PORTS = {"http": 80, "https": 443}
 # NIST SP 800-57 Part 1: 112-bit security is 2048-bit RSA; OpenSSF Best Practices crypto_keylength.
 MIN_KEY_BITS = 2048
 # The cap bounds the input; the writer thread fills the pipe while openssl reads,
@@ -1900,31 +1901,47 @@ def read_artifact_producer(env, conf, art):
         budget.spent += time.monotonic() - started
 
 
-def readable_download_url(env, url):
-    """Whether the artifact download address is parseable and has the API scheme and a host."""
-    if not isinstance(url, str):
-        return False
+def split_address(url):
+    """The parsed address, or None when it has no host or a request could not send it as written."""
+    if not isinstance(url, str) or not url.isascii() or not url.isprintable() or " " in url:
+        return None
     try:
-        expected_scheme = urllib.parse.urlsplit(env["GITHUB_API_URL"]).scheme
         parsed = urllib.parse.urlsplit(url)
         _ = parsed.port
     except ValueError:
+        return None
+    return parsed if parsed.hostname else None
+
+
+def origin(parsed):
+    """Scheme, lower-case host and effective port of a parsed address."""
+    port = DEFAULT_PORTS.get(parsed.scheme) if parsed.port is None else parsed.port
+    return parsed.scheme, parsed.hostname, port
+
+
+def readable_download_url(env, url):
+    """Whether the train token may go to this address: on the API origin, without userinfo."""
+    api = split_address(env["GITHUB_API_URL"])
+    parsed = split_address(url)
+    if api is None or parsed is None or api.scheme not in DEFAULT_PORTS or "@" in parsed.netloc:
         return False
-    return bool(expected_scheme) and parsed.scheme == expected_scheme and bool(parsed.hostname)
+    return origin(parsed) == origin(api)
 
 
 def readable_artifact(env, art):
-    """Check the fields selection and download read; workflow_run and created_at may be null."""
+    """Check the fields selection and download read; all but id and address may be null."""
     if not isinstance(art, dict):
         return False
     art_id = art.get("id")
     run = art.get("workflow_run")
     created = art.get("created_at")
+    expired = art.get("expired")
     return (
         isinstance(art_id, int)
         and not isinstance(art_id, bool)
         and (run is None or isinstance(run, dict))
         and (created is None or isinstance(created, str))
+        and (expired is None or isinstance(expired, bool))
         and readable_download_url(env, art.get("archive_download_url"))
     )
 
@@ -1972,20 +1989,34 @@ def find_artifact(env, conf, pull):
     raise RefusedError(refusal)
 
 
+@contextlib.contextmanager
+def refuse_unreadable_download(url):
+    """Refuse a download whose answer or address raises instead of being refused by call()."""
+    try:
+        yield
+    except (ValueError, RecursionError) as err:
+        raise RefusedError(f"GET {url}: unreadable download answer: {err}") from err
+
+
 def download_artifact(env, art):
     """Download the artifact zip without sending Authorization to the storage URL."""
     url = art["archive_download_url"]
-    redirect = call(url, env["TRAIN_TOKEN"], "GET", redirect=False)
-    storage_url = redirect.get("location")
-    if not storage_url:
+    with refuse_unreadable_download(url):
+        redirect = call(url, env["TRAIN_TOKEN"], "GET", redirect=False)
+    if not isinstance(redirect, dict) or not redirect.get("location"):
         raise RefusedError(f"GET {url}: expected 302 redirect to storage URL")
+    storage_url = redirect.get("location")
+    storage = split_address(storage_url)
+    if storage is None:
+        raise RefusedError(f"GET {url}: unreadable storage URL")
     expected_scheme = urllib.parse.urlsplit(env["GITHUB_API_URL"]).scheme
-    storage_scheme = urllib.parse.urlsplit(storage_url).scheme
-    if storage_scheme != expected_scheme:
+    if storage.scheme != expected_scheme:
         raise RefusedError(
-            f"GET {url}: storage URL scheme {storage_scheme!r} != {expected_scheme!r}"
+            f"GET {url}: storage URL scheme {storage.scheme!r} != {expected_scheme!r}"
         )
-    return call(storage_url, None, "GET", raw=True)
+    # A host label the resolver cannot encode raises ValueError only when the request starts.
+    with refuse_unreadable_download(url):
+        return call(storage_url, None, "GET", raw=True)
 
 
 def check_zip_members(repo, num, zf):
@@ -2051,6 +2082,14 @@ def read_manifest(repo, num, head, zf):
     return manifest, files
 
 
+def read_member(repo, num, zf, member):
+    """Read one file member; a damaged, encrypted or unknown compression refuses the artifact."""
+    try:
+        return zf.read(member)
+    except Exception as err:
+        raise RefusedError(f"{repo} #{num}: unreadable member {member!r}: {err}") from err
+
+
 def extract_manifest_files(repo, num, zf, files, names, allowlist):
     """Validate and extract file members declared in manifest.json."""
     expected = {"manifest.json"}
@@ -2062,7 +2101,7 @@ def extract_manifest_files(repo, num, zf, files, names, allowlist):
         if member not in names:
             raise RefusedError(f"{repo} #{num}: member {member!r} missing from artifact")
         expected.add(member)
-        content = zf.read(member)
+        content = read_member(repo, num, zf, member)
         if len(content) != size:
             raise RefusedError(f"{repo} #{num}: {p} size {len(content)} != {size}")
         if hashlib.sha256(content).hexdigest() != sha:

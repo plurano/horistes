@@ -1495,7 +1495,10 @@ class Handler(BaseHTTPRequestHandler):
         super().end_headers()
         value, self.response_location = self.response_location, None
         if value is not None:
-            location, _ = urldefrag(urljoin(self.request_url(), value))
+            try:
+                location, _ = urldefrag(urljoin(self.request_url(), value))
+            except ValueError:
+                return  # Nobody can follow an address that does not parse.
             self.server.forge.redirect_location = (
                 self.command,
                 location,
@@ -7609,6 +7612,202 @@ def test_artifact_list_bad_download_url_stays_on_pull(tmp_path, download_url):
     assert note.endswith("malformed artifact entry")
     assert "### other/b:" in summary
     assert "| #2 | BLOCKED |" in summary
+
+
+def assert_download_refused(tmp_path, forge, reason):
+    """The sweep refuses pull request 1 for this reason and still reaches the next repository."""
+    forge.install(9, "other", b=[repository(pull(2, "BLOCKED", labels=("hold",)))])
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    note = pull_note_cell(summary, 1, "BLOCKED")
+    assert note.startswith("generated files refused: ")
+    assert reason in note
+    assert "### other/b:" in summary
+    assert "| #2 | BLOCKED |" in summary
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        pytest.param(b"[]", "expected 302 redirect", id="list"),
+        pytest.param(b'["x"]', "expected 302 redirect", id="filled-list"),
+        pytest.param(b'"x"', "expected 302 redirect", id="string"),
+        pytest.param(b"7", "expected 302 redirect", id="number"),
+        pytest.param(b"null", "expected 302 redirect", id="null"),
+        pytest.param(b"{}", "expected 302 redirect", id="no-location"),
+        pytest.param(b'{"location": 7}', "unreadable storage URL", id="int-location"),
+        pytest.param(b"PK not JSON", "unreadable download answer", id="non-json"),
+        pytest.param(b"\xff", "unreadable download answer", id="non-utf8"),
+        pytest.param(DEEP_JSON, "unreadable download answer", id="deep-json"),
+    ],
+)
+def test_download_answer_without_redirect_stays_on_pull(tmp_path, body, reason):
+    """A 200 answer in place of the redirect refuses only that pull request."""
+    forge = producer_forge(".github/workflows/regenerate.yml")
+    forge.rest_faults[ARCHIVE_ROUTE] = [(200, body)]
+    assert_download_refused(tmp_path, forge, reason)
+    assert forge.rest_faults[ARCHIVE_ROUTE] == []
+    assert forge.storage_reads == []
+
+
+@pytest.mark.parametrize(
+    ("location", "reason"),
+    [
+        pytest.param("https://[", "unreadable download answer", id="bad-ipv6"),
+        pytest.param("http://127.0.0.1:x/z", "unreadable storage URL", id="bad-port"),
+        pytest.param("http://127.0.0.1:65536/z", "unreadable storage URL", id="port-range"),
+        pytest.param("http://:80/z", "unreadable storage URL", id="no-host"),
+        pytest.param("/storage/\xe9", "unreadable storage URL", id="non-ascii"),
+        pytest.param("/storage/1 01", "unreadable storage URL", id="space"),
+        pytest.param("/storage/1\x0101", "unreadable storage URL", id="control"),
+        pytest.param("http://a..b/z", "unreadable download answer", id="empty-host-label"),
+    ],
+)
+def test_unreadable_storage_address_stays_on_pull(tmp_path, location, reason):
+    """A storage address that cannot be requested refuses only that pull request."""
+    forge = producer_forge(".github/workflows/regenerate.yml")
+    forge.artifact_redirect_locations[101] = location
+    assert_download_refused(tmp_path, forge, reason)
+    assert forge.storage_reads == []
+
+
+@pytest.mark.parametrize(
+    ("offset", "value"),
+    [
+        pytest.param(8, b"\x01\x00", id="encrypted"),
+        pytest.param(10, b"\x63\x00", id="unknown-compression"),
+        pytest.param(16, b"\x00\x00\x00\x00", id="wrong-checksum"),
+    ],
+)
+def test_unreadable_zip_member_stays_on_pull(tmp_path, offset, value):
+    """A damaged file member refuses only that pull request.
+
+    `offset` is the place of the field in the member's central directory record.
+    """
+    forge = producer_forge(".github/workflows/regenerate.yml")
+    data = bytearray(forge.storage[101])
+    record = data.rindex(b"PK\x01\x02", 0, data.rindex(b"files/notices.txt"))
+    data[record + offset : record + offset + len(value)] = value
+    forge.storage[101] = bytes(data)
+    assert_download_refused(tmp_path, forge, "unreadable member 'files/notices.txt'")
+    assert forge.storage_reads == [101]
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        pytest.param("http://127.0.0.2/z", id="other-host"),
+        pytest.param("http://127.0.0.1:1/z", id="other-port"),
+        pytest.param("http://user@127.0.0.1/z", id="userinfo"),
+        pytest.param("http://127.0.0.1/\xe9", id="non-ascii"),
+        pytest.param("http://127.0.0.1/a b", id="space"),
+        pytest.param("http://127.0.0.1/a\tb", id="tab"),
+    ],
+)
+def test_download_address_off_the_api_origin_stays_on_pull(tmp_path, address):
+    """An address the train token must not go to refuses the list before any producer read."""
+    forge = producer_forge(".github/workflows/regenerate.yml")
+    (entry,) = next(iter(forge.artifacts.values()))
+    entry["archive_download_url"] = address
+    assert_download_refused(tmp_path, forge, "malformed artifact entry")
+    assert forge.run_reads == forge.storage_reads == []
+
+
+@pytest.mark.parametrize("expired", [0, 1, "", "false", "true", [], {}])
+def test_expired_of_the_wrong_type_refuses_the_list(tmp_path, expired):
+    """The train does not fall back to an older artifact when `expired` is unreadable."""
+    forge = producer_forge(*[".github/workflows/regenerate.yml"] * 2)
+    next(iter(forge.artifacts.values()))[-1]["expired"] = expired
+    assert_download_refused(tmp_path, forge, "malformed artifact entry")
+    assert forge.run_reads == forge.storage_reads == []
+
+
+@pytest.mark.parametrize(
+    ("expired", "read"),
+    [(MISSING_FIELD, 102), (None, 102), (False, 102), (True, 101)],
+    ids=["absent", "null", "false", "true"],
+)
+def test_readable_expired_values_choose_the_artifact(tmp_path, expired, read):
+    """Only a true `expired` skips the newest artifact; an absent or null value keeps it."""
+    forge = producer_forge(*[".github/workflows/regenerate.yml"] * 2)
+    newest = next(iter(forge.artifacts.values()))[-1]
+    if expired is MISSING_FIELD:
+        del newest["expired"]
+    else:
+        newest["expired"] = expired
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.storage_reads == [read]
+    assert pull_note_cell(summary, 1, "BLOCKED") == "generated files committed"
+
+
+@pytest.mark.parametrize(
+    ("api", "url", "expected"),
+    [
+        ("https://api.github.com", "https://api.github.com/r/zip", True),
+        ("https://api.github.com", "https://api.github.com:443/r/zip", True),
+        ("https://api.github.com:443", "https://api.github.com/r/zip", True),
+        ("https://api.github.com", "https://API.GitHub.com/r/zip", True),
+        ("https://ghe.example/api/v3", "https://ghe.example/api/v3/r/zip", True),
+        ("https://ghe.example:8443/api/v3", "https://ghe.example:8443/api/v3/r/zip", True),
+        ("https://ghe.example:8443/api/v3", "https://ghe.example/api/v3/r/zip", False),
+        ("https://api.github.com", "https://api.github.com:0/r/zip", False),
+        ("https://api.github.com", "https://api.github.com:8443/r/zip", False),
+        ("https://api.github.com", "http://api.github.com/r/zip", False),
+        ("https://api.github.com", "https://github.com/r/zip", False),
+        ("https://api.github.com", "https://api.github.com.example/r/zip", False),
+        ("https://api.github.com", "https://api.github.com@example.net/r/zip", False),
+        ("https://api.github.com", "https://api.github.com\\@example.net/r/zip", False),
+        ("https://api.github.com", "https://token@api.github.com/r/zip", False),
+        ("//api.github.com", "//api.github.com/r/zip", False),
+        ("https://[", "https://api.github.com/r/zip", False),
+    ],
+)
+def test_download_address_must_share_the_api_origin(tmp_path, monkeypatch, api, url, expected):
+    """Scheme, host without case and effective port must match, with no user part."""
+    mod = load_train(tmp_path, monkeypatch)
+    assert mod.readable_download_url({"GITHUB_API_URL": api}, url) is expected
+
+
+def test_foreign_download_address_gets_no_request(tmp_path, monkeypatch):
+    """Only the artifact list is requested when an entry names another host."""
+    mod = load_train(tmp_path, monkeypatch)
+    forge = producer_forge(".github/workflows/regenerate.yml")
+    (entry,) = next(iter(forge.artifacts.values()))
+    entry["archive_download_url"] = "https://storage.example/zip"
+    requested = []
+
+    def stub_call(url, *_, **__):
+        """Record the address and answer with the artifact list."""
+        requested.append(url)
+        return {"artifacts": [entry]}
+
+    monkeypatch.setattr(mod, "call", stub_call)
+    dep = pull(1, "BLOCKED", headRefName="renovate/demo-dep")
+    env = {**CANCEL_ENV, "GITHUB_API_URL": "https://api.github.com"}
+    with pytest.raises(mod.RefusedError, match="malformed artifact entry"):
+        mod.find_artifact(env, {"regenerate_workflows": set()}, dep)
+    assert [url.split("/repos/")[0] for url in requested] == ["https://api.github.com"]
+
+
+def test_storage_on_another_host_is_read_without_token(tmp_path, monkeypatch):
+    """The storage host stays free, and the train token goes to the API address only."""
+    mod = load_train(tmp_path, monkeypatch)
+    address = "https://api.github.com/repos/fleet/app/actions/artifacts/101/zip"
+    storage = "https://storage.example/blob?sig=a%2Bb"
+    answers = {address: {"location": storage}, storage: b"zip"}
+    tokens = {}
+
+    def stub_call(url, token=None, *_, **__):
+        """Serve the redirect, then the archive, and record the token of each request."""
+        tokens[url] = token
+        return answers[url]
+
+    monkeypatch.setattr(mod, "call", stub_call)
+    env = {**CANCEL_ENV, "GITHUB_API_URL": "https://api.github.com", "TRAIN_TOKEN": "t"}
+    assert mod.download_artifact(env, {"archive_download_url": address}) == b"zip"
+    assert tokens == {address: "t", storage: None}
 
 
 def test_artifact_list_stops_at_sweep_budget(tmp_path, monkeypatch):
