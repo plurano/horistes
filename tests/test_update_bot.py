@@ -58,6 +58,7 @@ SHARED = {
     "description",
     "extends",
     "minimumReleaseAge",
+    "minimumReleaseAgePackageManagerSync",
     "osvVulnerabilityAlerts",
     "vulnerabilityAlerts",
     "gomod",
@@ -880,6 +881,12 @@ def workflows() -> list[str]:
 
 def test_only_the_three_managers_run():
     assert CONFIG["enabledManagers"] == ["github-actions", "pip-compile", "custom.regex"]
+
+
+def test_lock_maintenance_syncs_the_age_without_exempting_any_manager():
+    assert PRESET["minimumReleaseAgePackageManagerSync"] is True
+    assert PRESET["minimumReleaseAge"] == "3 days"
+    assert "lockFileMaintenance" not in PRESET
 
 
 def test_waiting_time_is_three_days_and_nothing_merges_itself():

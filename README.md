@@ -902,6 +902,7 @@ and reports to the forge's code scanning ([ADR-0043](docs/adr/0043-codeql-report
 | base | `config:recommended` |
 | commits of the bot | carry the sign-off line (`:gitSignOff`) |
 | waiting time after a release | three days; none for a fix of a known vulnerability, own releases, the Praetor engine pin or container image digest updates; forks of outside projects keep three days |
+| lock file maintenance | Renovate passes the three-day cutoff to supported package managers. It clears the wait only when the manager enforces the cutoff. |
 | update batching | non-major updates (including pin updates) share one batch per manager and are proposed at any time; a repository rule that names its own group keeps its own branch; a rule with a templated group name such as `{{manager}} tooling` sets its own `groupSlug`. A major update and an own release stay their own proposals; a vulnerability fix stays its own proposal (`batch_problems`, `schedule_problems`, `consumer_group_problems`, `templated_group_slug_problems`, `test_planted_batch_f_vulnerability_group_is_refused`, and `test_a_vulnerability_fix_skips_the_waiting_time` in `tests/test_update_bot.py`; [ADR-0099](docs/adr/0099-non-major-updates-wait-for-a-weekly-batch-per-manager.md), [ADR-0127](docs/adr/0127-non-major-batches-carry-no-schedule.md)). |
 | merge by the bot | never |
 | after a Go module update | `go mod tidy` (`gomodTidy`) |
