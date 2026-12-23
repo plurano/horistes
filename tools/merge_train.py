@@ -1515,6 +1515,8 @@ def dispatch_integer(value):
 
 def stale_dispatch(run, now):
     """Only probe unchanged first-attempt dispatches after six hours in the queue."""
+    if not isinstance(run, dict):
+        return False
     if run.get("event") != "workflow_dispatch" or run.get("status") != "queued":
         return False
     if not dispatch_integer(run.get("run_attempt")) or run["run_attempt"] != 1:
@@ -1530,22 +1532,42 @@ def stale_dispatch(run, now):
 
 
 def dispatch_without_jobs(env, run_id):
-    """Missing, inconsistent or refused job evidence still consumes a slot."""
-    try:
+    """Whether the jobs page proves the run empty; missing or inconsistent evidence does not."""
+    with refuse_garbled(f"jobs of run {run_id}"):
         result = read_job_page(env, run_id)
-    except (json.JSONDecodeError, UnicodeDecodeError):
-        return False
-    except RefusedError as err:
-        if not run_read_refused(err):
-            raise
-        return False
     if not isinstance(result, dict):
         return False
     count = result.get("total_count")
     return dispatch_integer(count) and count == 0 and result.get("jobs") == []
 
 
-def queued_run_count(env, started):
+def empty_dispatches(env, runs, started, room):
+    """Stale dispatches among the runs; (IDs proven empty, notes), IDs None past the budget.
+
+    The jobs read is optional evidence: a refused, failed or undecodable answer leaves the run
+    counted and names it, and the sweep goes on. No jobs are read when even dropping every
+    stale dispatch would free no more than `room` runs, too few for a release.
+    """
+    now = datetime.now(UTC)
+    stale = sorted({run["id"] for run in list(runs)[:RUN_PAGE] if stale_dispatch(run, now)})
+    empty = set()
+    notes = []
+    if len(stale) <= room:
+        return empty, notes
+    for run_id in stale:
+        if budget_spent(started):
+            return None, [RELEASE_BUDGET_NOTE]
+        try:
+            if dispatch_without_jobs(env, run_id):
+                empty.add(run_id)
+                notes.append(f"stale queued dispatch {run_id} has no jobs")
+        except RefusedError as err:
+            why = str(err).splitlines()[0]
+            notes.append(f"stale queued dispatch {run_id} still counts, jobs unread: {why}")
+    return empty, notes
+
+
+def queued_run_count(env, started, batch):
     """Queued runs in the repository; (count, note), count None when releases must wait."""
     if budget_spent(started):
         return None, RELEASE_BUDGET_NOTE
@@ -1556,18 +1578,22 @@ def queued_run_count(env, started):
             raise
         return 0, f"{QUEUE_UNREAD_NOTE}: {str(err).splitlines()[0]}"
     runs = answer.get("workflow_runs") or []
-    count = max(len(runs), answer.get("total_count", len(runs)))
-    now = datetime.now(UTC)
-    ignored = set()
-    for run in runs[:RUN_PAGE]:
-        if not stale_dispatch(run, now) or run["id"] in ignored:
-            continue
-        if budget_spent(started):
-            return None, RELEASE_BUDGET_NOTE
-        if dispatch_without_jobs(env, run["id"]):
-            ignored.add(run["id"])
-    note = ", ".join(f"stale queued dispatch {n} has no jobs" for n in sorted(ignored))
-    return count - len(ignored), note
+    total = answer.get("total_count")
+    known = dispatch_integer(total) and total >= len(runs)
+    count = total if known else len(runs)
+    if not known and len(runs) >= RUN_PAGE:
+        # Later pages may hold more runs than the page shows, so no run leaves the count.
+        return count, ""
+    empty, notes = empty_dispatches(env, runs, started, count - batch)
+    if empty is None:
+        return None, notes[0]
+    return count - len(empty), ", ".join(notes)
+
+
+def queue_evidence(queued):
+    """The dispatches a usable queue count left out; empty without a count."""
+    count, note = queued
+    return "" if count is None or note.startswith(QUEUE_UNREAD_NOTE) else note
 
 
 def release_wait(queued, readied, batch):
@@ -1580,8 +1606,8 @@ def release_wait(queued, readied, batch):
     return ""
 
 
-def remove_release_label(env, number, label, diagnostic):
-    """Preserve evidence for a successful READY even if removing its label fails."""
+def remove_release_label(env, number, label, evidence, readied):
+    """Remove one label; a refusal carries the queue evidence and names a completed READY."""
     api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
     name = urllib.parse.quote(label, safe="")
     try:
@@ -1589,8 +1615,19 @@ def remove_release_label(env, number, label, diagnostic):
     except RefusedError as err:
         if "HTTP 404" in str(err):
             return
+        if evidence:
+            done = f"PR {number} marked ready, " if readied else ""
+            add_refusal_context(err, f"{done}{evidence}")
+        raise
+
+
+def mark_ready(env, pull, diagnostic):
+    """Mark one draft ready; a refusal carries the queue evidence that allowed it."""
+    try:
+        graphql(env, READY, {"id": pull["id"]})
+    except RefusedError as err:
         if diagnostic:
-            add_refusal_context(err, f"PR {number} marked ready, {diagnostic}")
+            add_refusal_context(err, diagnostic)
         raise
 
 
@@ -1600,6 +1637,7 @@ def apply_hold_removals(env, removals, remaining, drafts, changes, conf):
     batch = conf.get("ready_batch", 1)
     queued = None
     readied = 0
+    evidence = ""
     for pull, label, note in removals:
         number = pull["number"]
         diagnostic = ""
@@ -1607,9 +1645,9 @@ def apply_hold_removals(env, removals, remaining, drafts, changes, conf):
         if would_ready:
             started = conf.get("sweep_started")
             if queued is None:
-                queued = queued_run_count(env, started)
-                if queued[0] is not None and not queued[1].startswith(QUEUE_UNREAD_NOTE):
-                    diagnostic = queued[1]
+                queued = queued_run_count(env, started, batch)
+                # Reported once, on the first draft; every later refusal still names it.
+                diagnostic = evidence = queue_evidence(queued)
             # Checked again before every READY write: the queue read or earlier writes may spend it.
             spent = budget_spent(started)
             wait = RELEASE_BUDGET_NOTE if spent else release_wait(queued, readied, batch)
@@ -1618,18 +1656,13 @@ def apply_hold_removals(env, removals, remaining, drafts, changes, conf):
                 if diagnostic:
                     changes[number].append(diagnostic)
                 continue
-            try:
-                graphql(env, READY, {"id": pull["id"]})
-            except RefusedError as err:
-                if diagnostic:
-                    add_refusal_context(err, diagnostic)
-                raise
+            mark_ready(env, pull, evidence)
             drafts.remove(number)
             readied += 1
             if queued[1].startswith(QUEUE_UNREAD_NOTE):
                 changes.setdefault(number, []).append(queued[1])
         remaining[number].discard(label)
-        remove_release_label(env, number, label, diagnostic)
+        remove_release_label(env, number, label, evidence, would_ready)
         changes.setdefault(number, []).append(note)
         if diagnostic:
             changes[number].append(diagnostic)

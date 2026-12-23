@@ -3918,7 +3918,7 @@ def test_malformed_status_line_is_no_missing_right(tmp_path, monkeypatch, line):
         "TRAIN_TOKEN": "t",
     }
     with pytest.raises(mod.RefusedError, match="BadStatusLine: malformed status line$") as caught:
-        mod.queued_run_count(env, None)
+        mod.queued_run_count(env, None, 1)
     assert line[:8] not in str(caught.value)
 
 
@@ -19523,8 +19523,13 @@ def test_dispatch_pressure_boundary(tmp_path, monkeypatch):
         "updated_at": OLD,
     }
     assert mod.stale_dispatch(run, NOW)
+    just_past = (NOW - timedelta(hours=6, seconds=1)).isoformat()
+    assert mod.stale_dispatch(run | {"created_at": just_past, "updated_at": just_past}, NOW)
     for fields in (
         {"id": True},
+        {"id": 0},
+        {"status": "in_progress"},
+        {"created_at": just_past},
         {"run_attempt": True},
         {"run_attempt": 1.0},
         {"run_attempt": 2},
@@ -19554,28 +19559,171 @@ def test_unproven_empty_jobs_keep_pressure(tmp_path, monkeypatch, response):
     assert not mod.dispatch_without_jobs(CANCEL_ENV, 601)
 
 
-@pytest.mark.parametrize("status", [403, 404, 500])
-def test_dispatch_pressure_read_error(tmp_path, monkeypatch, status):
-    """Refused evidence keeps the slot and unexpected failures surface."""
+def stale_run(run_id=601):
+    """One manual dispatch that has waited in the queue for days."""
+    return {
+        "id": run_id,
+        "status": "queued",
+        "event": "workflow_dispatch",
+        "head_sha": "other-head",
+        "run_attempt": 1,
+        "created_at": OLD,
+        "updated_at": OLD,
+    }
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "HTTP 403",
+        "HTTP 404",
+        "HTTP 500",
+        "HTTP 502",
+        "timed out",
+        pytest.param(b"{", id="cut-json"),
+        pytest.param(b"\xff", id="non-utf8"),
+        pytest.param(DEEP_JSON, id="deep-json"),
+        pytest.param(b'{"total_count": ' + b"1" * 5000 + b"}", id="huge-number"),
+    ],
+)
+def test_dispatch_pressure_read_error(tmp_path, monkeypatch, failure):
+    """Unread or undecodable job evidence keeps the slot, names the run and raises nothing."""
     mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": [stale_run()]})
 
-    def refuse(*_args):
-        raise mod.RefusedError(f"HTTP {status}")
+    def fail(*_args):
+        if isinstance(failure, bytes):
+            return json.loads(failure.decode())
+        raise mod.RefusedError(failure)
 
-    monkeypatch.setattr(mod, "call", refuse)
-    if status == 500:
-        with pytest.raises(mod.RefusedError, match="HTTP 500"):
-            mod.dispatch_without_jobs(CANCEL_ENV, 601)
-    else:
-        assert not mod.dispatch_without_jobs(CANCEL_ENV, 601)
+    monkeypatch.setattr(mod, "read_job_page", fail)
+    count, note = mod.queued_run_count(CANCEL_ENV, None, 1)
+    assert count == 1
+    assert note.startswith("stale queued dispatch 601 still counts, jobs unread: ")
 
 
-@pytest.mark.parametrize("payload", [b"{", b"\xff"])
-def test_dispatch_pressure_malformed_page(tmp_path, monkeypatch, payload):
-    """Undecodable optional job evidence keeps the slot occupied."""
+@pytest.mark.parametrize(
+    "runs",
+    [[None], ["x"], [7], [[]], {"a": 1}, "x"],
+    ids=["null", "string", "number", "list", "object-for-list", "string-for-list"],
+)
+def test_malformed_queued_runs_keep_their_place_in_the_count(tmp_path, monkeypatch, runs):
+    """An entry that is no object counts as one queued run and gets no jobs read."""
     mod = load_train(tmp_path, monkeypatch)
-    monkeypatch.setattr(mod, "read_job_page", lambda *_: json.loads(payload.decode()))
-    assert not mod.dispatch_without_jobs(CANCEL_ENV, 601)
+    monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": runs})
+    monkeypatch.setattr(mod, "read_job_page", lambda *_: pytest.fail("jobs read without a run"))
+    assert mod.queued_run_count(CANCEL_ENV, None, 0) == (1, "")
+
+
+def test_spent_budget_stops_the_jobs_reads(tmp_path, monkeypatch):
+    """The budget runs out after the runs read: no jobs are read and releases wait."""
+    mod = load_train(tmp_path, monkeypatch)
+    spent = iter([False, True])
+    monkeypatch.setattr(mod, "budget_spent", lambda _started: next(spent))
+    monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": [stale_run()]})
+    monkeypatch.setattr(mod, "read_job_page", lambda *_: pytest.fail("jobs read past the budget"))
+    assert mod.queued_run_count(CANCEL_ENV, 0, 1) == (None, mod.RELEASE_BUDGET_NOTE)
+
+
+@pytest.mark.parametrize("total", [None, "2", True, -1, 0, 2])
+def test_queue_count_without_a_usable_total_counts_the_runs(tmp_path, monkeypatch, total):
+    """A total that is no number or below the runs on the page falls back to those runs."""
+    mod = load_train(tmp_path, monkeypatch)
+    runs = [{"id": n, "status": "queued", "event": "pull_request"} for n in (1, 2, 3)]
+    answer = {"total_count": total, "workflow_runs": runs}
+    monkeypatch.setattr(mod, "read_runs", lambda *_: answer)
+    assert mod.queued_run_count(CANCEL_ENV, None, 1) == (3, "")
+
+
+@pytest.mark.parametrize(
+    ("listed", "total", "expected"),
+    [(100, None, 100), (100, 0, 100), (100, 100, 0), (99, None, 0)],
+    ids=["no-total", "total-below-the-page", "total-of-one-page", "page-not-full"],
+)
+def test_full_page_without_a_usable_total_keeps_every_run(
+    tmp_path, monkeypatch, listed, total, expected
+):
+    """Planted: all listed dispatches are empty, but a full page may have a next one."""
+    mod = load_train(tmp_path, monkeypatch)
+    runs = [stale_run(n) for n in range(1, listed + 1)]
+    answer = {"total_count": total, "workflow_runs": runs}
+    monkeypatch.setattr(mod, "read_runs", lambda *_: answer)
+    monkeypatch.setattr(mod, "read_job_page", lambda *_: {"total_count": 0, "jobs": []})
+    assert mod.queued_run_count(CANCEL_ENV, None, 1)[0] == expected
+
+
+@pytest.mark.parametrize("status", [500, 502])
+def test_failed_jobs_read_does_not_stop_the_sweep(tmp_path, status):
+    """Planted: the jobs read of a stale dispatch keeps failing; the ready update still lands."""
+    held = pull(1, "BLOCKED", headRefName="renovate/a", isDraft=True, labels=(SESSION,))
+    forge = Forge(repository(held, pull(2, "CLEAN", headRefName="renovate/b"), rules=LINEAR))
+    forge.runs = [stale_run()]
+    forge.rest_faults[JOBS_ROUTE] = [status] * 3
+    done, summary = train(tmp_path, forge, session_authors="lusoris", ready_batch="1")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [write[0] for write in forge.writes] == ["merge"]
+    assert "release waits: ready batch full (0 of 1, 1 runs queued)" in summary
+    assert "stale queued dispatch 601 still counts, jobs unread: GET " in summary
+    assert f"HTTP {status}" in summary
+
+
+@pytest.mark.parametrize(
+    ("batch", "reads", "expected"),
+    [(2, [], (3, "")), (3, [601], (2, "stale queued dispatch 601 has no jobs"))],
+    ids=["full-anyway", "one-slot-can-open"],
+)
+def test_jobs_are_read_only_when_a_slot_can_open(tmp_path, monkeypatch, batch, reads, expected):
+    """Two other queued runs fill a batch of two, so the stale dispatch needs no jobs read."""
+    mod = load_train(tmp_path, monkeypatch)
+    others = [{"id": n, "status": "queued", "event": "pull_request"} for n in (1, 2)]
+    monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": [*others, stale_run()]})
+    seen = []
+
+    def page(_env, run_id):
+        seen.append(run_id)
+        return {"total_count": 0, "jobs": []}
+
+    monkeypatch.setattr(mod, "read_job_page", page)
+    assert mod.queued_run_count(CANCEL_ENV, None, batch) == expected
+    assert seen == reads
+
+
+@pytest.mark.parametrize(
+    ("failing", "drafts", "holds", "reason"),
+    [
+        ("ready", {5, 6}, {SESSION}, "{}: HTTP 502"),
+        ("label", {5, 6}, {SESSION}, "PR 6 marked ready, {}: HTTP 403"),
+        ("label", {5}, {SESSION}, "^{}: HTTP 403"),
+        ("label", {5, 6}, {SESSION, HOLD}, "^{}: HTTP 403"),
+    ],
+    ids=["ready", "label", "label-of-no-draft", "label-of-a-draft-still-held"],
+)
+def test_second_release_refusal_names_the_dispatch(
+    tmp_path, monkeypatch, failing, drafts, holds, reason
+):
+    """Planted: the first draft releases, the second step fails; the refusal keeps the evidence."""
+    mod = load_train(tmp_path, monkeypatch)
+    diagnostic = "stale queued dispatch 601 has no jobs"
+    monkeypatch.setattr(mod, "queued_run_count", lambda *_: (0, diagnostic))
+
+    def ready(_env, _query, variables):
+        if failing == "ready" and variables["id"] == "PR_6":
+            raise mod.RefusedError("graphql markPullRequestReadyForReview: HTTP 502")
+
+    def delete(url, *_args):
+        if failing == "label" and "/issues/6/" in url:
+            raise mod.RefusedError("HTTP 403")
+
+    monkeypatch.setattr(mod, "graphql", ready)
+    monkeypatch.setattr(mod, "call", delete)
+    removals = [({"number": n, "id": f"PR_{n}"}, SESSION, "released") for n in (5, 6)]
+    remaining = {5: {SESSION}, 6: set(holds)}
+    changes = {}
+    with pytest.raises(mod.RefusedError, match=reason.format(diagnostic)):
+        mod.apply_hold_removals(
+            CANCEL_ENV, removals, remaining, set(drafts), changes, {"ready_batch": 2}
+        )
+    assert changes == {5: ["released", diagnostic]}
 
 
 def test_dispatch_pressure_partial_release(tmp_path, monkeypatch):
