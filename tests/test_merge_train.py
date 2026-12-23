@@ -1969,7 +1969,7 @@ REPORT_LINES = re.compile(
     r"Bot pull requests without Signed-off-by, their producers sign them:|"
     r"- .+|Not reached within .*|No release run, the job matrix holds .*|"
     r"Release train off: .*|Release pull requests and releases next: .*|"
-    r"Only the 100 oldest open pull requests were read\.|"
+    r"Only the 400 oldest open pull requests were read\.|"
     r"Held drafts past the pull requests read:|"
     r"Split open pull request page to .*|Closed issue #.*|note: .*"
 )
@@ -3692,7 +3692,7 @@ def test_pull_twice_on_one_page_is_refused(tmp_path):
 def test_repeated_pull_causes_no_further_page(tmp_path, monkeypatch):
     """A pull met on two pages uses up its rows: the read stops at PULL_LIMIT rows."""
     mod = load_train(tmp_path, monkeypatch)
-    numbers = [*range(1, 26), *range(25, 50), *range(50, 75), *range(75, 100)]
+    numbers = [*range(1, 26), *range(25, 400)]
     sizes = []
 
     def page(_env, _query, variables):
@@ -3706,7 +3706,7 @@ def test_repeated_pull_causes_no_further_page(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "graphql", page)
     reader = mod.PullPageReader(mod.time.monotonic())
     fetched = mod.fetch({"GITHUB_REPOSITORY": "fleet/app"}, {}, reader)
-    assert sizes == [25, 25, 25, 25]
+    assert sizes == [25] * 16
     assert [n["number"] for n in fetched["pullRequests"]["nodes"]] == numbers
 
 
@@ -4001,32 +4001,32 @@ def test_exhausted_read_retries_leave_the_repository_unread(tmp_path, status):
 def test_short_final_page_refusal_names_cursor(tmp_path):
     """A permanent status-page error refuses that repository even after a transient split."""
     forge = two_repository_forge()
-    forge.reads["fleet/app"] = [repository(*(pull(n, "DIRTY") for n in range(1, 101)))]
-    forge.read_statuses["fleet/app"] = [504] + [200] * 8 + [500]
+    forge.reads["fleet/app"] = [repository(*(pull(n, "DIRTY") for n in range(1, 401)))]
+    forge.read_statuses["fleet/app"] = [504] + [200] * 33 + [500]
     done, summary = train(tmp_path, forge, required_status="fleet/app=lanes/booked")
 
     assert done.returncode == 1, done.stdout + done.stderr
     assert forge.where == [("fleet/second", landed(2))]
     assert UNREAD_HEADING not in summary
     assert re.search(
-        r"fleet/app: graphql PullPageWithStatus: .*page size 4, cursor cursor-96: .*HTTP 500",
+        r"fleet/app: graphql PullPageWithStatus: .*page size 4, cursor cursor-396: .*HTTP 500",
         pull_refusal_line(done.stdout, summary),
     )
 
 
 def test_short_final_page_outage_names_cursor(tmp_path):
     """The last four pulls use the same retry limit as a page of six."""
-    forge = Forge(repository(*(pull(n, "DIRTY") for n in range(1, 101))))
+    forge = Forge(repository(*(pull(n, "DIRTY") for n in range(1, 401))))
     forge.pull_page_timeout_above = 12
-    forge.read_statuses["fleet/app"] = [200] * 8 + [504] * 3
+    forge.read_statuses["fleet/app"] = [200] * 33 + [504] * 3
     done, summary = train(tmp_path, forge, required_status="lanes/booked")
     assert done.returncode == 1, done.stdout + done.stderr
     assert UNREAD_HEADING not in summary
     assert re.search(
-        r"fleet/app: graphql PullPageWithStatus: .*page size 4, cursor cursor-96: .*HTTP 504",
+        r"fleet/app: graphql PullPageWithStatus: .*page size 4, cursor cursor-396: .*HTTP 504",
         pull_refusal_line(done.stdout, summary),
     )
-    assert [(v["after"], v["first"]) for _, v in forge.read_calls[-3:]] == [("cursor-96", 4)] * 3
+    assert [(v["after"], v["first"]) for _, v in forge.read_calls[-3:]] == [("cursor-396", 4)] * 3
     assert forge.writes == []
 
 
@@ -4223,23 +4223,33 @@ def test_mutation_502_is_not_retried(tmp_path, state, operation, name, write):
     [
         (25, None, [25], False),
         (100, None, [25] * 4, False),
-        (120, None, [25] * 4, True),
-        (120, 12, [25] + [12] * 8 + [4], True),
+        (120, None, [25] * 5, False),
+        (400, None, [25] * 16, False),
+        (401, None, [25] * 16, True),
+        (401, 12, [25] + [12] * 33 + [4], True),
     ],
 )
 def test_pull_pages_stop_at_cap(tmp_path, count, timeout_above, sizes, truncated):
     forge = Forge(
-        repository(*(pull(n, "CLEAN" if n == 101 else "DIRTY") for n in range(1, count + 1)))
+        repository(*(pull(n, "CLEAN" if n == 401 else "DIRTY") for n in range(1, count + 1)))
     )
     forge.pull_page_timeout_above = timeout_above
     done, summary = train(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == []
     assert [v["first"] for _, v in forge.read_calls] == sizes
-    assert ("Only the 100 oldest open pull requests were read." in summary) == truncated
+    assert ("Only the 400 oldest open pull requests were read." in summary) == truncated
     assert [int(n) for n in re.findall(r"^\| #(\d+) \|", summary, re.M)] == list(
-        range(1, min(count, 100) + 1)
+        range(1, min(count, 400) + 1)
     )
+
+
+def test_only_clean_pull_after_first_hundred_lands(tmp_path):
+    """The oldest hundred conflicts must not hide a later clean pull request."""
+    forge = Forge(repository(*(pull(n, "DIRTY") for n in range(1, 101)), pull(101, "CLEAN")))
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [landed(101)]
 
 
 def test_page_size_100_is_refused_by_forge(tmp_path):
@@ -10529,7 +10539,8 @@ def test_session_full_suite_page_counts_as_pending(tmp_path, count, held):
 
 
 @pytest.mark.parametrize(
-    "count,authors,held", [(101, "lusoris", True), (101, "", False), (100, "lusoris", False)]
+    "count,authors,held",
+    [(101, "lusoris", False), (400, "lusoris", False), (401, "lusoris", True), (401, "", False)],
 )
 def test_session_hold_with_unread_pages_holds_bounded(tmp_path, count, authors, held):
     update = pull(1, "CLEAN", headRefName="renovate/go-snaps")
@@ -16112,9 +16123,9 @@ def held_draft_runs_fault_forge():
 
 
 def window_held_fault_forge():
-    """A held draft past the 100 oldest open pull requests has one queued run."""
-    held = pull(101, "BLOCKED", headRefName="renovate/late", isDraft=True, labels=(SESSION,))
-    forge = Forge(repository(*(pull(n, "BLOCKED") for n in range(1, 101)), held, rules=LINEAR))
+    """A held draft past the 400 oldest open pull requests has one queued run."""
+    held = pull(401, "BLOCKED", headRefName="renovate/late", isDraft=True, labels=(SESSION,))
+    forge = Forge(repository(*(pull(n, "BLOCKED") for n in range(1, 401)), held, rules=LINEAR))
     forge.runs = [
         {
             "id": 971,
@@ -17317,7 +17328,7 @@ def test_ordered_lease_no_known_planned_pull_yields_all(tmp_path, unread):
     assert ("no planned pull request is open" in summary) is not unread
     stamp = lease.removeprefix("until=").partition(";")[0]
     assert f"| #1 | CLEAN | the lander holds the landing order until {stamp}" in summary
-    assert ("Only the 100 oldest" in summary) is unread
+    assert ("Only the 400 oldest" in summary) is unread
 
 
 def test_ordered_lease_unread_first_entry_does_not_serve_later_entry(tmp_path):
@@ -19316,9 +19327,9 @@ def test_refused_queue_read_releases_within_the_batch_and_notes_it(tmp_path):
     assert "release waits: ready batch full (1 of 1, 0 runs queued)" in summary
 
 
-@pytest.mark.parametrize(("count", "label_reads"), [(100, 0), (101, 2)], ids=["full", "past"])
+@pytest.mark.parametrize(("count", "label_reads"), [(400, 0), (401, 2)], ids=["full", "past"])
 def test_label_reads_only_past_a_full_window(tmp_path, count, label_reads):
-    """Hold labels are read only when open pull requests run past the 100 read."""
+    """Hold labels are read only when open pull requests run past the 400 read."""
     forge = Forge(repository(*(pull(n, "BLOCKED") for n in range(1, count + 1)), rules=LINEAR))
     done, summary = train(tmp_path, forge, session_authors="lusoris")
     assert done.returncode == 0, done.stdout + done.stderr
@@ -19329,14 +19340,14 @@ def test_label_reads_only_past_a_full_window(tmp_path, count, label_reads):
 
 
 def test_held_draft_past_the_window_has_its_runs_cancelled(tmp_path):
-    """A held draft past the 100 oldest open pull requests is found by its label and swept."""
+    """A held draft past the 400 oldest open pull requests is found by its label and swept."""
     forge = window_held_fault_forge()
     done, summary = train(tmp_path, forge, session_authors="lusoris")
     assert done.returncode == 0, done.stdout + done.stderr
-    assert forge.pull_reads == [101, 101]
+    assert forge.pull_reads == [401, 401]
     assert forge.cancels == [971]
     assert "Held drafts past the pull requests read:" in summary
-    assert "- #101: cancelled 1 queued runs on the held draft" in summary
+    assert "- #401: cancelled 1 queued runs on the held draft" in summary
 
 
 def held_pull(**override):
@@ -19463,7 +19474,7 @@ def test_vanished_draft_past_the_window_is_skipped(tmp_path, monkeypatch):
 
 
 def test_every_held_draft_past_the_window_is_re_read(tmp_path, monkeypatch):
-    """More than PULL_LIMIT held drafts across both hold labels are all re-read and swept."""
+    """More than ISSUE_PAGE held drafts across both hold labels are all re-read and swept."""
     mod = load_train(tmp_path, monkeypatch)
     calls = []
     answers = {

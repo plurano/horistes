@@ -78,7 +78,9 @@ SETTLE_ROUNDS = 3
 SETTLE_SECONDS = 5
 PULL_PAGE = 25
 PULL_PAGE_MIN = 6
-PULL_LIMIT = 100
+# The repository window spans multiple GraphQL pages. REST label pages stay at 100.
+PULL_LIMIT = 400
+ISSUE_PAGE = 100
 # Page sizes of the pull query's check suites and label events; a full page may hide more.
 SUITE_PAGE = 30
 RETRY_HOLD_DAYS = 7
@@ -1744,7 +1746,7 @@ def cancel_held_draft_runs(env, held_drafts, notes, conf):
 
 
 def labelled_items(env, label, started):
-    """Open issues and pull requests with one label, every page up to MAX_PAGES of PULL_LIMIT.
+    """Open issues and pull requests with one label, every page up to MAX_PAGES of ISSUE_PAGE.
 
     Issues carrying a hold label must not push held drafts off the first page; a spent sweep
     budget stops before the next page and keeps those read.
@@ -1755,11 +1757,11 @@ def labelled_items(env, label, started):
         if budget_spent(started):
             break
         query = urllib.parse.urlencode(
-            {"state": "open", "labels": label, "per_page": PULL_LIMIT, "page": page}
+            {"state": "open", "labels": label, "per_page": ISSUE_PAGE, "page": page}
         )
         batch = call(f"{api}/issues?{query}", env["TRAIN_TOKEN"], "GET")
         items += batch
-        if len(batch) < PULL_LIMIT:
+        if len(batch) < ISSUE_PAGE:
             break
     return items
 
@@ -3060,7 +3062,7 @@ def report(name, repo, rows, notes, outcome):
         for pull, _ in rows
     ]
     if repo["pullRequests"]["pageInfo"]["hasNextPage"]:
-        lines += ["", "Only the 100 oldest open pull requests were read."]
+        lines += ["", f"Only the {PULL_LIMIT} oldest open pull requests were read."]
     listed = {pull["number"] for pull, _ in rows}
     past = [number for number in notes if number not in listed]
     if past:
