@@ -316,6 +316,7 @@ SKIP_UNSIGNED_HEAD_MOVED = (
     "skipped: dependency update without Signed-off-by, head moved since the sweep read, "
     "no recreate asked"
 )
+FILES_REFUSED = "generated files refused: "
 SKIP_UNSIGNED_BOT = "skipped: bot pull request without Signed-off-by, its producer signs it"
 REGENERATION_REQUESTED_LABEL = "merge-train: regeneration requested"
 REVIEW_BODY = "review body: "
@@ -2264,7 +2265,7 @@ def regenerate(env, conf, repo, rows, notes):
             _, file_bytes = validate_artifact(env, pull, data, allowlist)
             changed = filter_changed_files(env, pull, file_bytes)
         except RefusedError as err:
-            notes[pull["number"]] = f"generated files refused: {err}"[:200]
+            notes[pull["number"]] = f"{FILES_REFUSED}{err}"[:200]
             continue
         if not changed:
             continue
@@ -3010,13 +3011,17 @@ def serve_cycle(env, conf, repo, served, notes, now, held, lease):
     outcome = regenerate(env, conf, repo, served, notes)
     if outcome:
         return outcome
-    re_armed = re_arm_drifted(env, conf, served, held, notes)
-    if re_armed:
-        return re_armed
-    landed_pr = land_clean(env, conf, repo, served, notes)
-    if landed_pr:
-        return landed_pr
-    return serve_pending(env, conf, repo, served, notes, now, lease)
+    refused = {num: note for num, note in notes.items() if note.startswith(FILES_REFUSED)}
+    outcome = (
+        re_arm_drifted(env, conf, served, held, notes)
+        or land_clean(env, conf, repo, served, notes)
+        or serve_pending(env, conf, repo, served, notes, now, lease)
+    )
+    for number, note in refused.items():
+        # A later step replaces the note; the reason for the missing files stays beside it.
+        if note not in notes[number]:
+            add_note(notes, number, note)
+    return outcome
 
 
 def serve_pending(env, conf, repo, served, notes, now, lease):

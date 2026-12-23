@@ -43,7 +43,8 @@ goes on:
 
 ## Consequences
 
-The note on the pull request names the reason. A forge that lists artifact
-downloads on an origin other than its API gets its lists refused. The
+The note on the pull request names the reason, also when the same sweep then
+lands or updates it. A forge that lists artifact downloads on an origin other
+than its API gets its lists refused. The
 [train tests](../../tests/test_merge_train.py) cover each case and check that
 the next repository is still processed.

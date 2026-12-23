@@ -7698,6 +7698,37 @@ def test_unreadable_zip_member_stays_on_pull(tmp_path, offset, value):
     assert forge.storage_reads == [101]
 
 
+def refused_files_forge(state):
+    """One candidate in this merge state whose artifact archive is no ZIP file."""
+    dep = pull(1, state, headRefName="renovate/demo-dep")
+    forge = Forge(repository(dep))
+    add_producer_artifacts(forge, "fleet/app", dep, [".github/workflows/regenerate.yml"], 101)
+    forge.storage[101] = b"no archive"
+    return forge
+
+
+@pytest.mark.parametrize(
+    ("state", "commits", "write", "note"),
+    [
+        ("CLEAN", None, ["merge"], "landed"),
+        ("CLEAN", [("chore: update", 1)], [], "skipped: dependency update without Signed-off-by"),
+        ("BLOCKED", None, [], "generated files refused: "),
+    ],
+    ids=["landed", "unsigned", "no-later-note"],
+)
+def test_refused_files_stay_beside_a_later_note(tmp_path, state, commits, write, note):
+    """Planted: the note of a later step replaced the reason for the missing files."""
+    forge = refused_files_forge(state)
+    if commits:
+        forge.commits[1] = commits
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [entry[0] for entry in forge.writes] == write
+    cell = pull_note_cell(summary, 1, state)
+    assert cell.startswith(note)
+    assert cell.count("generated files refused: ") == 1
+
+
 @pytest.mark.parametrize(
     "address",
     [
