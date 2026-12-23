@@ -16,16 +16,27 @@ The OSV tools work around what one OSV-Scanner release does with a record
 Their comments cite the scanner release and the commits of
 [Scalibr](https://github.com/google/osv-scalibr/tree/5246807f6ff8d585f888bbc8de8984d09668240d) and the
 [OSV schema](https://github.com/ossf/osv-schema/tree/55b2125a1ad8d0fbf636057952b302ecc40ef3b9) that it
-links. The update bot moves only the release in the workflow. The update to
-v2.8.0 passed the gate while the comments still described v2.7.1, and two of
-their statements had become false.
+links. The update bot moves the release and its checksum in the workflow and
+reads no comment. The update to v2.8.0 passed the gate while the comments still
+described v2.7.1, and two of their statements had become false.
 
 ## Decision
 
 The [claims test](../../tests/test_osv_claims.py) holds the scanner release and
 the two commits that were last read. It fails when the workflow runs another
-release, or when `tools/osv_*.py` cites another release or commit. A commit
-that follows no known source name fails too.
+release, when `tools/osv_*.py` cites another release or commit, or when no
+comment that names the source cites a reviewed value.
+
+The test reads these forms, in upper or lower case:
+
+- a release `X.Y.Z` with a leading `v`, or right behind the scanner's name;
+- a commit of 7 to 40 digits right behind the name of its source;
+- any other commit of 12 to 40 digits, which fails because it names no source.
+
+`version` or `release` may stand between the scanner's name and a release, and
+`at`, `commit`, `blob` or `tree` between a source name and a commit. A reviewed
+commit needs its first 12 digits.
+A shorter commit without a source name is not found.
 
 An update of the scanner therefore stays red until someone reads the cited
 files at the commits in the new release's `go.mod`, corrects the code and the

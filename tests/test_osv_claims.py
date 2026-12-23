@@ -27,10 +27,12 @@ class Reviewed(NamedTuple):
 
 REVIEWED = Reviewed("v2.8.0", "5246807f6ff8", "55b2125a1ad8")
 # A version counts with a leading v, or in any form right behind the scanner's name.
-VERSION = re.compile(r"(?i)(?:(osv[-_ ]?scanner)[\W_]*v?|\bv)(\d+\.\d+\.\d+)\b")
+VERSION = re.compile(
+    r"(?i)(?:(osv[-_ ]?scanner)[\W_]*(?:(?:version|release)[\W_]*)?v?|\bv)(\d+\.\d+\.\d+)"
+)
 # A commit counts from 7 digits behind a source name, and from 12 digits anywhere.
 COMMIT = re.compile(
-    r"(?i)(?:(osv-scalibr|scalibr|osv-schema|bindings/go)(?: at|/commit|/blob|/tree)?[\W_]+"
+    r"(?i)(?:(osv-scalibr|scalibr|osv-schema|bindings/go)(?:[\W_]+(?:at|commit|blob|tree))?[\W_]+"
     r"([0-9a-f]{7,40})|\b([0-9a-f]{12,40}))\b"
 )
 
@@ -101,6 +103,8 @@ UNREAD = """\
         pytest.param(GOOD, id="as-reviewed"),
         pytest.param(GOOD.replace("5246807f6ff8", "5246807f6ff8" + "0a" * 14), id="full-commit"),
         pytest.param(GOOD.replace("5246807f6ff8", "5246807F6FF8"), id="upper-case-commit"),
+        pytest.param(GOOD + "# Scalibr (commit 5246807f6ff8)\n", id="commit-word"),
+        pytest.param(GOOD + "# OSV-Scanner release 2.8.0, dev2.7.1\n", id="release-word"),
         pytest.param(GOOD + "# defaced on 20261223\n", id="short-hex-words"),
         pytest.param(GOOD + "LIMIT = 268435456  # pip 26.2.2, 2026.7.22\n", id="other-numbers"),
     ],
@@ -172,7 +176,14 @@ def test_stale_citations_are_named(running: str, text: str, findings: list[str])
         ("OSV-Scanner 2.7.1", "scanner v2.7.1"),
         ("OSV-Scanner_v2.7.1", "scanner v2.7.1"),
         ("osv-scanner@V2.7.1", "scanner v2.7.1"),
+        ("OSV-Scanner version 2.7.1", "scanner v2.7.1"),
+        ("OSV-Scanner release 2.7.1", "scanner v2.7.1"),
+        ("since v2.7.1beta", "scanner v2.7.1"),
         ("Scalibr c80efcc", "Scalibr c80efcc"),
+        ("Scalibr commit c80efcc25c", "Scalibr c80efcc25c"),
+        ("Scalibr (commit c80efcc)", "Scalibr c80efcc"),
+        ("google/osv-scalibr/commit/c80efcc2", "osv-scalibr c80efcc2"),
+        ("google/osv-scalibr/tree/c80efcc2", "osv-scalibr c80efcc2"),
         ("Scalibr C80EFCC25CD9", "Scalibr C80EFCC25CD9"),
         ("google/osv-scalibr@c80efcc2", "osv-scalibr c80efcc2"),
         ("google/osv-scalibr/blob/c80efcc2/zip.go", "osv-scalibr c80efcc2"),
