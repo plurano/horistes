@@ -101,20 +101,27 @@ def published(name, version):
     """No forge credential is sent to the public registry."""
     if not NAME.fullmatch(name) or not VERSION.fullmatch(version):
         raise ValueError("unsupported registry target")
+    return registry_json(f"https://crates.io/api/v1/crates/{name}/{version}", 65536)["version"]
+
+
+def registry_json(url, limit):
+    """Fetch bounded public release metadata, without credentials or redirects."""
+    if not url.startswith(("https://crates.io/api/v1/crates/", "https://pypi.org/pypi/")):
+        raise ValueError("unsupported registry")
     # Install only HTTPS transport. Redirect and local-file handlers are absent.
     opener = urllib.request.OpenerDirector()
     opener.add_handler(urllib.request.HTTPSHandler())
     request = urllib.request.Request(
-        f"https://crates.io/api/v1/crates/{name}/{version}",
+        url,
         headers={"User-Agent": "Horistes (github.com/plurano/horistes)"},
     )
     with opener.open(request, timeout=5) as response:
         if response.status != 200:
             raise ValueError(f"registry returned HTTP {response.status}")
-        body = response.read(65537)
-    if len(body) > 65536:
+        body = response.read(limit + 1)
+    if len(body) > limit:
         raise ValueError("registry response exceeds byte limit")
-    return json.loads(body)["version"]
+    return json.loads(body)
 
 
 def newest_publication(compare, contents, base, head, registry=published):
