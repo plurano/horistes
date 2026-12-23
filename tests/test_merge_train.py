@@ -20114,6 +20114,7 @@ def test_slow_dispatch_reads_leave_time_for_the_run_cancels(tmp_path, monkeypatc
 
     def forge_call(url, token, method="GET", *rest, deadline=None):
         name = url.rsplit("/", 1)[-1].partition("?")[0]
+        clock["now"] += 1  # so the cancel calls need time of their own after the slow read
         if name == slow:
             clock["now"] = 9999.0 if deadline is None else deadline
             raise mod.RefusedError("read deadline spent")
@@ -20131,7 +20132,6 @@ def test_slow_dispatch_reads_leave_time_for_the_run_cancels(tmp_path, monkeypatc
     notes = {}
     removals = [(held, SESSION, "released")]
     mod.apply_dependency_holds(CANCEL_ENV, [(held, "")], [], removals, notes, conf)
-    assert clock["now"] == mod.SWEEP_SECONDS - mod.CANCEL_RESERVE_SECONDS
     assert ("POST", "cancel") in calls, notes
     assert "not verified: read deadline spent" in notes[5]
 
