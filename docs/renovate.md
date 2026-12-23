@@ -1,0 +1,234 @@
+<!--
+SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+SPDX-License-Identifier: EUPL-1.2
+-->
+
+# Renovate presets
+
+[Horistes](../README.md) · [Workflows](../README.md#workflows) · [Actions](../README.md#actions) · [Updates](../README.md#updates)
+
+## Updates
+
+Newer releases are proposed by Renovate (the update bot; the English verb)
+from `renovate.json` and the preset it extends, `default.json`
+([ADR-0019](adr/0019-update-proposals-from-renovate-configured-here.md),
+[ADR-0020](adr/0020-shared-update-bot-values-as-a-preset.md),
+[ADR-0036](adr/0036-the-update-bot-moves-pinned-release-tools-and-checksums.md)).
+A proposal waits three days after the release, with exceptions for known
+vulnerability fixes, own releases and container image digest updates; forks of
+outside projects keep three days. It is never merged by the bot and has to pass
+the gate like any other pull request.
+
+| Read by the bot | Where | How it finds the release |
+| :--- | :--- | :--- |
+| outside actions | `.github/workflows/` | the commit and the release in the comment behind it |
+| tools of the gate | `requirements/tools.txt` | the compile command in the header of the file, which it reruns |
+| the licence tool's image | `.github/workflows/licence.yml` | the comment `# release X.Y.Z` on the line above `uses:` and the digest in it |
+| actionlint and gitleaks | `.github/workflows/ci.yml` and `Makefile` | the release tag in `*_VERSION`, and the checksum from the release's checksum file into `*_SHA256` |
+| OSV-Scanner | `.github/workflows/osv-scan.yml` | the release tag in `OSV_SCANNER_VERSION` and the amd64 binary's checksum in `OSV_SCANNER_SHA256` |
+
+Not read: the files the Praetor engine writes (`.devcontainer/` among them)
+and the machine of a job.
+
+`make requirements` recompiles the tool pins by hand with the same command.
+Keep the header and the comment above the image line: `tests/test_update_bot.py`
+fails when the bot could no longer read one of them.
+`.github/workflows/image-age.yml` bounds the licence tool's image age weekly
+against Docker Hub ([ADR-0035](adr/0035-a-weekly-job-bounds-the-licence-tool-image-age.md)).
+`.github/workflows/codeql.yml` runs CodeQL on the workflows and the Python tools
+and reports to the forge's code scanning ([ADR-0043](adr/0043-codeql-reports-to-code-scanning.md)).
+
+### The preset other repositories extend
+
+`default.json` holds what is the same in every repository
+([ADR-0020](adr/0020-shared-update-bot-values-as-a-preset.md)):
+
+| Value | Setting |
+| :--- | :--- |
+| base | `config:recommended` |
+| commits of the bot | carry the sign-off line (`:gitSignOff`) |
+| waiting time after a release | three days; none for a fix of a known vulnerability, own releases, the Praetor engine pin or container image digest updates; forks of outside projects keep three days |
+| update batching | non-major updates (including pin updates) share one batch per manager and are proposed at any time; a repository rule that names its own group keeps its own branch; a rule with a templated group name such as `{{manager}} tooling` sets its own `groupSlug`. A major update and an own release stay their own proposals; a vulnerability fix stays its own proposal (`batch_problems`, `schedule_problems`, `consumer_group_problems`, `templated_group_slug_problems`, `test_planted_batch_f_vulnerability_group_is_refused`, and `test_a_vulnerability_fix_skips_the_waiting_time` in `tests/test_update_bot.py`; [ADR-0099](adr/0099-non-major-updates-wait-for-a-weekly-batch-per-manager.md), [ADR-0127](adr/0127-non-major-batches-carry-no-schedule.md)). |
+| merge by the bot | never |
+| after a Go module update | `go mod tidy` (`gomodTidy`) |
+| pull request body | Shared preset: `prHeader` adds a neutral description and checklist that names no command (`neutral_header_problems` in `tests/test_update_bot.py`; [ADR-0121](adr/0121-the-shared-update-header-names-no-command.md)). This repository sets its own `prHeader` in `renovate.json` so the header matches `.github/pull_request_template.md` (`pr_header_problems`). Every box stays unticked; every heading carries text beyond blanks and HTML comments. |
+| the machine a job runs on | not proposed |
+
+Own releases skip the waiting time; forks of outside projects keep three days
+([ADR-0054](adr/0054-own-releases-skip-the-waiting-time.md)). The Praetor
+engine pin on the `git-refs` datasource skips the waiting time as well, because
+`git-refs` supplies no release timestamp
+([ADR-0132](adr/0132-the-engine-pin-skips-the-waiting-time.md)). Other
+`git-refs` packages keep the three-day hold. A digest
+update of a container image skips the waiting time too, because a re-pushed tag
+restarts it; version updates of outside images keep three days, and the last
+package rule keeps fork image digests at three days
+([ADR-0078](adr/0078-docker-digest-updates-wait-for-no-release-age.md)).
+Version updates of outside images on GHCR, Quay, ECR, or other registries
+other than Docker Hub carry no release timestamp in Renovate; they stay pending
+under the default `timestamp-required` behaviour until a person requests them
+on the Dependency Dashboard ([ADR-0117](adr/0117-undated-images-outside-docker-hub-keep-the-waiting-time.md)).
+Fork image digests still keep three days through the last package rule.
+The digest rule adds a `prBodyNotes` explanation to the proposal.
+
+#### Vulnerability fixes
+
+A fix of a known vulnerability skips the waiting time
+([ADR-0050](adr/0050-a-vulnerability-fix-skips-the-waiting-time.md)) and is
+rebased as soon as it falls behind its base branch, so it also lands where the
+default branch demands linear history
+([ADR-0061](adr/0061-a-vulnerability-fix-is-rebased-when-behind.md)).
+Renovate learns of the vulnerability from the OSV database
+(`osvVulnerabilityAlerts`) and, where the repository has Dependabot alerts on,
+from the forge (`vulnerabilityAlerts`). For the Go standard library it reads the
+`toolchain` line of `go.mod`, not the `go` line: a Go repository without a
+`toolchain` line receives a standard-library fix only after the waiting time.
+For a Go module a fix found in the OSV database may move the required version
+itself (`gomod` `vulnerabilityAlerts.rangeStrategy` `auto`), since `go.mod`
+holds no locked version and the default `update-lockfile` drops a fix of a
+pseudo-version requirement
+([ADR-0120](adr/0120-a-go-vulnerability-fix-may-move-the-required-version.md)).
+A fix from the forge's Dependabot alerts is built from the top-level block:
+the Go setting does not reach it, and it keeps `update-lockfile`. Renovate's
+validator warns about the Go setting; the preset check below takes it out
+first.
+
+After a Go module update Renovate runs `go mod tidy` (`postUpdateOptions`,
+[ADR-0051](adr/0051-a-go-module-update-is-tidied.md)), so the proposal
+carries every module hash the build needs.
+
+#### Archive pins
+
+The preset also reads archive pins for `CARGO_DENY`, `CARGO_SEMVER_CHECKS`,
+`GITLEAKS`, `GOLANGCI_LINT`, `TRIVY` and `CARGO_MUTANTS` in
+`.github/workflows/*.yml`, `.github/workflows/*.yaml` and any
+`tool-versions.env` ([ADR-0131](adr/0131-the-preset-reads-tool-pins-with-digests.md)).
+Use a numeric `X.Y.Z` without a leading `v`. The next line after any
+full-line `#` comments must give the same tool's SHA-256 checksum as 64 hex
+digits. Both `:` and `=` work, with or without quotes. Either line can end
+with a comment. Leave a space or tab before `#`.
+
+Use `<TOOL>_SHA256`, `<TOOL>_SHA256_<PLATFORM>` or `<TOOL>_<PLATFORM>_SHA256`.
+Start the platform name with `LINUX`, `MACOS`, `DARWIN` or `WINDOWS`.
+You can append `X64`, `X86_64`, `AMD64`, `ARM64`, `AARCH64`, `GNU`, `MUSL`
+or `MSVC`. Separate each part with an underscore.
+
+```text
+  CARGO_DENY_VERSION: "0.20.2"
+  CARGO_DENY_SHA256_LINUX: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+
+GITLEAKS_VERSION=8.20.0
+# Linux archive
+GITLEAKS_LINUX_X64_SHA256=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
+```
+
+Renovate updates every occurrence of the version in the matched lines.
+This keeps a URL in a `# sha256-of:` comment in sync with the pin.
+It also rewrites any other comment there that contains the version, so keep
+version history out of these lines.
+If one file pins the same tool twice, put a blank line or a comment line
+between the two pairs. Without it Renovate reads only the first pair.
+Your repository's regenerate workflow must recompute the archive digests
+for every platform on the proposal.
+Without that workflow the old digests remain and the checksum check fails.
+An image digest such as `TRIVY_IMAGE_SHA256` does not qualify.
+
+If you set `enabledManagers`, include `custom.regex`. Renovate appends your
+`customManagers` to the preset's list, so remove any local manager that
+reads the same line. Keep managers for other formats, such as the
+`v`-prefixed tags in this repository's workflows.
+
+#### Extending the preset
+
+A repository extends the preset by reference and keeps its own settings
+in `renovate.json`.
+
+```json
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["github><owner>/<this repository>"]
+}
+```
+
+Without a file name Renovate reads `default.json` of the named repository;
+in this family the reference is `github>plurano/horistes`. This
+repository's own `renovate.json` extends the preset the same way and repeats
+none of its values.
+
+- As the repository is public, any repository can extend the preset
+  ([ADR-0024](adr/0024-public-before-the-first-release.md)).
+- From the first release on, a consumer names the release
+  (`github><owner>/<this repository>#<release tag>`) and adds
+  `renovate-config` to its `enabledManagers`: Renovate then proposes the
+  next release of the preset like any other update. A reference without a
+  release follows the default branch.
+- A repository that lints with REUSE names the configuration in its
+  `REUSE.toml`, because JSON carries no comment for a header:
+
+  ```toml
+  [[annotations]]
+  path = ["renovate.json"]
+  precedence = "aggregate"
+  SPDX-FileCopyrightText = "<year> <holder>"
+  SPDX-License-Identifier = "<licence of the repository>"
+  ```
+
+  If the repository already has an `aggregate` table for files without a
+  header, add `"renovate.json"` to its `path` list instead.
+
+### The preset for a repository under settings sync
+
+`settings-sync.json` is for a repository that holds its Rust toolchain file
+equal to a source in another repository and compares it in its gate
+([ADR-0021](adr/0021-settings-sync-preset-switches-the-toolchain-manager-off.md)).
+There a toolchain proposal of the bot changes the copy and can never pass, so
+the preset switches the manager `rust-toolchain` off and does nothing else.
+Such a repository names both presets:
+
+```json
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "github><owner>/<this repository>",
+    "github><owner>/<this repository>:settings-sync"
+  ]
+}
+```
+
+- A repository that cannot extend the preset yet (see above) writes the one
+  key into its own file, in the same form as the preset holds it:
+  `"rust-toolchain": { "enabled": false }`.
+- A repository that names its managers in `enabledManagers` and leaves
+  `rust-toolchain` out needs neither.
+- A repository that owns its toolchain file does not extend this preset: it
+  would receive no toolchain proposal, and nothing reports that.
+
+#### Validating a changed preset
+
+Check a changed preset before it is merged, with the validator that ships in
+the Renovate image. The validator warns about the Go block of `default.json`
+that Renovate applies
+([ADR-0120](adr/0120-a-go-vulnerability-fix-may-move-the-required-version.md)),
+and any warning makes it exit 1. The check therefore takes the block out when
+it holds exactly the reviewed value, which `tests/test_update_bot.py` pins,
+and validates the rest:
+
+```sh
+d=$(mktemp -d) && chmod 755 "$d" &&
+  jq 'if .gomod.vulnerabilityAlerts == {"rangeStrategy": "auto"}
+      then del(.gomod.vulnerabilityAlerts) else . end' \
+    default.json >"$d/default.json" &&
+  cp settings-sync.json renovate.json "$d/" &&
+  docker run --rm --network=none -v "$d:/data:ro" -w /data \
+    --entrypoint renovate-config-validator renovate/renovate:<release> \
+    --strict --no-global default.json settings-sync.json renovate.json
+```
+
+`--no-global` makes it read the files as repository configuration. Each step
+runs only when the one before succeeded: `jq` writes the first document of a
+file before it fails on trailing text, and the check must not validate that
+part alone. A Go block with any other value reaches the validator and fails
+the check. The planted
+files `tests/fixtures/update-bot/planted-preset.json` and
+`tests/fixtures/update-bot/planted-settings-sync.json` must each fail the
+same command in place of the file they plant.
