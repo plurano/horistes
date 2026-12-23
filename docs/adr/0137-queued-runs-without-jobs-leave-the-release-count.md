@@ -44,8 +44,10 @@ that page is full, more runs may follow, so no run leaves the count.
 
 ## Consequences
 
-A draft is released although a run without jobs stays in the queue. The train
-does not cancel that run. The summary names each run that left the count.
+A draft is released although a run without jobs stays in the queue. Leaving the
+count does not cancel the run; runs on the head of a held draft still follow
+[ADR-0106](0106-the-train-cancels-queued-runs-on-a-held-draft.md). The summary
+names each run that left the count.
 
 The [train tests](../../tests/test_merge_train.py) cover each event, a run with
 a job, a run that was re-run, and unusable answers to both reads.
