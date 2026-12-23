@@ -7616,7 +7616,10 @@ def test_artifact_list_bad_download_url_stays_on_pull(tmp_path, download_url):
 
 
 def assert_download_refused(tmp_path, forge, reason):
-    """The sweep refuses pull request 1 for this reason and still reaches the next repository."""
+    """The sweep refuses pull request 1 for this reason and still reaches the next repository.
+
+    Returns everything the sweep wrote, for a check on what it must not show.
+    """
     forge.install(9, "other", b=[repository(pull(2, "BLOCKED", labels=("hold",)))])
     done, summary = train(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
@@ -7626,6 +7629,7 @@ def assert_download_refused(tmp_path, forge, reason):
     assert reason in note
     assert "### other/b:" in summary
     assert "| #2 | BLOCKED |" in summary
+    return summary + done.stdout + done.stderr
 
 
 @pytest.mark.parametrize(
@@ -7716,7 +7720,7 @@ def test_long_download_address_keeps_the_reason_in_the_note(tmp_path, fault, rea
         forge.rest_faults[ARCHIVE_ROUTE] = [(200, fault)]
     else:
         forge.artifact_redirect_locations[101] = fault
-    assert_download_refused(tmp_path, forge, reason)
+    assert "zip?" not in assert_download_refused(tmp_path, forge, reason)
 
 
 @pytest.mark.parametrize(
@@ -7732,10 +7736,7 @@ def test_storage_refusal_names_the_reason_and_no_signed_address(tmp_path, locati
     """Planted: a storage refusal showed the signed address instead of the reason."""
     forge = producer_forge(".github/workflows/regenerate.yml")
     forge.artifact_redirect_locations[101] = f"{location}?sig=" + "secret" * 50
-    done, summary = train(tmp_path, forge)
-    assert done.returncode == 0, done.stdout + done.stderr
-    assert reason in summary
-    assert "secret" not in summary + done.stdout + done.stderr
+    assert "secret" not in assert_download_refused(tmp_path, forge, reason)
 
 
 def refused_files_forge(state):
