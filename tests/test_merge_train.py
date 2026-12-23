@@ -15966,7 +15966,7 @@ FAULT_SCENARIOS = {
     **dict.fromkeys(
         ("Draft", f"{ADD_LABEL_ROUTE} [apply_dependency_holds]"), dependency_hold_fault_forge
     ),
-    **dict.fromkeys(("Ready", f"{REMOVE_LABEL_ROUTE} [apply_hold_removals]"), HELD_DRAFT_SCENARIO),
+    **dict.fromkeys(("Ready", f"{REMOVE_LABEL_ROUTE} [remove_release_label]"), HELD_DRAFT_SCENARIO),
     **dict.fromkeys(
         (RUNS_ROUTE, f"{RUN_ROUTE} [cancel_run]", CANCEL_ROUTE, PULL_ROUTE),
         held_draft_runs_fault_forge,
@@ -19507,6 +19507,7 @@ def test_stale_dispatch_pressure(tmp_path, age, jobs, ready, reads):
     assert sum(w[0] == "ready" for w in forge.writes) == ready
     assert forge.jobs_calls == reads
     assert summary.count("stale queued dispatch 601") == ready
+    assert f"| 1 | 0 | {ready} | 0 |" in summary
     assert forge.runs[0]["status"] == "queued"
 
 
@@ -19524,6 +19525,8 @@ def test_dispatch_pressure_boundary(tmp_path, monkeypatch):
     assert mod.stale_dispatch(run, NOW)
     for fields in (
         {"id": True},
+        {"run_attempt": True},
+        {"run_attempt": 1.0},
         {"run_attempt": 2},
         {"updated_at": (NOW - timedelta(hours=6)).isoformat()},
         {"updated_at": "bad"},
@@ -19540,6 +19543,7 @@ def test_dispatch_pressure_boundary(tmp_path, monkeypatch):
         {},
         {"total_count": 1, "jobs": []},
         {"total_count": False, "jobs": []},
+        {"total_count": 0.0, "jobs": []},
         {"total_count": 0},
     ],
 )
@@ -19564,3 +19568,29 @@ def test_dispatch_pressure_read_error(tmp_path, monkeypatch, status):
             mod.dispatch_without_jobs(CANCEL_ENV, 601)
     else:
         assert not mod.dispatch_without_jobs(CANCEL_ENV, 601)
+
+
+@pytest.mark.parametrize("payload", [b"{", b"\xff"])
+def test_dispatch_pressure_malformed_page(tmp_path, monkeypatch, payload):
+    """Undecodable optional job evidence keeps the slot occupied."""
+    mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "read_job_page", lambda *_: json.loads(payload.decode()))
+    assert not mod.dispatch_without_jobs(CANCEL_ENV, 601)
+
+
+def test_dispatch_pressure_partial_release(tmp_path, monkeypatch):
+    """A refused label deletion reports the completed READY and its evidence."""
+    mod = load_train(tmp_path, monkeypatch)
+    diagnostic = "stale queued dispatch 601 has no jobs"
+    monkeypatch.setattr(mod, "queued_run_count", lambda *_: (0, diagnostic))
+    monkeypatch.setattr(mod, "graphql", lambda *_: None)
+
+    def refuse(*_args):
+        raise mod.RefusedError("HTTP 403")
+
+    monkeypatch.setattr(mod, "call", refuse)
+    removals = [({"number": 5, "id": "PR_5"}, SESSION, "released from the session hold")]
+    drafts = {5}
+    with pytest.raises(mod.RefusedError, match=f"PR 5 marked ready, {diagnostic}: HTTP 403"):
+        mod.apply_hold_removals(CANCEL_ENV, removals, {5: {SESSION}}, drafts, {}, {})
+    assert not drafts

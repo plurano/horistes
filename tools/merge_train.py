@@ -1508,13 +1508,18 @@ def budget_spent(started):
     return started is not None and over_budget(started)
 
 
+def dispatch_integer(value):
+    """JSON booleans cannot prove a dispatch attempt, run ID or job count."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 def stale_dispatch(run, now):
     """Only probe unchanged first-attempt dispatches after six hours in the queue."""
     if run.get("event") != "workflow_dispatch" or run.get("status") != "queued":
         return False
-    if type(run.get("run_attempt")) is not int or run["run_attempt"] != 1:
+    if not dispatch_integer(run.get("run_attempt")) or run["run_attempt"] != 1:
         return False
-    if type(run.get("id")) is not int or run["id"] <= 0:
+    if not dispatch_integer(run.get("id")) or run["id"] <= 0:
         return False
     try:
         created = datetime.fromisoformat(run.get("created_at"))
@@ -1528,6 +1533,8 @@ def dispatch_without_jobs(env, run_id):
     """Missing, inconsistent or refused job evidence still consumes a slot."""
     try:
         result = read_job_page(env, run_id)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return False
     except RefusedError as err:
         if not run_read_refused(err):
             raise
@@ -1535,7 +1542,7 @@ def dispatch_without_jobs(env, run_id):
     if not isinstance(result, dict):
         return False
     count = result.get("total_count")
-    return type(count) is int and count == 0 and result.get("jobs") == []
+    return dispatch_integer(count) and count == 0 and result.get("jobs") == []
 
 
 def queued_run_count(env, started):
@@ -1573,45 +1580,59 @@ def release_wait(queued, readied, batch):
     return ""
 
 
+def remove_release_label(env, number, label, diagnostic):
+    """Preserve evidence for a successful READY even if removing its label fails."""
+    api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
+    name = urllib.parse.quote(label, safe="")
+    try:
+        call(f"{api}/issues/{number}/labels/{name}", env["TRAIN_TOKEN"], "DELETE")
+    except RefusedError as err:
+        if "HTTP 404" in str(err):
+            return
+        if diagnostic:
+            add_refusal_context(err, f"PR {number} marked ready, {diagnostic}")
+        raise
+
+
 def apply_hold_removals(env, removals, remaining, drafts, changes, conf):
     """Release holds within the repository's ready_batch budget."""
-    api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
     conf = conf or {}
     batch = conf.get("ready_batch", 1)
     queued = None
     readied = 0
     for pull, label, note in removals:
         number = pull["number"]
+        diagnostic = ""
         would_ready = number in drafts and not (remaining[number] - {label}) & HOLD_LABELS
         if would_ready:
             started = conf.get("sweep_started")
             if queued is None:
                 queued = queued_run_count(env, started)
-                if (
-                    queued[0] is not None
-                    and queued[1]
-                    and not queued[1].startswith(QUEUE_UNREAD_NOTE)
-                ):
-                    changes.setdefault(number, []).append(queued[1])
+                if queued[0] is not None and not queued[1].startswith(QUEUE_UNREAD_NOTE):
+                    diagnostic = queued[1]
             # Checked again before every READY write: the queue read or earlier writes may spend it.
             spent = budget_spent(started)
             wait = RELEASE_BUDGET_NOTE if spent else release_wait(queued, readied, batch)
             if wait:
                 changes.setdefault(number, []).append(wait)
+                if diagnostic:
+                    changes[number].append(diagnostic)
                 continue
-            graphql(env, READY, {"id": pull["id"]})
+            try:
+                graphql(env, READY, {"id": pull["id"]})
+            except RefusedError as err:
+                if diagnostic:
+                    add_refusal_context(err, diagnostic)
+                raise
             drafts.remove(number)
             readied += 1
             if queued[1].startswith(QUEUE_UNREAD_NOTE):
                 changes.setdefault(number, []).append(queued[1])
         remaining[number].discard(label)
-        name = urllib.parse.quote(label, safe="")
-        try:
-            call(f"{api}/issues/{number}/labels/{name}", env["TRAIN_TOKEN"], "DELETE")
-        except RefusedError as err:
-            if "HTTP 404" not in str(err):
-                raise
+        remove_release_label(env, number, label, diagnostic)
         changes.setdefault(number, []).append(note)
+        if diagnostic:
+            changes[number].append(diagnostic)
 
 
 def head_runs(env, sha, started):
