@@ -31,6 +31,9 @@ Not read: the files the Praetor engine writes (`.devcontainer/` among them)
 and the machine of a job.
 
 `make requirements` recompiles the tool pins by hand with the same command.
+An OSV-Scanner update fails `tests/test_osv_claims.py` until the upstream files
+that `tools/osv_*.py` cites are read again
+([ADR-0136](adr/0136-a-scanner-update-waits-for-the-cited-facts.md)).
 Keep the header and the comment above the image line: `tests/test_update_bot.py`
 fails when the bot could no longer read one of them.
 `.github/workflows/image-age.yml` bounds the licence tool's image age weekly
