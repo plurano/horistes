@@ -121,11 +121,13 @@ second token for that repository carries `issues: write` alone.
 When a hold releases drafts, `ready_batch` (default 1, whole number 1–100)
 caps the `READY` writes in a repository per sweep to `ready_batch` minus the
 repository's queued workflow runs. A first-attempt manual dispatch idle for
-more than six hours stops counting only when the jobs API confirms zero jobs.
-When that read fails, the run still counts and the sweep goes on. The train
-reads the jobs one run at a time, and only while a release has no free slot and
-the runs left to read could still open one. The summary names each run
-that left the count or whose jobs could not be read, also when the repository is
+more than six hours stops counting only when the jobs API confirms zero jobs and
+a fresh read of the run shows that nobody re-ran it. When one of these reads
+fails, the run still counts and the sweep goes on. The train checks one run at a
+time, and only while a release has no free slot and the runs left to check could
+still open one. These reads end five minutes before the sweep budget does, which
+leaves that time for the run cancels on held drafts. The summary names each run
+that left the count or could not be verified, also when the repository is
 refused later in the sweep. This accounting step never cancels
 a run. The separate cancellation rule still applies to not-started runs on held
 drafts

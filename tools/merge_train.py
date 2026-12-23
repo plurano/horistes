@@ -97,6 +97,7 @@ NO_CANCEL_RIGHT = "queued runs not cancelled: the installation has not accepted 
 MORE_RUNS_NOTE = f"more runs than {RUN_PAGES} pages read on a held head"
 CANCEL_BUDGET_NOTE = "run cancels stopped: the sweep budget is spent"
 RELEASE_BUDGET_NOTE = "release waits: the sweep budget is spent"
+RELEASE_RESERVE_NOTE = "release waits: the rest of the sweep budget is kept for run cancels"
 NOT_HELD_NOTE = "runs kept: no longer an open held draft on this head"
 QUEUE_UNREAD_NOTE = "released without the queue count"
 RUNS_REFUSED_NOTE = "held draft runs not yet cancelled left alone"
@@ -109,6 +110,9 @@ READ_BACKOFF_SECONDS = 5
 # Gateway answers a read tries again (decision record 0080); a write never is.
 RETRY_CODES = (502, 503, 504)
 SWEEP_SECONDS = 1500
+# Optional dispatch reads end this long before the budget does: the run cancels on held drafts
+# come after them and must not lose their time to them.
+CANCEL_RESERVE_SECONDS = 300
 # Leave time for later repositories even when many foreign producers are slow to read.
 PRODUCER_READ_SECONDS = 120
 MAX_PAGES = 20
@@ -1406,11 +1410,11 @@ def advance(env, conf, repo, rows, notes, check_retry=None):
         notes[pull["number"]] = "conflicts with the default branch"
 
 
-def read_job_page(env, run_id):
+def read_job_page(env, run_id, deadline=None):
     """First page of job evidence, including the total across all pages."""
     api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
     url = f"{api}/actions/runs/{run_id}/jobs?per_page=100"
-    return call(url, env["TRAIN_TOKEN"], "GET")
+    return call(url, env["TRAIN_TOKEN"], "GET", deadline=deadline)
 
 
 def run_jobs(env, run_id):
@@ -1540,10 +1544,27 @@ def stale_dispatch(run, now):
         return False
 
 
-def dispatch_without_jobs(env, run_id):
+def dispatch_deadline(started):
+    """When the optional dispatch reads end; None for a sweep that records no start."""
+    return None if started is None else started + SWEEP_SECONDS - CANCEL_RESERVE_SECONDS
+
+
+def unchanged_dispatch(env, run_id, deadline=None):
+    """Whether a fresh read still shows the run as a stale dispatch.
+
+    A re-run keeps the run's id, so an empty jobs page can belong to an attempt newer than the
+    one listed.
+    """
+    url = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/actions/runs/{run_id}"
+    with refuse_garbled(f"run {run_id}"):
+        run = call(url, env["TRAIN_TOKEN"], "GET", deadline=deadline)
+    return stale_dispatch(run, datetime.now(UTC)) and run["id"] == run_id
+
+
+def dispatch_without_jobs(env, run_id, deadline=None):
     """Whether the jobs page proves the run empty; missing or inconsistent evidence does not."""
     with refuse_garbled(f"jobs of run {run_id}"):
-        result = read_job_page(env, run_id)
+        result = read_job_page(env, run_id, deadline)
     if not isinstance(result, dict):
         return False
     count = result.get("total_count")
@@ -1582,36 +1603,42 @@ def read_release_queue(env, started):
     return ReleaseQueue(count, stale=stale)
 
 
-def check_dispatch(env, queue, run_id):
+def check_dispatch(env, queue, run_id, deadline=None):
     """Take one stale dispatch out of the count when its jobs page proves it empty.
 
-    The jobs read is optional evidence: a refused, failed or undecodable answer leaves the run
-    counted and names it, and the sweep goes on.
+    The run is read again after its jobs, so a re-run since the listing still counts. Both reads
+    are optional evidence: a refused, failed or undecodable answer leaves the run counted and
+    names it, and the sweep goes on.
     """
     try:
-        if dispatch_without_jobs(env, run_id):
+        if dispatch_without_jobs(env, run_id, deadline) and unchanged_dispatch(
+            env, run_id, deadline
+        ):
             queue.count -= 1
             queue.evidence.append(f"stale queued dispatch {run_id} has no jobs")
     except RefusedError as err:
-        why = str(err).splitlines()[0]
-        queue.evidence.append(f"stale queued dispatch {run_id} still counts, jobs unread: {why}")
+        queue.evidence.append(f"stale queued dispatch {run_id} still counts, not verified: {err}")
 
 
 def release_wait(env, queue, started, readied, batch):
     """Why the next release waits this sweep; empty when it goes ahead.
 
     Jobs are read one dispatch at a time, only while the batch is full and the dispatches left
-    could still open a slot. A release with a free slot therefore needs no jobs read.
+    could still open a slot. A release with a free slot therefore needs no jobs read. The reads
+    end CANCEL_RESERVE_SECONDS before the budget, so they cannot use up the time for run cancels.
     """
     if queue.count is None:
         return queue.note
+    deadline = dispatch_deadline(started)
     for run_id in list(queue.stale):
         if not 0 < queue.count + readied + 1 - batch <= len(queue.stale):
             break
         if budget_spent(started):
             return RELEASE_BUDGET_NOTE
+        if deadline is not None and time.monotonic() >= deadline:
+            return RELEASE_RESERVE_NOTE
         queue.stale.remove(run_id)
-        check_dispatch(env, queue, run_id)
+        check_dispatch(env, queue, run_id, deadline)
     if readied >= max(0, batch - queue.count):
         return f"release waits: ready batch full ({readied} of {batch}, {queue.count} runs queued)"
     return ""

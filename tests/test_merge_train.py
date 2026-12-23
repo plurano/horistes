@@ -1155,7 +1155,7 @@ class Forge:
             if run.get("repo", "fleet/app") == full and run.get("id") == run_id:
                 attempt = self.run_attempts.get(run_id, run.get("run_attempt", 1))
                 status = self.run_starts.get(run_id, run["status"])
-                return 200, {"id": run_id, "status": status, "run_attempt": attempt}
+                return 200, {**run, "id": run_id, "status": status, "run_attempt": attempt}
         return 404, {"message": "Not Found"}
 
     def _open_nodes(self, full: str) -> list[dict]:
@@ -16112,6 +16112,13 @@ def held_draft_runs_fault_forge():
     return forge
 
 
+def stale_dispatch_fault_forge():
+    """A stale dispatch takes the one slot of a held draft's release."""
+    forge = HELD_DRAFT_SCENARIO()
+    forge.runs = [stale_run()]
+    return forge
+
+
 def window_held_fault_forge():
     """A held draft past the 100 oldest open pull requests has one queued run."""
     held = pull(101, "BLOCKED", headRefName="renovate/late", isDraft=True, labels=(SESSION,))
@@ -16208,6 +16215,7 @@ FAULT_SCENARIOS = {
         (RUNS_ROUTE, f"{RUN_ROUTE} [cancel_run]", CANCEL_ROUTE, PULL_ROUTE),
         held_draft_runs_fault_forge,
     ),
+    f"{RUN_ROUTE} [unchanged_dispatch]": stale_dispatch_fault_forge,
     ISSUES_ROUTE: window_held_fault_forge,
     "Dequeue": functools.partial(pull_fault_forge, queue=True, isInMergeQueue=True),
     "Disarm": functools.partial(
@@ -16433,6 +16441,13 @@ FAULT_NOTES = {
     COMPARE_ROUTE: ("BEHIND", "held for retry: history unreadable: "),
     PERMISSION_ROUTE: ("CLEAN", "review body: cannot read the right of maintainer: "),
     f"{RUN_ROUTE} [artifact_producer]": ("BLOCKED", "generated files refused: artifact 101: "),
+    f"{RUN_ROUTE} [unchanged_dispatch]": (
+        "CLEAN",
+        (
+            "release waits: ready batch full (0 of 1, 1 runs queued); "
+            "stale queued dispatch 601 still counts, not verified: "
+        ),
+    ),
     **dict.fromkeys(
         (ARTIFACTS_ROUTE, ARCHIVE_ROUTE, STORAGE_ROUTE, FILE_CONTENTS_ROUTE),
         ("BLOCKED", "generated files refused: "),
@@ -19794,7 +19809,7 @@ def test_dispatch_pressure_boundary(tmp_path, monkeypatch):
 def test_unproven_empty_jobs_keep_pressure(tmp_path, monkeypatch, response):
     """An incomplete result never grants an extra ready write."""
     mod = load_train(tmp_path, monkeypatch)
-    monkeypatch.setattr(mod, "call", lambda *_args: response)
+    monkeypatch.setattr(mod, "call", lambda *_args, **_kwargs: response)
     assert not mod.dispatch_without_jobs(CANCEL_ENV, 601)
 
 
@@ -19845,7 +19860,7 @@ def test_dispatch_pressure_read_error(tmp_path, monkeypatch, failure):
     monkeypatch.setattr(mod, "read_job_page", fail)
     count, wait, [note] = first_release(mod)
     assert (count, wait) == (1, "release waits: ready batch full (0 of 1, 1 runs queued)")
-    assert note.startswith("stale queued dispatch 601 still counts, jobs unread: ")
+    assert note.startswith("stale queued dispatch 601 still counts, not verified: ")
 
 
 @pytest.mark.parametrize(
@@ -19897,6 +19912,7 @@ def test_full_page_without_a_usable_total_keeps_every_run(
     answer = {"total_count": total, "workflow_runs": runs}
     monkeypatch.setattr(mod, "read_runs", lambda *_: answer)
     monkeypatch.setattr(mod, "read_job_page", lambda *_: {"total_count": 0, "jobs": []})
+    monkeypatch.setattr(mod, "unchanged_dispatch", lambda *_: True)
     count, wait, evidence = first_release(mod)
     assert (count, len(evidence)) == (listed - reads, reads)
     assert (not wait) == bool(reads)
@@ -19913,7 +19929,7 @@ def test_failed_jobs_read_does_not_stop_the_sweep(tmp_path, status):
     assert done.returncode == 0, done.stdout + done.stderr
     assert [write[0] for write in forge.writes] == ["merge"]
     assert "release waits: ready batch full (0 of 1, 1 runs queued)" in summary
-    assert "stale queued dispatch 601 still counts, jobs unread: GET " in summary
+    assert "stale queued dispatch 601 still counts, not verified: GET " in summary
     assert f"HTTP {status}" in summary
 
 
@@ -19933,11 +19949,12 @@ def test_jobs_are_read_only_when_a_slot_can_open(tmp_path, monkeypatch, batch, r
     monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": [*others, stale_run()]})
     seen = []
 
-    def page(_env, run_id):
+    def page(_env, run_id, _deadline):
         seen.append(run_id)
         return {"total_count": 0, "jobs": []}
 
     monkeypatch.setattr(mod, "read_job_page", page)
+    monkeypatch.setattr(mod, "unchanged_dispatch", lambda *_: True)
     assert first_release(mod, batch=batch) == expected
     assert seen == reads
 
@@ -19960,11 +19977,12 @@ def test_jobs_are_read_release_by_release(tmp_path, monkeypatch):
     monkeypatch.setattr(mod, "graphql", lambda *args: order.append(args[2]["id"]))
     monkeypatch.setattr(mod, "call", lambda *_: None)
 
-    def page(_env, run_id):
+    def page(_env, run_id, _deadline):
         order.append(run_id)
         return {"total_count": 0, "jobs": []}
 
     monkeypatch.setattr(mod, "read_job_page", page)
+    monkeypatch.setattr(mod, "unchanged_dispatch", lambda *_: True)
     changes, drafts = release_drafts(mod, (4, 5, 6), {"ready_batch": 4})
     assert order == ["PR_4", 601, "PR_5", 602, "PR_6"]
     assert changes == {
@@ -19997,13 +20015,14 @@ def test_budget_spent_between_two_jobs_reads_stops_the_second(tmp_path, monkeypa
     spent = iter([False, False])
     seen = []
 
-    def page(_env, run_id):
+    def page(_env, run_id, _deadline):
         seen.append(run_id)
         return {"total_count": 0, "jobs": []}
 
     monkeypatch.setattr(mod, "budget_spent", lambda _started: next(spent, True))
     monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": runs})
     monkeypatch.setattr(mod, "read_job_page", page)
+    monkeypatch.setattr(mod, "unchanged_dispatch", lambda *_: True)
     evidence = ["stale queued dispatch 601 has no jobs"]
     assert first_release(mod, 0.0) == (1, mod.RELEASE_BUDGET_NOTE, evidence)
     assert seen == [601]
@@ -20029,6 +20048,111 @@ def test_refusal_after_a_release_names_the_dispatch(tmp_path, fault):
     assert done.returncode == 1
     [refusal] = [line for line in summary.splitlines() if line.startswith("- fleet/app: ")]
     assert "stale queued dispatch 601 has no jobs" in refusal
+
+
+def test_rerun_after_the_listing_keeps_its_slot(tmp_path):
+    """Planted: a dispatch is re-run after the queue was listed; its new attempt has no jobs yet."""
+    held = pull(1, "BLOCKED", headRefName="renovate/a", isDraft=True, labels=(SESSION,))
+    forge = Forge(repository(held, rules=LINEAR))
+    forge.runs = [stale_run()]
+    forge.run_attempts[601] = 2
+    done, summary = train(tmp_path, forge, session_authors="lusoris", ready_batch="1")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (forge.jobs_calls, forge.run_reads, forge.writes) == ([601], [601], [])
+    assert "release waits: ready batch full (0 of 1, 1 runs queued)" in summary
+
+
+@pytest.mark.parametrize(
+    ("fresh", "counted"),
+    [
+        ({}, 0),
+        ({"run_attempt": 2}, 1),
+        ({"updated_at": YOUNG}, 1),
+        ({"status": "in_progress"}, 1),
+        ({"id": 602}, 1),
+        (None, 1),
+        ([], 1),
+    ],
+    ids=["unchanged", "re-run", "touched", "started", "other-run", "null", "list"],
+)
+def test_only_an_unchanged_dispatch_leaves_the_count(tmp_path, monkeypatch, fresh, counted):
+    """The fresh read must show the same run, still a stale first-attempt dispatch."""
+    mod = load_train(tmp_path, monkeypatch)
+    answer = stale_run() | fresh if isinstance(fresh, dict) else fresh
+    monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": [stale_run()]})
+    monkeypatch.setattr(mod, "read_job_page", lambda *_: {"total_count": 0, "jobs": []})
+    monkeypatch.setattr(mod, "call", lambda *_, **_kw: answer)
+    count, wait, evidence = first_release(mod)
+    assert (count, bool(wait), len(evidence)) == (counted, bool(counted), 1 - counted)
+
+
+@pytest.mark.parametrize("failure", ["HTTP 404", b"{", b"\xff"])
+def test_unread_dispatch_keeps_its_slot(tmp_path, monkeypatch, failure):
+    """A refused or undecodable run read keeps the slot, names the run and raises nothing."""
+    mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": [stale_run()]})
+    monkeypatch.setattr(mod, "read_job_page", lambda *_: {"total_count": 0, "jobs": []})
+
+    def fail(*_args, **_kwargs):
+        if isinstance(failure, bytes):
+            return json.loads(failure.decode())
+        raise mod.RefusedError(failure)
+
+    monkeypatch.setattr(mod, "call", fail)
+    count, wait, [note] = first_release(mod)
+    assert (count, bool(wait)) == (1, True)
+    assert note.startswith("stale queued dispatch 601 still counts, not verified: ")
+
+
+@pytest.mark.parametrize("slow", ["jobs", "601"])
+def test_slow_dispatch_reads_leave_time_for_the_run_cancels(tmp_path, monkeypatch, slow):
+    """Planted: a dispatch read hangs until its deadline; the draft's run is still cancelled."""
+    mod = load_train(tmp_path, monkeypatch)
+    clock = {"now": 100.0}
+    calls = []
+    answer = fake_cancel_call(calls)
+
+    def forge_call(url, token, method="GET", *rest, deadline=None):
+        name = url.rsplit("/", 1)[-1].partition("?")[0]
+        if name == slow:
+            clock["now"] = 9999.0 if deadline is None else deadline
+            raise mod.RefusedError("read deadline spent")
+        if name == "jobs":
+            return {"total_count": 0, "jobs": []}
+        if url.partition("?")[2].startswith("status=queued"):
+            return {"workflow_runs": [stale_run()]}
+        return answer(url, token, method, *rest)
+
+    monkeypatch.setattr(mod, "call", forge_call)
+    monkeypatch.setattr(mod, "time", types.SimpleNamespace(monotonic=lambda: clock["now"]))
+    held = pull(5, "BLOCKED", headRefName="b", isDraft=True, labels=(SESSION,))
+    held |= {"headRefOid": "a" * 40, "isCrossRepository": False}
+    conf = {**CANCEL_CONF, "sweep_started": 0.0, "ready_batch": 1, "dependency": ("b",)}
+    notes = {}
+    removals = [(held, SESSION, "released")]
+    mod.apply_dependency_holds(CANCEL_ENV, [(held, "")], [], removals, notes, conf)
+    assert clock["now"] == mod.SWEEP_SECONDS - mod.CANCEL_RESERVE_SECONDS
+    assert ("POST", "cancel") in calls, notes
+    assert "not verified: read deadline spent" in notes[5]
+
+
+@pytest.mark.parametrize(("early", "reads"), [(0.5, [601]), (0.0, [])], ids=["before", "at"])
+def test_dispatch_reads_stop_where_the_cancel_reserve_starts(tmp_path, monkeypatch, early, reads):
+    """The last moment before the reserve still reads jobs; the reserve itself does not."""
+    mod = load_train(tmp_path, monkeypatch)
+    now = mod.SWEEP_SECONDS - mod.CANCEL_RESERVE_SECONDS - early
+    monkeypatch.setattr(mod, "time", types.SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": [stale_run()]})
+    monkeypatch.setattr(mod, "unchanged_dispatch", lambda *_: True)
+    seen = []
+
+    def page(_env, run_id, _deadline):
+        seen.append(run_id)
+        return {"total_count": 0, "jobs": []}
+
+    monkeypatch.setattr(mod, "read_job_page", page)
+    _, wait, _ = first_release(mod, 0.0)
+    assert (seen, wait) == (reads, "" if reads else mod.RELEASE_RESERVE_NOTE)
 
 
 def test_partial_release_refusal_names_the_completed_ready(tmp_path, monkeypatch):
