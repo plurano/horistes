@@ -7616,7 +7616,10 @@ def test_artifact_list_bad_download_url_stays_on_pull(tmp_path, download_url):
 
 
 def assert_download_refused(tmp_path, forge, reason):
-    """The sweep refuses pull request 1 for this reason and still reaches the next repository."""
+    """The sweep refuses pull request 1 for this reason and still reaches the next repository.
+
+    Returns everything the sweep wrote, for a check on what it must not show.
+    """
     forge.install(9, "other", b=[repository(pull(2, "BLOCKED", labels=("hold",)))])
     done, summary = train(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
@@ -7626,6 +7629,7 @@ def assert_download_refused(tmp_path, forge, reason):
     assert reason in note
     assert "### other/b:" in summary
     assert "| #2 | BLOCKED |" in summary
+    return summary + done.stdout + done.stderr
 
 
 @pytest.mark.parametrize(
@@ -7696,6 +7700,43 @@ def test_unreadable_zip_member_stays_on_pull(tmp_path, offset, value):
     forge.storage[101] = bytes(data)
     assert_download_refused(tmp_path, forge, "unreadable member 'files/notices.txt'")
     assert forge.storage_reads == [101]
+
+
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        pytest.param(b"PK not JSON", "unreadable download answer", id="answer"),
+        pytest.param(b"{}", "expected 302 redirect to storage URL", id="no-redirect"),
+        pytest.param("http://127.0.0.1:x/z", "unreadable storage URL", id="storage-address"),
+        pytest.param("https://127.0.0.1/z", "storage URL scheme 'https' != 'http'", id="scheme"),
+    ],
+)
+def test_long_download_address_keeps_the_reason_in_the_note(tmp_path, fault, reason):
+    """Planted: a long listed address filled the note, so the cut dropped the reason."""
+    forge = producer_forge(".github/workflows/regenerate.yml")
+    (entry,) = next(iter(forge.artifacts.values()))
+    entry["archive_download_url"] += "?" + "a" * 300
+    if isinstance(fault, bytes):
+        forge.rest_faults[ARCHIVE_ROUTE] = [(200, fault)]
+    else:
+        forge.artifact_redirect_locations[101] = fault
+    assert "zip?" not in assert_download_refused(tmp_path, forge, reason)
+
+
+@pytest.mark.parametrize(
+    ("location", "reason"),
+    [
+        pytest.param("/storage/102", "artifact 101 storage: HTTP 404", id="refused"),
+        pytest.param(
+            "http://a..b/z", "artifact 101 storage: unreadable download answer", id="unreadable"
+        ),
+    ],
+)
+def test_storage_refusal_names_the_reason_and_no_signed_address(tmp_path, location, reason):
+    """Planted: a storage refusal showed the signed address instead of the reason."""
+    forge = producer_forge(".github/workflows/regenerate.yml")
+    forge.artifact_redirect_locations[101] = f"{location}?sig=" + "secret" * 50
+    assert "secret" not in assert_download_refused(tmp_path, forge, reason)
 
 
 def refused_files_forge(state):
@@ -7844,7 +7885,7 @@ def test_storage_on_another_host_is_read_without_token(tmp_path, monkeypatch):
 
     monkeypatch.setattr(mod, "call", stub_call)
     env = {**CANCEL_ENV, "GITHUB_API_URL": "https://api.github.com", "TRAIN_TOKEN": "t"}
-    assert mod.download_artifact(env, {"archive_download_url": address}) == b"zip"
+    assert mod.download_artifact(env, {"id": 1, "archive_download_url": address}) == b"zip"
     assert tokens == {address: "t", storage: None}
 
 
@@ -16417,9 +16458,18 @@ def assert_fault_diagnostics(destinations, **expected):
         assert found == expected.get(name, []), (name, found, expected)
 
 
+# A download refusal names its step, never the address.
+DOWNLOAD_FAULT_STEPS = {
+    ARCHIVE_ROUTE: "artifact 101 download",
+    STORAGE_ROUTE: "artifact 101 storage",
+}
+
+
 def fault_reason(key, forge, origin):
     """Reconstruct the HTTP refusal from the last faulted request."""
     method, path = forge.fault_requests[-1]
+    if key in DOWNLOAD_FAULT_STEPS:
+        return f"{DOWNLOAD_FAULT_STEPS[key]}: HTTP 502 {FORGE_FAULT_LINE}"
     reason = f"{method} {origin}{path}: HTTP 502 {FORGE_FAULT_LINE}"
     return f"graphql {key}: {reason}" if path == "/graphql" else reason
 

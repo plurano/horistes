@@ -1995,32 +1995,37 @@ def find_artifact(env, conf, pull):
 
 
 @contextlib.contextmanager
-def refuse_unreadable_download(url):
-    """Refuse a download whose answer or address raises instead of being refused by call()."""
+def refuse_unreadable_download(step, url):
+    """Name the step, never the address, in each refusal of this download request.
+
+    A listed address may be longer than the note, and a storage address is signed.
+    """
     try:
         yield
+    except RefusedError as err:
+        err.args = (f"{step}: {str(err).removeprefix(f'GET {url}: ')}",)
+        raise
     except (ValueError, RecursionError) as err:
-        raise RefusedError(f"GET {url}: unreadable download answer: {err}") from err
+        raise RefusedError(f"{step}: unreadable download answer: {err}") from err
 
 
 def download_artifact(env, art):
     """Download the artifact zip without sending Authorization to the storage URL."""
     url = art["archive_download_url"]
-    with refuse_unreadable_download(url):
+    step = f"artifact {art['id']} download"
+    with refuse_unreadable_download(step, url):
         redirect = call(url, env["TRAIN_TOKEN"], "GET", redirect=False)
     if not isinstance(redirect, Redirect) or not redirect["location"]:
-        raise RefusedError(f"GET {url}: expected 302 redirect to storage URL")
+        raise RefusedError(f"{step}: expected 302 redirect to storage URL")
     storage_url = redirect["location"]
     storage = split_address(storage_url)
     if storage is None:
-        raise RefusedError(f"GET {url}: unreadable storage URL")
+        raise RefusedError(f"{step}: unreadable storage URL")
     expected_scheme = urllib.parse.urlsplit(env["GITHUB_API_URL"]).scheme
     if storage.scheme != expected_scheme:
-        raise RefusedError(
-            f"GET {url}: storage URL scheme {storage.scheme!r} != {expected_scheme!r}"
-        )
+        raise RefusedError(f"{step}: storage URL scheme {storage.scheme!r} != {expected_scheme!r}")
     # A host label the resolver cannot encode raises ValueError only when the request starts.
-    with refuse_unreadable_download(url):
+    with refuse_unreadable_download(f"artifact {art['id']} storage", storage_url):
         return call(storage_url, None, "GET", raw=True)
 
 
