@@ -184,9 +184,11 @@ When a hold releases drafts, `ready_batch` (default 1, whole number 1–100)
 caps the `READY` writes in a repository per sweep to `ready_batch` minus the
 repository's queued workflow runs. A first-attempt manual dispatch idle for
 more than six hours stops counting only when the jobs API confirms zero jobs.
-When that read fails, the run still counts and the sweep goes on; the read is
-skipped when dropping every such run would still leave the batch full.
-The release summary identifies the run. This accounting step never cancels
+When that read fails, the run still counts and the sweep goes on. The train
+reads the jobs one run at a time, and only while a release has no free slot and
+the runs left to read could still open one. The summary names each run
+that left the count or whose jobs could not be read, also when the repository is
+refused later in the sweep. This accounting step never cancels
 a run. The separate cancellation rule still applies to not-started runs on held drafts
 ([ADR-0106](docs/adr/0106-the-train-cancels-queued-runs-on-a-held-draft.md)).
 GITHUB_TOKEN gets `actions: write` only, to dispatch the release caller from the
