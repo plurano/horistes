@@ -20024,7 +20024,8 @@ def test_budget_spent_between_two_jobs_reads_stops_the_second(tmp_path, monkeypa
     monkeypatch.setattr(mod, "read_job_page", page)
     monkeypatch.setattr(mod, "unchanged_dispatch", lambda *_: True)
     evidence = ["stale queued dispatch 601 has no jobs"]
-    assert first_release(mod, 0.0) == (1, mod.RELEASE_BUDGET_NOTE, evidence)
+    # The reserve check reads the real clock, so the sweep starts now, not at boot.
+    assert first_release(mod, time.monotonic()) == (1, mod.RELEASE_BUDGET_NOTE, evidence)
     assert seen == [601]
 
 
