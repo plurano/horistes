@@ -1,0 +1,50 @@
+<!--
+SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+SPDX-License-Identifier: EUPL-1.2
+-->
+
+# ADR-0137: Queued runs without jobs leave the release count
+
+- **Status**: Accepted (amends [ADR-0106](0106-the-train-cancels-queued-runs-on-a-held-draft.md))
+- **Date**: 2026-12-23
+- **Authors**: Lusoris
+
+## Context
+
+[ADR-0106](0106-the-train-cancels-queued-runs-on-a-held-draft.md) subtracts all
+queued workflow runs of a repository from its ready batch. The forge can keep a
+run in the queue that has no jobs and never starts. With the default batch of
+one, a single such run holds back every release.
+
+In one repository a `push` run and a `dynamic` run of code scanning, both from
+2026-12-07, were still queued without jobs on 2026-12-23, and eight drafts
+waited for them. A run that waits for a runner is different: it has queued jobs.
+
+## Decision
+
+The [train](../../tools/merge_train.py) takes a queued run out of the count when
+all of these hold:
+
+- its event is `workflow_dispatch`, `push` or `dynamic`
+- it is on its first attempt and was last updated more than six hours ago
+- its jobs page shows a count of zero and an empty list
+- a second read of the run, after the jobs, shows it unchanged
+
+Runs of other events always count. A new push to a pull request, or reopening
+it, queues new runs, so its old runs are not measured to block for good.
+
+A read that is refused, fails or gives an unusable answer leaves the run in the
+count, and the summary names the run and the reason. The train reads jobs only
+while no slot is free and the runs left to check could open one. These reads end
+300 seconds before the sweep budget.
+
+When the forge gives no usable total, the train counts the runs on the page. If
+that page is full, more runs may follow, so no run leaves the count.
+
+## Consequences
+
+A draft is released although a run without jobs stays in the queue. The train
+does not cancel that run. The summary names each run that left the count.
+
+The [train tests](../../tests/test_merge_train.py) cover each event, a run with
+a job, a run that was re-run, and unusable answers to both reads.

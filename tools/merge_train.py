@@ -110,9 +110,13 @@ READ_BACKOFF_SECONDS = 5
 # Gateway answers a read tries again (decision record 0080); a write never is.
 RETRY_CODES = (502, 503, 504)
 SWEEP_SECONDS = 1500
-# Optional dispatch reads end this long before the budget does: the run cancels on held drafts
+# Optional reads of stale runs end this long before the budget does: the run cancels on held drafts
 # come after them and must not lose their time to them.
 CANCEL_RESERVE_SECONDS = 300
+# Events whose old queued runs may leave the release count once they are proven to have no jobs.
+# Measured on push and dynamic (code scanning) runs too: the forge can keep one queued for weeks.
+# Pull request runs stay out: a push or a reopen of their head queues new ones.
+STALE_EVENTS = ("workflow_dispatch", "push", "dynamic")
 # Leave time for later repositories even when many foreign producers are slow to read.
 PRODUCER_READ_SECONDS = 120
 MAX_PAGES = 20
@@ -1522,35 +1526,40 @@ def budget_spent(started):
 
 
 def dispatch_integer(value):
-    """JSON booleans cannot prove a dispatch attempt, run ID or job count."""
+    """JSON booleans cannot prove a run attempt, run ID or job count."""
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def run_times(run):
+    """When the run was created and last updated; None unless both are times with a zone."""
+    try:
+        times = [datetime.fromisoformat(run.get(name)) for name in ("created_at", "updated_at")]
+    except (TypeError, ValueError):
+        return None
+    return times if all(moment.tzinfo for moment in times) else None
+
+
 def stale_dispatch(run, now):
-    """Only probe unchanged first-attempt dispatches after six hours in the queue."""
+    """Only probe unchanged first attempts of STALE_EVENTS after six hours in the queue."""
     if not isinstance(run, dict):
         return False
-    if run.get("event") != "workflow_dispatch" or run.get("status") != "queued":
+    if run.get("event") not in STALE_EVENTS or run.get("status") != "queued":
         return False
     if not dispatch_integer(run.get("run_attempt")) or run["run_attempt"] != 1:
         return False
     if not dispatch_integer(run.get("id")) or run["id"] <= 0:
         return False
-    try:
-        created = datetime.fromisoformat(run.get("created_at"))
-        updated = datetime.fromisoformat(run.get("updated_at"))
-        return created <= updated < now - timedelta(hours=6)
-    except (TypeError, ValueError):
-        return False
+    times = run_times(run)
+    return times is not None and times[0] <= times[1] < now - timedelta(hours=6)
 
 
 def dispatch_deadline(started):
-    """When the optional dispatch reads end; None for a sweep that records no start."""
+    """When the optional reads of stale runs end; None for a sweep that records no start."""
     return None if started is None else started + SWEEP_SECONDS - CANCEL_RESERVE_SECONDS
 
 
 def unchanged_dispatch(env, run_id, deadline=None):
-    """Whether a fresh read still shows the run as a stale dispatch.
+    """Whether a fresh read still shows the run as stale; an answer without its state is refused.
 
     A re-run keeps the run's id, so an empty jobs page can belong to an attempt newer than the
     one listed.
@@ -1558,17 +1567,28 @@ def unchanged_dispatch(env, run_id, deadline=None):
     url = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/actions/runs/{run_id}"
     with refuse_garbled(f"run {run_id}"):
         run = call(url, env["TRAIN_TOKEN"], "GET", deadline=deadline)
-    return stale_dispatch(run, datetime.now(UTC)) and run["id"] == run_id
+    if not isinstance(run, dict) or run.get("id") != run_id:
+        raise RefusedError(f"run {run_id}: the answer is not this run")
+    readable = isinstance(run.get("status"), str) and dispatch_integer(run.get("run_attempt"))
+    if not readable or run_times(run) is None:
+        raise RefusedError(f"run {run_id}: the status, attempt or times are unusable")
+    return stale_dispatch(run, datetime.now(UTC))
 
 
 def dispatch_without_jobs(env, run_id, deadline=None):
-    """Whether the jobs page proves the run empty; missing or inconsistent evidence does not."""
+    """Whether the run has no jobs; missing or inconsistent evidence is refused."""
     with refuse_garbled(f"jobs of run {run_id}"):
         result = read_job_page(env, run_id, deadline)
-    if not isinstance(result, dict):
-        return False
-    count = result.get("total_count")
-    return dispatch_integer(count) and count == 0 and result.get("jobs") == []
+    count, jobs = (
+        (result.get("total_count"), result.get("jobs"))
+        if isinstance(result, dict)
+        else (None, None)
+    )
+    if not dispatch_integer(count) or not isinstance(jobs, list) or count < len(jobs):
+        raise RefusedError(f"jobs of run {run_id}: the count or the list is unusable")
+    if count and not jobs:
+        raise RefusedError(f"jobs of run {run_id}: the count is {count}, the list is empty")
+    return count == 0
 
 
 @dataclass
@@ -1577,12 +1597,12 @@ class ReleaseQueue:
 
     count: int | None
     note: str = ""
-    stale: list[int] = dataclass_field(default_factory=list)
+    stale: list[tuple[int, str]] = dataclass_field(default_factory=list)  # run ID and event
     evidence: list[str] = dataclass_field(default_factory=list)
 
 
 def read_release_queue(env, started):
-    """Count the queued runs and list the stale dispatches whose jobs were not read yet."""
+    """Count the queued runs and list the stale runs whose jobs were not read yet."""
     if budget_spent(started):
         return ReleaseQueue(None, RELEASE_BUDGET_NOTE)
     try:
@@ -1599,46 +1619,49 @@ def read_release_queue(env, started):
         # Later pages may hold more runs than the page shows, so no run leaves the count.
         return ReleaseQueue(count)
     now = datetime.now(UTC)
-    stale = sorted({run["id"] for run in list(runs)[:RUN_PAGE] if stale_dispatch(run, now)})
-    return ReleaseQueue(count, stale=stale)
+    # Keyed by ID: a run listed twice must not leave the count twice.
+    stale = {run["id"]: run["event"] for run in list(runs)[:RUN_PAGE] if stale_dispatch(run, now)}
+    return ReleaseQueue(count, stale=sorted(stale.items()))
 
 
-def check_dispatch(env, queue, run_id, deadline=None):
-    """Take one stale dispatch out of the count when its jobs page proves it empty.
+def check_dispatch(env, queue, stale, deadline=None):
+    """Take one stale run out of the count when its jobs page proves it empty.
 
     The run is read again after its jobs, so a re-run since the listing still counts. Both reads
-    are optional evidence: a refused, failed or undecodable answer leaves the run counted and
+    are optional evidence: a refused, failed or unusable answer leaves the run counted and
     names it, and the sweep goes on.
     """
+    run_id, event = stale
+    name = f"stale queued run {run_id} ({event})"
     try:
         if dispatch_without_jobs(env, run_id, deadline) and unchanged_dispatch(
             env, run_id, deadline
         ):
             queue.count -= 1
-            queue.evidence.append(f"stale queued dispatch {run_id} has no jobs")
+            queue.evidence.append(f"{name} has no jobs")
     except RefusedError as err:
-        queue.evidence.append(f"stale queued dispatch {run_id} still counts, not verified: {err}")
+        queue.evidence.append(f"{name} still counts, not verified: {err}")
 
 
 def release_wait(env, queue, started, readied, batch):
     """Why the next release waits this sweep; empty when it goes ahead.
 
-    Jobs are read one dispatch at a time, only while the batch is full and the dispatches left
+    Jobs are read one run at a time, only while the batch is full and the stale runs left
     could still open a slot. A release with a free slot therefore needs no jobs read. The reads
     end CANCEL_RESERVE_SECONDS before the budget, so they cannot use up the time for run cancels.
     """
     if queue.count is None:
         return queue.note
     deadline = dispatch_deadline(started)
-    for run_id in list(queue.stale):
+    for stale in list(queue.stale):
         if not 0 < queue.count + readied + 1 - batch <= len(queue.stale):
             break
         if budget_spent(started):
             return RELEASE_BUDGET_NOTE
         if deadline is not None and time.monotonic() >= deadline:
             return RELEASE_RESERVE_NOTE
-        queue.stale.remove(run_id)
-        check_dispatch(env, queue, run_id, deadline)
+        queue.stale.remove(stale)
+        check_dispatch(env, queue, stale, deadline)
     if readied >= max(0, batch - queue.count):
         return f"release waits: ready batch full ({readied} of {batch}, {queue.count} runs queued)"
     return ""
@@ -1661,7 +1684,7 @@ def remove_release_label(env, number, label, readied):
 def apply_hold_removals(env, removals, remaining, drafts, changes, conf):
     """Release holds within the repository's ready_batch budget.
 
-    The dispatch evidence also goes to conf["dispatch_notes"]: a refusal anywhere later in the
+    The evidence on stale runs also goes to conf["dispatch_notes"]: a refusal anywhere later in the
     repository drops its section, and one() then names the evidence in that refusal.
     """
     conf = conf or {}
