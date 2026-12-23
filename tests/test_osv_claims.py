@@ -26,24 +26,34 @@ class Reviewed(NamedTuple):
 
 
 REVIEWED = Reviewed("v2.8.0", "5246807f6ff8", "55b2125a1ad8")
-VERSION = re.compile(r"\bv\d+\.\d+\.\d+\b")
-COMMIT = re.compile(r"\b[0-9a-f]{12,40}\b")
-SOURCE = re.compile(r"(Scalibr|osv-scalibr|osv-schema|bindings/go)(?: at)? $")
-SCALIBR = {"Scalibr", "osv-scalibr"}
+# A version counts with a leading v, or in any form right behind the scanner's name.
+VERSION = re.compile(r"(?i)(?:(osv[-_ ]?scanner)[\W_]*v?|\bv)(\d+\.\d+\.\d+)\b")
+# A commit counts from 7 digits behind a source name, and from 12 digits anywhere.
+COMMIT = re.compile(
+    r"(?i)(?:(osv-scalibr|scalibr|osv-schema|bindings/go)(?: at|/commit|/blob|/tree)?[\W_]+"
+    r"([0-9a-f]{7,40})|\b([0-9a-f]{12,40}))\b"
+)
 
 
-def stale_commits(line: str) -> list[str]:
-    """Each commit on this line that is not the reviewed commit of the source before it."""
-    found = []
+def read_line(line: str) -> tuple[list[str], set[str]]:
+    """Return the stale citations of one line and the reviewed facts it cites by source name."""
+    stale: list[str] = []
+    cited: set[str] = set()
+    for match in VERSION.finditer(line):
+        if f"v{match[2]}" != REVIEWED.scanner:
+            stale.append(f"scanner v{match[2]} is not the reviewed {REVIEWED.scanner}")
+        elif match[1]:
+            cited.add(REVIEWED.scanner)
     for match in COMMIT.finditer(line):
-        source = SOURCE.search(line[: match.start()])
-        if source is None:
-            found.append(f"commit {match[0]} follows no known source name")
+        if match[1] is None:
+            stale.append(f"commit {match[3]} follows no known source name")
             continue
-        want = REVIEWED.scalibr if source[1] in SCALIBR else REVIEWED.schema
-        if not match[0].startswith(want):
-            found.append(f"{source[1]} {match[0]} is not the reviewed {want}")
-    return found
+        want = REVIEWED.scalibr if "scalibr" in match[1].lower() else REVIEWED.schema
+        if match[2].lower().startswith(want):
+            cited.add(want)
+        else:
+            stale.append(f"{match[1]} {match[2]} is not the reviewed {want}")
+    return stale, cited
 
 
 def stale_claims(running: str, sources: dict[str, str]) -> list[str]:
@@ -54,16 +64,14 @@ def stale_claims(running: str, sources: dict[str, str]) -> list[str]:
             f"the workflow runs {running}, the facts were read for {REVIEWED.scanner}: "
             f"read the sources cited in {', '.join(sources) or 'tools/osv_*.py'} again"
         )
+    in_comments: set[str] = set()
     for name, text in sources.items():
         for number, line in enumerate(text.splitlines(), 1):
-            stale = [
-                f"scanner {version} is not the reviewed {REVIEWED.scanner}"
-                for version in VERSION.findall(line)
-                if version != REVIEWED.scanner
-            ]
-            found += [f"{name}:{number}: {what}" for what in stale + stale_commits(line)]
-    text = "\n".join(sources.values())
-    found += [f"no source cites {fact}" for fact in REVIEWED if fact not in text]
+            stale, cited = read_line(line)
+            found += [f"{name}:{number}: {what}" for what in stale]
+            if line.lstrip().startswith("#"):
+                in_comments |= cited
+    found += [f"no comment cites {fact}" for fact in REVIEWED if fact not in in_comments]
     return found
 
 
@@ -92,7 +100,9 @@ UNREAD = """\
     [
         pytest.param(GOOD, id="as-reviewed"),
         pytest.param(GOOD.replace("5246807f6ff8", "5246807f6ff8" + "0a" * 14), id="full-commit"),
+        pytest.param(GOOD.replace("5246807f6ff8", "5246807F6FF8"), id="upper-case-commit"),
         pytest.param(GOOD + "# defaced on 20261223\n", id="short-hex-words"),
+        pytest.param(GOOD + "LIMIT = 268435456  # pip 26.2.2, 2026.7.22\n", id="other-numbers"),
     ],
 )
 def test_reviewed_citations_pass(text: str) -> None:
@@ -131,7 +141,7 @@ def test_reviewed_citations_pass(text: str) -> None:
         pytest.param(
             "v2.8.0",
             "# nothing cited\n",
-            [f"no source cites {fact}" for fact in REVIEWED],
+            [f"no comment cites {fact}" for fact in REVIEWED],
             id="citations-gone",
         ),
         pytest.param(
@@ -143,7 +153,7 @@ def test_reviewed_citations_pass(text: str) -> None:
                 "osv_db.py:2: bindings/go 6410c13304f9",
                 "osv_db.py:3: Scalibr c80efcc25cd9",
                 "osv_db.py:4: osv-scalibr 348577b7ef16",
-                *(f"no source cites {fact}" for fact in REVIEWED),
+                *(f"no comment cites {fact}" for fact in REVIEWED),
             ],
             id="update-without-reading",
         ),
@@ -156,5 +166,36 @@ def test_stale_citations_are_named(running: str, text: str, findings: list[str])
         assert line.startswith(start), found
 
 
+@pytest.mark.parametrize(
+    ("citation", "finding"),
+    [
+        ("OSV-Scanner 2.7.1", "scanner v2.7.1"),
+        ("OSV-Scanner_v2.7.1", "scanner v2.7.1"),
+        ("osv-scanner@V2.7.1", "scanner v2.7.1"),
+        ("Scalibr c80efcc", "Scalibr c80efcc"),
+        ("Scalibr C80EFCC25CD9", "Scalibr C80EFCC25CD9"),
+        ("google/osv-scalibr@c80efcc2", "osv-scalibr c80efcc2"),
+        ("google/osv-scalibr/blob/c80efcc2/zip.go", "osv-scalibr c80efcc2"),
+        ("see 348577B7EF16", "commit 348577B7EF16"),
+    ],
+)
+def test_other_spellings_of_a_stale_citation_are_named(citation: str, finding: str) -> None:
+    found = stale_claims("v2.8.0", {"osv_db.py": f"{GOOD}# {citation}\n"})
+    assert len(found) == 1, found
+    assert found[0].startswith(f"osv_db.py:4: {finding} "), found
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        pytest.param('NOTE = "OSV-Scanner v2.8.0"\n', id="code-string"),
+        pytest.param("# v2.8.0\n", id="comment-without-the-name"),
+    ],
+)
+def test_only_a_comment_that_names_the_scanner_cites_it(line: str) -> None:
+    text = GOOD.replace("OSV-Scanner v2.8.0", "The scanner") + line
+    assert stale_claims("v2.8.0", {"osv_db.py": text}) == ["no comment cites v2.8.0"]
+
+
 def test_no_tool_to_read_is_a_finding() -> None:
-    assert stale_claims("v2.8.0", {}) == [f"no source cites {fact}" for fact in REVIEWED]
+    assert stale_claims("v2.8.0", {}) == [f"no comment cites {fact}" for fact in REVIEWED]
