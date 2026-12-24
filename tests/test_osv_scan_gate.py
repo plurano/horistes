@@ -4,9 +4,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
-import shlex
+import shutil
+import subprocess
+import sys
 from pathlib import Path
 
 import ciwf
@@ -23,6 +27,9 @@ CALLER = ROOT / ".github/workflows/osv-scan-check.yml"
 TEMPLATE = ROOT / "templates/callers/osv-scan.yml.tmpl"
 VERIFIED_DOWNLOAD_SH = ROOT / "actions/verified-download/verified-download.sh"
 READY_AND_ENABLED = "github.event.pull_request.draft != true && inputs.outside_hosts"
+BASH_STEP = pytest.mark.skipif(
+    not sys.platform.startswith("linux"), reason="the step runs with bash on a Linux runner"
+)
 
 
 def scan_steps() -> dict:
@@ -175,140 +182,223 @@ def test_osv_workflow_is_recorded_in_the_interface_lock() -> None:
     )
 
 
-def only_number(found: list[str], what: str) -> int:
-    """Return the one plain number found, and refuse none, several or other text."""
-    assert len(found) == 1, f"expected one {what}, found {found}"
-    assert re.fullmatch(r"[1-9][0-9]*", found[0]), f"{what} is no plain number: {found[0]}"
-    return int(found[0])
+# The step runs on a PATH that holds these tools and three stand-ins and nothing else.
+STEP_TOOLS = ("awk", "bash", "cat", "chmod", "head", "rm", "sha256sum", "tr", "wc")
+# Notes each wait of the step and returns at once. Any other sleep must be the one of a
+# deadline watcher: in an outage it first lets the stand-in download start, otherwise it
+# waits until the watcher is stopped. One that ends in another way is noted as stray.
+SLEEP = """#!/bin/bash
+if [[ "$PPID" == "$STEP_PID" || "$$" == "$STEP_PID" ]]; then
+	echo "wait $*" >>"$LOG"
+	exit
+fi
+for ((i = 0; i < HOLD * 20; i++)); do
+	if [[ "$OUTAGE" == 1 && -s "$LIVE" ]] && kill -0 "$(<"$LIVE")" 2>/dev/null; then
+		echo "wait $*" >>"$LOG"
+		exit
+	fi
+	read -r -t 0.05 <>"$FIFO"
+done
+echo "stray $*" >>"$LOG"
+"""
+# In an outage curl and gh hang, ignore TERM and end only by KILL. Otherwise curl
+# fails and gh delivers the asset, so everything after the download runs too.
+DOWNLOAD = """#!/bin/bash
+echo "start ${0##*/}" >>"$LOG"
+if [[ "$OUTAGE" == 1 ]]; then
+	trap "" TERM
+	echo "$$" >"$LIVE"
+	read -r -t "$HOLD" <>"$FIFO"
+	echo "endless ${0##*/}" >>"$LOG"
+	exit 1
+fi
+[[ "${0##*/}" == gh ]] && printf asset
+"""
 
 
-def shell_code(script: str) -> str:
-    """Join continued lines and drop the comments of a shell script."""
-    return re.sub(r"(?m)(^|\s)#.*$", "", script.replace("\\\n", " "))
+def run_download(place: Path, run: str, library: str, outage: bool, hold: int) -> list[str]:
+    """Run the download step on stand-ins and return the events it left."""
+    tools, source = place / "bin", place / "osv-scan-source/actions/verified-download"
+    tools.mkdir(parents=True)
+    source.mkdir(parents=True)
+    for name in STEP_TOOLS:
+        (tools / name).symlink_to(str(shutil.which(name)))
+    for name, text in {"sleep": SLEEP, "curl": DOWNLOAD, "gh": DOWNLOAD}.items():
+        (tools / name).write_text(text, encoding="utf-8")
+        (tools / name).chmod(0o755)
+    (source / VERIFIED_DOWNLOAD_SH.name).write_text(library, encoding="utf-8")
+    script, log = place / "step.sh", place / "log"
+    script.write_text(f"export STEP_PID=$$\n{run}", encoding="utf-8")
+    log.touch()
+    os.mkfifo(place / "fifo")
+    env = {
+        "PATH": str(tools),
+        "RUNNER_TEMP": str(place),
+        "OSV_SCANNER_VERSION": "v1.2.3",
+        "OSV_SCANNER_SHA256": hashlib.sha256(b"asset").hexdigest(),
+        "GH_TOKEN": "stand-in",
+        "LOG": str(log),
+        "LIVE": str(place / "live"),
+        "FIFO": str(place / "fifo"),
+        "OUTAGE": str(int(outage)),
+        "HOLD": str(hold),
+    }
+    done = subprocess.run(
+        ["bash", "--noprofile", "--norc", "-eo", "pipefail", str(script)],
+        cwd=place,
+        env=env,
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        timeout=90,
+        check=False,
+    )
+    output = done.stdout + done.stderr
+    assert "command not found" not in output, f"add the tool or a stand-in for it: {output}"
+    assert (done.returncode != 0) is outage, f"exit status {done.returncode}: {output}"
+    return log.read_text(encoding="utf-8").splitlines()
 
 
-def fetch_timeout(run: str) -> int:
-    """Read the timeout of the one fetch_verified call, which must run once and always."""
-    code = shell_code(run)
-    assert len(re.findall(r"\bfetch_verified\b", code)) == 1, "expected one fetch_verified call"
-    assert not re.search(r"\b(for|while|until)\b", code), "a loop can repeat the download"
-    calls = re.findall(r"(?m)^fetch_verified .*$", code)
-    assert len(calls) == 1, "fetch_verified is no plain command of its own"
-    # fetch_verified <url> <expected-sha256> <max-bytes> <timeout-seconds> <output>
-    words = shlex.split(calls[0])
-    assert len(words) == 6, f"unexpected arguments: {words}"
-    return only_number([words[4]], "fetch_verified timeout")
+def waited(events: list[str]) -> int:
+    """Add up the noted waits and refuse a download that no deadline ends."""
+    endless = [event for event in events if event.startswith(("endless", "stray"))]
+    assert not endless, f"no deadline ends it: {endless}"
+    waits = [event.split(maxsplit=1)[1] for event in events if event.startswith("wait ")]
+    assert all(re.fullmatch(r"[0-9]+", wait) for wait in waits), f"no whole seconds: {waits}"
+    return sum(map(int, waits))
 
 
-# What each name that sets a wait must hold in the library, in order of appearance.
-# Any other call, wait or assignment is refused, because the sum below would miss it.
-WAIT_FORMS = {
-    r"\bsleep\b(.*)": [' "$seconds" &', ' "$grace_seconds" &'],
-    r"\bseconds[^\w\s]?=(\S*)": ['"$1"'],
-    r"\btimeout_seconds[^\w\s]?=(\S*)": ['"$3"', '"$4"'],
-    r"\bfetch_release_fallback\b(?!\(\))(.*)": [
-        ' "$url" "$max_bytes" "$timeout_seconds" "$output" || return'
-    ],
-    r"(?m)(?:^|[;&|({]|\b(?:do|then|else)\b)[ \t]*(?:for|while|until)\b(.*)": [],
-}
+def download_seconds(place: Path, run: str, library: str, hold: int = 20) -> int:
+    """Measure the longest scanner download by running its step on stand-ins.
+
+    The outage run reaches every deadline and every wait between downloads. The
+    second run adds the waits after a download that worked. A wait without sleep
+    takes its real time here, so a long one ends in the timeout of run_download.
+    """
+    outage = run_download(place / "outage", run, library, outage=True, hold=hold)
+    seconds = waited(outage)
+    worked = run_download(place / "worked", run, library, outage=False, hold=hold)
+    starts = [event for event in worked if event.startswith("start ")]
+    assert starts == ["start curl", "start gh"], f"more than one download: {starts}"
+    return seconds + waited(worked)
 
 
-def download_seconds(run: str, library: str) -> int:
-    """Bound the scanner download: each phase gets the timeout and the grace after it."""
-    code = shell_code(library)
-    for pattern, forms in WAIT_FORMS.items():
-        found = re.findall(pattern, code)
-        assert found == forms, f"{pattern}: expected {forms}, found {found}"
-    grace = only_number(re.findall(r"\bgrace_seconds[^\w\s]?=(\S*)", code), "grace_seconds")
-    phases = re.findall(r"\brun_with_deadline\b(?!\(\))\s*(\S*)", code)
-    assert phases, "no download phase with a deadline"
-    assert set(phases) == {'"$timeout_seconds"'}, f"a phase with its own limit: {phases}"
-    return len(phases) * (fetch_timeout(run) + grace)
-
-
-def scan_job_seconds(run: str, library: str) -> int:
+def scan_job_seconds(scanner_seconds: int) -> int:
     """Add up the scanner download, one database, planted scans and both caller scans."""
-    seconds = download_seconds(run, library) + osv_db.DOWNLOAD_SECONDS
+    seconds = scanner_seconds + osv_db.DOWNLOAD_SECONDS
     return seconds + 5 * osv_scan.SCAN_SECONDS + 3 * osv_locks.LOCAL_IO_SECONDS
 
 
 def download_sources() -> tuple[str, str]:
-    """Return the one run script of the job that downloads and the library it sources."""
-    runs = [step.get("run", "") for step in scan_steps().values()]
-    runs = [run for run in runs if "fetch_verified" in run]
-    assert len(runs) == 1, f"expected one download step, found {len(runs)}"
-    return runs[0], VERIFIED_DOWNLOAD_SH.read_text(encoding="utf-8")
+    """Return the run script that downloads the scanner and the library it sources."""
+    run = scan_steps()["Install the pinned OSV scanner"]["run"]
+    return run, VERIFIED_DOWNLOAD_SH.read_text(encoding="utf-8")
 
 
 def job_seconds() -> int:
     return ciwf.load(WORKFLOW)["jobs"]["scan"]["timeout-minutes"] * 60
 
 
-def test_workflow_allows_both_scans() -> None:
+@BASH_STEP
+def test_workflow_allows_both_scans(tmp_path: Path) -> None:
     """The job outlasts every deadline that its steps can use up."""
-    assert job_seconds() > scan_job_seconds(*download_sources())
+    assert job_seconds() > scan_job_seconds(download_seconds(tmp_path, *download_sources()))
 
 
 FALLBACK_CALL = 'run_with_deadline "$timeout_seconds" gh '
+FETCH = "fetch_verified \\\n"
 
 
+def edited(source: int, old: str, new: str) -> list[str]:
+    """Plant one edit in the step (0) or in the library (1)."""
+    sources = list(download_sources())
+    assert sources[source].count(old) == 1, f"{old!r} is not there once"
+    sources[source] = sources[source].replace(old, new)
+    return sources
+
+
+@BASH_STEP
 @pytest.mark.parametrize(
-    ("source", "old", "new"),
+    ("source", "old", "new", "seconds"),
     [
-        pytest.param(0, " 67108864 120 ", " 67108864 900 ", id="longer timeout"),
-        pytest.param(1, "grace_seconds=5", "grace_seconds=400", id="longer grace"),
-        pytest.param(1, FALLBACK_CALL, FALLBACK_CALL * 4, id="more phases"),
+        pytest.param(0, " 67108864 120 ", " 67108864 900 ", 1810, id="longer timeout"),
+        pytest.param(1, "grace_seconds=5", "grace_seconds=400", 1040, id="longer grace"),
+        pytest.param(1, "\tshift\n", "\tshift\n\t((seconds *= 9))\n", 2170, id="deadline times 9"),
+        pytest.param(1, "\tshift\n", "\tshift\n\tlet seconds+=9\n", 268, id="deadline plus 9"),
+        pytest.param(1, 'sleep "$grace_seconds"', "sleep 400", 1040, id="grace not used"),
+        pytest.param(1, 'timeout_seconds="$3"', "timeout_seconds=900", 1030, id="fallback limit"),
+        pytest.param(1, FALLBACK_CALL, "run_with_deadline 900 gh ", 1030, id="own phase limit"),
+        pytest.param(
+            1, '"$url" || fetch', '"$url" || sleep 60 && false || fetch', 370, id="wait between"
+        ),
+        pytest.param(1, "\tactual=", "\tsleep 400\n\tactual=", 650, id="wait after a download"),
+        pytest.param(0, "chmod +x", "sleep 20\nchmod +x", 270, id="wait in the step"),
+        pytest.param(
+            0,
+            FETCH,
+            "for i in 1 2 3; do fetch_verified u d 9 9 o || sleep 7; done\n" + FETCH,
+            292,
+            id="waits in a loop",
+        ),
+        pytest.param(0, "scanner=", 'echo "sleep 9 for this job"\nscanner=', 250, id="message"),
+        pytest.param(0, "scanner=", "# fetch_verified, sleep 9\nscanner=", 250, id="comment"),
+        pytest.param(1, "|| fetch_release", "|| \\\n\t\tfetch_release", 250, id="wrapped line"),
     ],
 )
-def test_a_longer_download_no_longer_fits_the_job(source: int, old: str, new: str) -> None:
-    """A limit raised in the workflow or the library raises the bound past the job limit."""
-    sources = list(download_sources())
-    assert sources[source].count(old) == 1
-    sources[source] = sources[source].replace(old, new)
-    assert scan_job_seconds(*sources) >= job_seconds()
+def test_the_download_bound_follows_the_code(
+    tmp_path: Path, source: int, old: str, new: str, seconds: int
+) -> None:
+    """Every edit that waits longer raises the bound by that time; wording does not."""
+    assert download_seconds(tmp_path, *edited(source, old, new)) == seconds
 
 
+@BASH_STEP
 @pytest.mark.parametrize(
-    ("source", "old", "new"),
+    ("source", "old", "new", "reason"),
     [
-        pytest.param(0, "fetch_verified ", "fetch_other ", id="no call"),
-        pytest.param(0, " 67108864 120 ", " 67108864 ", id="no timeout"),
-        pytest.param(0, " 67108864 120 ", ' 67108864 "$LIMIT" ', id="timeout from a variable"),
-        pytest.param(0, "chmod +x", "fetch_verified a b 1 2 c\nchmod +x", id="two calls"),
-        pytest.param(0, "fetch_verified ", "true && fetch_verified ", id="call in a list"),
-        pytest.param(
-            0, "fetch_verified ", "for i in 1 2; do\nfetch_verified ", id="call in a loop"
-        ),
-        pytest.param(1, "grace_seconds=5", "", id="no grace"),
-        pytest.param(1, "grace_seconds=5", 'grace_seconds="$2"', id="grace from a variable"),
-        pytest.param(1, "grace_seconds=5", "grace_seconds=5 grace_seconds=6", id="two graces"),
-        pytest.param(1, 'sleep "$grace_seconds"', "sleep 400", id="grace not used"),
-        pytest.param(1, 'sleep "$seconds"', 'sleep "$seconds" 400', id="longer wait"),
-        pytest.param(1, "\tactual=", "\tsleep 400\n\tactual=", id="added wait"),
         pytest.param(
             1,
-            "|| fetch_release",
-            "|| fetch_release_fallback || fetch_release",
-            id="second fallback",
+            '"$url" || fetch',
+            '"$url" || curl --max-time 900 "$url" || fetch',
+            "no deadline ends it",
+            id="mirror without a deadline",
+        ),
+        pytest.param(1, FALLBACK_CALL, "gh ", "no deadline ends it", id="gh without a deadline"),
+        pytest.param(
+            0,
+            "chmod +x",
+            'fetch_verified "https://github.com/a/b/releases/download/c/d" '
+            '"${OSV_SCANNER_SHA256}" 9 9 "$scanner"\nchmod +x',
+            "more than one download",
+            id="second download",
         ),
         pytest.param(
-            1, "\trun_with_deadline ", "\twhile :; do run_with_deadline ", id="phase in a loop"
+            1, "\tactual=", "\ttimeout 900 true\n\tactual=", "add the tool", id="unknown tool"
         ),
-        pytest.param(1, 'seconds="$1"', "seconds=$(($1 * 9))", id="deadline from a sum"),
-        pytest.param(1, "\tshift\n", "\tshift\n\tseconds+=9\n", id="deadline added to"),
-        pytest.param(1, 'timeout_seconds="$3"', "timeout_seconds=900", id="fallback limit"),
-        pytest.param(1, FALLBACK_CALL, "run_with_deadline 900 gh ", id="phase with its own limit"),
-        pytest.param(1, "\tactual=", "\trun_with_deadline 900 true\n\tactual=", id="added phase"),
-        pytest.param(1, '"$timeout_seconds" ', "120 ", id="no phase"),
+        pytest.param(
+            1,
+            "\tactual=",
+            "\t(sleep 400; true)\n\tactual=",
+            "no deadline ends it",
+            id="hidden wait",
+        ),
+        pytest.param(0, " 67108864 120 ", " 67108864 ", "exit status", id="no timeout"),
+        pytest.param(1, "grace_seconds=5", "grace_seconds=5m", "no whole seconds", id="minutes"),
     ],
 )
-def test_an_unreadable_download_limit_is_refused(source: int, old: str, new: str) -> None:
-    """A limit that is missing, doubled or computed is an error, never a default."""
-    sources = list(download_sources())
-    assert old in sources[source]
-    sources[source] = sources[source].replace(old, new)
-    with pytest.raises(AssertionError):
-        scan_job_seconds(*sources)
+def test_a_download_without_a_bound_is_refused(
+    tmp_path: Path, source: int, old: str, new: str, reason: str
+) -> None:
+    """A download that the bound cannot count is an error, never a default."""
+    with pytest.raises(AssertionError, match=reason):
+        download_seconds(tmp_path, *edited(source, old, new), hold=3)
+
+
+@BASH_STEP
+def test_a_longer_download_no_longer_fits_the_job(tmp_path: Path) -> None:
+    """A limit raised in the workflow raises the bound past the job limit."""
+    sources = edited(0, " 67108864 120 ", " 67108864 900 ")
+    assert scan_job_seconds(download_seconds(tmp_path, *sources)) >= job_seconds()
 
 
 def test_only_pypi_downloaded() -> None:
