@@ -44,7 +44,8 @@ every tracked lock file the bot refreshes, in any folder, and fails unless:
 `exclude-newer` setting at any depth of a tracked `uv.toml` or of the `uv` table
 of a tracked `pyproject.toml`. A cutoff on one package index, for example, wins
 over the one in the command. The gate also refuses any other
-`minimumReleaseAge` setting in `renovate.json`.
+`minimumReleaseAge` setting in `renovate.json`, and an `extends` below its top
+level, because a preset named there could change the waiting time unseen.
 
 Other ways to write a cutoff, such as `PT72H` or a date, are refused, although
 `uv` accepts them. A date does not move with each refresh.

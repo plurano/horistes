@@ -282,6 +282,11 @@ def age_changes(config: dict) -> list[dict]:
     ]
 
 
+def nested_presets(config: dict) -> list[object]:
+    """The presets a configuration pulls in below its top level, where a release age can hide."""
+    return [table["extends"] for table in tables(config)[1:] if "extends" in table]
+
+
 def outside_the_preset(preset: dict) -> list[str]:
     """The keys of a preset that belong to one repository."""
     out = sorted(set(preset) - SHARED)
@@ -1468,6 +1473,20 @@ def test_header_keeps_the_waiting_time_and_the_hashes():
 
 def test_only_the_lock_refresh_skips_the_waiting_time_here():
     assert age_changes(CONFIG) == [LOCK_REFRESH_RULE]
+    assert nested_presets(CONFIG) == []
+
+
+@pytest.mark.parametrize(
+    ("planted", "found"),
+    [
+        ({"extends": [REFERENCE], "packageRules": [LOCK_REFRESH_RULE]}, []),
+        ({"packageRules": [{"extends": ["local>x/y"]}]}, [["local>x/y"]]),
+        ({"pip-compile": {"extends": ["local>x/y"]}}, [["local>x/y"]]),
+        ({"gomod": {"packageRules": [{"extends": []}]}}, [[]]),
+    ],
+)
+def test_planted_preset_below_the_top_level_is_seen(planted, found):
+    assert nested_presets(planted) == found
 
 
 @pytest.mark.parametrize(
