@@ -115,9 +115,9 @@ expires = 2027-01-20
 # with a day it ends (decision record 0005), and it leaves when a pinned image
 # of the licence tool is on the forge's registry.
 [files.".github/workflows/licence.yml"."docker.io"]
-reason = "image of the licence tool named by digest; no pinned copy on the forge's registry yet"
+reason = "image of the licence tool named by digest; it leaves when issue 104 puts a pinned copy on the forge's registry"
 category = "D"
-expires = 2026-12-31
+expires = 2027-01-31
 
 # The age check of the licence tool's pinned image (decision record 0035). It
 # is no reusable workflow, so no input switches the host off. It leaves with

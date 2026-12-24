@@ -9,9 +9,9 @@ rules:
   # the newest release, refuses it (upstream issues 711 and 732).
   self-repository:
     ignore:
-      - ci.yml # expires 2026-12-31 category D: actionlint refuses the `$/` form
-      - licence-check.yml # expires 2026-12-31 category D: actionlint refuses the `$/` form
-      - osv-scan-check.yml # expires 2026-12-31 category D: actionlint refuses the `$/` form
-      - scorecard-check.yml # expires 2026-12-31 category D: actionlint refuses the `$/` form
-      - secret-scan.yml # expires 2026-12-31 category D: the path is our checkout; `$/` names the caller
-      - sign-off-check.yml # expires 2026-12-31 category D: actionlint refuses the `$/` form
+      - ci.yml # expires 2027-04-23 category D: actionlint refuses the `$/` form
+      - licence-check.yml # expires 2027-04-23 category D: actionlint refuses the `$/` form
+      - osv-scan-check.yml # expires 2027-04-23 category D: actionlint refuses the `$/` form
+      - scorecard-check.yml # expires 2027-04-23 category D: actionlint refuses the `$/` form
+      - secret-scan.yml # expires 2027-04-23 category D: the path is our checkout; `$/` names the caller
+      - sign-off-check.yml # expires 2027-04-23 category D: actionlint refuses the `$/` form
