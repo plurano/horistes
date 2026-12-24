@@ -211,6 +211,27 @@ def test_ambiguous_hook_argument_is_refused(tmp_path):
 
 
 @POSIX_SHELL
+def test_a_lone_file_with_quotes_in_its_name_is_judged(tmp_path):
+    """A raw path that looks quoted is read as it is when no other file fits it."""
+    quoted = shlex.quote(SPACED)
+    tree = planted(tmp_path, RUN.replace("{1}", quoted))
+    done = hook(tree, CLEAN, name=quoted)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "trailer Co-authored-by" in hook(tree, PLANTED, name=quoted).stdout
+
+
+@POSIX_SHELL
+def test_an_unreadable_file_with_the_quoted_name_is_refused(tmp_path):
+    """Only a missing file lets the judge read the unquoted name, never another error."""
+    quoted = shlex.quote(SPACED)
+    tree = planted(tmp_path, RUN.replace("{1}", quoted))
+    (tree.root / quoted).mkdir()
+    done = hook(tree, CLEAN)
+    assert done.returncode != 0
+    assert quoted in done.stdout + done.stderr
+
+
+@POSIX_SHELL
 def test_planted_bot_co_author_is_refused(tmp_path):
     """A message with a planted bot Co-authored-by trailer is refused by the hook."""
     done = hook(planted(tmp_path), PLANTED)

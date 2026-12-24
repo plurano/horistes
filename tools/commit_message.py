@@ -473,22 +473,29 @@ def below_floor(version: tuple[int, ...]) -> str | None:
     )
 
 
+def _text_if_present(name: str) -> str | None:
+    """The text of a message file, or None when no file has this name."""
+    try:
+        return message_text(name)
+    except JudgeError as err:
+        if isinstance(err.__cause__, FileNotFoundError):
+            return None
+        raise
+
+
 def _hook_message(name: str) -> str:
     """Accept raw arguments and Lefthook 2.3.3's exact POSIX quoting without a shell."""
-    if not name.startswith("'") or not name.endswith("'"):
-        return message_text(name)
     decoded = name[1:-1].replace("'\"'\"'", "'")
     if shlex.quote(decoded) != name:
         return message_text(name)
-    # Earlier releases pass literal filenames. Refuse ambiguous paths and
-    # keep both reads under the regular-file and deadline checks.
-    try:
-        message_text(name)
-    except JudgeError as err:
-        if not isinstance(err.__cause__, FileNotFoundError):
-            raise
+    # Earlier releases pass literal filenames, so the quotes can be part of the
+    # name. Two files leave open which one git commits with.
+    literal = _text_if_present(name)
+    if literal is None:
         return message_text(decoded)
-    raise JudgeError("ambiguous Lefthook message filename")
+    if _text_if_present(decoded) is not None:
+        raise JudgeError(f"ambiguous Lefthook message filename: {name}")
+    return literal
 
 
 def _message_findings(message_file: str) -> list[str]:
