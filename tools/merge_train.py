@@ -110,8 +110,8 @@ READ_BACKOFF_SECONDS = 5
 # Gateway answers a read tries again (decision record 0080); a write never is.
 RETRY_CODES = (502, 503, 504)
 SWEEP_SECONDS = 1500
-# Optional reads of stale runs end this long before the budget does: the run cancels on held drafts
-# come after them and must not lose their time to them.
+# In this last part of the budget no optional read of a stale run starts, to leave time for the run
+# cancels on held drafts that come after. A slow read that is already running can still use some.
 CANCEL_RESERVE_SECONDS = 300
 # Events whose old queued runs may leave the release count once they are proven to have no jobs.
 # Measured on push and dynamic (code scanning) runs too: the forge can keep one queued for weeks.
@@ -1602,7 +1602,7 @@ def unusable_listing(run):
 
 
 def dispatch_deadline(started):
-    """When the optional reads of stale runs end; None for a sweep that records no start."""
+    """From when no optional read of a stale run starts; None for a sweep without a start."""
     return None if started is None else started + SWEEP_SECONDS - CANCEL_RESERVE_SECONDS
 
 
@@ -1704,8 +1704,8 @@ def release_wait(env, queue, started, readied, batch):
     """Why the next release waits this sweep; empty when it goes ahead.
 
     Jobs are read one run at a time, only while the batch is full and the stale runs left
-    could still open a slot. A release with a free slot therefore needs no jobs read. The reads
-    end CANCEL_RESERVE_SECONDS before the budget, so they cannot use up the time for run cancels.
+    could still open a slot. A release with a free slot therefore needs no jobs read. No read
+    starts in the last CANCEL_RESERVE_SECONDS of the budget; a slow one can still overrun.
     """
     if queue.count is None:
         return queue.note

@@ -42,7 +42,18 @@ seconds before the end of the sweep budget no such read starts. A read that
 started before is given up when a further part of the body arrives after that
 point, and the text of an error answer follows the same rule. The train looks at
 the clock only between parts of the body, so such a read can still end later.
-Each single wait for the forge is at most 30 seconds.
+Each single wait for the forge is at most 30 seconds, but reading one part can
+take several waits, so a read can overrun by more than that. The 300 seconds are
+kept for the run cancels of
+[ADR-0106](0106-the-train-cancels-queued-runs-on-a-held-draft.md), but this rule
+does not guarantee them.
+
+The producer reads of [ADR-0130](0130-the-train-checks-the-artifact-producer.md)
+use the same body reader with their own deadline. Such a read is now given up
+when a further part of its body, or of an error text, arrives after that
+deadline. A body that is complete in its first part is still used. A read that
+is given up makes the run unreadable, so the generated-file update waits for a
+later sweep.
 
 When the forge gives no usable total, the train counts the runs on the page. If
 that page is full, more runs may follow, so no run leaves the count. The summary
