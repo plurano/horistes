@@ -120,6 +120,14 @@ def step_env(step: dict[str, Any]) -> dict[str, Any]:
     return step.get("env") or {}
 
 
+def resolve_env(value: Any, above: dict[str, Any]) -> Any:
+    """Put the inherited values into a step value, as the runner does before it sets the step's."""
+    if not isinstance(value, str):
+        return value
+    reference = r"\$\{\{\s*env\.(\w+)\s*\}\}|\benv\.(\w+)"
+    return re.sub(reference, lambda m: str(above.get(m[1] or m[2], m[0])), value)
+
+
 def with_inherited_env(
     step: dict[str, Any], wf_env: dict[str, Any], job_env: dict[str, Any]
 ) -> dict[str, Any]:
@@ -131,8 +139,9 @@ def with_inherited_env(
     own = step_env(step)
     text = "\n".join(map(str, [step.get("run", ""), *own.values()]))
     named = {"GH_TOKEN", *re.findall(r"\w+", text)}
-    inherited = {k: v for k, v in {**wf_env, **job_env}.items() if k in named}
-    return {**step, "env": {**inherited, **own}}
+    above = {**wf_env, **job_env}
+    inherited = {k: v for k, v in above.items() if k in named}
+    return {**step, "env": {**inherited, **{k: resolve_env(v, above) for k, v in own.items()}}}
 
 
 def find_all_workflow_steps() -> list[tuple[Path, str, dict[str, Any], dict[str, str]]]:
@@ -170,12 +179,16 @@ DOWNLOAD_MARKS = (
 )
 # The value every download step hands to gh.
 JOB_VALUE = "${{ github.token }}"
-# `gh release download`, with options before each word; other subcommands do not count.
-VALUE = r"""(?:"[^"\n]*"|'[^'\n]*'|\$\{\{[^}\n]*\}\}|[^-\s"']\S*)"""
+# A value that is not the job token.
+OTHER_VALUE = "${{ secrets.OTHER }}"
+# `gh release download`, with options before each word; other subcommands do not count. The shell
+# drops quotes around a word, so each word may carry them.
+# Each value fits one alternative only, or the search time doubles with every option.
+VALUE = r"""(?:"[^"\n]*"|'[^'\n]*'|\$\{\{[^}\n]*\}\}\S*|(?!\$\{\{)[^-\s"']\S*)"""
 OPTIONS = rf"(?:-\S+[ \t]+(?:{VALUE}[ \t]+)?)*"
 GH_DOWNLOAD = re.compile(
-    r"(?:\bgh|\$\w+|\$\{[^}\n]*\})\"?[ \t]+"
-    rf"{OPTIONS}release[ \t]+{OPTIONS}download(?![\w-])"
+    r"(?:\bgh|\$\w+|\$\{[^}\n]*\})[\"']?[ \t]+"
+    rf"{OPTIONS}[\"']?release[\"']?[ \t]+{OPTIONS}[\"']?download(?![\w-])"
 )
 # The tail of an address whose head comes from a variable, as in "${base}download/v1/a". A slash
 # before `download/` does not count, because "$RUNNER_TEMP/download/" is a local folder.
@@ -365,6 +378,9 @@ def test_static_release_download_steps_pass_the_job_token_to_gh() -> None:
             "gh release -R ${{ github.repository }} download v1", id="expression as option value"
         ),
         pytest.param("gh -R download-org/x release download v1", id="option value named download"),
+        pytest.param('gh release "download" v1', id="quoted download"),
+        pytest.param("gh 'release' download v1", id="quoted release"),
+        pytest.param("'gh' -R o/r \"release\" 'download' v1", id="every word quoted"),
         pytest.param("curl ${{ env.BASE }}download/v1/a", id="head from an expression"),
         pytest.param('curl "${base}download/v1/a"', id="head of the address from elsewhere"),
         pytest.param(
@@ -406,9 +422,36 @@ def test_an_inherited_address_counts_for_the_step_that_names_it(level: str) -> N
     ]
 
 
+@pytest.mark.parametrize(
+    ("value", "counts"),
+    [
+        ("${{ env.URL }}", True),
+        ("${{env.URL}}", True),
+        ("${{ env.URL || 'none' }}", True),
+        ("${{ env.OTHER }}", False),
+        ("/tmp/local", False),
+    ],
+)
+def test_a_step_value_is_resolved_before_it_replaces_the_inherited_one(
+    value: str, counts: bool
+) -> None:
+    """A step that hands an address on under the same name still downloads; a new value does not."""
+    address = {"URL": "https://github.com/o/r/releases/download/v1/a"}
+    step = {"run": 'curl -o a "$URL"', "env": {"URL": value, "TRIES": 3}}
+    assert is_release_download(with_inherited_env(step, address, {})) is counts
+
+
+def test_an_inherited_token_handed_on_by_the_step_counts() -> None:
+    """The step may name the job token through a value from above."""
+    step = {"run": "gh release download v1", "env": {"GH_TOKEN": "${{ env.TOKEN }}"}}
+    good, bad = {"TOKEN": JOB_VALUE}, {"TOKEN": OTHER_VALUE}
+    assert steps_without_job_token([with_inherited_env(step, good, {})]) == []
+    assert len(steps_without_job_token([with_inherited_env(step, bad, {})])) == 1
+
+
 def test_the_nearest_environment_level_wins() -> None:
     """The token may come from above, but a nearer value replaces it, as on the runner."""
-    good, bad = {"GH_TOKEN": JOB_VALUE}, {"GH_TOKEN": "${{ secrets.OTHER }}"}
+    good, bad = {"GH_TOKEN": JOB_VALUE}, {"GH_TOKEN": OTHER_VALUE}
     step = {"run": "gh release download v1"}
     assert steps_without_job_token([with_inherited_env(step, good, {})]) == []
     assert steps_without_job_token([with_inherited_env(step, bad, good)]) == []
@@ -447,8 +490,19 @@ def test_a_step_without_a_download_needs_no_token() -> None:
         {"run": 'gh release create v1 --notes "download the binaries"'},
         {"run": "gh release view v1 > release-download.txt"},
         {"run": "gh release download-count v1"},
+        {"run": 'gh release "download-count" v1'},
+        {"run": 'gh "release" create v1 "download"'},
     ]
     assert steps_without_job_token(others) == []
+
+
+@pytest.mark.timeout(10, method="signal")
+@pytest.mark.parametrize("value", ["${{x}}", "${{ x }}", "${{x}}.zip", '"b c"', "b"])
+def test_many_options_keep_the_search_fast(value: str) -> None:
+    """An ambiguous pattern needs twice the time per option, so sixty of them would not end."""
+    options = f"-a {value} " * 60
+    assert is_release_download({"run": f"gh {options}release {options}download v1"})
+    assert not is_release_download({"run": f"gh {options}release {options}view v1"})
 
 
 def test_the_marks_follow_the_functions_of_the_download_library() -> None:
