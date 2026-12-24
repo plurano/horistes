@@ -1,0 +1,245 @@
+<!--
+SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+SPDX-License-Identifier: EUPL-1.2
+-->
+
+# Adopting shared workflows
+
+[Horistes](../README.md) · [Workflows](../README.md#workflows) · [Actions](../README.md#actions) · [Updates](../README.md#updates)
+
+## Caller templates
+
+A consumer's caller is rendered from `templates/callers/<name>.yml.tmpl`:
+
+```sh
+.venv/bin/python tools/render.py render --template templates/callers/licence.yml.tmpl --context context.toml \
+  > licence-check.yml
+```
+
+Run this from a Horistes checkout after preparing the context below. Copy
+the resulting file into the consuming repository under `.github/workflows/`.
+On drafts the caller skips the licence job and reports the draft.
+
+`context.toml` holds the values of the template's fields:
+
+```toml
+RunnerTag = "ubuntu-26.04"
+DefaultBranch = "main"
+
+[Shared]
+Repository = "plurano/horistes"
+Commit = "<full id of the commit of this repository the caller names>"
+Version = "<the version that commit carries, written as a comment>"
+
+[Licence]
+CopyrightText = "2026 Owner <owner@example.org>"
+Identifier = "EUPL-1.2"
+```
+
+Replace the commit placeholder with the output of `git rev-parse HEAD`
+from a reviewed checkout of Horistes on `main`. Use `main` for the version
+comment until the first release. Set the copyright and licence fields to
+match the consumer.
+
+The licence caller uses `DefaultBranch` as its literal push branch. Existing contexts that omit it continue to use `main`.
+
+Every rendered caller starts with the consumer's own licence header, written
+from `.Licence`, so the consumer's licence check accepts the file
+([#3](https://github.com/plurano/horistes/issues/3)). The empty note inside each
+field line (`# SPDX-<%/* */%>...`) renders as nothing and keeps this
+repository's licence check from reading the line as a tag, while REUSE ignore
+markers stay refused by `tools/exceptions.py`. `.Licence.CopyrightText` and
+`.Licence.Identifier` are working names, like the `.Shared` fields, until the
+engine renders caller templates. The consumer's `LICENSES/` must hold the named
+licence; `reuse lint` otherwise fails and names the missing licence.
+
+The templates are written for the engine (Go `text/template` with the
+delimiters `<%` and `%>`). The engine does not render them yet
+(tekmora/praetor issue 1211), so `tools/render.py` reads the part a caller
+needs: a field, a maintainer note and the trim markers. It refuses anything
+else, and a field the context does not hold; exit code 3.
+
+`make check-templates`, part of the gate, renders every template with sample
+values and fails unless the result calls a workflow file of this repository by
+commit, with inputs that workflow declares. A secret is passed only when that
+workflow declares it, by name, as `${{ secrets.NAME }}`; `secrets: inherit`
+and a secret written out are refused. The job must grant
+exactly the scopes the called workflow's jobs ask for, and an input that
+switches on a host for public repositories only is passed as
+`${{ github.event.repository.visibility == 'public' }}` or as false
+([ADR-0013](adr/0013-scorecard-behind-a-switch.md)). The scorecard
+template is rendered in public repositories only: elsewhere, and with false,
+its `Analysis` check fails ([ADR-0026](adr/0026-a-call-that-analyses-nothing-fails.md)). It takes no
+`RunnerTag`.
+
+A caller that runs on pull requests or in a merge queue also holds the job
+`result`. It carries the calling job's own name, which the engine declares as
+the required check, and fails unless the call passed; the forge reports the
+calling job itself only as "<name> / <called job>"
+([ADR-0030](adr/0030-a-result-job-reports-the-calling-jobs-name.md)).
+
+## Switching a consumer
+
+A repository replaces its own job by a shared workflow only after both ran
+side by side and decided the same
+([ADR-0004](adr/0004-same-verdict-before-a-switch.md)):
+
+```sh
+python3 tools/verdict.py --map trial.toml --live --record runs.json --markdown verdict.md
+```
+
+`trial.toml` names the repository, the trial's branches, each pair of old and
+new check with their workflow files, and the planted commits:
+
+```toml
+repository = "owner/name"
+branches = ["trial/licence"]
+
+[[pair]]
+family = "licence check"
+class = "R"
+old = "REUSE lint"
+new = "Licence / REUSE lint"
+old_workflow = ".github/workflows/reuse.yml"
+new_workflow = ".github/workflows/licence-check.yml"
+called_workflow = ".github/workflows/licence.yml"
+draft_stop = "Stop on a draft pull request"
+
+[[planted]]
+family = "licence check"
+commit = "<full id of a commit both jobs must fail>"
+expect = "FAIL"
+marker = "reuse lint"
+
+[[planted]]
+family = "licence check"
+commit = "<full id of a commit both jobs must pass>"
+expect = "PASS"
+```
+
+`branches` may name the branch the switch is made on from its start. A push
+whose commit does not yet hold the caller's workflow file lies outside the
+trial and counts for nothing; a job that is absent although the commit holds
+its workflow file ends the check with exit code 3
+([ADR-0012](adr/0012-row-outside-the-trial.md)).
+
+A planted case can also be a fixture: a folder of the repository both forms
+of the job are run on, in jobs of their own that exist only on the trial's
+branch. Such a pair must reach the named verdict on every subject and counts as
+a planted case of its family
+([ADR-0006](adr/0006-planted-case-as-a-fixture.md)):
+
+```toml
+[[fixture]]
+family = "licence check"
+class = "R"
+old = "Old form, unlicensed fixture"
+new = "New form, unlicensed fixture / REUSE lint (tests/fixtures/unlicensed)"
+old_workflow = ".github/workflows/trial-old.yml"
+new_workflow = ".github/workflows/trial-new.yml"
+called_workflow = ".github/workflows/licence.yml"
+draft_stop = "Stop on a draft pull request"
+expect = "FAIL"
+marker = "reuse lint"
+```
+
+A job that passes whatever it finds, such as a scorecard run, is a pair of
+class U. Where both jobs pass, the checks and findings of the SARIF result
+each uploaded are compared, and the planted commits name a finding that must
+show in both results and a commit where it must show in neither
+([ADR-0011](adr/0011-uploaded-result-of-a-job-that-always-passes.md)):
+
+```toml
+[[pair]]
+family = "scorecard"
+class = "U"
+old = "Scorecard analysis"
+new = "Scorecard / Analysis"
+old_workflow = ".github/workflows/scorecard-old.yml"
+new_workflow = ".github/workflows/scorecard-check.yml"
+called_workflow = ".github/workflows/scorecard.yml"
+old_artifact = "scorecard-old"
+new_artifact = "scorecard-result"
+
+[[planted]]
+family = "scorecard"
+commit = "<full id of a commit with the planted finding>"
+expect = "FINDING"
+marker = '^PinnedDependenciesID \| \.github/workflows/planted\.yml:7 '
+
+[[planted]]
+family = "scorecard"
+commit = "<full id of a commit without it>"
+expect = "CLEAN"
+marker = '^PinnedDependenciesID \| \.github/workflows/planted\.yml:7 '
+```
+
+A finding is one line: its rule, its places, the first line of its message
+and a digest of the other lines. `--record` keeps the results in the recorded
+file, so `--runs` judges them again after the artifacts expired.
+
+`--root` is the consumer's checkout and `--called-root` the checkout of this
+repository when the two differ. `--runs FILE` judges a recorded file instead of
+the forge. Exit code 0 allows the switch; 1, 2 and 3 do not.
+
+## Reading a release back
+
+A published release is verified the way a stranger does it: with no login,
+no token and an empty home folder
+([ADR-0014](adr/0014-release-read-back-without-credentials.md)):
+
+```sh
+python3 tools/readback.py verify --params release.toml --tag v1.2.3
+```
+
+Before a release exists on the forge, a release workflow can read its own
+build files back from a local folder before creating the draft release
+([ADR-0033](adr/0033-read-back-of-local-files-before-the-draft.md)):
+
+```sh
+python3 tools/readback.py verify --params release.toml --tag v1.2.3 --local dist/
+```
+
+The tool needs Python 3.12, `git` and `cosign` (read with v2.6.3) and
+nothing else from this repository than `tools/readback.py` and
+`tools/stranger.py`. A repository writes one parameter file and no script:
+
+```toml
+repository = "owner/name"
+signer = ".github/workflows/release.yml"      # the workflow that signs
+other_workflows = [".github/workflows/ci.yml"]  # must not pass in its place
+unverified = ["notes-{version}.txt"]           # assets nothing here verifies
+images = ["ghcr.io/owner/name:{version}"]
+
+[blobs]
+checksums = "checksums.txt"
+signature = "checksums.txt.sigstore.json"
+```
+
+A file names `blobs`, `images` or both; `{tag}` is the tag and `{version}`
+the tag without a leading `v`. `python3 tools/readback.py check --params
+release.toml` reads the file and makes no request.
+
+- **Blobs.** The release holds exactly the checksums, their signature, the
+  listed files and the files declared `unverified`. A file that is declared
+  `unverified` and listed in the checksums fails: the declaration is out of
+  date and has to go. Each listed file matches
+  its digest, the signature verifies the checksums, and for each listed file
+  the forge serves a provenance attestation that verifies it.
+- **Images.** The signature verifies the reference, and the provenance
+  attestation verifies the image by the digest the signature named.
+- **Identity.** Every signature and attestation must come from the `signer`
+  workflow of the repository, run on the tag, at the commit `git ls-remote`
+  gives for the tag.
+- **Controls.** Each accepted check is asked again with one expectation
+  changed (another tag, the branch `main`, another repository, another
+  commit, another issuer, another workflow, an altered file), and each of
+  those calls must be refused. A control that gets no answer fails.
+
+The lines read `PASS accept`, `PASS refuse`, `FAIL ...` and `NOTE ...`. Exit
+code 0 means every line passed, 1 that a check failed or a control was
+accepted, 3 that the parameters, the tag or an answer of the forge could not
+be read. The forge's API answers 60 requests an hour per address without
+credentials; a release costs one request and one more for each attestation
+the listed files need. The parameter files of the releases the tool was
+accepted on are kept in `tests/fixtures/readback/`.
