@@ -342,7 +342,7 @@ def test_workflow_allows_both_scans(tmp_path: Path) -> None:
 
 @pytest.fixture(scope="module")
 def present_seconds(tmp_path_factory: pytest.TempPathFactory) -> int:
-    """Measure the download as it is, so a changed limit needs no change in the cases."""
+    """Measure the unedited download, which the edited ones are compared with."""
     return download_seconds(tmp_path_factory.mktemp("present"), *download_sources())
 
 
