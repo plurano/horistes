@@ -148,7 +148,14 @@ DOWNLOAD_MARKS = (
     "verified-download.sh",
     *library_functions(VERIFIED_DOWNLOAD_SH.read_text(encoding="utf-8")),
 )
+# The value every download step hands to gh.
+JOB_VALUE = "${{ github.token }}"
 GH_DOWNLOAD = re.compile(r"\brelease\b[^\n;&|]*\bdownload\b")
+
+
+def step_env(step: dict[str, Any]) -> dict[str, Any]:
+    """Return the environment of a step; an empty `env:` key reads as none set."""
+    return step.get("env") or {}
 
 
 def is_release_download(step: dict[str, Any]) -> bool:
@@ -156,7 +163,7 @@ def is_release_download(step: dict[str, Any]) -> bool:
     if "run" not in step:
         return False
     run = step["run"].replace("\\\n", " ")
-    text = "\n".join([run, *map(str, step.get("env", {}).values())])
+    text = "\n".join([run, *map(str, step_env(step).values())])
     return any(mark in text for mark in DOWNLOAD_MARKS) or GH_DOWNLOAD.search(run) is not None
 
 
@@ -168,7 +175,7 @@ def find_release_download_steps() -> list[tuple[Path, str, dict[str, Any], dict[
 def steps_without_job_token(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Return the release download steps that do not hand the job token to gh."""
     downloads = [step for step in steps if is_release_download(step)]
-    return [s for s in downloads if s.get("env", {}).get("GH_TOKEN") != "${{ github.token }}"]
+    return [s for s in downloads if step_env(s).get("GH_TOKEN") != JOB_VALUE]
 
 
 def make_fixture(tool_name: str, dest: Path) -> str:
@@ -334,8 +341,14 @@ def test_an_address_in_the_step_environment_counts() -> None:
     """The address can sit in env while the script names only the variable."""
     env = {"URL": "https://github.com/o/r/releases/download/v1/a", "TRIES": 3}
     bare = {"run": 'curl -o a "$URL"', "env": env}
-    good = {"run": 'curl -o a "$URL"', "env": env | {"GH_TOKEN": "${{ github.token }}"}}
+    good = {"run": 'curl -o a "$URL"', "env": env | {"GH_TOKEN": JOB_VALUE}}
     assert steps_without_job_token([bare, good]) == [bare]
+
+
+def test_an_empty_step_environment_is_read_as_none_set() -> None:
+    """A step whose `env:` key has no value is judged, not a crash."""
+    download = {"run": "gh release download v1", "env": None}
+    assert steps_without_job_token([download, {"run": "make test", "env": None}]) == [download]
 
 
 def test_a_step_without_a_download_needs_no_token() -> None:
