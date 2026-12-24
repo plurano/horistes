@@ -28,6 +28,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from dataclasses import dataclass
+from dataclasses import field as dataclass_field
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import NamedTuple
@@ -96,6 +97,7 @@ NO_CANCEL_RIGHT = "queued runs not cancelled: the installation has not accepted 
 MORE_RUNS_NOTE = f"more runs than {RUN_PAGES} pages read on a held head"
 CANCEL_BUDGET_NOTE = "run cancels stopped: the sweep budget is spent"
 RELEASE_BUDGET_NOTE = "release waits: the sweep budget is spent"
+RELEASE_RESERVE_NOTE = "release waits: the rest of the sweep budget is kept for run cancels"
 NOT_HELD_NOTE = "runs kept: no longer an open held draft on this head"
 QUEUE_UNREAD_NOTE = "released without the queue count"
 RUNS_REFUSED_NOTE = "held draft runs not yet cancelled left alone"
@@ -108,6 +110,13 @@ READ_BACKOFF_SECONDS = 5
 # Gateway answers a read tries again (decision record 0080); a write never is.
 RETRY_CODES = (502, 503, 504)
 SWEEP_SECONDS = 1500
+# In this last part of the budget no optional read of a stale run starts, to leave time for the run
+# cancels on held drafts that come after. A slow read that is already running can still use some.
+CANCEL_RESERVE_SECONDS = 300
+# Events whose old queued runs may leave the release count once they are proven to have no jobs.
+# Measured on push and dynamic (code scanning) runs too: the forge can keep one queued for weeks.
+# Other events, such as pull requests, always count: none was measured to stay queued like that.
+STALE_EVENTS = ("workflow_dispatch", "push", "dynamic")
 # Leave time for later repositories even when many foreign producers are slow to read.
 PRODUCER_READ_SECONDS = 120
 MAX_PAGES = 20
@@ -120,6 +129,8 @@ DEFAULT_REGENERATE_WORKFLOWS = (
 )
 ARTIFACT_PAGE = 100
 MAX_ARTIFACT_BYTES = 16 * 1024 * 1024
+READ_CHUNK_BYTES = 64 * 1024
+DEFAULT_PORTS = {"http": 80, "https": 443}
 # NIST SP 800-57 Part 1: 112-bit security is 2048-bit RSA; OpenSSF Best Practices crypto_keylength.
 MIN_KEY_BITS = 2048
 # The cap bounds the input; the writer thread fills the pipe while openssl reads,
@@ -315,6 +326,7 @@ SKIP_UNSIGNED_HEAD_MOVED = (
     "skipped: dependency update without Signed-off-by, head moved since the sweep read, "
     "no recreate asked"
 )
+FILES_REFUSED = "generated files refused: "
 SKIP_UNSIGNED_BOT = "skipped: bot pull request without Signed-off-by, its producer signs it"
 REGENERATION_REQUESTED_LABEL = "merge-train: regeneration requested"
 REVIEW_BODY = "review body: "
@@ -783,10 +795,14 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def error_text(err):
+class Redirect(dict):
+    """The unfollowed redirect of a request; a type no JSON answer can have."""
+
+
+def error_text(err, deadline=None):
     """At most ERROR_TEXT characters of a refused request's body, or why it could not be read."""
     try:
-        content = err.read(4 * ERROR_TEXT)
+        content = read_body(err, deadline, 4 * ERROR_TEXT)
     except (OSError, http.client.HTTPException) as failure:
         return f"(body unreadable: {failure!r})"
     else:
@@ -831,20 +847,44 @@ def call(url, token=None, method="POST", body=None, raw=False, redirect=True, *,
     retries = READ_ATTEMPTS - 1 if method == "GET" else 0
     for _ in range(retries):
         try:
-            return request_once(url, token, method, body, raw, redirect, timeout)
+            return request_once(url, token, method, body, raw, redirect, timeout, deadline)
         except RefusedError as err:
             if not transient(err):
                 raise
             timeout = retry_timeout(deadline, err)
     try:
-        return request_once(url, token, method, body, raw, redirect, timeout)
+        return request_once(url, token, method, body, raw, redirect, timeout, deadline)
     except RefusedError as err:
         if method == "GET" and transient(err):
             raise UnreadError(str(err)) from err.__cause__
         raise
 
 
-def request_once(url, token, method, body, raw, redirect, timeout=TIMEOUT):
+def read_body(answer, deadline=None, limit=None):
+    """The body, up to the limit; a further piece after the deadline times out.
+
+    Without a limit it is one byte over the artifact cap, so the caller can see an excess.
+
+    The socket timeout bounds each wait, not their sum, so the clock is checked between the
+    pieces read1 returns. One read1 call can itself wait more than once and end after the
+    deadline; a body that is complete after its first piece is used even then.
+    """
+    if limit is None:
+        limit = MAX_ARTIFACT_BYTES + 1
+    if deadline is None:
+        return answer.read(limit)
+    content = bytearray()
+    while len(content) < limit:
+        part = answer.read1(min(READ_CHUNK_BYTES, limit - len(content)))
+        if not part:
+            break
+        if content and time.monotonic() >= deadline:
+            raise TimeoutError("read deadline reached before the end of the body")
+        content += part
+    return bytes(content)
+
+
+def request_once(url, token, method, body, raw, redirect, timeout=TIMEOUT, deadline=None):
     """One request to the forge; the parsed answer, or RefusedError with what it said."""
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(url, data=data, method=method)
@@ -857,7 +897,7 @@ def request_once(url, token, method, body, raw, redirect, timeout=TIMEOUT):
     )
     try:
         with forge_opener.open(request, timeout=timeout) as answer:
-            content = answer.read(MAX_ARTIFACT_BYTES + 1)
+            content = read_body(answer, deadline)
             if len(content) > MAX_ARTIFACT_BYTES:
                 raise RefusedError(f"{method} {url}: response exceeds {MAX_ARTIFACT_BYTES} bytes")
             # read(amt) returns a short body without error if the peer closes early.
@@ -874,8 +914,9 @@ def request_once(url, token, method, body, raw, redirect, timeout=TIMEOUT):
         try:
             if not redirect and err.code in (301, 302, 303, 307, 308):
                 loc = err.headers.get("Location")
-                return {"location": urllib.parse.urljoin(url, loc) if loc else ""}
-            raise RefusedError(f"{method} {url}: HTTP {err.code} {error_text(err)}") from err
+                return Redirect(location=urllib.parse.urljoin(url, loc) if loc else "")
+            message = f"{method} {url}: HTTP {err.code} {error_text(err, deadline)}"
+            raise RefusedError(message) from err
         finally:
             err.close()
     except (OSError, http.client.HTTPException) as err:
@@ -928,7 +969,9 @@ def pull_page_budget_message(query):
 
 
 def add_refusal_context(err, context):
-    """Insert context after the operation name while preserving the exception and cause."""
+    """Insert context, if any, after the operation name; the exception and cause stay."""
+    if not context:
+        return
     message = str(err)
     if message.startswith("graphql "):
         operation, _, reason = message.partition(": ")
@@ -1397,11 +1440,16 @@ def advance(env, conf, repo, rows, notes, check_retry=None):
         notes[pull["number"]] = "conflicts with the default branch"
 
 
-def run_jobs(env, run_id):
-    """The jobs of one workflow run with their steps, at most 100."""
+def read_job_page(env, run_id, deadline=None):
+    """First page of job evidence, including the total across all pages."""
     api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
     url = f"{api}/actions/runs/{run_id}/jobs?per_page=100"
-    return call(url, env["TRAIN_TOKEN"], "GET")["jobs"]
+    return call(url, env["TRAIN_TOKEN"], "GET", deadline=deadline)
+
+
+def run_jobs(env, run_id):
+    """The jobs of one workflow run with their steps, at most 100."""
+    return read_job_page(env, run_id)["jobs"]
 
 
 def toggle_refresh(env, pull):
@@ -1503,63 +1551,231 @@ def budget_spent(started):
     return started is not None and over_budget(started)
 
 
-def queued_run_count(env, started):
-    """Queued runs in the repository; (count, note), count None when releases must wait."""
+def dispatch_integer(value):
+    """JSON booleans cannot prove a run attempt, run ID or job count."""
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def run_times(run):
+    """When the run was created and last updated; None unless both are times with a zone."""
+    try:
+        times = [datetime.fromisoformat(run.get(name)) for name in ("created_at", "updated_at")]
+    except (TypeError, ValueError):
+        return None
+    return times if all(moment.tzinfo for moment in times) else None
+
+
+def stale_dispatch(run, now):
+    """Only probe unchanged first attempts of STALE_EVENTS after six hours in the queue."""
+    if not isinstance(run, dict):
+        return False
+    if run.get("event") not in STALE_EVENTS or run.get("status") != "queued":
+        return False
+    if not dispatch_integer(run.get("run_attempt")) or run["run_attempt"] != 1:
+        return False
+    if not dispatch_integer(run.get("id")) or run["id"] <= 0:
+        return False
+    times = run_times(run)
+    return times is not None and times[0] <= times[1] < now - timedelta(hours=6)
+
+
+def unusable_listing(run):
+    """Name a listed queued run of STALE_EVENTS that cannot be judged; empty when it can.
+
+    A re-run is silent: it counts because somebody started it again, whatever its times say.
+    """
+    if not isinstance(run, dict) or run.get("status") != "queued":
+        return ""
+    event, attempt, run_id = (run.get(name) for name in ("event", "run_attempt", "id"))
+    if event not in STALE_EVENTS or (dispatch_integer(attempt) and attempt > 1):
+        return ""
+    if not dispatch_integer(run_id) or run_id <= 0:
+        # The value is not repeated: it is no number, so it could be any text.
+        return f"a listed queued run ({event}) still counts, not verified: its run ID is unusable"
+    times = run_times(run)
+    if dispatch_integer(attempt) and attempt == 1 and times and times[0] <= times[1]:
+        return ""
+    return (
+        f"queued run {run_id} ({event}) still counts, not verified: "
+        "its attempt or times in the run list are unusable"
+    )
+
+
+def dispatch_deadline(started):
+    """From when no optional read of a stale run starts; None for a sweep without a start."""
+    return None if started is None else started + SWEEP_SECONDS - CANCEL_RESERVE_SECONDS
+
+
+def unchanged_dispatch(env, run_id, deadline=None):
+    """Whether a fresh read still shows the run as stale; an unusable answer is refused.
+
+    A re-run keeps the run's id, so an empty jobs page can belong to an attempt newer than the
+    one listed.
+    """
+    url = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/actions/runs/{run_id}"
+    with refuse_garbled(f"run {run_id}"):
+        run = call(url, env["TRAIN_TOKEN"], "GET", deadline=deadline)
+    if not isinstance(run, dict) or not dispatch_integer(run.get("id")) or run["id"] != run_id:
+        raise RefusedError(f"run {run_id}: the answer is not this run")
+    named = all(isinstance(run.get(name), str) and run[name] for name in ("event", "status"))
+    attempt, times = run.get("run_attempt"), run_times(run)
+    if (
+        not named
+        or not dispatch_integer(attempt)
+        or attempt < 1
+        or not times
+        or times[0] > times[1]
+    ):
+        raise RefusedError(f"run {run_id}: the event, status, attempt or times are unusable")
+    return stale_dispatch(run, datetime.now(UTC))
+
+
+def dispatch_without_jobs(env, run_id, deadline=None):
+    """Whether the run has no jobs; missing or inconsistent evidence is refused."""
+    with refuse_garbled(f"jobs of run {run_id}"):
+        result = read_job_page(env, run_id, deadline)
+    count, jobs = (
+        (result.get("total_count"), result.get("jobs"))
+        if isinstance(result, dict)
+        else (None, None)
+    )
+    if not dispatch_integer(count) or not isinstance(jobs, list) or count < len(jobs):
+        raise RefusedError(f"jobs of run {run_id}: the count or the list is unusable")
+    if count and not jobs:
+        raise RefusedError(f"jobs of run {run_id}: the count is {count}, the list is empty")
+    return count == 0
+
+
+@dataclass
+class ReleaseQueue:
+    """Queued runs one repository's releases compete with; count None when releases must wait."""
+
+    count: int | None
+    note: str = ""
+    stale: list[tuple[int, str]] = dataclass_field(default_factory=list)  # run ID and event
+    evidence: list[str] = dataclass_field(default_factory=list)
+
+
+def read_release_queue(env, started):
+    """Count the queued runs and list the stale runs whose jobs were not read yet."""
     if budget_spent(started):
-        return None, RELEASE_BUDGET_NOTE
+        return ReleaseQueue(None, RELEASE_BUDGET_NOTE)
     try:
         answer = read_runs(env, {"status": "queued"})
     except RefusedError as err:
         if not run_read_refused(err):
             raise
-        return 0, f"{QUEUE_UNREAD_NOTE}: {str(err).splitlines()[0]}"
+        return ReleaseQueue(0, f"{QUEUE_UNREAD_NOTE}: {str(err).splitlines()[0]}")
     runs = answer.get("workflow_runs") or []
-    return answer.get("total_count", len(runs)), ""
+    total = answer.get("total_count")
+    known = dispatch_integer(total) and total >= len(runs)
+    count = total if known else len(runs)
+    listed = list(runs)[:RUN_PAGE]
+    unusable = list(dict.fromkeys(note for run in listed if (note := unusable_listing(run))))
+    if not known and len(runs) >= RUN_PAGE:
+        # Later pages may hold more runs than the page shows, so no run leaves the count.
+        return ReleaseQueue(count, evidence=unusable)
+    now = datetime.now(UTC)
+    # Keyed by ID: a run listed twice must not leave the count twice.
+    stale = {run["id"]: run["event"] for run in listed if stale_dispatch(run, now)}
+    return ReleaseQueue(count, stale=sorted(stale.items()), evidence=unusable)
 
 
-def release_wait(queued, readied, batch):
-    """Why a release waits this sweep; empty when it goes ahead."""
-    count, note = queued
-    if count is None:
-        return note
-    if readied >= max(0, batch - count):
-        return f"release waits: ready batch full ({readied} of {batch}, {count} runs queued)"
+def check_dispatch(env, queue, stale, deadline=None):
+    """Take one stale run out of the count when its jobs page proves it empty.
+
+    The run is read again after its jobs, so a re-run since the listing still counts. Both reads
+    are optional evidence: a refused, failed or unusable answer leaves the run counted and
+    names it, and the sweep goes on.
+    """
+    run_id, event = stale
+    name = f"stale queued run {run_id} ({event})"
+    try:
+        if dispatch_without_jobs(env, run_id, deadline) and unchanged_dispatch(
+            env, run_id, deadline
+        ):
+            queue.count -= 1
+            queue.evidence.append(f"{name} has no jobs")
+    except RefusedError as err:
+        queue.evidence.append(f"{name} still counts, not verified: {err}")
+
+
+def release_wait(env, queue, started, readied, batch):
+    """Why the next release waits this sweep; empty when it goes ahead.
+
+    Jobs are read one run at a time, only while the batch is full and the stale runs left
+    could still open a slot. A release with a free slot therefore needs no jobs read. No read
+    starts in the last CANCEL_RESERVE_SECONDS of the budget; a slow one can still overrun.
+    """
+    if queue.count is None:
+        return queue.note
+    deadline = dispatch_deadline(started)
+    for stale in list(queue.stale):
+        if not 0 < queue.count + readied + 1 - batch <= len(queue.stale):
+            break
+        if budget_spent(started):
+            return RELEASE_BUDGET_NOTE
+        if deadline is not None and time.monotonic() >= deadline:
+            return RELEASE_RESERVE_NOTE
+        queue.stale.remove(stale)
+        check_dispatch(env, queue, stale, deadline)
+    if readied >= max(0, batch - queue.count):
+        return f"release waits: ready batch full ({readied} of {batch}, {queue.count} runs queued)"
     return ""
 
 
-def apply_hold_removals(env, removals, remaining, drafts, changes, conf):
-    """Release holds within the repository's ready_batch budget."""
+def remove_release_label(env, number, label, readied):
+    """Remove one label; a refusal names a READY that this release already completed."""
     api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
+    name = urllib.parse.quote(label, safe="")
+    try:
+        call(f"{api}/issues/{number}/labels/{name}", env["TRAIN_TOKEN"], "DELETE")
+    except RefusedError as err:
+        if "HTTP 404" in str(err):
+            return
+        if readied:
+            add_refusal_context(err, f"PR {number} marked ready")
+        raise
+
+
+def apply_hold_removals(env, removals, remaining, drafts, changes, conf):
+    """Release holds within the repository's ready_batch budget.
+
+    The evidence on stale runs also goes to conf["dispatch_notes"]: a refusal anywhere later in the
+    repository drops its section, and one() then names the evidence in that refusal.
+    """
     conf = conf or {}
     batch = conf.get("ready_batch", 1)
-    queued = None
+    started = conf.get("sweep_started")
+    queue = None
+    notes = conf.get("dispatch_notes", [])
     readied = 0
     for pull, label, note in removals:
         number = pull["number"]
+        evidence = []
         would_ready = number in drafts and not (remaining[number] - {label}) & HOLD_LABELS
         if would_ready:
-            started = conf.get("sweep_started")
-            if queued is None:
-                queued = queued_run_count(env, started)
-            # Checked again before every READY write: the queue read or earlier writes may spend it.
-            spent = budget_spent(started)
-            wait = RELEASE_BUDGET_NOTE if spent else release_wait(queued, readied, batch)
+            reported = len(notes)
+            if queue is None:
+                queue = read_release_queue(env, started)
+                notes.extend(queue.evidence)
+                queue.evidence = notes
+            wait = release_wait(env, queue, started, readied, batch)
+            evidence = notes[reported:]
+            # Checked again before every READY write: the reads or earlier writes may spend it.
+            if not wait and budget_spent(started):
+                wait = RELEASE_BUDGET_NOTE
             if wait:
-                changes.setdefault(number, []).append(wait)
+                changes.setdefault(number, []).extend([wait, *evidence])
                 continue
             graphql(env, READY, {"id": pull["id"]})
             drafts.remove(number)
             readied += 1
-            if queued[1]:
-                changes.setdefault(number, []).append(queued[1])
+            if queue.note:
+                changes.setdefault(number, []).append(queue.note)
         remaining[number].discard(label)
-        name = urllib.parse.quote(label, safe="")
-        try:
-            call(f"{api}/issues/{number}/labels/{name}", env["TRAIN_TOKEN"], "DELETE")
-        except RefusedError as err:
-            if "HTTP 404" not in str(err):
-                raise
-        changes.setdefault(number, []).append(note)
+        remove_release_label(env, number, label, would_ready)
+        changes.setdefault(number, []).extend([note, *evidence])
 
 
 def head_runs(env, sha, started):
@@ -1900,31 +2116,47 @@ def read_artifact_producer(env, conf, art):
         budget.spent += time.monotonic() - started
 
 
-def readable_download_url(env, url):
-    """Whether the artifact download address is parseable and has the API scheme and a host."""
-    if not isinstance(url, str):
-        return False
+def split_address(url):
+    """The parsed address, or None when it has no host or a request could not send it as written."""
+    if not isinstance(url, str) or not url.isascii() or not url.isprintable() or " " in url:
+        return None
     try:
-        expected_scheme = urllib.parse.urlsplit(env["GITHUB_API_URL"]).scheme
         parsed = urllib.parse.urlsplit(url)
         _ = parsed.port
     except ValueError:
+        return None
+    return parsed if parsed.hostname else None
+
+
+def origin(parsed):
+    """Scheme, lower-case host and effective port of a parsed address."""
+    port = DEFAULT_PORTS.get(parsed.scheme) if parsed.port is None else parsed.port
+    return parsed.scheme, parsed.hostname, port
+
+
+def readable_download_url(env, url):
+    """Whether the train token may go to this address: on the API origin, without userinfo."""
+    api = split_address(env["GITHUB_API_URL"])
+    parsed = split_address(url)
+    if api is None or parsed is None or api.scheme not in DEFAULT_PORTS or "@" in parsed.netloc:
         return False
-    return bool(expected_scheme) and parsed.scheme == expected_scheme and bool(parsed.hostname)
+    return origin(parsed) == origin(api)
 
 
 def readable_artifact(env, art):
-    """Check the fields selection and download read; workflow_run and created_at may be null."""
+    """Check the fields selection and download read; all but id and address may be null."""
     if not isinstance(art, dict):
         return False
     art_id = art.get("id")
     run = art.get("workflow_run")
     created = art.get("created_at")
+    expired = art.get("expired")
     return (
         isinstance(art_id, int)
         and not isinstance(art_id, bool)
         and (run is None or isinstance(run, dict))
         and (created is None or isinstance(created, str))
+        and (expired is None or isinstance(expired, bool))
         and readable_download_url(env, art.get("archive_download_url"))
     )
 
@@ -1972,20 +2204,39 @@ def find_artifact(env, conf, pull):
     raise RefusedError(refusal)
 
 
+@contextlib.contextmanager
+def refuse_unreadable_download(step, url):
+    """Name the step, never the address, in each refusal of this download request.
+
+    A listed address may be longer than the note, and a storage address is signed.
+    """
+    try:
+        yield
+    except RefusedError as err:
+        err.args = (f"{step}: {str(err).removeprefix(f'GET {url}: ')}",)
+        raise
+    except (ValueError, RecursionError) as err:
+        raise RefusedError(f"{step}: unreadable download answer: {err}") from err
+
+
 def download_artifact(env, art):
     """Download the artifact zip without sending Authorization to the storage URL."""
     url = art["archive_download_url"]
-    redirect = call(url, env["TRAIN_TOKEN"], "GET", redirect=False)
-    storage_url = redirect.get("location")
-    if not storage_url:
-        raise RefusedError(f"GET {url}: expected 302 redirect to storage URL")
+    step = f"artifact {art['id']} download"
+    with refuse_unreadable_download(step, url):
+        redirect = call(url, env["TRAIN_TOKEN"], "GET", redirect=False)
+    if not isinstance(redirect, Redirect) or not redirect["location"]:
+        raise RefusedError(f"{step}: expected 302 redirect to storage URL")
+    storage_url = redirect["location"]
+    storage = split_address(storage_url)
+    if storage is None:
+        raise RefusedError(f"{step}: unreadable storage URL")
     expected_scheme = urllib.parse.urlsplit(env["GITHUB_API_URL"]).scheme
-    storage_scheme = urllib.parse.urlsplit(storage_url).scheme
-    if storage_scheme != expected_scheme:
-        raise RefusedError(
-            f"GET {url}: storage URL scheme {storage_scheme!r} != {expected_scheme!r}"
-        )
-    return call(storage_url, None, "GET", raw=True)
+    if storage.scheme != expected_scheme:
+        raise RefusedError(f"{step}: storage URL scheme {storage.scheme!r} != {expected_scheme!r}")
+    # A host label the resolver cannot encode raises ValueError only when the request starts.
+    with refuse_unreadable_download(f"artifact {art['id']} storage", storage_url):
+        return call(storage_url, None, "GET", raw=True)
 
 
 def check_zip_members(repo, num, zf):
@@ -2051,6 +2302,14 @@ def read_manifest(repo, num, head, zf):
     return manifest, files
 
 
+def read_member(repo, num, zf, member):
+    """Read one file member; a damaged, encrypted or unknown compression refuses the artifact."""
+    try:
+        return zf.read(member)
+    except Exception as err:
+        raise RefusedError(f"{repo} #{num}: unreadable member {member!r}: {err}") from err
+
+
 def extract_manifest_files(repo, num, zf, files, names, allowlist):
     """Validate and extract file members declared in manifest.json."""
     expected = {"manifest.json"}
@@ -2062,7 +2321,7 @@ def extract_manifest_files(repo, num, zf, files, names, allowlist):
         if member not in names:
             raise RefusedError(f"{repo} #{num}: member {member!r} missing from artifact")
         expected.add(member)
-        content = zf.read(member)
+        content = read_member(repo, num, zf, member)
         if len(content) != size:
             raise RefusedError(f"{repo} #{num}: {p} size {len(content)} != {size}")
         if hashlib.sha256(content).hexdigest() != sha:
@@ -2221,7 +2480,7 @@ def regenerate(env, conf, repo, rows, notes):
             _, file_bytes = validate_artifact(env, pull, data, allowlist)
             changed = filter_changed_files(env, pull, file_bytes)
         except RefusedError as err:
-            notes[pull["number"]] = f"generated files refused: {err}"[:200]
+            notes[pull["number"]] = f"{FILES_REFUSED}{err}"[:200]
             continue
         if not changed:
             continue
@@ -2967,13 +3226,17 @@ def serve_cycle(env, conf, repo, served, notes, now, held, lease):
     outcome = regenerate(env, conf, repo, served, notes)
     if outcome:
         return outcome
-    re_armed = re_arm_drifted(env, conf, served, held, notes)
-    if re_armed:
-        return re_armed
-    landed_pr = land_clean(env, conf, repo, served, notes)
-    if landed_pr:
-        return landed_pr
-    return serve_pending(env, conf, repo, served, notes, now, lease)
+    refused = {num: note for num, note in notes.items() if note.startswith(FILES_REFUSED)}
+    outcome = (
+        re_arm_drifted(env, conf, served, held, notes)
+        or land_clean(env, conf, repo, served, notes)
+        or serve_pending(env, conf, repo, served, notes, now, lease)
+    )
+    for number, note in refused.items():
+        # A later step replaces the note; the reason for the missing files stays beside it.
+        if note not in notes[number]:
+            add_note(notes, number, note)
+    return outcome
 
 
 def serve_pending(env, conf, repo, served, notes, now, lease):
@@ -3172,13 +3435,13 @@ def release_off_get(url, token):
 def release_off_repository_id(api, token, entry):
     """Resolve an entry's ID, following at most one allow-listed redirect on the API origin."""
     answer = release_off_get(f"{api}/repos/{urllib.parse.quote(entry, safe='/')}", token)
-    if isinstance(answer, dict) and "location" in answer:
+    if isinstance(answer, Redirect):
         location = answer["location"]
         allowed = rf"{re.escape(api)}/(?:repositories/[0-9]+|repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)"
         if not isinstance(location, str) or not re.fullmatch(allowed, location):
             raise ValueError("unsafe repository redirect")
         answer = release_off_get(location, token)
-        if isinstance(answer, dict) and "location" in answer:
+        if isinstance(answer, Redirect):
             raise ValueError("second repository redirect")
     if answer is RELEASE_OFF_NOT_FOUND:
         return None
@@ -3321,6 +3584,7 @@ def one(env, conf, installation, target, now, started):
         "actions_write": rights.get("actions") == "write",
         "sweep_started": started,
         "producer_reads": ProducerReadBudget(),
+        "dispatch_notes": [],
     }
     section_notes = []
     notes = {}
@@ -3332,8 +3596,8 @@ def one(env, conf, installation, target, now, started):
             if conf["switch"] == "on":
                 section_notes.extend(close_issues(local, conf, installation, target, now))
     except RefusedError as err:
-        if split_note := reader.split_note():
-            add_refusal_context(err, split_note)
+        add_refusal_context(err, ", ".join(conf["dispatch_notes"]))
+        add_refusal_context(err, reader.split_note())
         err.unsigned_bots = unsigned_bot_entries(target, notes)
         raise
     finally:

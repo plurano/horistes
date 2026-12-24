@@ -43,11 +43,11 @@ CHUNK_BYTES = 65536
 
 
 # Package range types; Range_Type also accepts protobuf numbers
-# (ossf/osv-schema 6410c13304f9, vulnerability.pb.go:85-88).
+# (ossf/osv-schema 55b2125a1ad8, vulnerability.pb.go:91-94).
 PACKAGE_RANGES = ("SEMVER", "ECOSYSTEM", 2, 3)
 
 
-# OSV-Scanner v2.7.1 links ossf/osv-schema/bindings/go at 6410c13304f9.
+# OSV-Scanner v2.8.0 links ossf/osv-schema/bindings/go at 55b2125a1ad8.
 # vulnerability.pb.go uses explicit snake_case JSON names. A one-item tuple
 # denotes a repeated field, a set an enum, and dict a free protobuf Struct.
 OSV_SEVERITY = {
@@ -412,18 +412,17 @@ def fetch(base: str, cache: Path, *, opener: Callable | None = None) -> None:
 def prepare_record(record: dict, spellings: dict[str, set[str]]) -> None:
     """Expose package ranges and add only equal pin spellings to explicit versions."""
     ranges = record.get("ranges", [])
-    # Scalibr c80efcc25cd9 vulnerability.go:77-90 ends a range only at fixed or
+    # Scalibr 5246807f6ff8 vulnerability.go:77-90 ends a range only at fixed or
     # last_affected, so a version at or above a limit would still be reported. Any
     # limit key fails closed, an empty one too: it still enters the event sort.
     package_ranges = [item for item in ranges if item.get("type") in PACKAGE_RANGES]
     if any("limit" in event for item in package_ranges for event in item.get("events", [])):
         raise ScanError("a package range has a limit event, which the pinned matcher ignores")
-    # vulnerability.go:50-60 reads SEMVER events with the package's own PyPI ordering.
+    # vulnerability.go:49-60 reads SEMVER events with the package's own PyPI ordering.
     if any(item.get("type") in ("SEMVER", 2) for item in package_ranges):
         raise ScanError("a package range uses SEMVER, which the pinned matcher orders as PyPI")
-    # vulnerability.go:98-108 stops at the first range that is neither ECOSYSTEM nor
-    # SEMVER, so only package ranges stay. Issue 316 tracks the upstream fix for GIT
-    # (google/osv-scalibr 348577b7ef16, 2026-12-06).
+    # vulnerability.go:97-105 skips a GIT range and reads the ranges after it, so this
+    # scanner no longer needs only the package ranges. Issue 316 tracks the removal.
     if package_ranges:
         record["ranges"] = package_ranges
     versions = record.get("versions", [])
@@ -436,7 +435,7 @@ def prepare_record(record: dict, spellings: dict[str, set[str]]) -> None:
 def prepare_advisory(advisory: dict, names: dict[str, dict[str, set[str]]]) -> bool:
     """Prepare every pinned PyPI record and select its whole advisory.
 
-    Scalibr c80efcc25cd9 zip.go:209-211 drops a record that protojson cannot read, without
+    Scalibr 5246807f6ff8 zip.go:245-247 drops a record that protojson cannot read, without
     a message, so a selected advisory must pass the whole pinned schema first.
     """
     found = pypi_names(advisory)
@@ -455,8 +454,8 @@ def prepare_advisory(advisory: dict, names: dict[str, dict[str, set[str]]]) -> b
         package = record.get("package", {})
         name = package_key(package.get("name", ""))
         if package.get("ecosystem") == "PyPI" and name in names:
-            # Scalibr c80efcc25cd9 vulnerability.go:155-167 compares PyPI
-            # names literally with the extractor's normalized distribution.
+            # Scalibr 5246807f6ff8 vulnerability.go:165-187 normalizes both PyPI names
+            # before it compares them. The record gets the name it was selected by.
             package["name"] = name
             try:
                 prepare_record(record, names[name])
@@ -476,7 +475,7 @@ def prepare_database(
     target = root / DATABASE
     target.parent.mkdir(parents=True)
     count = 0
-    # An empty ZIP is a valid offline database in v2.7.1. Still check the inventory.
+    # An empty ZIP is a valid offline database in v2.8.0. Still check the inventory.
     with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for advisory in advisories:
             if prepare_advisory(advisory, names):
