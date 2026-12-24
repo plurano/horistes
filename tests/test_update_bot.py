@@ -65,6 +65,8 @@ SHARED = {
     "vulnerabilityAlerts",
     "gomod",
     "automerge",
+    "platformAutomerge",
+    "internalChecksFilter",
     "gitIgnoredAuthors",
     "postUpdateOptions",
     "prHeader",
@@ -95,6 +97,8 @@ RULE = {
     "groupSlug",
     "schedule",
     "updateNotScheduled",
+    # The bot merges what waited its age and passed the checks (ADR-0140).
+    "automerge",
 }
 # The fleet organisations whose own releases wait for no release age.
 ORGS = (
@@ -381,12 +385,20 @@ BATCH_OWN = (
     ("npm", "npm", "@jellysin/pkg", "patch"),
     ("github-actions", "github-tags", "lusoris/llama-swap", "minor"),
 )
+
+
+def outside_group(manager: str, source: str, kind: str) -> str:
+    """Outside image digests are not merged by the bot, so they leave the merged batch."""
+    unmerged = source == "docker" and kind == "digest"
+    return f"{manager} image digests" if unmerged else f"{manager} non-major"
+
+
 BATCH_CASES = (
     *(
         (
             f"outside:{manager}:{kind}",
             (manager, source, package, kind),
-            (f"{manager} non-major", None),
+            (outside_group(manager, source, kind), None),
         )
         for manager, source, package, kind in BATCH_OUTSIDE
     ),
@@ -627,7 +639,7 @@ BATCH_BRANCH_OUTSIDE_FLAG = tuple(
     (
         f"outside-flag:{manager}:{kind}",
         (manager, source, package, kind),
-        (f"{manager}-non-major", True),
+        (outside_group(manager, source, kind).replace(" ", "-"), True),
     )
     for manager, source, package, kind in BATCH_OUTSIDE
 )
@@ -655,6 +667,63 @@ def batch_branch_problems(preset: dict) -> list[str]:
         for name, dependency, expected in BATCH_BRANCH_CASES
         if batch_branch(preset, *dependency) != expected
     ]
+
+
+AGED = "3 days"
+# name, dependency, merged by the bot, waiting time
+MERGE_CASES = (
+    ("minor", ("npm", "npm", "left-pad", "minor"), True, AGED),
+    ("patch", ("npm", "npm", "left-pad", "patch"), True, AGED),
+    ("pin", ("npm", "npm", "left-pad", "pin"), True, AGED),
+    ("digest", ("github-actions", "github-tags", "actions/checkout", "digest"), True, AGED),
+    ("pinDigest", ("github-actions", "github-tags", "actions/checkout", "pinDigest"), True, AGED),
+    ("image-minor", ("dockerfile", "docker", "docker.io/library/ubuntu", "minor"), True, AGED),
+    ("fork-image", ("dockerfile", "docker", "ghcr.io/lusoris/llama-swap", "digest"), True, AGED),
+    ("own-digest", ("github-actions", "github-tags", "plurano/horistes", "digest"), True, None),
+    ("own-image", ("dockerfile", "docker", "ghcr.io/vmafx/img", "digest"), True, None),
+    (
+        "engine",
+        ("custom.regex", "git-refs", "https://github.com/tekmora/praetor", "digest"),
+        True,
+        None,
+    ),
+    ("major", ("npm", "npm", "left-pad", "major"), False, AGED),
+    ("own-major", ("github-actions", "github-tags", "plurano/horistes", "major"), False, None),
+    ("replacement", ("npm", "npm", "left-pad", "replacement"), False, AGED),
+    ("rollback", ("npm", "npm", "left-pad", "rollback"), False, AGED),
+    ("lock-refresh", ("npm", "npm", "left-pad", "lockFileMaintenance"), False, AGED),
+    # No age protects this one, so the bot must not merge it.
+    ("outside-image", ("dockerfile", "docker", "docker.io/library/ubuntu", "digest"), False, None),
+)
+
+
+def merged_by_the_bot(preset: dict, *dependency: str) -> bool:
+    """The `automerge` value the last matching package rule leaves for one update."""
+    merged = preset.get("automerge", False)
+    for rule in preset.get("packageRules", [])[:MAX_RULES]:
+        if "automerge" in rule and _batch_rule_matches(rule, *dependency):
+            merged = rule["automerge"]
+    return merged
+
+
+def merge_problems(preset: dict) -> list[str]:
+    """Settings that let the bot merge too early, and probes merged other than the table says.
+
+    The forge merges an armed pull request on its required checks alone, and
+    `renovate/stability-days` is none of them. Only the bot's own merge reads that status.
+    """
+    problems = []
+    if preset.get("platformAutomerge") is not False:
+        problems.append("platformAutomerge")
+    if preset.get("internalChecksFilter") != "strict":
+        problems.append("internalChecksFilter")
+    for name, dependency, merged, age in MERGE_CASES:
+        _, datasource, package, kind = dependency
+        if merged_by_the_bot(preset, *dependency) is not merged:
+            problems.append(f"{name} automerge")
+        if release_age(preset, datasource, package, kind) != age:
+            problems.append(f"{name} age")
+    return problems
 
 
 def layered(preset: dict, repository_rules: list[dict]) -> dict:
@@ -955,10 +1024,63 @@ def test_lock_maintenance_syncs_the_age_without_exempting_any_manager():
     assert "lockFileMaintenance" not in PRESET
 
 
-def test_waiting_time_is_three_days_and_nothing_merges_itself():
+def test_the_bot_merges_non_major_updates_after_their_waiting_time():
     assert PRESET["minimumReleaseAge"] == "3 days"
-    assert PRESET["automerge"] is False
-    assert all("automerge" not in rule for rule in rules())
+    assert merge_problems(PRESET) == []
+
+
+def _drop_batch_merge(preset: dict) -> None:
+    del preset["packageRules"][1]["automerge"]
+
+
+def _merge_majors(preset: dict) -> None:
+    preset["packageRules"][1]["matchUpdateTypes"].append("major")
+
+
+def _merge_unaged_images(preset: dict) -> None:
+    del preset["packageRules"][-2]["automerge"]
+
+
+def _hold_own_images(preset: dict) -> None:
+    del preset["packageRules"][-2]["matchPackageNames"]
+
+
+@pytest.mark.parametrize(
+    ("plant", "problems"),
+    [
+        (lambda p: p.update(platformAutomerge=True), ["platformAutomerge"]),
+        # Renovate arms the forge's auto-merge by default.
+        (lambda p: p.pop("platformAutomerge"), ["platformAutomerge"]),
+        (lambda p: p.update(internalChecksFilter="none"), ["internalChecksFilter"]),
+        (lambda p: p.pop("internalChecksFilter"), ["internalChecksFilter"]),
+        (
+            lambda p: p.update(automerge=True),
+            [
+                f"{n} automerge"
+                for n in ("major", "own-major", "replacement", "rollback", "lock-refresh")
+            ],
+        ),
+        (_drop_batch_merge, [f"{case[0]} automerge" for case in MERGE_CASES if case[2]]),
+        (_merge_majors, ["major automerge", "own-major automerge"]),
+        (_merge_unaged_images, ["outside-image automerge"]),
+        (_hold_own_images, ["fork-image automerge", "own-image automerge"]),
+    ],
+    ids=[
+        "armed-on-the-forge",
+        "armed-by-default",
+        "no-filter",
+        "default-filter",
+        "merge-everything",
+        "merge-nothing",
+        "merge-majors",
+        "merge-unaged-images",
+        "hold-own-images",
+    ],
+)
+def test_planted_merge_setting_is_refused(plant, problems):
+    preset = copy.deepcopy(PRESET)
+    plant(preset)
+    assert merge_problems(preset) == problems
 
 
 def test_a_vulnerability_fix_skips_the_waiting_time():
@@ -1385,7 +1507,7 @@ def test_planted_key_of_one_repository_is_refused_in_the_preset(key, value):
     assert outside_the_preset(preset) == [key]
 
 
-@pytest.mark.parametrize("key", ["matchFileNames", "matchDepNames", "automerge"])
+@pytest.mark.parametrize("key", ["matchFileNames", "matchDepNames", "platformAutomerge"])
 def test_planted_rule_for_one_repository_is_refused_in_the_preset(key):
     preset = copy.deepcopy(PRESET)
     preset["packageRules"][0][key] = ["x"]
@@ -2331,6 +2453,9 @@ def test_batch_positive_negative_and_boundary_cases(name, dependency, expected):
     assert batch(PRESET, *dependency) == expected, name
 
 
+MERGED_BATCH = [row for row in BATCH_CASES[:7] if row[0] != "outside:dockerfile:digest"]
+
+
 def test_two_managers_have_different_batch_groups():
     """Each manager resolves to its own non-major batch group with no schedule."""
     first = batch(PRESET, *BATCH_OUTSIDE[0])
@@ -2344,11 +2469,11 @@ def test_two_managers_have_different_batch_groups():
     ("case", "problems"),
     [
         ("a-monday-window", [row[0] for row in BATCH_CASES[:7]]),
-        ("b-one-group", [row[0] for row in BATCH_CASES[:7]]),
+        ("b-one-group", [row[0] for row in MERGED_BATCH]),
         ("c-majors-grouped", [row[0] for row in BATCH_CASES[7:13]]),
         ("d-own-group-inherited", [BATCH_CASES[13][0], BATCH_CASES[18][0]]),
         ("e-batch-after-own", [row[0] for row in BATCH_CASES[13:19]]),
-        ("g-no-batch", [row[0] for row in BATCH_CASES[:7]]),
+        ("g-no-batch", [row[0] for row in MERGED_BATCH]),
     ],
     ids=lambda value: value if isinstance(value, str) else None,
 )
@@ -2440,7 +2565,7 @@ def test_engine_pin_skips_the_waiting_time(owner, suffix):
     """The Praetor engine git-refs pin skips the three-day release age for both owners."""
     package = f"https://github.com/{owner}/praetor{suffix}"
     assert release_age(PRESET, "git-refs", package, "digest") is None
-    assert PRESET["packageRules"][-4]["matchDatasources"] == ["git-refs"]
+    assert PRESET["packageRules"][-5]["matchDatasources"] == ["git-refs"]
 
 
 @pytest.mark.parametrize(
@@ -2484,7 +2609,7 @@ def test_planted_broad_git_refs_rule_is_refused():
     """An owner wildcard on the git-refs rule is caught by own_pattern_problems."""
     planted = copy.deepcopy(PRESET)
     pattern = r"/^https:\/\/github\.com\/[^/]+\/praetor(\.git)?$/i"
-    planted["packageRules"][-4]["matchPackageNames"] = [pattern]
+    planted["packageRules"][-5]["matchPackageNames"] = [pattern]
     problems = own_pattern_problems(planted)
     assert "git-refs:https://github.com/notcordanallm/praetor" in problems
 
@@ -2509,7 +2634,32 @@ def test_outside_releases_keep_the_waiting_time(datasource, package):
 def test_docker_digest_rule_has_a_pr_body_explanation():
     assert digest_rule_problems(PRESET) == []
     assert PRESET["packageRules"][-2]["matchUpdateTypes"] == ["digest"]
-    assert PRESET["packageRules"][-3]["matchDatasources"] == ["npm"]
+    assert PRESET["packageRules"][-4]["matchDatasources"] == ["npm"]
+
+
+@pytest.mark.parametrize(
+    ("image", "looked_up"),
+    [
+        ("registry.example.com/library/tool", False),
+        ("example.org/tool", False),
+        ("ghcr.invalid/owner/tool", False),
+        ("registry.example.invalid/library/tool", False),
+        ("localhost:5000/tool", False),
+        ("Registry.Example.COM:5000/tool", False),
+        ("ghcr.io/example/tool", True),
+        # Without a dot or a port the first part is a Docker Hub account.
+        ("example/tool", True),
+        ("test/tool", True),
+        ("docker.io/example/tool", True),
+        ("registry.myexample.com/tool", True),
+        ("registry.example.community/tool", True),
+        ("registry.invalid.io/tool", True),
+        ("test-registry.io/tool", True),
+    ],
+)
+def test_a_reserved_registry_name_is_not_looked_up(image, looked_up):
+    off = disabled_package_rules(PRESET, "helm-values", "docker", "minor", image, "image")
+    assert (off == []) is looked_up
 
 
 @pytest.mark.parametrize(
@@ -2559,6 +2709,9 @@ def test_planted_docker_digest_rule_without_update_types_is_refused():
 def test_planted_docker_digest_rule_after_forks_is_refused():
     preset = copy.deepcopy(PRESET)
     preset["packageRules"].append(preset["packageRules"].pop(-2))
+    # The rule excludes our namespaces, and with them our forks; without that the order decides.
+    assert held_forks(preset) == []
+    del preset["packageRules"][-1]["matchPackageNames"]
     assert release_age(preset, "docker", "ghcr.io/lusoris/llama-swap", "digest") is None
     problems = held_forks(preset)
     assert "docker:ghcr.io/lusoris/llama-swap@digest" in problems

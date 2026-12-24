@@ -9,10 +9,12 @@
       "extends",
       "gitIgnoredAuthors",
       "gomod",
+      "internalChecksFilter",
       "minimumReleaseAge",
       "minimumReleaseAgePackageManagerSync",
       "osvVulnerabilityAlerts",
       "packageRules",
+      "platformAutomerge",
       "postUpdateOptions",
       "prHeader",
       "vulnerabilityAlerts"
@@ -29,6 +31,7 @@
     "gomod": ["vulnerabilityAlerts"],
     "gomod.vulnerabilityAlerts": ["rangeStrategy"],
     "packageRules[*]": [
+      "automerge",
       "description",
       "enabled",
       "groupName",

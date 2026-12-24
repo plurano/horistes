@@ -16,8 +16,9 @@ from `renovate.json` and the preset it extends, `default.json`
 [ADR-0036](adr/0036-the-update-bot-moves-pinned-release-tools-and-checksums.md)).
 A proposal waits three days after the release, with exceptions for known
 vulnerability fixes, own releases and container image digest updates; forks of
-outside projects keep three days. It is never merged by the bot and has to pass
-the gate like any other pull request.
+outside projects keep three days. The bot merges a non-major update once its
+waiting time is over and every check is green
+([ADR-0140](adr/0140-the-bot-merges-non-major-updates-after-their-age.md)).
 
 | Read by the bot | Where | How it finds the release |
 | :--- | :--- | :--- |
@@ -52,11 +53,12 @@ and reports to the forge's code scanning ([ADR-0043](adr/0043-codeql-reports-to-
 | commits of the bot | carry the sign-off line (`:gitSignOff`) |
 | waiting time after a release | three days; none for a fix of a known vulnerability, own releases ([except where pnpm or Yarn holds them](#own-npm-packages-with-pnpm-or-yarn)), the Praetor engine pin or container image digest updates; forks of outside projects keep three days |
 | lock file maintenance | Renovate passes the three-day cutoff to supported package managers. It clears the wait only when the manager enforces the cutoff. |
-| update batching | non-major updates (including pin updates) share one batch per manager and are proposed at any time; a repository rule that names its own group keeps its own branch; a rule with a templated group name such as `{{manager}} tooling` sets its own `groupSlug`. A major update and an own release stay their own proposals; a vulnerability fix stays its own proposal (`batch_problems`, `schedule_problems`, `consumer_group_problems`, `templated_group_slug_problems`, `test_planted_batch_f_vulnerability_group_is_refused`, and `test_a_vulnerability_fix_skips_the_waiting_time` in `tests/test_update_bot.py`; [ADR-0099](adr/0099-non-major-updates-wait-for-a-weekly-batch-per-manager.md), [ADR-0127](adr/0127-non-major-batches-carry-no-schedule.md)). |
-| merge by the bot | never |
+| update batching | non-major updates (including pin updates) share one batch per manager and are proposed at any time; digests of outside container images have a batch of their own; a repository rule that names its own group keeps its own branch; a rule with a templated group name such as `{{manager}} tooling` sets its own `groupSlug`. A major update and an own release stay their own proposals; a vulnerability fix stays its own proposal (`batch_problems`, `schedule_problems`, `consumer_group_problems`, `templated_group_slug_problems`, `test_planted_batch_f_vulnerability_group_is_refused`, and `test_a_vulnerability_fix_skips_the_waiting_time` in `tests/test_update_bot.py`; [ADR-0099](adr/0099-non-major-updates-wait-for-a-weekly-batch-per-manager.md), [ADR-0127](adr/0127-non-major-batches-carry-no-schedule.md)). |
+| merge by the bot | minor, patch, pin and digest updates, own releases and vulnerability fixes of these types, once no check or status on the branch is pending or failed. Major updates, lock file refreshes and digests of outside images stay proposals (`merge_problems` in `tests/test_update_bot.py`; [ADR-0140](adr/0140-the-bot-merges-non-major-updates-after-their-age.md)). |
 | after a Go module update | `go mod tidy` (`gomodTidy`) |
 | pull request body | Shared preset: `prHeader` adds a neutral description and checklist that names no command (`neutral_header_problems` in `tests/test_update_bot.py`; [ADR-0121](adr/0121-the-shared-update-header-names-no-command.md)). This repository sets its own `prHeader` in `renovate.json` so the header matches `.github/pull_request_template.md` (`pr_header_problems`). Every box stays unticked; every heading carries text beyond blanks and HTML comments. |
 | the machine a job runs on | not proposed |
+| images under a registry name reserved for examples, such as `registry.example.com` | not looked up |
 
 Own releases skip the waiting time; forks of outside projects keep three days
 ([ADR-0054](adr/0054-own-releases-skip-the-waiting-time.md)). The Praetor
@@ -189,6 +191,16 @@ If you set `enabledManagers`, include `custom.regex`. Renovate appends your
 `customManagers` to the preset's list, so remove any local manager that
 reads the same line. Keep managers for other formats, such as the
 `v`-prefixed tags in this repository's workflows.
+
+#### Merges by the bot
+
+Keep `platformAutomerge` at the preset's `false`. With `true` the forge merges
+as soon as the required checks pass, and the waiting time is not one of them:
+a digest update can then merge before its three days are over.
+
+To keep an update as a proposal, set `"automerge": false` in a package rule of
+your own. Renovate merges a batch only when every update in it may merge, so
+give that rule its own `groupName` as well.
 
 #### Extending the preset
 
