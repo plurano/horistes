@@ -34,6 +34,11 @@ from test_name import tracked
 CONFIG = json.loads((ROOT / "renovate.json").read_text(encoding="utf-8"))
 PRESET = json.loads((ROOT / "default.json").read_text(encoding="utf-8"))
 PRESET_MANAGERS = PRESET.get("customManagers", [])
+ENGINE_PIN = "praetor-workflow-engine-pin"
+# The managers of tool versions paired with an archive checksum (ADR-0131).
+TOOL_MANAGERS = [m for m in PRESET_MANAGERS if m["depNameTemplate"] != ENGINE_PIN]
+# The files every adopter's engine writes and the update bot reads (ADR-0142).
+ENGINE_FILES = [".devcontainer/devcontainer.json", ".devcontainer/Dockerfile.praetor"]
 PR_TEMPLATE = (ROOT / ".github/pull_request_template.md").read_text(encoding="utf-8")
 PR_HEADINGS = re.findall(r"^## .+$", PR_TEMPLATE, re.MULTILINE)
 PR_CHECKBOX = re.compile(r"^- \[ \] [^\n]+(?:\n[ \t]+[^\n]+)*", re.MULTILINE)
@@ -81,6 +86,8 @@ MANAGER = {
     "datasourceTemplate",
     "depNameTemplate",
     "extractVersionTemplate",
+    "currentValueTemplate",
+    "packageNameTemplate",
 }
 RULE = {
     "description",
@@ -296,7 +303,9 @@ def outside_the_preset(preset: dict) -> list[str]:
     """The keys of a preset that belong to one repository."""
     out = sorted(set(preset) - SHARED)
     for number, rule in enumerate(preset.get("packageRules", [])):
-        out += [f"packageRules[{number}].{key}" for key in sorted(set(rule) - RULE)]
+        # A file name belongs to one repository, except for the files the engine writes in each.
+        shared = RULE | {"matchFileNames"} if rule.get("matchFileNames") == ENGINE_FILES else RULE
+        out += [f"packageRules[{number}].{key}" for key in sorted(set(rule) - shared)]
     managers = preset.get("customManagers", [])
     assert len(managers) <= MAX_RULES
     for number, manager in enumerate(managers):
@@ -858,6 +867,7 @@ def disabled_package_rules(
     update_type: str,
     package: str,
     dep_type: str,
+    path: str = "go.mod",
 ) -> list[dict]:
     """Rules with `enabled: false` whose every match condition holds for this dependency."""
     rules = preset.get("packageRules", [])
@@ -873,6 +883,8 @@ def disabled_package_rules(
             if "matchUpdateTypes" in rule and update_type not in rule["matchUpdateTypes"]:
                 continue
             if "matchDepTypes" in rule and dep_type not in rule["matchDepTypes"]:
+                continue
+            if "matchFileNames" in rule and path not in rule["matchFileNames"]:
                 continue
             if "matchPackageNames" in rule and not patterns_match(
                 rule["matchPackageNames"], package
@@ -1820,10 +1832,10 @@ TOOL_PINS = {
 
 def test_preset_tool_managers_read_only_workflows_and_version_files():
     """Each tool has one release manager and strips either spelling of the tag."""
-    assert len(PRESET_MANAGERS) == len(TOOL_PINS)
+    assert len(TOOL_MANAGERS) == len(TOOL_PINS)
     expected = {dep for dep, _ in TOOL_PINS.values()}
-    assert {m["depNameTemplate"] for m in PRESET_MANAGERS} == expected
-    for manager in PRESET_MANAGERS:
+    assert {m["depNameTemplate"] for m in TOOL_MANAGERS} == expected
+    for manager in TOOL_MANAGERS:
         assert manager["customType"] == "regex"
         assert manager["datasourceTemplate"] == "github-releases"
         assert manager["description"].strip()
@@ -1963,10 +1975,78 @@ def test_preset_leaves_this_repository_to_its_own_managers(monkeypatch):
         source = ROOT / path
         if source.is_relative_to(PLANTED_PINS):
             continue
-        assert not manager_matches(PRESET_MANAGERS, path, source.read_text(encoding="utf-8")), path
+        assert not manager_matches(TOOL_MANAGERS, path, source.read_text(encoding="utf-8")), path
     text = (ROOT / GATE).read_text(encoding="utf-8")
     planted = text.replace('GITLEAKS_VERSION: "v', 'GITLEAKS_VERSION: "')
     assert manager_matches(PRESET_MANAGERS, GATE, planted)
+
+
+def engine_pins(path: str, text: str) -> list[dict]:
+    """What the shared engine manager reads in one file."""
+    managers = [m for m in PRESET_MANAGERS if m["depNameTemplate"] == ENGINE_PIN]
+    assert len(managers) == 1
+    return [match.groupdict() for _, match in manager_matches(managers, path, text)]
+
+
+def test_engine_manager_reads_the_pin_of_this_repository():
+    """The digest in the workflow follows main of the engine repository."""
+    pins = engine_pins(GATE, (ROOT / GATE).read_text(encoding="utf-8"))
+    assert len(pins) == 1
+    assert re.fullmatch(r"[0-9a-f]{40}", pins[0]["currentDigest"])
+    (manager,) = (m for m in PRESET_MANAGERS if m["depNameTemplate"] == ENGINE_PIN)
+    assert manager["currentValueTemplate"] == "main"
+    assert manager["datasourceTemplate"] == "git-refs"
+    assert manager["packageNameTemplate"] == "https://github.com/tekmora/praetor"
+
+
+@pytest.mark.parametrize(
+    ("line", "found"),
+    [
+        ("  PRAETOR_COMMIT: {sha}", 1),
+        ('  PRAETOR_REF: "{sha}" # engine', 1),
+        ("PRAETOR_REF='{sha}'\r", 1),
+        ("  PRAETOR_REF: " + "a" * 7, 1),
+        ("  PRAETOR_REF: " + "a" * 6, 0),
+        ("  PRAETOR_REF: {sha}a", 0),
+        ("  PRAETOR_COMMIT: " + "a" * 39, 0),
+        ("  PRAETOR_REF: main", 0),
+        ("  PRAETOR_REF: ${{{{ inputs.praetor-ref }}}}", 0),
+        ("  OTHER_REF: {sha}", 0),
+        ("  # PRAETOR_REF: {sha}", 0),
+    ],
+)
+def test_engine_manager_reads_only_a_pinned_commit(line, found):
+    text = "env:\n" + line.format(sha="b" * 40) + "\n"
+    assert len(engine_pins(GATE, text)) == found
+    assert engine_pins("tools/engine.env", text) == []
+
+
+def test_the_engine_pin_moves_while_other_engine_packages_stay():
+    """The adoption pull request moves the engine packages; only the workflow pin is proposed."""
+    pin = ("custom.regex", "git-refs", "digest", "https://github.com/tekmora/praetor", None)
+    assert disabled_package_rules(PRESET, *pin) == []
+    for package in (
+        "github.com/cordanaLLM/praetor",
+        "github.com/cordanaLLM/praetor/cmd/standardsctl",
+        "tekmora/praetor",
+        "cordanaLLM/praetor",
+    ):
+        found = disabled_package_rules(PRESET, "gomod", "go", "minor", package, "require")
+        assert [rule["description"].split(":")[0] for rule in found] == ["praetor-managed engine"]
+    assert disabled_package_rules(PRESET, "gomod", "go", "minor", "tekmora/other", "require") == []
+
+
+def test_shared_file_rule_names_only_the_files_the_engine_writes_everywhere():
+    found = [rule for rule in PRESET["packageRules"] if "matchFileNames" in rule]
+    assert [(rule["matchFileNames"], rule["enabled"]) for rule in found] == [(ENGINE_FILES, False)]
+    image = ("dockerfile", "docker", "digest", "docker.io/library/debian", "stage")
+    assert disabled_package_rules(PRESET, *image, ENGINE_FILES[1]) == found
+    assert disabled_package_rules(PRESET, *image, "Dockerfile") == []
+    planted = copy.deepcopy(PRESET)
+    (rule,) = (rule for rule in planted["packageRules"] if "matchFileNames" in rule)
+    rule["matchFileNames"].append(".github/workflows/reuse.yml")
+    number = planted["packageRules"].index(rule)
+    assert outside_the_preset(planted) == [f"packageRules[{number}].matchFileNames"]
 
 
 def test_first_custom_manager_is_the_licence_manager():
@@ -2491,7 +2571,9 @@ def test_planted_batch_defect_is_refused(case, problems):
         case "d-own-group-inherited":
             rules[2].pop("groupName")
         case "e-batch-after-own":
-            rules.insert(6, rules.pop(1))
+            batch_rule = rules.pop(1)
+            # Behind the last own-release rule, which is the npm one.
+            rules.insert(len(rules) - 3, batch_rule)
         case "g-no-batch":
             rules.pop(1)
         case _:

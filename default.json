@@ -1,7 +1,7 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "description": [
-    "Defaults for every repository of the family: the recommended base, a sign-off line on the commits of the bot, non-major updates in one batch per manager, proposed at any time (pin updates on the same batch branch), major updates in their own proposals, vulnerability fixes and own releases in their own immediate proposals, three days of waiting after a release except for a fix of a known vulnerability, which carries the label security for the merge train and is rebased as soon as it falls behind and, for a Go module, may move the required version itself because go.mod holds no locked version, no edit mark for the generated-file commits of the merge-train app, the bot merges minor, patch, pin and digest updates once every check on the head is green and the release age is met, major updates and lock file refreshes are never merged by the bot, go mod tidy after a Go module update, updates to tool versions paired with archive checksums, no proposal for the machine a job runs on, and no lookup at a registry name reserved for examples; own releases of the family's organisations wait for no release age; digest updates of container images wait for no release age, and those of outside images are proposed in their own batch, which the bot does not merge; forks of outside projects keep three days.",
+    "Defaults for every repository of the family: the recommended base, a sign-off line on the commits of the bot, non-major updates in one batch per manager, proposed at any time (pin updates on the same batch branch), major updates in their own proposals, vulnerability fixes and own releases in their own immediate proposals, three days of waiting after a release except for a fix of a known vulnerability, which carries the label security for the merge train and is rebased as soon as it falls behind and, for a Go module, may move the required version itself because go.mod holds no locked version, no edit mark for the generated-file commits of the merge-train app, the bot merges minor, patch, pin and digest updates once every check on the head is green and the release age is met, major updates and lock file refreshes are never merged by the bot, go mod tidy after a Go module update, updates to tool versions paired with archive checksums, the commit a workflow pins the Praetor engine by, no proposal for other engine packages or for the development container files the engine writes, no proposal for the machine a job runs on, and no lookup at a registry name reserved for examples; own releases of the family's organisations wait for no release age; digest updates of container images wait for no release age, and those of outside images are proposed in their own batch, which the bot does not merge; forks of outside projects keep three days.",
     "The PR header carries the repository template's description and verification checklist, with every box unticked; CI runs the required checks."
   ],
   "extends": [
@@ -117,6 +117,21 @@
       "datasourceTemplate": "github-releases",
       "depNameTemplate": "sourcefrog/cargo-mutants",
       "extractVersionTemplate": "^v?(?<version>.+)$"
+    },
+    {
+      "customType": "regex",
+      "description": "praetor workflow engine commit pin: track the engine default branch",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/[^/]+\\.ya?ml$/"
+      ],
+      "matchStrings": [
+        "(?m)^[\\t ]*(PRAETOR_COMMIT)[\\t ]*[:=][\\t ]*[\"']?(?<currentDigest>[0-9a-f]{40})[\"']?[\\t ]*(#[^\\r\\n]*)?\\r?$",
+        "(?m)^[\\t ]*(PRAETOR_REF)[\\t ]*[:=][\\t ]*[\"']?(?<currentDigest>[0-9a-fA-F]{7,40})[\"']?[\\t ]*(#[^\\r\\n]*)?\\r?$"
+      ],
+      "currentValueTemplate": "main",
+      "datasourceTemplate": "git-refs",
+      "depNameTemplate": "praetor-workflow-engine-pin",
+      "packageNameTemplate": "https://github.com/tekmora/praetor"
     }
   ],
   "packageRules": [
@@ -181,6 +196,27 @@
       "minimumReleaseAge": null,
       "groupName": null,
       "schedule": []
+    },
+    {
+      "description": "praetor-managed engine: updates arrive in one coordinated adoption pull request",
+      "matchPackageNames": [
+        "github.com/cordanaLLM/praetor",
+        "github.com/cordanaLLM/praetor/**",
+        "github.com/cordanaLLM/praetor/cmd/standardsctl",
+        "cordanaLLM/praetor",
+        "cordanaLLM/praetor/**",
+        "tekmora/praetor",
+        "tekmora/praetor/**"
+      ],
+      "enabled": false
+    },
+    {
+      "description": "praetor-managed files: praetorctl adopt ships their updates and praetorctl audit locks them byte for byte",
+      "matchFileNames": [
+        ".devcontainer/devcontainer.json",
+        ".devcontainer/Dockerfile.praetor"
+      ],
+      "enabled": false
     },
     {
       "description": "The Praetor engine pin waits for no release age and stays its own proposal at any time.",

@@ -20,13 +20,15 @@
       "vulnerabilityAlerts"
     ],
     "customManagers[*]": [
+      "currentValueTemplate",
       "customType",
       "datasourceTemplate",
       "depNameTemplate",
       "description",
       "extractVersionTemplate",
       "managerFilePatterns",
-      "matchStrings"
+      "matchStrings",
+      "packageNameTemplate"
     ],
     "gomod": ["vulnerabilityAlerts"],
     "gomod.vulnerabilityAlerts": ["rangeStrategy"],
@@ -38,6 +40,7 @@
       "groupSlug",
       "matchDatasources",
       "matchDepTypes",
+      "matchFileNames",
       "matchManagers",
       "matchPackageNames",
       "matchUpdateTypes",

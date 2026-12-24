@@ -130,3 +130,4 @@ record that supersedes it.
 | [0137](0137-queued-runs-without-jobs-leave-the-release-count.md) | 2026-12-23 | Queued runs without jobs leave the release count | Accepted |
 | [0139](0139-the-lock-refresh-waits-by-its-own-command.md) | 2026-12-24 | The lock refresh waits by its own command | Accepted |
 | [0140](0140-the-bot-merges-non-major-updates-after-their-age.md) | 2026-12-24 | The bot merges non-major updates after their age | Accepted |
+| [0142](0142-the-preset-reads-the-engine-pin.md) | 2026-12-24 | The preset reads the engine pin | Accepted |

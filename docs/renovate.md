@@ -26,6 +26,7 @@ waiting time is over and every check is green
 | tools of the gate | `requirements/tools.txt` | the compile command in the header of the file, which it reruns |
 | the licence tool's image | `.github/workflows/licence.yml` | the comment `# release X.Y.Z` on the line above `uses:` and the digest in it |
 | actionlint and gitleaks | `.github/workflows/ci.yml` and `Makefile` | the release tag in `*_VERSION`, and the checksum from the release's checksum file into `*_SHA256` |
+| the Praetor engine | `.github/workflows/ci.yml` | the newest commit of the engine's `main` branch into `PRAETOR_REF` |
 | OSV-Scanner | `.github/workflows/osv-scan.yml` | the release tag in `OSV_SCANNER_VERSION` and the amd64 binary's checksum in `OSV_SCANNER_SHA256` |
 
 Not read: the files the Praetor engine writes (`.devcontainer/` among them)
@@ -57,6 +58,8 @@ and reports to the forge's code scanning ([ADR-0043](adr/0043-codeql-reports-to-
 | merge by the bot | minor, patch, pin and digest updates, own releases and vulnerability fixes of these types, once no check or status on the branch is pending or failed. Major updates, lock file refreshes and digests of outside images stay proposals (`merge_problems` in `tests/test_update_bot.py`; [ADR-0140](adr/0140-the-bot-merges-non-major-updates-after-their-age.md)). |
 | after a Go module update | `go mod tidy` (`gomodTidy`) |
 | pull request body | Shared preset: `prHeader` adds a neutral description and checklist that names no command (`neutral_header_problems` in `tests/test_update_bot.py`; [ADR-0121](adr/0121-the-shared-update-header-names-no-command.md)). This repository sets its own `prHeader` in `renovate.json` so the header matches `.github/pull_request_template.md` (`pr_header_problems`). Every box stays unticked; every heading carries text beyond blanks and HTML comments. |
+| Praetor engine pin | `PRAETOR_REF` or `PRAETOR_COMMIT` in `.github/workflows/` follows the engine's `main` branch as its own proposal ([below](#the-praetor-engine-pin)) |
+| other engine packages, and `.devcontainer/devcontainer.json` and `.devcontainer/Dockerfile.praetor` | not proposed; the engine ships them |
 | the machine a job runs on | not proposed |
 | images under a registry name reserved for examples, such as `registry.example.com` | not looked up |
 
@@ -150,6 +153,34 @@ pnpm the list in
 [minimumReleaseAgeExclude](https://pnpm.io/settings/dependency-resolution#minimumreleaseageexclude)
 and the check of locked packages in its
 [11.1.3 release notes](https://github.com/pnpm/pnpm/releases/tag/v11.1.3).
+
+#### The Praetor engine pin
+
+A workflow that pins the Praetor engine by commit needs no manager of its own
+([ADR-0142](adr/0142-the-preset-reads-the-engine-pin.md)). The preset reads
+these two forms, with or without quotes and with a comment behind them:
+
+```yaml
+env:
+  PRAETOR_REF: "0123456789abcdef0123456789abcdef01234567"
+  PRAETOR_COMMIT: 0123456789abcdef0123456789abcdef01234567
+```
+
+`PRAETOR_COMMIT` needs all 40 hex digits, `PRAETOR_REF` at least 7.
+
+- Remove a manager of your own that reads the same line. Under another name it
+  leads to a second proposal for that line.
+- If your repository restricts `enabledManagers`, include `custom.regex`.
+- If you maintain `.devcontainer/devcontainer.json` yourself, turn its
+  proposals on again in your `renovate.json`:
+
+```json
+{
+  "packageRules": [
+    { "matchFileNames": [".devcontainer/devcontainer.json"], "enabled": true }
+  ]
+}
+```
 
 #### Archive pins
 
