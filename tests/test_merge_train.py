@@ -13384,6 +13384,8 @@ EMOJI_LAYOUT = "**Actionable comments posted: 2**\n" + "".join(
         (EMOJI_LAYOUT + ARCHITECTURE_SECTION, True),
         (_coderabbit_titled_group("\u2139\ufe0f Outside diff"), True),
         (f"``\n{ARCHITECTURE_SECTION}``\n", True),
+        ("#Performance has no blank after the number sign\n", False),
+        ('<img src="https://example.invalid/x.svg" alt="Diagram">\n', False),
     ],
     ids=[
         "architecture",
@@ -13419,6 +13421,8 @@ EMOJI_LAYOUT = "**Actionable comments posted: 2**\n" + "".join(
         "emoji-layout-with-architecture",
         "titled-outside-diff-after-information-sign",
         "two-backticks-are-no-fence",
+        "number-sign-without-a-blank",
+        "image-outside-a-summary",
     ],
 )
 def test_coderabbit_section_without_thread_is_a_finding(tmp_path, monkeypatch, body, expected):
@@ -13426,6 +13430,27 @@ def test_coderabbit_section_without_thread_is_a_finding(tmp_path, monkeypatch, b
     merge_train = load_train(tmp_path, monkeypatch)
     judged = merge_train._bot_body_has_finding("coderabbitai", body + CODERABBIT_FOOTER)
     assert judged is expected
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Architecture context",
+        "Files ignored due to path filters (1)",
+        "Files skipped from review as they are similar to previous changes (2)",
+        "Files with no reviewable changes (3)",
+        "Pre-merge checks",
+        "Prompt for AI Agents",
+        "Prompt to fix issue",
+        "Prompt to fix issues",
+        "Suggested fix",
+    ],
+)
+def test_coderabbit_group_without_findings_is_clean(tmp_path, monkeypatch, title):
+    """A group that only announces threads, files or prompts does not hold the pull request."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    body = _coderabbit_titled_group(title) + CODERABBIT_FOOTER
+    assert merge_train._bot_body_has_finding("coderabbitai", body) is False
 
 
 def test_planted_sourcery_approval_pending_held_until_answered(tmp_path):
