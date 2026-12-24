@@ -197,6 +197,12 @@ VALUED = {
     "--extra",
     "--extra-index-url",
 }
+LOCK_AGE_DAYS = 3
+LOCK_REFRESH_RULE = {
+    "matchManagers": ["pip-compile"],
+    "matchUpdateTypes": ["lockFileMaintenance"],
+    "minimumReleaseAge": None,
+}
 HEADER = re.compile(r"^(?:#.*?\r?\n)+# {4}(?P<command>\S*)(?P<arguments> .*?)?\r?\n")
 
 
@@ -219,6 +225,30 @@ def refused(argv: list[str]) -> list[str]:
             continue
         out.append(arg)
     return out
+
+
+def cutoff_problems(argv: list[str]) -> list[str]:
+    """Why a lock command could take a release younger than three days.
+
+    Only whole days (`P3D`) count: uv reads other forms too, but one form is enough here.
+    """
+    cutoffs = [arg for arg in argv if arg.split("=", 1)[0] == "--exclude-newer"]
+    out = [arg for arg in argv if arg.split("=", 1)[0] == "--exclude-newer-package"]
+    if len(cutoffs) != 1:
+        return [*out, f"{len(cutoffs)} cutoffs"]
+    found = re.fullmatch(r"--exclude-newer=P([0-9]{1,3})D", cutoffs[0])
+    if not found or int(found[1]) < LOCK_AGE_DAYS:
+        out.append(cutoffs[0])
+    return out
+
+
+def lock_refresh_rules(config: dict) -> list[dict]:
+    """The rules of one repository that change the waiting time."""
+    return [
+        {key: value for key, value in rule.items() if key != "description"}
+        for rule in config.get("packageRules", [])[:MAX_RULES]
+        if "minimumReleaseAge" in rule
+    ]
 
 
 def outside_the_preset(preset: dict) -> list[str]:
@@ -1403,6 +1433,63 @@ def test_header_keeps_the_waiting_time_and_the_hashes():
     argv = header_command((ROOT / TOOLS).read_text(encoding="utf-8"))
     assert "--exclude-newer=P3D" in argv
     assert "--generate-hashes" in argv
+
+
+def test_only_the_lock_refresh_skips_the_waiting_time_here():
+    assert lock_refresh_rules(CONFIG) == [LOCK_REFRESH_RULE]
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"matchManagers": ["pip-compile", "github-actions"]},
+        {"matchUpdateTypes": ["lockFileMaintenance", "minor"]},
+        {"matchUpdateTypes": None},
+        {"matchManagers": None},
+        {"minimumReleaseAge": "3 days"},
+    ],
+)
+def test_planted_wider_or_idle_lock_refresh_rule_is_refused(change):
+    rule = {key: value for key, value in {**LOCK_REFRESH_RULE, **change}.items() if value}
+    rule.setdefault("minimumReleaseAge", None)
+    assert lock_refresh_rules({"packageRules": [rule]}) != [LOCK_REFRESH_RULE]
+
+
+def test_every_lock_the_bot_refreshes_waits_three_days_by_its_own_command():
+    patterns = file_patterns(CONFIG["pip-compile"])
+    locks = [
+        path
+        for path in sorted((ROOT / "requirements").rglob("*"))
+        if any(pattern.search(path.relative_to(ROOT).as_posix()) for pattern in patterns)
+    ]
+    assert [path.relative_to(ROOT).as_posix() for path in locks] == [TOOLS]
+    for path in locks:
+        assert cutoff_problems(header_command(path.read_text(encoding="utf-8"))) == []
+
+
+@pytest.mark.parametrize(
+    ("planted", "problems"),
+    [
+        ("", ["0 cutoffs"]),
+        ("--exclude-newer=P2D", ["--exclude-newer=P2D"]),
+        ("--exclude-newer=P0D", ["--exclude-newer=P0D"]),
+        ("--exclude-newer=PT72H", ["--exclude-newer=PT72H"]),
+        ("--exclude-newer=2026-12-24", ["--exclude-newer=2026-12-24"]),
+        ("--exclude-newer P3D", ["--exclude-newer"]),
+        ("--exclude-newer=P3D --exclude-newer=P0D", ["2 cutoffs"]),
+        (
+            "--exclude-newer=P3D --exclude-newer-package=attrs=P0D",
+            ["--exclude-newer-package=attrs=P0D"],
+        ),
+        ("--exclude-newer=P3D", []),
+        ("--exclude-newer=P14D", []),
+    ],
+)
+def test_planted_lock_command_needs_a_cutoff_of_three_days(planted, problems):
+    text = (ROOT / TOOLS).read_text(encoding="utf-8")
+    assert text.count(" --exclude-newer=P3D ") == 1
+    text = text.replace(" --exclude-newer=P3D ", f" {planted} " if planted else " ")
+    assert cutoff_problems(header_command(text)) == problems
 
 
 def test_header_is_the_command_of_the_makefile():
