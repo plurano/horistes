@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 from pathlib import Path
 
 import ciwf
@@ -20,6 +21,7 @@ from conftest import ROOT
 WORKFLOW = ROOT / ".github/workflows/osv-scan.yml"
 CALLER = ROOT / ".github/workflows/osv-scan-check.yml"
 TEMPLATE = ROOT / "templates/callers/osv-scan.yml.tmpl"
+VERIFIED_DOWNLOAD_SH = ROOT / "actions/verified-download/verified-download.sh"
 READY_AND_ENABLED = "github.event.pull_request.draft != true && inputs.outside_hosts"
 
 
@@ -173,13 +175,91 @@ def test_osv_workflow_is_recorded_in_the_interface_lock() -> None:
     )
 
 
+def only_number(found: list[str], what: str) -> int:
+    """Return the one plain number found, and refuse none, several or other text."""
+    assert len(found) == 1, f"expected one {what}, found {found}"
+    assert re.fullmatch(r"[1-9][0-9]*", found[0]), f"{what} is no plain number: {found[0]}"
+    return int(found[0])
+
+
+def fetch_timeout(run: str) -> int:
+    """Read the timeout argument of the one fetch_verified call in a run script."""
+    lines = run.replace("\\\n", " ").splitlines()
+    calls = [words for line in lines if (words := shlex.split(line, comments=True))]
+    calls = [words for words in calls if words[0] == "fetch_verified"]
+    # fetch_verified <url> <expected-sha256> <max-bytes> <timeout-seconds> <output>
+    assert all(len(words) == 6 for words in calls), f"unexpected arguments: {calls}"
+    return only_number([words[4] for words in calls], "fetch_verified timeout")
+
+
+def download_seconds(run: str, library: str) -> int:
+    """Bound the scanner download: each phase gets the timeout and the grace after it."""
+    grace = only_number(re.findall(r"\bgrace_seconds=(\S*)", library), "grace_seconds")
+    phases = library.count('run_with_deadline "$timeout_seconds" ')
+    assert phases > 0, "no download phase with a deadline"
+    return phases * (fetch_timeout(run) + grace)
+
+
+def scan_job_seconds(run: str, library: str) -> int:
+    """Add up the scanner download, one database, planted scans and both caller scans."""
+    seconds = download_seconds(run, library) + osv_db.DOWNLOAD_SECONDS
+    return seconds + 5 * osv_scan.SCAN_SECONDS + 3 * osv_locks.LOCAL_IO_SECONDS
+
+
+def download_sources() -> tuple[str, str]:
+    """Return the run script that installs the scanner and the library it sources."""
+    run = scan_steps()["Install the pinned OSV scanner"]["run"]
+    return run, VERIFIED_DOWNLOAD_SH.read_text(encoding="utf-8")
+
+
+def job_seconds() -> int:
+    return ciwf.load(WORKFLOW)["jobs"]["scan"]["timeout-minutes"] * 60
+
+
 def test_workflow_allows_both_scans() -> None:
-    """Budget for binary download, one database, planted scans and both caller scans."""
-    # actions/verified-download/verified-download.sh:32-43,79,104-119 gives curl
-    # and the gh fallback separate deadlines, each with a five-second TERM grace.
-    seconds = 2 * (120 + 5) + osv_db.DOWNLOAD_SECONDS
-    seconds += 5 * osv_scan.SCAN_SECONDS + 3 * osv_locks.LOCAL_IO_SECONDS
-    assert ciwf.load(WORKFLOW)["jobs"]["scan"]["timeout-minutes"] * 60 > seconds
+    """The job outlasts every deadline that its steps can use up."""
+    assert job_seconds() > scan_job_seconds(*download_sources())
+
+
+FALLBACK_CALL = 'run_with_deadline "$timeout_seconds" gh '
+
+
+@pytest.mark.parametrize(
+    ("source", "old", "new"),
+    [
+        pytest.param(0, " 67108864 120 ", " 67108864 900 ", id="longer timeout"),
+        pytest.param(1, "grace_seconds=5", "grace_seconds=400", id="longer grace"),
+        pytest.param(1, FALLBACK_CALL, FALLBACK_CALL * 4, id="more phases"),
+    ],
+)
+def test_a_longer_download_no_longer_fits_the_job(source: int, old: str, new: str) -> None:
+    """A limit raised in the workflow or the library raises the bound past the job limit."""
+    sources = list(download_sources())
+    assert sources[source].count(old) == 1
+    sources[source] = sources[source].replace(old, new)
+    assert scan_job_seconds(*sources) >= job_seconds()
+
+
+@pytest.mark.parametrize(
+    ("source", "old", "new"),
+    [
+        pytest.param(0, "fetch_verified ", "fetch_other ", id="no call"),
+        pytest.param(0, " 67108864 120 ", " 67108864 ", id="no timeout"),
+        pytest.param(0, " 67108864 120 ", ' 67108864 "$LIMIT" ', id="timeout from a variable"),
+        pytest.param(0, "chmod +x", "fetch_verified a b 1 2 c\nchmod +x", id="two calls"),
+        pytest.param(1, "grace_seconds=5", "", id="no grace"),
+        pytest.param(1, "grace_seconds=5", 'grace_seconds="$2"', id="grace from a variable"),
+        pytest.param(1, "grace_seconds=5", "grace_seconds=5 grace_seconds=6", id="two graces"),
+        pytest.param(1, '"$timeout_seconds" ', "120 ", id="no phase"),
+    ],
+)
+def test_an_unreadable_download_limit_is_refused(source: int, old: str, new: str) -> None:
+    """A limit that is missing, doubled or computed is an error, never a default."""
+    sources = list(download_sources())
+    assert old in sources[source]
+    sources[source] = sources[source].replace(old, new)
+    with pytest.raises(AssertionError):
+        scan_job_seconds(*sources)
 
 
 def test_only_pypi_downloaded() -> None:

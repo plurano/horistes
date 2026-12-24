@@ -135,10 +135,24 @@ def find_all_workflow_steps() -> list[tuple[Path, str, dict[str, Any], dict[str,
     return results
 
 
+# A step can build the address from a variable, so the library and its function count too.
+DOWNLOAD_MARKS = ("releases/download/", "fetch_verified", "verified-download.sh")
+
+
+def is_release_download(step: dict[str, Any]) -> bool:
+    """Tell whether the run script of a step downloads a release asset."""
+    return any(mark in step.get("run", "") for mark in DOWNLOAD_MARKS)
+
+
 def find_release_download_steps() -> list[tuple[Path, str, dict[str, Any], dict[str, str]]]:
-    """Find all workflow steps that contain releases/download/ in their run script."""
-    all_steps = find_all_workflow_steps()
-    return [s for s in all_steps if "releases/download/" in s[2].get("run", "")]
+    """Find all workflow steps whose run script downloads a release asset."""
+    return [s for s in find_all_workflow_steps() if is_release_download(s[2])]
+
+
+def steps_without_job_token(steps: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return the release download steps that do not hand the job token to gh."""
+    downloads = [step for step in steps if is_release_download(step)]
+    return [s for s in downloads if s.get("env", {}).get("GH_TOKEN") != "${{ github.token }}"]
 
 
 def make_fixture(tool_name: str, dest: Path) -> str:
@@ -273,9 +287,28 @@ def test_static_release_download_steps_source_and_call_fetch_verified() -> None:
 
 def test_static_release_download_steps_pass_the_job_token_to_gh() -> None:
     """The gh fallback reads GH_TOKEN; a runner without a gh login cannot fall back otherwise."""
-    for path, name, step, _ in find_release_download_steps():
-        env = step.get("env", {})
-        assert env.get("GH_TOKEN") == "${{ github.token }}", f"{path.name}: {name} lacks GH_TOKEN"
+    assert steps_without_job_token([entry[2] for entry in find_all_workflow_steps()]) == []
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        pytest.param('fetch_verified "$URL" "$SHA" 1 2 out', id="address from a variable"),
+        pytest.param(". actions/verified-download/verified-download.sh", id="library only"),
+        pytest.param("curl https://github.com/o/r/releases/download/v1/a", id="literal address"),
+    ],
+)
+def test_a_download_step_needs_the_job_token(run: str) -> None:
+    """A download step passes only with the job token, however it names the address."""
+    bare = {"run": run}
+    other = {"run": run, "env": {"GH_TOKEN": "${{ secrets.OTHER }}"}}
+    good = {"run": run, "env": {"GH_TOKEN": "${{ github.token }}"}}
+    assert steps_without_job_token([bare, other, good]) == [bare, other]
+
+
+def test_a_step_without_a_download_needs_no_token() -> None:
+    """A step that downloads nothing, or runs an action, is left alone."""
+    assert steps_without_job_token([{"run": "make test"}, {"uses": "actions/checkout@v7"}]) == []
 
 
 def test_static_no_run_holds_curl_and_releases_download() -> None:
@@ -291,7 +324,7 @@ def test_static_no_run_holds_curl_and_releases_download() -> None:
 def test_static_installer_action_counts() -> None:
     """Exact count of steps using install-gitleaks, verified-download, or download run script."""
     all_steps = find_all_workflow_steps()
-    run_steps = [s for s in all_steps if "releases/download/" in s[2].get("run", "")]
+    run_steps = find_release_download_steps()
     gitleaks_uses = [
         s
         for s in all_steps
