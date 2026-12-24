@@ -53,6 +53,17 @@ The OSV caller lists two requirements files as an example. Replace them with
 your own files, as [Python dependency scans](workflows.md#python-dependency-scans)
 describes.
 
+The workflow check reads every workflow in your repository with actionlint,
+and actionlint 1.7.12 does not know the runner label `ubuntu-26.04`. If you use
+that label, add `.github/actionlint.yaml` to your repository, or the check fails
+([issue 365](https://github.com/plurano/horistes/issues/365)):
+
+```yaml
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04
+```
+
 Every rendered caller starts with the consumer's own licence header, written
 from `.Licence`, so the consumer's licence check accepts the file
 ([#3](https://github.com/plurano/horistes/issues/3)). The empty note inside each
@@ -209,7 +220,10 @@ moving tag such as `v0` to follow.
    The commit is the first column. If a second line ends in `^{}`, use the
    commit on that line. No output means that the tag does not exist.
 3. Set `Commit` and `Version` in `context.toml` to the new values, check out
-   that commit in your Horistes checkout, and render the callers again. For a
+   that commit in your Horistes checkout, and render the callers again. A new
+   render does not know the edits you made by hand, such as another branch name
+   or your own list of requirements files. Compare each new file with the old
+   one and carry those edits over. For a
    caller you maintain by hand, replace the commit and the comment in every
    `uses:` line that names Horistes. Keep all callers on the same commit.
 4. Open a pull request with the change. Check that the required checks
