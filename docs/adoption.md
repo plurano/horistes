@@ -106,11 +106,11 @@ side by side and decided the same
 ([ADR-0004](adr/0004-same-verdict-before-a-switch.md)):
 
 ```sh
-python3 tools/verdict.py --map trial.toml --root ../your-repository --called-root . \
+.venv/bin/python tools/verdict.py --map trial.toml --root ../your-repository --called-root . \
   --live --record runs.json --markdown verdict.md
 ```
 
-Run it in your Horistes checkout. `--root` is a checkout of the repository
+Run it in your Horistes checkout, after `make tools`. `--root` is a checkout of the repository
 that switches, on a commit that holds the old and the new workflow file.
 `--called-root` is the Horistes checkout. In this repository itself, where
 both are the same folder, leave the two out. `--live` reads the forge with your
@@ -245,12 +245,12 @@ or check name, an input or secret that becomes required, or a new write scope
 ([ADR-0002](adr/0002-versioning-and-pinning.md)). Below version 1.0 the release
 tool raises the minor version for a break (`bump-minor-pre-major` in
 `release-please-config.json`), so read the notes before moving from 0.1 to 0.2.
-A check can also become stricter without a break in that sense, as the sign-off
-check below did.
+The sign-off change below was marked as a break as well, because it can fail a
+pull request that passed before.
 
 If your caller is pinned to a commit from before 0.1.0, check these changes:
 
-- **Licence check with a `root`.** The check is now named
+- **Licence check with a `root` other than `.`.** The check is now named
   `REUSE lint (<root>)`. Update your required checks if they name it
   ([ADR-0027](adr/0027-a-narrowed-licence-run-is-named-for-its-folder.md)).
 - **Scorecard with `outside_hosts` left out or set to false.** The run now
@@ -276,8 +276,9 @@ If your caller is pinned to a commit from before 0.1.0, check these changes:
   not accepted a right the run needs is skipped, and the run fails
   ([ADR-0059](adr/0059-the-merge-train-skips-an-installation-without-its-rights.md)).
 - **Merge train and generated files.** The train accepts generated files only
-  from the workflows named in `regenerate_workflows`. Set this input if yours
-  is not `regenerate.yml` or `generated-files.yml`
+  from the workflows named in `regenerate_workflows`. Set this input,
+  with full paths, if yours is not `.github/workflows/regenerate.yml` or
+  `.github/workflows/generated-files.yml`
   ([ADR-0130](adr/0130-the-train-checks-the-artifact-producer.md)).
 
 ## Reading a release back
