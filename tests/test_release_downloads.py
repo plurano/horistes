@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import io
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -135,19 +136,25 @@ def find_all_workflow_steps() -> list[tuple[Path, str, dict[str, Any], dict[str,
     return results
 
 
-# A step can build the address from a variable, so the library and its function count too.
+def library_functions(source: str) -> list[str]:
+    """Name every function the download library defines."""
+    return re.findall(r"^([A-Za-z_]\w*)\s*\(\)", source, re.MULTILINE)
+
+
+# A step can build the address from a variable, so the library and its functions count too.
 DOWNLOAD_MARKS = (
     "releases/download/",
     "releases/latest/download/",
-    "release download",
-    "fetch_verified",
     "verified-download.sh",
+    *library_functions(VERIFIED_DOWNLOAD_SH.read_text(encoding="utf-8")),
 )
+GH_DOWNLOAD = re.compile(r"\brelease\b[^\n;&|]*\bdownload\b")
 
 
 def is_release_download(step: dict[str, Any]) -> bool:
     """Tell whether the run script of a step downloads a release asset."""
-    return any(mark in step.get("run", "") for mark in DOWNLOAD_MARKS)
+    run = step.get("run", "").replace("\\\n", " ")
+    return any(mark in run for mark in DOWNLOAD_MARKS) or GH_DOWNLOAD.search(run) is not None
 
 
 def find_release_download_steps() -> list[tuple[Path, str, dict[str, Any], dict[str, str]]]:
@@ -304,6 +311,10 @@ def test_static_release_download_steps_pass_the_job_token_to_gh() -> None:
         pytest.param("curl https://github.com/o/r/releases/download/v1/a", id="literal address"),
         pytest.param("curl https://github.com/o/r/releases/latest/download/a", id="latest address"),
         pytest.param("gh release download v1 --repo o/r", id="gh itself"),
+        pytest.param('fetch_release_fallback "$URL" "$SHA" out', id="fallback called directly"),
+        pytest.param("gh release \\\n  download v1", id="gh over two lines"),
+        pytest.param("gh release  download v1", id="gh with two spaces"),
+        pytest.param("gh release --repo o/r download v1", id="gh with an option between"),
     ],
 )
 def test_a_download_step_needs_the_job_token(run: str) -> None:
@@ -318,7 +329,21 @@ def test_a_download_step_needs_the_job_token(run: str) -> None:
 
 def test_a_step_without_a_download_needs_no_token() -> None:
     """A step that downloads nothing, or runs an action, is left alone."""
-    assert steps_without_job_token([{"run": "make test"}, {"uses": "actions/checkout@v7"}]) == []
+    others = [
+        {"run": "make test"},
+        {"uses": "actions/checkout@v7"},
+        {"run": "gh release create v1 out/*"},
+        {"run": "gh release view v1\nmake download"},
+    ]
+    assert steps_without_job_token(others) == []
+
+
+def test_the_marks_follow_the_functions_of_the_download_library() -> None:
+    """A function the library gains is a mark at once; a call or a comment is none."""
+    planted = "one() {\n  two\n}\n# three() is gone\nfour_4 () {\n  :\n}\n"
+    assert library_functions(planted) == ["one", "four_4"]
+    assert library_functions("") == []
+    assert {"fetch_verified", "fetch_release_fallback"} <= set(DOWNLOAD_MARKS)
 
 
 def test_static_no_run_holds_curl_and_releases_download() -> None:
