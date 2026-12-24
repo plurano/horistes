@@ -406,7 +406,28 @@ _CODERABBIT_COUNTS = re.compile(
 # failed pre-merge checks. Any other one holds the pull request (decision record 0138).
 _CODERABBIT_HEADINGS = frozenset({"review comments", "actionable comments", "inline comments"})
 _CODERABBIT_LABELS = frozenset({"", "critical", "major", "minor", "trivial", "failed"})
+_CODERABBIT_GROUPS = frozenset(
+    {
+        "",
+        "architecture context",
+        "commits",
+        "files ignored due to path filters",
+        "files selected for processing",
+        "files skipped from review as they are similar to previous changes",
+        "files with no reviewable changes",
+        "pre-merge checks",
+        "prompt for ai agents",
+        "prompt to fix all issues",
+        "prompt to fix issue",
+        "prompt to fix issues",
+        "review info",
+        "run configuration",
+        "suggested fix",
+    }
+)
 _IMAGE_LABEL = re.compile(r'alt="([^"]*)"')
+_TAG = re.compile(r"<[^<>]*>")
+_LEADING_SIGNS = re.compile(r"[\W_]*")
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _SOURCERY_MARKERS = re.compile(
     r"high level feedback|## Overall Comments|security issue|"
@@ -2653,6 +2674,12 @@ def _heading(line):
     return title.strip().rstrip("#").rstrip().lower()
 
 
+def _group_title(summary):
+    """The lower-case text of a <summary> without tags, leading signs and count."""
+    text = " ".join(_TAG.sub(" ", summary).replace("&nbsp;", " ").split())
+    return text[_LEADING_SIGNS.match(text).end() :].rstrip("0123456789():· ").lower()
+
+
 def _unknown_section(body):
     """Whether a CodeRabbit body has a section or group the train does not know.
 
@@ -2663,12 +2690,14 @@ def _unknown_section(body):
     if lines is None:
         return True
     headings = {_heading(line) for line in lines} - {None}
-    labels = {
-        label.strip().lower()
-        for summary in _summaries("\n".join(lines))
-        for label in _IMAGE_LABEL.findall(summary)
-    }
-    return not (headings <= _CODERABBIT_HEADINGS and labels <= _CODERABBIT_LABELS)
+    summaries = _summaries("\n".join(lines))
+    labels = {label.strip().lower() for text in summaries for label in _IMAGE_LABEL.findall(text)}
+    groups = {_group_title(text) for text in summaries}
+    return not (
+        headings <= _CODERABBIT_HEADINGS
+        and labels <= _CODERABBIT_LABELS
+        and groups <= _CODERABBIT_GROUPS
+    )
 
 
 def _coderabbit_finding(body):

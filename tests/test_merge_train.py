@@ -13324,6 +13324,14 @@ def _coderabbit_group(label: str) -> str:
     )
 
 
+def _coderabbit_titled_group(title: str) -> str:
+    """A group of the CodeRabbit layout that names it in the text and leaves the label empty."""
+    return (
+        '<details>\n<summary><picture><img src="https://example.invalid/x.svg" alt=""></picture>'
+        f" {title}</summary><blockquote>\n\ntext\n</blockquote></details>\n"
+    )
+
+
 ARCHITECTURE_SECTION = "## Review comments\n\n#### Architecture Findings\n\ntext\n"
 INLINE_SECTION = "## Review comments\n\n#### Inline Comments\n\n"
 
@@ -13340,14 +13348,25 @@ INLINE_SECTION = "## Review comments\n\n#### Inline Comments\n\n"
         (INLINE_SECTION + _coderabbit_group("Nitpick").replace("<sub>", "\n<sub>"), True),
         ("#### Performance Findings\n", True),
         (INLINE_SECTION + _coderabbit_group("Blocker"), True),
+        (_coderabbit_titled_group("Minor comments: 1"), True),
+        (_coderabbit_titled_group("Minor comments (2)"), True),
+        (_coderabbit_titled_group("tools/forge.py: 1"), True),
         ("```text\nprompt\n" + ARCHITECTURE_SECTION, True),
-        ("```inline```\n" + ARCHITECTURE_SECTION + "```inline```\n", True),
+        ("```inline```\n" + ARCHITECTURE_SECTION + "```\n", True),
+        ("    ```\n" + ARCHITECTURE_SECTION + "    ```\n", True),
         (INLINE_SECTION + _coderabbit_group("Major") + _coderabbit_group("Minor"), False),
         ((INLINE_SECTION + _coderabbit_group("Trivial")).replace("\n", "\r\n"), False),
         ("## Actionable comments ##\n" + _coderabbit_group("Critical"), False),
         (_coderabbit_group("Failed"), False),
         (f"```text\n{ARCHITECTURE_SECTION}```\n", False),
         (f"~~~\n{ARCHITECTURE_SECTION}~~~\n", False),
+        (f"~~~\n```\n{ARCHITECTURE_SECTION}~~~\n", False),
+        (f"```\n```suggestion\n{ARCHITECTURE_SECTION}```\n", False),
+        ("```text\n" + _coderabbit_group("Nitpick") + "```\n", False),
+        (_coderabbit_group(""), False),
+        (_coderabbit_titled_group("Files selected for processing: 3"), False),
+        (_coderabbit_titled_group("📥 COMMITS (12)"), False),
+        (_coderabbit_titled_group("&nbsp;·&nbsp;Prompt to fix all issues"), False),
         (f"````text\n```\n{ARCHITECTURE_SECTION}````\n", False),
     ],
     ids=[
@@ -13360,14 +13379,25 @@ INLINE_SECTION = "## Review comments\n\n#### Inline Comments\n\n"
         "group-summary-over-two-lines",
         "unknown-heading",
         "unknown-group",
+        "titled-minor-comments",
+        "titled-minor-comments-in-brackets",
+        "titled-file",
         "unclosed-fence",
         "inline-code-is-no-fence",
+        "indented-code-is-no-fence",
         "inline-major-minor",
         "inline-crlf",
         "actionable-critical",
         "failed-pre-merge-checks",
         "backtick-fence",
         "tilde-fence",
+        "tilde-fence-holds-backticks",
+        "fence-holds-a-fence-with-a-language",
+        "group-in-a-fence",
+        "image-without-a-label",
+        "titled-files",
+        "titled-commits-with-sign-and-count",
+        "titled-prompt-after-spaces",
         "longer-fence-holds-a-shorter",
     ],
 )
@@ -13930,6 +13960,9 @@ def test_review_info_scan_matches_its_expression(tmp_path, monkeypatch):
         ("_unknown_section", "#" * 65536),
         ("_unknown_section", "```x\n" * 13107),
         ("_unknown_section", "`" * 65535 + "x"),
+        ("_group_title", "<" * 65536),
+        ("_group_title", "·" * 65535 + "x"),
+        ("_group_title", "x" + "1" * 65535),
     ],
     ids=[
         "comment-openers",
@@ -13940,6 +13973,9 @@ def test_review_info_scan_matches_its_expression(tmp_path, monkeypatch):
         "section-heading-marks",
         "section-fence-openers",
         "section-fence-run",
+        "title-tag-openers",
+        "title-signs",
+        "title-digits",
     ],
 )
 def test_bot_body_scans_stay_linear(tmp_path, monkeypatch, scan, body):
