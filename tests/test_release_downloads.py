@@ -130,8 +130,9 @@ def resolve_env(value: Any, above: dict[str, Any]) -> Any:
     def known(match: re.Match[str]) -> str:
         return str(above.get(match["name"], match[0]))
 
-    # `env.NAME` or `env['NAME']`. A text in single quotes is a literal and stays as it is.
-    name = r"\benv(?:\.|\[')(?P<name>\w+)(?:'\])?"
+    # `env.NAME` or `env['NAME']`, with or without spaces in the brackets. A text in single
+    # quotes is a literal and stays as it is.
+    name = r"\benv(?:\.|\[\s*')(?P<name>\w+)(?:'\s*\])?"
     whole = re.sub(rf"\$\{{\{{\s*{name}\s*\}}\}}", known, value)
     inner = rf"{name}|'[^']*'"
     return re.sub(r"\$\{\{.*?\}\}", lambda m: re.sub(inner, known, m[0]), whole)
@@ -193,9 +194,9 @@ OTHER_VALUE = "${{ secrets.OTHER }}"
 # The command `gh` itself, or a variable that may hold it.
 GH_COMMAND = re.compile(r"(?:\bgh|\$\w+|\$\{\{.*?\}\}|\$\{[^}\n]*\})[\"']?[ \t]+")
 # One shell word: quoted text, expressions and plain characters that touch each other. A quote
-# without a partner is left out.
+# without a partner is left out; one after a backslash is a plain character.
 SHELL_WORD = re.compile(
-    r"""(?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|\$\{\{.*?\}\}|\$\{[^}\n]*\}|\$\([^)\n]*\)|[^\s"'])+"""
+    r"""(?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|\$\{\{.*?\}\}|\$\{[^}\n]*\}|\$\([^)\n]*\)|\\.|[^\s"'\\])+"""
 )
 # No real call has this many words before `download`; the limit keeps a long line cheap to read.
 WORD_LIMIT = 400
@@ -441,6 +442,11 @@ def test_static_release_download_steps_pass_the_job_token_to_gh() -> None:
         ),
         pytest.param("gh -R 'o r'/x release download v1", id="single quotes inside a value"),
         pytest.param('gh -R "a \\" b" release download v1', id="escaped quote in a value"),
+        pytest.param(
+            'bash -c "gh -R \\"$REPO\\" release download v1"', id="escaped quotes in a command text"
+        ),
+        pytest.param("gh -R o\\ r release download v1", id="escaped space in a value"),
+        pytest.param("gh auth status; gh release download v1", id="second gh on the line"),
         pytest.param("gh -R $(cat repo) release download v1", id="command output as value"),
         pytest.param("gh release -R ${REPO:-o r} download v1", id="default with a space"),
         pytest.param(
@@ -508,6 +514,7 @@ def test_an_inherited_address_counts_for_the_step_that_names_it(level: str) -> N
         ("build/local", False),
         ("${{ env['URL'] }}", True),
         ("${{ env['URL'] || 'none' }}", True),
+        ("${{ env[ 'URL' ] }}", True),
         ("${{ 'env.URL' }}", False),
         ("${{ env.OTHER || 'env.URL' }}", False),
         ("${{ 'none' && env.URL }}", True),
@@ -527,6 +534,9 @@ def test_a_step_value_is_resolved_before_it_replaces_the_inherited_one(
     [
         ("${{ env.TOKEN }}", JOB_VALUE, True),
         ("${{env.TOKEN}}", JOB_VALUE, True),
+        ("${{ env['TOKEN'] }}", JOB_VALUE, True),
+        ("${{ env[ 'TOKEN' ] }}", JOB_VALUE, True),
+        ("${{ env['TOKEN'] }}", OTHER_VALUE, False),
         ("${{ env.TOKEN }}", OTHER_VALUE, False),
         ("${{ env.UNSET }}", JOB_VALUE, False),
         ("env.TOKEN", JOB_VALUE, False),
@@ -594,7 +604,7 @@ def test_a_step_without_a_download_needs_no_token() -> None:
 @pytest.mark.timeout(10, method="signal")
 @pytest.mark.parametrize("value", ["${{x}}", "${{ x }}", "${{x}}.zip", '"b c"', "b"])
 def test_many_options_keep_the_search_fast(value: str) -> None:
-    """An ambiguous pattern needs twice the time per option, so sixty of them would not end."""
+    """A reader that tries every split of the options would not end on sixty of them."""
     options = f"-a {value} --b={value} " * 30
     assert is_release_download({"run": f"gh {options}release {options}download v1"})
     assert not is_release_download({"run": f"gh {options}release {options}view v1"})

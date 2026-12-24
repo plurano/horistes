@@ -325,7 +325,7 @@ def download_sources(doc: dict | None = None) -> tuple[str, str, dict[str, str]]
     job = doc["jobs"]["scan"]
     steps = [step for step in job["steps"] if "fetch_verified" in step.get("run", "")]
     assert len(steps) == 1, f"the time budget holds one download step, found {len(steps)}"
-    levels = [level.get("env", {}) for level in (doc, job, steps[0])]
+    levels = [level.get("env") or {} for level in (doc, job, steps[0])]
     env = {name: str(value) for level in levels for name, value in level.items()}
     return steps[0]["run"], VERIFIED_DOWNLOAD_SH.read_text(encoding="utf-8"), env
 
@@ -482,6 +482,15 @@ def test_a_limit_from_the_environment_is_measured(
     """A limit set in the env of the workflow, the job or the step counts."""
     sources = with_env_grace(level, "900")
     assert download_seconds(tmp_path, *sources) == present_seconds + 2 * 895
+
+
+def test_an_empty_environment_key_is_read_as_none_set() -> None:
+    """An `env:` key without a value above the step changes nothing and is no crash."""
+    doc = ciwf.load(WORKFLOW)
+    expected = download_sources(doc)[2]
+    assert not doc["jobs"]["scan"].get("env"), "the job sets values, so emptying it would lose them"
+    doc["jobs"]["scan"]["env"] = None
+    assert download_sources(doc)[2] == expected
 
 
 @BASH_STEP
