@@ -189,7 +189,8 @@ OTHER_VALUE = "${{ secrets.OTHER }}"
 # drops quotes around a word, so each word may carry them.
 # Each value fits one alternative only, or the search time doubles with every option.
 VALUE = r"""(?:"[^"\n]*"|'[^'\n]*'|\$\{\{[^}\n]*\}\}\S*|(?!\$\{\{)[^-\s"']\S*)"""
-OPTIONS = rf"(?:-[^\s=]+(?:(?:=-*|[ \t]+){VALUE})?[ \t]+)*"
+# The bound limits the search; no real call has a hundred options before one word.
+OPTIONS = rf"(?:-[^\s=]+(?:(?:=-*|[ \t]+){VALUE})?[ \t]+){{0,99}}"
 GH_DOWNLOAD = re.compile(
     r"(?:\bgh|\$\w+|\$\{[^}\n]*\})[\"']?[ \t]+"
     rf"{OPTIONS}[\"']?release[\"']?[ \t]+{OPTIONS}[\"']?download(?![\w-])"
@@ -440,7 +441,7 @@ def test_an_inherited_address_counts_for_the_step_that_names_it(level: str) -> N
         ("${{env.URL}}", True),
         ("${{ env.URL || 'none' }}", True),
         ("${{ env.OTHER }}", False),
-        ("/tmp/local", False),
+        ("build/local", False),
     ],
 )
 def test_a_step_value_is_resolved_before_it_replaces_the_inherited_one(
@@ -523,6 +524,14 @@ def test_many_options_keep_the_search_fast(value: str) -> None:
     options = f"-a {value} --b={value} " * 30
     assert is_release_download({"run": f"gh {options}release {options}download v1"})
     assert not is_release_download({"run": f"gh {options}release {options}view v1"})
+
+
+def test_the_option_bound_holds_ninety_nine_options_before_a_word() -> None:
+    """The bound is a repeat count, not text: 0, 1 and 99 options match, and 100 do not."""
+    for count, found in ((0, True), (1, True), (99, True), (100, False)):
+        options = "-a " * count
+        assert is_release_download({"run": f"gh {options}release download v1"}) is found
+        assert is_release_download({"run": f"gh release {options}download v1"}) is found
 
 
 def test_the_marks_follow_the_functions_of_the_download_library() -> None:
