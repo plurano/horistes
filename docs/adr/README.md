@@ -127,3 +127,4 @@ record that supersedes it.
 | [0132](0132-the-engine-pin-skips-the-waiting-time.md) | 2026-12-22 | The engine pin skips the waiting time | Accepted |
 | [0133](0133-a-malformed-download-refuses-one-pull-request.md) | 2026-12-22 | A malformed download refuses one pull request | Accepted |
 | [0136](0136-a-scanner-update-waits-for-the-cited-facts.md) | 2026-12-23 | A scanner update waits for the cited facts | Accepted |
+| [0137](0137-queued-runs-without-jobs-leave-the-release-count.md) | 2026-12-23 | Queued runs without jobs leave the release count | Accepted |
