@@ -112,9 +112,10 @@ side by side and decided the same
 
 Run it in your Horistes checkout, after `make tools`. `--root` is a checkout of the repository
 that switches, on a commit that holds the old and the new workflow file.
-`--called-root` is the Horistes checkout. In this repository itself, where
-both are the same folder, leave the two out. `--live` reads the forge with your
-`gh` login.
+`--called-root` is the Horistes checkout, on the commit your new caller names. In this repository itself, where
+both are the same folder, leave the two out. `--live` reads the forge
+through the GitHub CLI `gh`, so install it and log in with an account that can
+read the repository.
 
 `trial.toml` names the repository, the trial's branches, each pair of old and
 new check with their workflow files, and the planted commits:
@@ -235,8 +236,11 @@ moving tag such as `v0` to follow.
 4. Open a pull request with the change. Check that the required checks
    report under the names your branch rules expect, then merge.
 
-To go back, restore the previous commit and comment in the callers and merge
-that change the same way.
+To go back, revert the whole change that moved the commit, and merge the revert
+the same way. That also takes back the inputs, permissions and caller files the
+upgrade added or moved, which an older commit does not know. If your branch
+rules name a check that the upgrade renamed, change that name back as well.
+Rights you gave the merge train App can stay.
 
 ### What can break
 
