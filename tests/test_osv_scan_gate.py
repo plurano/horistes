@@ -244,6 +244,7 @@ def run_download(
     env = env | {
         "PATH": str(tools),
         "RUNNER_TEMP": str(place),
+        "GITHUB_STEP_SUMMARY": str(place / "summary"),
         "OSV_SCANNER_SHA256": hashlib.sha256(b"asset").hexdigest(),
         "LOG": str(log),
         "LIVE": str(place / "live"),
@@ -280,9 +281,10 @@ def waited(events: list[str]) -> int:
     return sum(map(int, waits))
 
 
-# The runs in which no download hangs, and the downloads that each may start: the
-# fallback delivers the asset, the fallback delivers other bytes, curl delivers them.
+# The runs in which no download hangs, and the downloads that each may start: curl or
+# the fallback delivers the asset, or one of them delivers other bytes.
 ANSWERS = (
+    ("asset", "fail", ["start curl"]),
     ("fail", "asset", ["start curl", "start gh"]),
     ("fail", "other", ["start curl", "start gh"]),
     ("other", "other", ["start curl"]),
@@ -294,8 +296,9 @@ def download_seconds(place: Path, run: str, library: str, env: dict, hold: int =
 
     The outage run reaches every deadline and every wait between downloads. The
     longest of the runs in ANSWERS is added for the waits after a download, so a wait
-    that both reach counts twice. A wait on any other error path is not seen. A wait
-    without sleep takes its real time, so a long one ends in the timeout of run_download.
+    that both reach counts twice. Only waits through the command sleep on these paths
+    are counted. Any other wait takes its real time here and ends in the timeout of
+    run_download only if it is long.
     """
     seconds = waited(run_download(place / "outage", run, library, env, hold, "hang", "hang"))
     after = []
@@ -386,6 +389,16 @@ def edited(source: int, old: str, new: str) -> list:
             "for i in 1 2 3; do fetch_verified u d 9 9 o || sleep 7; done\n" + FETCH,
             42,
             id="waits in a loop",
+        ),
+        pytest.param(
+            1,
+            '"$url" || fetch',
+            '"$url" && sleep 900 || fetch',
+            900,
+            id="wait after curl worked",
+        ),
+        pytest.param(
+            0, "chmod +x", 'echo ok >>"$GITHUB_STEP_SUMMARY"\nchmod +x', 0, id="summary line"
         ),
         pytest.param(0, "scanner=", 'echo "sleep 9 for this job"\nscanner=', 0, id="message"),
         pytest.param(0, "scanner=", "# fetch_verified, sleep 9\nscanner=", 0, id="comment"),
