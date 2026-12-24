@@ -1542,7 +1542,7 @@ def test_no_uv_configuration_sets_a_cutoff_of_its_own():
         ("apps/pyproject.toml", '[tool.uv]\nexclude-newer = "P0D"', ["exclude-newer"]),
         ("pyproject.toml", '[tool.uv]\nexclude-newer = "P0D"', ["exclude-newer"]),
         ("pyproject.toml", '[tool.uv.pip]\nexclude-newer = "P0D"', ["exclude-newer"]),
-        ("pyproject.toml", '[tool.other]\nexclude-newer = "P0D"', []),
+        ("apps/pyproject.toml", '[tool.other]\nexclude-newer = "P0D"', []),
         ("uv.toml", "offline = true", []),
     ],
 )
