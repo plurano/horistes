@@ -40,8 +40,9 @@ whose ID, attempt or times in the run list are unusable. The train reads jobs
 only while no slot is free and the runs left to check could open one. From 300
 seconds before the end of the sweep budget no such read starts. A read that
 started before is given up when a further part of the body arrives after that
-point. The train looks at the clock only between parts of the body, so such a
-read can still end later. Each single wait for the forge is at most 30 seconds.
+point, and the text of an error answer follows the same rule. The train looks at
+the clock only between parts of the body, so such a read can still end later.
+Each single wait for the forge is at most 30 seconds.
 
 When the forge gives no usable total, the train counts the runs on the page. If
 that page is full, more runs may follow, so no run leaves the count. The summary

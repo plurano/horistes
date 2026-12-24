@@ -8118,6 +8118,63 @@ def test_a_repeated_read_ends_its_body_at_the_deadline(tmp_path, monkeypatch, dr
     assert clock.now == deadline
 
 
+@pytest.mark.parametrize("code", [500, 502], ids=["refused", "gateway"])
+@pytest.mark.parametrize(
+    ("allowance", "shown"),
+    [
+        (None, "HTTP {} slow"),
+        (5.0, "HTTP {} slow"),
+        (2.0, "HTTP {} (body unreadable: TimeoutError"),
+    ],
+    ids=["no-deadline", "in-time", "past-the-deadline"],
+)
+def test_an_error_body_ends_at_the_deadline(tmp_path, monkeypatch, code, allowance, shown):
+    """A slow error text gives way to the deadline; the status, the cause and the close stay."""
+    mod = load_train(tmp_path, monkeypatch)
+    clock = _FakeClock(start=50.0)
+    errors: list[urllib.error.HTTPError] = []
+
+    class ErrorBody(_TrickledAnswer):
+        """An error body that can be closed."""
+
+        closed = False
+
+        def close(self):
+            """Record the close."""
+            self.closed = True
+
+    class Opener:
+        """An opener that refuses each request with a new trickled error body."""
+
+        def open(self, request, timeout=None):
+            """Raise the HTTP error."""
+            body = ErrorBody(clock, b"slow")
+            errors.append(urllib.error.HTTPError(request.full_url, code, "Error", {}, body))
+            raise errors[-1]
+
+    monkeypatch.setattr(mod, "time", clock)
+    monkeypatch.setattr(mod.urllib.request, "build_opener", lambda *_: Opener())
+    deadline = None if allowance is None else clock.now + allowance
+    with pytest.raises(mod.RefusedError) as caught:
+        mod.call("http://127.0.0.1/run", "tok", "GET", deadline=deadline)
+    assert shown.format(code) in str(caught.value)
+    assert caught.value.__cause__ is errors[-1]
+    assert all(error.fp.closed for error in errors)
+    if allowance == 2.0:
+        assert clock.now == deadline
+        assert len(errors) == 1
+
+
+def test_an_error_text_with_a_deadline_keeps_its_bound(tmp_path, monkeypatch):
+    """The error text is read up to its own bound, not up to the artifact cap."""
+    mod = load_train(tmp_path, monkeypatch)
+    body = io.BytesIO(b"a" * (8 * mod.ERROR_TEXT))
+    err = urllib.error.HTTPError("https://api.github.test/call", 500, "Error", {}, body)
+    with contextlib.closing(err):
+        assert mod.error_text(err, mod.time.monotonic() + 60) == "a" * mod.ERROR_TEXT
+        assert body.tell() == 4 * mod.ERROR_TEXT
+
+
 def test_a_body_with_a_deadline_keeps_the_size_cap(tmp_path, monkeypatch):
     """The read stops one byte over the cap, so the caller can refuse the answer."""
     mod = load_train(tmp_path, monkeypatch)

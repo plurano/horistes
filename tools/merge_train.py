@@ -799,10 +799,10 @@ class Redirect(dict):
     """The unfollowed redirect of a request; a type no JSON answer can have."""
 
 
-def error_text(err):
+def error_text(err, deadline=None):
     """At most ERROR_TEXT characters of a refused request's body, or why it could not be read."""
     try:
-        content = err.read(4 * ERROR_TEXT)
+        content = read_body(err, deadline, 4 * ERROR_TEXT)
     except (OSError, http.client.HTTPException) as failure:
         return f"(body unreadable: {failure!r})"
     else:
@@ -860,14 +860,17 @@ def call(url, token=None, method="POST", body=None, raw=False, redirect=True, *,
         raise
 
 
-def read_body(answer, deadline=None):
-    """The body, up to one byte over the cap; a further piece after the deadline times out.
+def read_body(answer, deadline=None, limit=None):
+    """The body, up to the limit; a further piece after the deadline times out.
+
+    Without a limit it is one byte over the artifact cap, so the caller can see an excess.
 
     The socket timeout bounds each wait, not their sum, so the clock is checked between the
     pieces read1 returns. One read1 call can itself wait more than once and end after the
     deadline; a body that is complete after its first piece is used even then.
     """
-    limit = MAX_ARTIFACT_BYTES + 1
+    if limit is None:
+        limit = MAX_ARTIFACT_BYTES + 1
     if deadline is None:
         return answer.read(limit)
     content = bytearray()
@@ -912,7 +915,8 @@ def request_once(url, token, method, body, raw, redirect, timeout=TIMEOUT, deadl
             if not redirect and err.code in (301, 302, 303, 307, 308):
                 loc = err.headers.get("Location")
                 return Redirect(location=urllib.parse.urljoin(url, loc) if loc else "")
-            raise RefusedError(f"{method} {url}: HTTP {err.code} {error_text(err)}") from err
+            message = f"{method} {url}: HTTP {err.code} {error_text(err, deadline)}"
+            raise RefusedError(message) from err
         finally:
             err.close()
     except (OSError, http.client.HTTPException) as err:
