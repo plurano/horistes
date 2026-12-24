@@ -35,10 +35,14 @@ when its own lock command has the cutoff and a required check holds it.
 Here `cutoff_problems` in
 [`tests/test_update_bot.py`](../../tests/test_update_bot.py) is that check, and
 it runs in the required Verification gate. It reads the command in the header of
-every lock file the bot refreshes and fails unless:
+every tracked lock file the bot refreshes, in any folder, and fails unless:
 
 - `--exclude-newer=P<days>D` is there exactly once, with three days or more
 - no `--exclude-newer-package` gives one package another cutoff
+
+`uv` also reads its configuration files. The same gate therefore refuses an
+`exclude-newer` setting in any tracked `uv.toml` or `pyproject.toml`, and any
+other change of the waiting time in `renovate.json`.
 
 Other ways to write a cutoff, such as `PT72H` or a date, are refused, although
 `uv` accepts them. A date does not move with each refresh.

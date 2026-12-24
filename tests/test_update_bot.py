@@ -22,12 +22,14 @@ import copy
 import json
 import re
 import shlex
+import tomllib
 from pathlib import Path
 
 import osv_locks
 import pytest
 from conftest import ROOT, TRAIN_BOT
 from renovate_defaults import MAX_FACTS
+from test_name import tracked
 
 CONFIG = json.loads((ROOT / "renovate.json").read_text(encoding="utf-8"))
 PRESET = json.loads((ROOT / "default.json").read_text(encoding="utf-8"))
@@ -242,13 +244,35 @@ def cutoff_problems(argv: list[str]) -> list[str]:
     return out
 
 
-def lock_refresh_rules(config: dict) -> list[dict]:
-    """The rules of one repository that change the waiting time."""
-    return [
-        {key: value for key, value in rule.items() if key != "description"}
-        for rule in config.get("packageRules", [])[:MAX_RULES]
-        if "minimumReleaseAge" in rule
-    ]
+def refreshed_locks(names: list[str], config: dict) -> list[str]:
+    """The files among `names` that the lock refresh of the bot rewrites."""
+    entries = config["pip-compile"]["managerFilePatterns"]
+    globs = [entry for entry in entries if not re.fullmatch(r"/.+/", entry)]
+    assert globs == [], "only /regular expressions/ are read here"
+    patterns = file_patterns(config["pip-compile"])
+    return [name for name in names if any(pattern.search(name) for pattern in patterns)]
+
+
+def uv_cutoffs(name: str, text: str) -> list[str]:
+    """The release cutoffs a uv configuration file sets beside the lock command."""
+    data = tomllib.loads(text)
+    if Path(name).name == "pyproject.toml":
+        data = data.get("tool", {}).get("uv", {})
+    keys = [*data, *(f"pip.{key}" for key in data.get("pip", {}))]
+    return [key for key in keys if key.removeprefix("pip.").startswith("exclude-newer")]
+
+
+def age_changes(config: dict) -> list[dict]:
+    """The parts of one repository's configuration that change the waiting time."""
+    out, parts = [], [config]
+    for part in parts:  # grows while it runs; the file is finite, so the list is as well
+        if isinstance(part, dict):
+            if any(key.startswith("minimumReleaseAge") for key in part):
+                out.append({key: value for key, value in part.items() if key != "description"})
+            parts += part.values()
+        elif isinstance(part, list):
+            parts += part
+    return out
 
 
 def outside_the_preset(preset: dict) -> list[str]:
@@ -1436,7 +1460,7 @@ def test_header_keeps_the_waiting_time_and_the_hashes():
 
 
 def test_only_the_lock_refresh_skips_the_waiting_time_here():
-    assert lock_refresh_rules(CONFIG) == [LOCK_REFRESH_RULE]
+    assert age_changes(CONFIG) == [LOCK_REFRESH_RULE]
 
 
 @pytest.mark.parametrize(
@@ -1452,19 +1476,67 @@ def test_only_the_lock_refresh_skips_the_waiting_time_here():
 def test_planted_wider_or_idle_lock_refresh_rule_is_refused(change):
     rule = {key: value for key, value in {**LOCK_REFRESH_RULE, **change}.items() if value}
     rule.setdefault("minimumReleaseAge", None)
-    assert lock_refresh_rules({"packageRules": [rule]}) != [LOCK_REFRESH_RULE]
+    assert age_changes({"packageRules": [rule]}) != [LOCK_REFRESH_RULE]
+
+
+@pytest.mark.parametrize(
+    "planted",
+    [
+        {"minimumReleaseAge": None},
+        {"pip-compile": {"minimumReleaseAge": None}},
+        {"lockFileMaintenance": {"minimumReleaseAge": None}},
+        {"packageRules": [{"minimumReleaseAgeBehaviour": "timestamp-optional"}]},
+    ],
+)
+def test_planted_other_change_of_the_waiting_time_is_seen(planted):
+    assert len(age_changes(planted)) == 1
 
 
 def test_every_lock_the_bot_refreshes_waits_three_days_by_its_own_command():
-    patterns = file_patterns(CONFIG["pip-compile"])
-    locks = [
-        path
-        for path in sorted((ROOT / "requirements").rglob("*"))
-        if any(pattern.search(path.relative_to(ROOT).as_posix()) for pattern in patterns)
-    ]
-    assert [path.relative_to(ROOT).as_posix() for path in locks] == [TOOLS]
-    for path in locks:
-        assert cutoff_problems(header_command(path.read_text(encoding="utf-8"))) == []
+    locks = refreshed_locks(tracked(ROOT), CONFIG)
+    assert TOOLS in locks
+    for name in locks:
+        text = (ROOT / name).read_text(encoding="utf-8")
+        assert (name, cutoff_problems(header_command(text))) == (name, [])
+
+
+def test_planted_lock_in_another_folder_is_found():
+    config = {"pip-compile": {"managerFilePatterns": [r"/^apps/x\.txt$/"]}}
+    assert refreshed_locks(["apps/x.txt", TOOLS], config) == ["apps/x.txt"]
+
+
+def test_planted_glob_for_the_locks_is_refused():
+    config = {"pip-compile": {"managerFilePatterns": ["apps/*.txt"]}}
+    with pytest.raises(AssertionError, match="only /regular expressions/"):
+        refreshed_locks([TOOLS], config)
+
+
+def test_no_uv_configuration_sets_a_cutoff_of_its_own():
+    names = [name for name in tracked(ROOT) if Path(name).name in {"uv.toml", "pyproject.toml"}]
+    assert "pyproject.toml" in names
+    for name in names:
+        text = (ROOT / name).read_text(encoding="utf-8")
+        assert (name, uv_cutoffs(name, text)) == (name, [])
+
+
+@pytest.mark.parametrize(
+    ("name", "text", "keys"),
+    [
+        ("uv.toml", 'exclude-newer = "P0D"', ["exclude-newer"]),
+        (
+            "requirements/uv.toml",
+            'exclude-newer-package = { attrs = "2099-01-01T00:00:00Z" }',
+            ["exclude-newer-package"],
+        ),
+        ("uv.toml", '[pip]\nexclude-newer = "P0D"', ["pip.exclude-newer"]),
+        ("pyproject.toml", '[tool.uv]\nexclude-newer = "P0D"', ["exclude-newer"]),
+        ("pyproject.toml", '[tool.uv.pip]\nexclude-newer = "P0D"', ["pip.exclude-newer"]),
+        ("pyproject.toml", '[tool.other]\nexclude-newer = "P0D"', []),
+        ("uv.toml", "offline = true", []),
+    ],
+)
+def test_planted_cutoff_in_a_uv_configuration_is_seen(name, text, keys):
+    assert uv_cutoffs(name, text) == keys
 
 
 @pytest.mark.parametrize(
