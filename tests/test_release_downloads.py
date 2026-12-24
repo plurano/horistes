@@ -6,14 +6,12 @@ from __future__ import annotations
 
 import hashlib
 import io
-import itertools
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tarfile
-from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -191,66 +189,25 @@ DOWNLOAD_MARKS = (
 JOB_VALUE = "${{ github.token }}"
 # A value that is not the job token.
 OTHER_VALUE = "${{ secrets.OTHER }}"
-# The command `gh` itself, or a variable that may hold it.
-GH_COMMAND = re.compile(r"(?:\bgh|\$\w+|\$\{\{.*?\}\}|\$\{[^}\n]*\})[\"']?[ \t]+")
-# One shell word: quoted text, expressions and plain characters that touch each other. A quote
-# without a partner is left out; one after a backslash is a plain character.
-SHELL_WORD = re.compile(
-    r"""(?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|\$\{\{.*?\}\}|\$\{[^}\n]*\}|\$\([^)\n]*\)|\\.|[^\s"'\\])+"""
-)
-# No real call has this many words before `download`; the limit keeps a long line cheap to read.
-WORD_LIMIT = 400
 # The tail of an address whose head comes from a variable, as in "${base}download/v1/a". A slash
 # before `download/` does not count, because "$RUNNER_TEMP/download/" is a local folder.
 VARIABLE_DOWNLOAD = re.compile(r"\$(?:\w+|\{[^}\n]*\}\}?)\"?download/")
 
 
-def is_subcommand(word: str, name: str) -> bool:
-    """Tell whether a shell word is the subcommand; quotes around the whole of it do not matter."""
-    return re.match(rf"([\"']?){name}\1(?![\w-])", word) is not None
-
-
-def words_name_a_download(words: Iterable[str]) -> bool:
-    """Tell whether the words after `gh` are `release download`, with options before either one.
-
-    An option may take the next word as its value or stand alone, so both readings are followed.
-    """
-    wanted = ("release", "download")
-    # Each reading: how many subcommands were found, and whether the next word can be a value.
-    readings = {(0, False)}
-    for word in itertools.islice(words, WORD_LIMIT):
-        option = word.lstrip("\"'").startswith("-")
-        takes_value = option and "=" not in word
-        passed = {(found, takes_value) for found, value in readings if option or value}
-        named = {found + 1 for found, _ in readings if is_subcommand(word, wanted[found])}
-        if len(wanted) in named:
-            return True
-        readings = passed | {(found, False) for found in named}
-        if not readings:
-            return False
-    return False
-
-
-def calls_gh_download(run: str) -> bool:
-    """Tell whether a line of the script calls `gh release download`."""
-    return any(
-        words_name_a_download(m[0] for m in SHELL_WORD.finditer(line, command.end()))
-        for line in run.splitlines()
-        for command in GH_COMMAND.finditer(line)
-    )
-
-
 def is_release_download(step: dict[str, Any]) -> bool:
-    """Tell whether the run script of a step, or its environment, names a release download."""
+    """Tell whether the run script of a step, or its environment, may download a release asset.
+
+    Both words anywhere are enough. Reading the shell line to find the real call kept missing
+    quoting forms, and a missed step passes without a token, unseen. A step counted by mistake
+    turns the tests below red, because they expect three steps that use the download library. Then
+    reword the step, or narrow this rule.
+    """
     if "run" not in step:
         return False
-    run = step["run"].replace("\\\n", " ")
-    text = "\n".join([run, *map(str, step_env(step).values())])
+    text = "\n".join([step["run"], *map(str, step_env(step).values())])
     return (
         any(mark in text for mark in DOWNLOAD_MARKS)
-        # The two halves of an address may stand apart, joined by a variable.
-        or ("releases" in text and "download/" in text)
-        or calls_gh_download(run)
+        or ("release" in text and "download" in text)
         or VARIABLE_DOWNLOAD.search(text) is not None
     )
 
@@ -463,6 +420,10 @@ def test_static_release_download_steps_pass_the_job_token_to_gh() -> None:
         pytest.param('gh release "download" v1', id="quoted download"),
         pytest.param("gh 'release' download v1", id="quoted release"),
         pytest.param("'gh' -R o/r \"release\" 'download' v1", id="every word quoted"),
+        pytest.param(
+            'gh -R "$(printf \'%s\' "o r")" release download v1', id="quotes inside a substitution"
+        ),
+        pytest.param(f"gh {'-a ' * 500}release download v1", id="five hundred options first"),
         pytest.param("curl ${{ env.BASE }}download/v1/a", id="head from an expression"),
         pytest.param('curl "${base}download/v1/a"', id="head of the address from elsewhere"),
         pytest.param(
@@ -581,40 +542,36 @@ def test_an_empty_step_environment_is_read_as_none_set() -> None:
 
 
 def test_a_step_without_a_download_needs_no_token() -> None:
-    """A step that downloads nothing, or runs an action, is left alone."""
+    """A step that names one of the two words, or runs an action, is left alone."""
     others = [
         {"run": "make test"},
+        {"run": "make download"},
         {"uses": "actions/checkout@v7"},
+        {"uses": "o/release-download@v1"},
+        {"uses": "o/fetch@v1", "env": {"NOTE": "release download"}},
+        {"run": "gh --version"},
         {"run": "gh release create v1 out/*"},
-        {"run": "gh release view v1\nmake download"},
-        {"run": 'gh release create v1 --notes "download the binaries"'},
-        {"run": "gh release view v1 > release-download.txt"},
-        {"run": "gh release download-count v1"},
-        {"run": 'gh release "download-count" v1'},
-        {"run": 'gh "release" create v1 "download"'},
-        {"run": 'gh release "download docs"'},
-        {"run": "gh 'release notes' download"},
-        {"run": "gh release --notes=a create download"},
-        {"run": "gh release --notes a create download"},
-        {"run": "gh release\ndownload v1"},
+        {"run": "gh release view v1", "env": {"OUT": "notes.txt"}},
+        {"run": 'tar -xf a -C "$RUNNER_TEMP/download/"'},
     ]
     assert steps_without_job_token(others) == []
 
 
-@pytest.mark.timeout(10, method="signal")
-@pytest.mark.parametrize("value", ["${{x}}", "${{ x }}", "${{x}}.zip", '"b c"', "b"])
-def test_many_options_keep_the_search_fast(value: str) -> None:
-    """A reader that tries every split of the options would not end on sixty of them."""
-    options = f"-a {value} --b={value} " * 30
-    assert is_release_download({"run": f"gh {options}release {options}download v1"})
-    assert not is_release_download({"run": f"gh {options}release {options}view v1"})
-
-
-def test_the_word_limit_is_the_last_word_read() -> None:
-    """`download` counts as word 400 after gh and no longer as word 401."""
-    for options, found in ((0, True), (WORD_LIMIT - 2, True), (WORD_LIMIT - 1, False)):
-        assert is_release_download({"run": f"gh {'-a ' * options}release download v1"}) is found
-        assert is_release_download({"run": f"gh release {'-a ' * options}download v1"}) is found
+@pytest.mark.parametrize(
+    "run",
+    [
+        'gh release create v1 --notes "download the binaries"',
+        "gh release view v1 > release-download.txt",
+        "gh release; download v1",
+        "gh release\ndownload v1",
+        "gh help release download",
+        "echo release download",
+    ],
+)
+def test_a_step_that_only_names_both_words_counts_on_purpose(run: str) -> None:
+    """The rule is wide: such a step needs the job token although it downloads nothing."""
+    bare, good = {"run": run}, {"run": run, "env": {"GH_TOKEN": JOB_VALUE}}
+    assert steps_without_job_token([bare, good]) == [bare]
 
 
 def test_the_marks_follow_the_functions_of_the_download_library() -> None:
