@@ -309,8 +309,10 @@ def test_static_release_download_steps_pass_the_job_token_to_gh() -> None:
 def test_a_download_step_needs_the_job_token(run: str) -> None:
     """A download step passes only with the job token, however it names the address."""
     bare = {"run": run}
-    other = {"run": run, "env": {"GH_TOKEN": "${{ secrets.OTHER }}"}}
-    good = {"run": run, "env": {"GH_TOKEN": "${{ github.token }}"}}
+    other, good = (
+        {"run": run, "env": {"GH_TOKEN": f"${{{{ {name} }}}}"}}
+        for name in ("secrets.OTHER", "github.token")
+    )
     assert steps_without_job_token([bare, other, good]) == [bare, other]
 
 
