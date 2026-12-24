@@ -50,7 +50,8 @@ and reports to the forge's code scanning ([ADR-0043](adr/0043-codeql-reports-to-
 | :--- | :--- |
 | base | `config:recommended` |
 | commits of the bot | carry the sign-off line (`:gitSignOff`) |
-| waiting time after a release | three days; none for a fix of a known vulnerability, own releases, the Praetor engine pin or container image digest updates; forks of outside projects keep three days |
+| waiting time after a release | three days; none for a fix of a known vulnerability, own releases ([except where pnpm or Yarn holds them](#own-npm-packages-with-pnpm-or-yarn)), the Praetor engine pin or container image digest updates; forks of outside projects keep three days |
+| lock file maintenance | Renovate passes the three-day cutoff to supported package managers. It clears the wait only when the manager enforces the cutoff. |
 | update batching | non-major updates (including pin updates) share one batch per manager and are proposed at any time; a repository rule that names its own group keeps its own branch; a rule with a templated group name such as `{{manager}} tooling` sets its own `groupSlug`. A major update and an own release stay their own proposals; a vulnerability fix stays its own proposal (`batch_problems`, `schedule_problems`, `consumer_group_problems`, `templated_group_slug_problems`, `test_planted_batch_f_vulnerability_group_is_refused`, and `test_a_vulnerability_fix_skips_the_waiting_time` in `tests/test_update_bot.py`; [ADR-0099](adr/0099-non-major-updates-wait-for-a-weekly-batch-per-manager.md), [ADR-0127](adr/0127-non-major-batches-carry-no-schedule.md)). |
 | merge by the bot | never |
 | after a Go module update | `go mod tidy` (`gomodTidy`) |
@@ -73,6 +74,12 @@ under the default `timestamp-required` behaviour until a person requests them
 on the Dependency Dashboard ([ADR-0117](adr/0117-undated-images-outside-docker-hub-keep-the-waiting-time.md)).
 Fork image digests still keep three days through the last package rule.
 The digest rule adds a `prBodyNotes` explanation to the proposal.
+
+The weekly refresh of this repository's own lock file skips Renovate's waiting
+time, because its `uv` command already leaves out releases younger than three
+days. A test fails when the command loses that cutoff or shortens it
+([ADR-0139](adr/0139-the-lock-refresh-waits-by-its-own-command.md)). The rule is
+in `renovate.json`, not in the shared preset.
 
 #### Vulnerability fixes
 
@@ -99,6 +106,48 @@ first.
 After a Go module update Renovate runs `go mod tidy` (`postUpdateOptions`,
 [ADR-0051](adr/0051-a-go-module-update-is-tidied.md)), so the proposal
 carries every module hash the build needs.
+
+#### Own npm packages with pnpm or Yarn
+
+With `minimumReleaseAgePackageManagerSync`, Renovate passes the three-day age to
+pnpm. From version 11.1.3 on, pnpm also checks every package that
+`pnpm-lock.yaml` already holds. An own release merged before it
+was three days old is still too young when the next update runs, so that update
+fails with
+`ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION` until the release is three days old.
+
+pnpm 11 also has an age of its own, one day by default. The preset cannot turn it
+off, so an own release can wait that day before Renovate proposes it.
+
+A repository that locks own packages lists them by scope in
+`pnpm-workspace.yaml`, which lifts both. Scope patterns need pnpm 10.17 or later:
+
+```yaml
+minimumReleaseAgeExclude:
+  - '@plurano/*'
+```
+
+Use the scopes that the repository installs. Every other package keeps the
+three-day age. A fix of a known vulnerability that was merged early can fail the
+next update in the same way. Add that one version to the list, such as
+`semver@7.7.3`, and remove it after three days.
+
+Yarn 4.15 and later also have an age of one day by default, and Renovate applies
+it when it looks up updates. An own release therefore waits that day in a Yarn
+repository too. To lift it, list the scopes under `npmPreapprovedPackages` in
+`.yarnrc.yml`. The price is that Renovate then waits for release dates again when
+it refreshes the whole `yarn.lock`, so that refresh can stay pending.
+
+An age that a repository sets in its own package manager also counts: Renovate
+takes the larger value.
+
+Renovate describes the check in
+[Minimum Release Age](https://docs.renovatebot.com/key-concepts/minimum-release-age/#pnpm)
+and for [Yarn](https://docs.renovatebot.com/key-concepts/minimum-release-age/#yarn),
+pnpm the list in
+[minimumReleaseAgeExclude](https://pnpm.io/settings/dependency-resolution#minimumreleaseageexclude)
+and the check of locked packages in its
+[11.1.3 release notes](https://github.com/pnpm/pnpm/releases/tag/v11.1.3).
 
 #### Archive pins
 

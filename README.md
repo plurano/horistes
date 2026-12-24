@@ -13,7 +13,7 @@ only `contents: read` and no secrets. A check rooted at `.` covers the whole
 repository.
 
 1. Choose a [caller template](templates/callers) and prepare its [context file](docs/adoption.md#caller-templates).
-2. Pin `plurano/horistes` to a full commit on `main` until the [first release](#status).
+2. Pin `plurano/horistes` to the full commit of a [release](https://github.com/plurano/horistes/releases). If none is listed, pin a full commit on `main`.
 3. Run `make tools` in the Horistes checkout, then render the caller. Save the output in the consumer’s `.github/workflows/` directory.
 
 ```sh
@@ -22,6 +22,8 @@ repository.
 
 Run the new check alongside the existing one. [Compare their verdicts](docs/adoption.md#switching-a-consumer)
 on a passing change and a planted failure before retiring the old job.
+
+To move a caller to a newer version, follow [Upgrading a pinned caller](docs/adoption.md#upgrading-a-pinned-caller).
 
 ## Workflows
 
@@ -98,9 +100,12 @@ when a central service manages the repository settings.
 
 ## Status
 
-Until the first release, consumers pin a full commit from the public default
-branch. [ADR-0069](docs/adr/0069-the-first-release-is-0-1-0-from-release-please.md)
-describes the release process for [0.1.0](https://github.com/plurano/horistes/milestone/1).
+Horistes is below version 1.0, so a minor version can break a caller. The
+[notes for 0.1.0](docs/releases/0.1.0.md) describe the first version and its
+known gaps. The [releases page](https://github.com/plurano/horistes/releases)
+lists what is published.
+[ADR-0069](docs/adr/0069-the-first-release-is-0-1-0-from-release-please.md)
+describes the release process.
 
 ## Name
 
