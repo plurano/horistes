@@ -203,7 +203,7 @@ moving tag such as `v0` to follow.
 2. Read the commit of its tag. For `v0.1.0`:
 
    ```sh
-   git ls-remote --tags https://github.com/plurano/horistes.git 'v0.1.0*'
+   git ls-remote --tags https://github.com/plurano/horistes.git 'v0.1.0' 'v0.1.0^{}'
    ```
 
    The commit is the first column. If a second line ends in `^{}`, use the
@@ -222,26 +222,35 @@ that change the same way.
 
 A break is a removed file, input, secret, output or job, a changed input type
 or check name, an input or secret that becomes required, or a new write scope
-([ADR-0002](adr/0002-versioning-and-pinning.md)). Below version 1.0 a break
-raises the minor version, so read the notes before moving from 0.1 to 0.2.
+([ADR-0002](adr/0002-versioning-and-pinning.md)). Below version 1.0 the release
+tool raises the minor version for a break (`bump-minor-pre-major` in
+`release-please-config.json`), so read the notes before moving from 0.1 to 0.2.
 
 If your caller is pinned to a commit from before 0.1.0, check these changes:
 
 - **Licence check with a `root`.** The check is now named
   `REUSE lint (<root>)`. Update your required checks if they name it
   ([ADR-0027](adr/0027-a-narrowed-licence-run-is-named-for-its-folder.md)).
-- **Scorecard with `outside_hosts` set to false.** The run now fails instead
-  of passing without an analysis. Keep this caller in public repositories only
+- **Scorecard with `outside_hosts` left out or set to false.** The run now
+  fails instead of passing without an analysis. Keep this caller in public repositories only
   ([ADR-0026](adr/0026-a-call-that-analyses-nothing-fails.md)).
 - **Sign-off.** A pull request now fails if a commit message has a trailer
   other than `Signed-off-by` or `Migration`, or a line that starts with
   `Co-authored-by:` or `Generated with`
   ([ADR-0129](adr/0129-the-pull-request-range-judges-credit.md)).
 - **Merge train releases.** Releases run in a separate workflow. Add the
-  [release caller](../templates/callers/merge-train-release.yml.tmpl), grant
-  `actions: write` to the train caller, and move `release_runner` and
-  `release_max_parallel` out of the train call
+  [release caller](../templates/callers/merge-train-release.yml.tmpl) as
+  `.github/workflows/merge-train-release.yml`, or name your file in the input
+  `release_workflow` of the train. Grant `actions: write` to the train caller.
+  Move `release_runner` and `release_max_parallel` from the train call to the
+  release call, where the first one is called `runner`
   ([ADR-0098](adr/0098-the-release-fan-out-runs-in-its-own-workflow-run.md)).
+- **Rights of the merge train App.** The train asks for more rights than its
+  first commits did: Actions, Issues and Commit statuses came later. Compare
+  your App with [apps/merge-train.json](../apps/merge-train.json), change its
+  settings, and accept the request on every installation. An account that has
+  not accepted a right the run needs is skipped, and the run fails
+  ([ADR-0059](adr/0059-the-merge-train-skips-an-installation-without-its-rights.md)).
 - **Merge train and generated files.** The train accepts generated files only
   from the workflows named in `regenerate_workflows`. Set this input if yours
   is not `regenerate.yml` or `generated-files.yml`
