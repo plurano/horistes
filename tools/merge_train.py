@@ -402,6 +402,11 @@ query ReviewBodies($owner: String!, $name: String!, $number: Int!) {
 _CODERABBIT_COUNTS = re.compile(
     r"(?:Nitpick|Outside diff range|Duplicate|Additional) comments(?::\s*|\s+\()(\d+)"
 )
+# Sections and group labels of a CodeRabbit body whose findings have review threads, plus
+# failed pre-merge checks. Any other one holds the pull request (decision record 0138).
+_CODERABBIT_HEADINGS = frozenset({"review comments", "actionable comments", "inline comments"})
+_CODERABBIT_LABELS = frozenset({"", "critical", "major", "minor", "trivial", "failed"})
+_IMAGE_LABEL = re.compile(r'alt="([^"]*)"')
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _SOURCERY_MARKERS = re.compile(
     r"high level feedback|## Overall Comments|security issue|"
@@ -2590,6 +2595,19 @@ def _strip_html_comments(text):
     return "".join(out)
 
 
+def _summaries(text):
+    """The content of each closed <summary> element, in one pass over the text."""
+    out, pos = [], 0
+    for _ in range(text.count("<summary>")):
+        start = text.find("<summary>", pos)
+        end = -1 if start < 0 else text.find("</summary>", start + 9)
+        if end < 0:
+            break
+        out.append(text[start + 9 : end])
+        pos = end + 10
+    return out
+
+
 def _has_review_info(body):
     """Whether a <summary> element holds "Review info", ASCII letters in any case.
 
@@ -2597,25 +2615,66 @@ def _has_review_info(body):
     for ASCII text, in one pass; a non-ASCII letter that only re.I folds reads as no
     match, which holds the pull request.
     """
-    lower = body.translate(_ASCII_LOWER)
-    pos = 0
-    for _ in range(lower.count("<summary>") + 1):
-        start = lower.find("<summary>", pos)
-        if start < 0:
-            return False
-        end = lower.find("</summary>", start + 9)
-        if end < 0:
-            return False
-        if lower.find("review info", start + 9, end) >= 0:
-            return True
-        pos = end + 10
-    return False
+    return any("review info" in text for text in _summaries(body.translate(_ASCII_LOWER)))
+
+
+def _fence_mark(line):
+    """The code fence a line starts with as (character, length, text after it), or None."""
+    text = line.lstrip(" ")
+    mark = text[:1]
+    if mark not in ("`", "~") or len(line) - len(text) > 3:
+        return None
+    rest = text.lstrip(mark)
+    length = len(text) - len(rest)
+    return (mark, length, rest.strip()) if length >= 3 else None
+
+
+def _outside_fences(body):
+    """The lines outside fenced code, or None when a fence never closes."""
+    out, opened = [], None
+    for line in body.split("\n"):
+        mark = _fence_mark(line)
+        if opened:
+            if mark and mark[0] == opened[0] and mark[1] >= opened[1] and not mark[2]:
+                opened = None
+        elif mark and not (mark[0] == "`" and "`" in mark[2]):
+            opened = mark
+        else:
+            out.append(line)
+    return None if opened else out
+
+
+def _heading(line):
+    """The lower-case title of a Markdown heading line, or None."""
+    text = line.lstrip(" ")
+    title = text.lstrip("#")
+    if not 1 <= len(text) - len(title) <= 6 or title[:1] not in (" ", "\t"):
+        return None
+    return title.strip().rstrip("#").rstrip().lower()
+
+
+def _unknown_section(body):
+    """Whether a CodeRabbit body has a section or group the train does not know.
+
+    Such a section can hold findings without a review thread, so it holds the pull
+    request. So does a code fence that never closes, since it hides what follows.
+    """
+    lines = _outside_fences(body)
+    if lines is None:
+        return True
+    headings = {_heading(line) for line in lines} - {None}
+    labels = {
+        label.strip().lower()
+        for summary in _summaries("\n".join(lines))
+        for label in _IMAGE_LABEL.findall(summary)
+    }
+    return not (headings <= _CODERABBIT_HEADINGS and labels <= _CODERABBIT_LABELS)
 
 
 def _coderabbit_finding(body):
     """Whether a non-empty comment-stripped CodeRabbit review body carries a finding."""
     counts = [int(n) for n in _CODERABBIT_COUNTS.findall(body)]
-    if any(n > 0 for n in counts) or "[!CAUTION]" in body:
+    if any(n > 0 for n in counts) or "[!CAUTION]" in body or _unknown_section(body):
         return True
     return "Actionable comments posted:" not in body and not _has_review_info(body)
 

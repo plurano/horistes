@@ -13311,6 +13311,73 @@ def test_bot_body_has_finding_table(tmp_path, monkeypatch, login, body, expected
     assert merge_train._bot_body_has_finding(login, body) == expected
 
 
+CODERABBIT_FOOTER = "\n<details>\n<summary>Review info</summary>\n\nPlan: Pro\n</details>\n"
+
+
+def _coderabbit_group(label: str) -> str:
+    """A findings group of the newer CodeRabbit layout: the label is the alt text of an image."""
+    return (
+        "<details>\n<summary>&nbsp;&nbsp;<sub><picture>"
+        '<source srcset="https://example.invalid/dark.svg" />'
+        f'<img width="48" height="16" alt="{label}" src="https://example.invalid/light.svg" />'
+        "</picture></sub> · 2</summary>\n\ntext\n</details>\n"
+    )
+
+
+ARCHITECTURE_SECTION = "## Review comments\n\n#### Architecture Findings\n\ntext\n"
+INLINE_SECTION = "## Review comments\n\n#### Inline Comments\n\n"
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (ARCHITECTURE_SECTION, True),
+        (ARCHITECTURE_SECTION.replace("\n", "\r\n"), True),
+        ("### Outside the diff (2)\n", True),
+        (INLINE_SECTION + _coderabbit_group("Outside diff"), True),
+        (INLINE_SECTION + _coderabbit_group("Nitpick"), True),
+        (INLINE_SECTION + _coderabbit_group("Additional comments"), True),
+        (INLINE_SECTION + _coderabbit_group("Nitpick").replace("<sub>", "\n<sub>"), True),
+        ("#### Performance Findings\n", True),
+        (INLINE_SECTION + _coderabbit_group("Blocker"), True),
+        ("```text\nprompt\n" + ARCHITECTURE_SECTION, True),
+        ("```inline```\n" + ARCHITECTURE_SECTION + "```inline```\n", True),
+        (INLINE_SECTION + _coderabbit_group("Major") + _coderabbit_group("Minor"), False),
+        ((INLINE_SECTION + _coderabbit_group("Trivial")).replace("\n", "\r\n"), False),
+        ("## Actionable comments ##\n" + _coderabbit_group("Critical"), False),
+        (_coderabbit_group("Failed"), False),
+        (f"```text\n{ARCHITECTURE_SECTION}```\n", False),
+        (f"~~~\n{ARCHITECTURE_SECTION}~~~\n", False),
+        (f"````text\n```\n{ARCHITECTURE_SECTION}````\n", False),
+    ],
+    ids=[
+        "architecture",
+        "architecture-crlf",
+        "outside-the-diff",
+        "group-outside-diff",
+        "group-nitpick",
+        "group-additional-comments",
+        "group-summary-over-two-lines",
+        "unknown-heading",
+        "unknown-group",
+        "unclosed-fence",
+        "inline-code-is-no-fence",
+        "inline-major-minor",
+        "inline-crlf",
+        "actionable-critical",
+        "failed-pre-merge-checks",
+        "backtick-fence",
+        "tilde-fence",
+        "longer-fence-holds-a-shorter",
+    ],
+)
+def test_coderabbit_section_without_thread_is_a_finding(tmp_path, monkeypatch, body, expected):
+    """A section or group outside the known thread announcements is a finding, footer or not."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    judged = merge_train._bot_body_has_finding("coderabbitai", body + CODERABBIT_FOOTER)
+    assert judged is expected
+
+
 def test_planted_sourcery_approval_pending_held_until_answered(tmp_path):
     """Sourcery Approval pending body holds until an author comment names the review id."""
     body = (
@@ -13350,6 +13417,28 @@ def test_planted_sourcery_approval_pending_held_until_answered(tmp_path):
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge_answered.writes == [landed(1)]
     assert "### fleet/app: landed #1" in summary
+
+
+def test_planted_coderabbit_architecture_body_held_until_answered(tmp_path):
+    """An Architecture Findings section holds until an author comment names the review id."""
+    body = ARCHITECTURE_SECTION + CODERABBIT_FOOTER
+    answer = {"body": "Fixed, see pullrequestreview-602.", "author": {"login": "person"}}
+    p = pull(1, "CLEAN", author={"login": "person"})
+    outcomes = {}
+    for name, comments in (("held", []), ("landed", [answer])):
+        forge = Forge(repository(p))
+        reviews = [_bot_review(602, "coderabbitai", body)]
+        forge.review_details[1] = _detail(reviews=reviews, comments=comments)
+        (tmp_path / name).mkdir()
+        done, summary = train(tmp_path / name, forge)
+        assert done.returncode == 0, done.stdout + done.stderr
+        outcomes[name] = (forge.writes, summary)
+    assert outcomes["held"][0] == []
+    assert (
+        "review body: coderabbitai review 602 has findings "
+        "without a reply naming pullrequestreview-602"
+    ) in outcomes["held"][1]
+    assert outcomes["landed"][0] == [landed(1)]
 
 
 def test_dismissed_bot_review_and_person_review_body_land(tmp_path):
@@ -13836,8 +13925,22 @@ def test_review_info_scan_matches_its_expression(tmp_path, monkeypatch):
         ("_strip_html_comments", "<!--" * 16384),
         ("_has_review_info", "<summary>" * 7281),
         ("_sourcery_finding", "1" * 65536),
+        ("_unknown_section", "<summary>" * 7281),
+        ("_unknown_section", '<summary>alt="' * 4681),
+        ("_unknown_section", "#" * 65536),
+        ("_unknown_section", "```x\n" * 13107),
+        ("_unknown_section", "`" * 65535 + "x"),
     ],
-    ids=["comment-openers", "summary-openers", "met-digits"],
+    ids=[
+        "comment-openers",
+        "summary-openers",
+        "met-digits",
+        "section-summary-openers",
+        "section-alt-openers",
+        "section-heading-marks",
+        "section-fence-openers",
+        "section-fence-run",
+    ],
 )
 def test_bot_body_scans_stay_linear(tmp_path, monkeypatch, scan, body):
     """Up to 64 KiB of unclosed openers or digits: the replaced expressions took 2 to 16 s."""
