@@ -36,12 +36,33 @@ CopyrightText = "2026 Owner <owner@example.org>"
 Identifier = "EUPL-1.2"
 ```
 
-Replace the commit placeholder with the output of `git rev-parse HEAD`
-from a reviewed checkout of Horistes on `main`. Use `main` for the version
-comment until the first release. Set the copyright and licence fields to
-match the consumer.
+Replace the commit placeholder with the full commit of a
+[release](https://github.com/plurano/horistes/releases) and the version
+placeholder with its tag, such as `v0.1.0`.
+[Upgrading a pinned caller](#upgrading-a-pinned-caller) shows how to read the
+commit. If no release is listed, use the output of `git rev-parse HEAD` from a
+reviewed checkout of `main`, and `main` as the version. Set the copyright and
+licence fields to match the consumer.
 
 The licence caller uses `DefaultBranch` as its literal push branch. Existing contexts that omit it continue to use `main`.
+The other callers that run on a push name `main` in the template. If your
+default branch has another name, edit `branches:` in those callers after
+rendering.
+
+The OSV caller lists two requirements files as an example. Replace them with
+your own files, as [Python dependency scans](workflows.md#python-dependency-scans)
+describes.
+
+The workflow check reads every workflow in your repository with actionlint,
+and actionlint 1.7.12 does not know the runner label `ubuntu-26.04`. If you use
+that label, add `.github/actionlint.yaml` to your repository, or the check fails
+([issue 365](https://github.com/plurano/horistes/issues/365)):
+
+```yaml
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04
+```
 
 Every rendered caller starts with the consumer's own licence header, written
 from `.Licence`, so the consumer's licence check accepts the file
@@ -85,8 +106,16 @@ side by side and decided the same
 ([ADR-0004](adr/0004-same-verdict-before-a-switch.md)):
 
 ```sh
-python3 tools/verdict.py --map trial.toml --live --record runs.json --markdown verdict.md
+.venv/bin/python tools/verdict.py --map trial.toml --root ../your-repository --called-root . \
+  --live --record runs.json --markdown verdict.md
 ```
+
+Run it in your Horistes checkout, after `make tools`. `--root` is a checkout of the repository
+that switches, on a commit that holds the old and the new workflow file.
+`--called-root` is the Horistes checkout, on the commit your new caller names. In this repository itself, where
+both are the same folder, leave the two out. `--live` reads the forge
+through the GitHub CLI `gh`, so install it and log in with an account that can
+read the repository.
 
 `trial.toml` names the repository, the trial's branches, each pair of old and
 new check with their workflow files, and the planted commits:
@@ -178,9 +207,83 @@ A finding is one line: its rule, its places, the first line of its message
 and a digest of the other lines. `--record` keeps the results in the recorded
 file, so `--runs` judges them again after the artifacts expired.
 
-`--root` is the consumer's checkout and `--called-root` the checkout of this
-repository when the two differ. `--runs FILE` judges a recorded file instead of
-the forge. Exit code 0 allows the switch; 1, 2 and 3 do not.
+`--runs FILE` judges a recorded file instead of the forge. Exit code 0 allows the switch; 1, 2 and 3 do not.
+
+## Upgrading a pinned caller
+
+A caller names one full commit, with the version as a comment behind it.
+Nothing changes in your repository until you change that commit. There is no
+moving tag such as `v0` to follow.
+
+1. Pick a version on the [releases page](https://github.com/plurano/horistes/releases)
+   and read its notes, breaking changes first.
+2. Read the commit of its tag. For `v0.1.0`:
+
+   ```sh
+   git ls-remote --tags https://github.com/plurano/horistes.git 'v0.1.0' 'v0.1.0^{}'
+   ```
+
+   The commit is the first column. If a second line ends in `^{}`, use the
+   commit on that line. No output means that the tag does not exist.
+3. Set `Commit` and `Version` in `context.toml` to the new values. In your
+   Horistes checkout run `git fetch`, check out that commit, run `make tools`
+   and render the callers again. A new
+   render does not know the edits you made by hand, such as another branch name
+   or your own list of requirements files. Compare each new file with the old
+   one and carry those edits over. For a
+   caller you maintain by hand, replace the commit and the comment in every
+   `uses:` line that names Horistes. Keep all callers on the same commit.
+4. Open a pull request with the change. Check that the required checks
+   report under the names your branch rules expect, then merge.
+
+To go back, revert the whole change that moved the commit, and merge the revert
+the same way. That also takes back the inputs, permissions and caller files the
+upgrade added or moved, which an older commit does not know. If your branch
+rules name a check that the upgrade renamed, change that name back as well.
+Rights you gave the merge train App can stay.
+
+### What can break
+
+A break is a removed file, input, secret, output or job, a changed input type
+or check name, an input or secret that becomes required, or a new write scope
+([ADR-0002](adr/0002-versioning-and-pinning.md)). Below version 1.0 the release
+tool raises the minor version for a break (`bump-minor-pre-major` in
+`release-please-config.json`), so read the notes before moving from 0.1 to 0.2.
+The sign-off change below was marked as a break as well, because it can fail a
+pull request that passed before.
+
+If your caller is pinned to a commit from before 0.1.0, check these changes:
+
+- **Licence check with a `root` other than `.`.** The check is now named
+  `REUSE lint (<root>)`. Update your required checks if they name it
+  ([ADR-0027](adr/0027-a-narrowed-licence-run-is-named-for-its-folder.md)).
+- **Scorecard with `outside_hosts` left out or set to false.** The run now
+  fails instead of passing without an analysis. Keep this caller in public repositories only
+  ([ADR-0026](adr/0026-a-call-that-analyses-nothing-fails.md)).
+- **Sign-off.** A pull request now fails if a commit message has a trailer
+  other than `Signed-off-by` or `Migration`, or a line that starts with
+  `Co-authored-by:` or `Generated with`
+  ([ADR-0129](adr/0129-the-pull-request-range-judges-credit.md)).
+- **Merge train releases.** Releases run in a separate workflow. Add the
+  [release caller](../templates/callers/merge-train-release.yml.tmpl) as
+  `.github/workflows/merge-train-release.yml`, or name your file in the input
+  `release_workflow` of the train. If your train file is not called
+  `merge-train.yml`, name it in the input `train_workflow` of the release call.
+  Grant `actions: write` to the train caller.
+  Move `release_runner` and `release_max_parallel` from the train call to the
+  release call, where the first one is called `runner`
+  ([ADR-0098](adr/0098-the-release-fan-out-runs-in-its-own-workflow-run.md)).
+- **Rights of the merge train App.** The train asks for more rights than its
+  first commits did: Actions, Issues and Commit statuses came later. Compare
+  your App with [apps/merge-train.json](../apps/merge-train.json), change its
+  settings, and accept the request on every installation. An account that has
+  not accepted a right the run needs is skipped, and the run fails
+  ([ADR-0059](adr/0059-the-merge-train-skips-an-installation-without-its-rights.md)).
+- **Merge train and generated files.** The train accepts generated files only
+  from the workflows named in `regenerate_workflows`. Set this input,
+  with full paths, if yours is not `.github/workflows/regenerate.yml` or
+  `.github/workflows/generated-files.yml`
+  ([ADR-0130](adr/0130-the-train-checks-the-artifact-producer.md)).
 
 ## Reading a release back
 
