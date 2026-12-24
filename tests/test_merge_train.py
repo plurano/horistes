@@ -20240,6 +20240,19 @@ def test_unusable_list_entry_keeps_and_names_the_run(tmp_path, monkeypatch, fiel
     assert "|" not in note
 
 
+@pytest.mark.parametrize("total", [None, "100", True, 99])
+def test_unusable_entry_on_a_full_page_without_a_total_is_named(tmp_path, monkeypatch, total):
+    """Planted: a full page without a usable total frees no slot, yet names the entry once."""
+    mod = load_train(tmp_path, monkeypatch)
+    runs = [stale_run(number) for number in range(1, 100)] + [stale_run() | {"id": "x"}]
+    answer = {"workflow_runs": runs, "total_count": total}
+    monkeypatch.setattr(mod, "read_runs", lambda *_: answer)
+    monkeypatch.setattr(mod, "read_job_page", lambda *_: pytest.fail("jobs of a full page"))
+    count, wait, [note] = first_release(mod)
+    assert (count, bool(wait)) == (100, True)
+    assert note.startswith("a listed queued run (workflow_dispatch) still counts, not verified: ")
+
+
 @pytest.mark.parametrize(
     "run",
     [

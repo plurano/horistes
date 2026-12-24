@@ -41,7 +41,8 @@ only while no slot is free and the runs left to check could open one. These
 reads end 300 seconds before the sweep budget.
 
 When the forge gives no usable total, the train counts the runs on the page. If
-that page is full, more runs may follow, so no run leaves the count.
+that page is full, more runs may follow, so no run leaves the count. The summary
+still names the runs on it whose ID, attempt or times are unusable.
 
 ## Consequences
 

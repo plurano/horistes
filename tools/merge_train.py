@@ -1643,15 +1643,15 @@ def read_release_queue(env, started):
     total = answer.get("total_count")
     known = dispatch_integer(total) and total >= len(runs)
     count = total if known else len(runs)
+    listed = list(runs)[:RUN_PAGE]
+    unusable = list(dict.fromkeys(note for run in listed if (note := unusable_listing(run))))
     if not known and len(runs) >= RUN_PAGE:
         # Later pages may hold more runs than the page shows, so no run leaves the count.
-        return ReleaseQueue(count)
+        return ReleaseQueue(count, evidence=unusable)
     now = datetime.now(UTC)
     # Keyed by ID: a run listed twice must not leave the count twice.
-    listed = list(runs)[:RUN_PAGE]
     stale = {run["id"]: run["event"] for run in listed if stale_dispatch(run, now)}
-    unusable = dict.fromkeys(note for run in listed if (note := unusable_listing(run)))
-    return ReleaseQueue(count, stale=sorted(stale.items()), evidence=list(unusable))
+    return ReleaseQueue(count, stale=sorted(stale.items()), evidence=unusable)
 
 
 def check_dispatch(env, queue, stale, deadline=None):
