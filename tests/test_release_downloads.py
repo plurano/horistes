@@ -6,12 +6,14 @@ from __future__ import annotations
 
 import hashlib
 import io
+import itertools
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tarfile
+from collections.abc import Iterable
 from pathlib import Path
 from typing import Any
 
@@ -126,10 +128,13 @@ def resolve_env(value: Any, above: dict[str, Any]) -> Any:
         return value
 
     def known(match: re.Match[str]) -> str:
-        return str(above.get(match[1], match[0]))
+        return str(above.get(match["name"], match[0]))
 
-    whole = re.sub(r"\$\{\{\s*env\.(\w+)\s*\}\}", known, value)
-    return re.sub(r"\$\{\{.*?\}\}", lambda m: re.sub(r"\benv\.(\w+)", known, m[0]), whole)
+    # `env.NAME` or `env['NAME']`. A text in single quotes is a literal and stays as it is.
+    name = r"\benv(?:\.|\[')(?P<name>\w+)(?:'\])?"
+    whole = re.sub(rf"\$\{{\{{\s*{name}\s*\}}\}}", known, value)
+    inner = rf"{name}|'[^']*'"
+    return re.sub(r"\$\{\{.*?\}\}", lambda m: re.sub(inner, known, m[0]), whole)
 
 
 def with_inherited_env(
@@ -185,19 +190,53 @@ DOWNLOAD_MARKS = (
 JOB_VALUE = "${{ github.token }}"
 # A value that is not the job token.
 OTHER_VALUE = "${{ secrets.OTHER }}"
-# `gh release download`, with options before each word; other subcommands do not count. The shell
-# drops quotes around a word, so each word may carry them.
-# Each value fits one alternative only, or the search time doubles with every option.
-VALUE = r"""(?:"[^"\n]*"|'[^'\n]*'|\$\{\{[^}\n]*\}\}\S*|(?!\$\{\{)[^-\s"']\S*)"""
-# The bound limits the search; no real call has a hundred options before one word.
-OPTIONS = rf"(?:-[^\s=]+(?:(?:=-*|[ \t]+){VALUE})?[ \t]+){{0,99}}"
-GH_DOWNLOAD = re.compile(
-    r"(?:\bgh|\$\w+|\$\{[^}\n]*\})[\"']?[ \t]+"
-    rf"{OPTIONS}[\"']?release[\"']?[ \t]+{OPTIONS}[\"']?download(?![\w-])"
+# The command `gh` itself, or a variable that may hold it.
+GH_COMMAND = re.compile(r"(?:\bgh|\$\w+|\$\{\{.*?\}\}|\$\{[^}\n]*\})[\"']?[ \t]+")
+# One shell word: quoted text, expressions and plain characters that touch each other. A quote
+# without a partner is left out.
+SHELL_WORD = re.compile(
+    r"""(?:"(?:[^"\\\n]|\\.)*"|'[^'\n]*'|\$\{\{.*?\}\}|\$\{[^}\n]*\}|\$\([^)\n]*\)|[^\s"'])+"""
 )
+# No real call has this many words before `download`; the limit keeps a long line cheap to read.
+WORD_LIMIT = 400
 # The tail of an address whose head comes from a variable, as in "${base}download/v1/a". A slash
 # before `download/` does not count, because "$RUNNER_TEMP/download/" is a local folder.
 VARIABLE_DOWNLOAD = re.compile(r"\$(?:\w+|\{[^}\n]*\}\}?)\"?download/")
+
+
+def is_subcommand(word: str, name: str) -> bool:
+    """Tell whether a shell word is the subcommand; quotes around the whole of it do not matter."""
+    return re.match(rf"([\"']?){name}\1(?![\w-])", word) is not None
+
+
+def words_name_a_download(words: Iterable[str]) -> bool:
+    """Tell whether the words after `gh` are `release download`, with options before either one.
+
+    An option may take the next word as its value or stand alone, so both readings are followed.
+    """
+    wanted = ("release", "download")
+    # Each reading: how many subcommands were found, and whether the next word can be a value.
+    readings = {(0, False)}
+    for word in itertools.islice(words, WORD_LIMIT):
+        option = word.lstrip("\"'").startswith("-")
+        takes_value = option and "=" not in word
+        passed = {(found, takes_value) for found, value in readings if option or value}
+        named = {found + 1 for found, _ in readings if is_subcommand(word, wanted[found])}
+        if len(wanted) in named:
+            return True
+        readings = passed | {(found, False) for found in named}
+        if not readings:
+            return False
+    return False
+
+
+def calls_gh_download(run: str) -> bool:
+    """Tell whether a line of the script calls `gh release download`."""
+    return any(
+        words_name_a_download(m[0] for m in SHELL_WORD.finditer(line, command.end()))
+        for line in run.splitlines()
+        for command in GH_COMMAND.finditer(line)
+    )
 
 
 def is_release_download(step: dict[str, Any]) -> bool:
@@ -210,7 +249,7 @@ def is_release_download(step: dict[str, Any]) -> bool:
         any(mark in text for mark in DOWNLOAD_MARKS)
         # The two halves of an address may stand apart, joined by a variable.
         or ("releases" in text and "download/" in text)
-        or GH_DOWNLOAD.search(run) is not None
+        or calls_gh_download(run)
         or VARIABLE_DOWNLOAD.search(text) is not None
     )
 
@@ -390,6 +429,31 @@ def test_static_release_download_steps_pass_the_job_token_to_gh() -> None:
         pytest.param(
             "gh --repo=o/r release --limit=-1 download v1", id="plain values after equals"
         ),
+        pytest.param(
+            'gh release --repo="$OWNER"/"$REPO" download v1', id="value of two quoted parts"
+        ),
+        pytest.param('gh release --repo="$OWNER/$REPO" download v1', id="value in one quote"),
+        pytest.param(
+            "gh release --repo=o/${{ env.REPO }} download v1", id="text before an expression"
+        ),
+        pytest.param(
+            "gh -R ${{ env.OWNER }}/${{ env.REPO }} release download v1", id="two expressions"
+        ),
+        pytest.param("gh -R 'o r'/x release download v1", id="single quotes inside a value"),
+        pytest.param('gh -R "a \\" b" release download v1', id="escaped quote in a value"),
+        pytest.param("gh -R $(cat repo) release download v1", id="command output as value"),
+        pytest.param("gh release -R ${REPO:-o r} download v1", id="default with a space"),
+        pytest.param(
+            "gh release --repo=${{ format('{0}/r', github.actor) }} download v1",
+            id="braces inside an expression",
+        ),
+        pytest.param('gh "--repo" o/r release download v1', id="quoted option"),
+        pytest.param("gh -R release release download v1", id="option value named release"),
+        pytest.param("gh --verbose release download v1", id="option without a value"),
+        pytest.param("${{ env.GH }} release download v1", id="gh from an expression"),
+        pytest.param('out="$(gh release download v1)"', id="gh inside quotes"),
+        pytest.param('bash -c "gh release download"', id="closing quote after download"),
+        pytest.param("echo it's; gh release download v1", id="quote without a partner"),
         pytest.param('gh release "download" v1', id="quoted download"),
         pytest.param("gh 'release' download v1", id="quoted release"),
         pytest.param("'gh' -R o/r \"release\" 'download' v1", id="every word quoted"),
@@ -442,6 +506,11 @@ def test_an_inherited_address_counts_for_the_step_that_names_it(level: str) -> N
         ("${{ env.URL || 'none' }}", True),
         ("${{ env.OTHER }}", False),
         ("build/local", False),
+        ("${{ env['URL'] }}", True),
+        ("${{ env['URL'] || 'none' }}", True),
+        ("${{ 'env.URL' }}", False),
+        ("${{ env.OTHER || 'env.URL' }}", False),
+        ("${{ 'none' && env.URL }}", True),
     ],
 )
 def test_a_step_value_is_resolved_before_it_replaces_the_inherited_one(
@@ -513,6 +582,11 @@ def test_a_step_without_a_download_needs_no_token() -> None:
         {"run": "gh release download-count v1"},
         {"run": 'gh release "download-count" v1'},
         {"run": 'gh "release" create v1 "download"'},
+        {"run": 'gh release "download docs"'},
+        {"run": "gh 'release notes' download"},
+        {"run": "gh release --notes=a create download"},
+        {"run": "gh release --notes a create download"},
+        {"run": "gh release\ndownload v1"},
     ]
     assert steps_without_job_token(others) == []
 
@@ -526,12 +600,11 @@ def test_many_options_keep_the_search_fast(value: str) -> None:
     assert not is_release_download({"run": f"gh {options}release {options}view v1"})
 
 
-def test_the_option_bound_holds_ninety_nine_options_before_a_word() -> None:
-    """The bound is a repeat count, not text: 0, 1 and 99 options match, and 100 do not."""
-    for count, found in ((0, True), (1, True), (99, True), (100, False)):
-        options = "-a " * count
-        assert is_release_download({"run": f"gh {options}release download v1"}) is found
-        assert is_release_download({"run": f"gh release {options}download v1"}) is found
+def test_the_word_limit_is_the_last_word_read() -> None:
+    """`download` counts as word 400 after gh and no longer as word 401."""
+    for options, found in ((0, True), (WORD_LIMIT - 2, True), (WORD_LIMIT - 1, False)):
+        assert is_release_download({"run": f"gh {'-a ' * options}release download v1"}) is found
+        assert is_release_download({"run": f"gh release {'-a ' * options}download v1"}) is found
 
 
 def test_the_marks_follow_the_functions_of_the_download_library() -> None:
