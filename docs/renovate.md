@@ -50,7 +50,7 @@ and reports to the forge's code scanning ([ADR-0043](adr/0043-codeql-reports-to-
 | :--- | :--- |
 | base | `config:recommended` |
 | commits of the bot | carry the sign-off line (`:gitSignOff`) |
-| waiting time after a release | three days; none for a fix of a known vulnerability, own releases, the Praetor engine pin or container image digest updates; forks of outside projects keep three days |
+| waiting time after a release | three days; none for a fix of a known vulnerability, own releases ([one exception in pnpm repositories](#own-npm-packages-in-a-pnpm-repository)), the Praetor engine pin or container image digest updates; forks of outside projects keep three days |
 | lock file maintenance | Renovate passes the three-day cutoff to supported package managers. It clears the wait only when the manager enforces the cutoff. |
 | update batching | non-major updates (including pin updates) share one batch per manager and are proposed at any time; a repository rule that names its own group keeps its own branch; a rule with a templated group name such as `{{manager}} tooling` sets its own `groupSlug`. A major update and an own release stay their own proposals; a vulnerability fix stays its own proposal (`batch_problems`, `schedule_problems`, `consumer_group_problems`, `templated_group_slug_problems`, `test_planted_batch_f_vulnerability_group_is_refused`, and `test_a_vulnerability_fix_skips_the_waiting_time` in `tests/test_update_bot.py`; [ADR-0099](adr/0099-non-major-updates-wait-for-a-weekly-batch-per-manager.md), [ADR-0127](adr/0127-non-major-batches-carry-no-schedule.md)). |
 | merge by the bot | never |
@@ -78,13 +78,16 @@ The digest rule adds a `prBodyNotes` explanation to the proposal.
 #### Own npm packages in a pnpm repository
 
 With `minimumReleaseAgePackageManagerSync`, Renovate passes the three-day age to
-pnpm, and pnpm checks every package that `pnpm-lock.yaml` already holds. An own
-release merged on its first day is still too young when the next update runs, so
-that update fails with `ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION` until the release
-is three days old. The same can follow a vulnerability fix that was merged early.
+pnpm. From version 11.1.3 on, pnpm also checks every package that
+`pnpm-lock.yaml` already holds. An own release merged on its first day is still
+too young when the next update runs, so that update fails with
+`ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION` until the release is three days old.
 
-A repository that locks own packages with pnpm 10.16 or later lists them by scope
-in `pnpm-workspace.yaml`:
+pnpm 11 also has an age of its own, one day by default. The preset cannot turn it
+off, so an own release can wait that day before Renovate proposes it.
+
+A repository that locks own packages lists them by scope in
+`pnpm-workspace.yaml`, which lifts both. Scope patterns need pnpm 10.17 or later:
 
 ```yaml
 minimumReleaseAgeExclude:
@@ -92,10 +95,16 @@ minimumReleaseAgeExclude:
 ```
 
 Use the scopes that the repository installs. Every other package keeps the
-three-day age. Renovate describes the check in
+three-day age. A fix of a known vulnerability that was merged early can fail the
+next update in the same way. Add that one version to the list, such as
+`semver@7.7.3`, and remove it after three days.
+
+Renovate describes the check in
 [Minimum Release Age](https://docs.renovatebot.com/key-concepts/minimum-release-age/#pnpm),
 pnpm the list in
-[minimumReleaseAgeExclude](https://pnpm.io/settings/dependency-resolution#minimumreleaseageexclude).
+[minimumReleaseAgeExclude](https://pnpm.io/settings/dependency-resolution#minimumreleaseageexclude)
+and the check of locked packages in its
+[11.1.3 release notes](https://github.com/pnpm/pnpm/releases/tag/v11.1.3).
 
 #### Vulnerability fixes
 
