@@ -182,22 +182,48 @@ def only_number(found: list[str], what: str) -> int:
     return int(found[0])
 
 
+def shell_code(script: str) -> str:
+    """Join continued lines and drop the comments of a shell script."""
+    return re.sub(r"(?m)(^|\s)#.*$", "", script.replace("\\\n", " "))
+
+
 def fetch_timeout(run: str) -> int:
-    """Read the timeout argument of the one fetch_verified call in a run script."""
-    lines = run.replace("\\\n", " ").splitlines()
-    calls = [words for line in lines if (words := shlex.split(line, comments=True))]
-    calls = [words for words in calls if words[0] == "fetch_verified"]
+    """Read the timeout of the one fetch_verified call, which must run once and always."""
+    code = shell_code(run)
+    assert len(re.findall(r"\bfetch_verified\b", code)) == 1, "expected one fetch_verified call"
+    assert not re.search(r"\b(for|while|until)\b", code), "a loop can repeat the download"
+    calls = re.findall(r"(?m)^fetch_verified .*$", code)
+    assert len(calls) == 1, "fetch_verified is no plain command of its own"
     # fetch_verified <url> <expected-sha256> <max-bytes> <timeout-seconds> <output>
-    assert all(len(words) == 6 for words in calls), f"unexpected arguments: {calls}"
-    return only_number([words[4] for words in calls], "fetch_verified timeout")
+    words = shlex.split(calls[0])
+    assert len(words) == 6, f"unexpected arguments: {words}"
+    return only_number([words[4]], "fetch_verified timeout")
+
+
+# What each name that sets a wait must hold in the library, in order of appearance.
+# Any other call, wait or assignment is refused, because the sum below would miss it.
+WAIT_FORMS = {
+    r"\bsleep\b(.*)": [' "$seconds" &', ' "$grace_seconds" &'],
+    r"\bseconds[^\w\s]?=(\S*)": ['"$1"'],
+    r"\btimeout_seconds[^\w\s]?=(\S*)": ['"$3"', '"$4"'],
+    r"\bfetch_release_fallback\b(?!\(\))(.*)": [
+        ' "$url" "$max_bytes" "$timeout_seconds" "$output" || return'
+    ],
+    r"(?m)(?:^|[;&|({]|\b(?:do|then|else)\b)[ \t]*(?:for|while|until)\b(.*)": [],
+}
 
 
 def download_seconds(run: str, library: str) -> int:
     """Bound the scanner download: each phase gets the timeout and the grace after it."""
-    grace = only_number(re.findall(r"\bgrace_seconds=(\S*)", library), "grace_seconds")
-    phases = library.count('run_with_deadline "$timeout_seconds" ')
-    assert phases > 0, "no download phase with a deadline"
-    return phases * (fetch_timeout(run) + grace)
+    code = shell_code(library)
+    for pattern, forms in WAIT_FORMS.items():
+        found = re.findall(pattern, code)
+        assert found == forms, f"{pattern}: expected {forms}, found {found}"
+    grace = only_number(re.findall(r"\bgrace_seconds[^\w\s]?=(\S*)", code), "grace_seconds")
+    phases = re.findall(r"\brun_with_deadline\b(?!\(\))\s*(\S*)", code)
+    assert phases, "no download phase with a deadline"
+    assert set(phases) == {'"$timeout_seconds"'}, f"a phase with its own limit: {phases}"
+    return len(phases) * (fetch_timeout(run) + grace)
 
 
 def scan_job_seconds(run: str, library: str) -> int:
@@ -207,9 +233,11 @@ def scan_job_seconds(run: str, library: str) -> int:
 
 
 def download_sources() -> tuple[str, str]:
-    """Return the run script that installs the scanner and the library it sources."""
-    run = scan_steps()["Install the pinned OSV scanner"]["run"]
-    return run, VERIFIED_DOWNLOAD_SH.read_text(encoding="utf-8")
+    """Return the one run script of the job that downloads and the library it sources."""
+    runs = [step.get("run", "") for step in scan_steps().values()]
+    runs = [run for run in runs if "fetch_verified" in run]
+    assert len(runs) == 1, f"expected one download step, found {len(runs)}"
+    return runs[0], VERIFIED_DOWNLOAD_SH.read_text(encoding="utf-8")
 
 
 def job_seconds() -> int:
@@ -247,9 +275,30 @@ def test_a_longer_download_no_longer_fits_the_job(source: int, old: str, new: st
         pytest.param(0, " 67108864 120 ", " 67108864 ", id="no timeout"),
         pytest.param(0, " 67108864 120 ", ' 67108864 "$LIMIT" ', id="timeout from a variable"),
         pytest.param(0, "chmod +x", "fetch_verified a b 1 2 c\nchmod +x", id="two calls"),
+        pytest.param(0, "fetch_verified ", "true && fetch_verified ", id="call in a list"),
+        pytest.param(
+            0, "fetch_verified ", "for i in 1 2; do\nfetch_verified ", id="call in a loop"
+        ),
         pytest.param(1, "grace_seconds=5", "", id="no grace"),
         pytest.param(1, "grace_seconds=5", 'grace_seconds="$2"', id="grace from a variable"),
         pytest.param(1, "grace_seconds=5", "grace_seconds=5 grace_seconds=6", id="two graces"),
+        pytest.param(1, 'sleep "$grace_seconds"', "sleep 400", id="grace not used"),
+        pytest.param(1, 'sleep "$seconds"', 'sleep "$seconds" 400', id="longer wait"),
+        pytest.param(1, "\tactual=", "\tsleep 400\n\tactual=", id="added wait"),
+        pytest.param(
+            1,
+            "|| fetch_release",
+            "|| fetch_release_fallback || fetch_release",
+            id="second fallback",
+        ),
+        pytest.param(
+            1, "\trun_with_deadline ", "\twhile :; do run_with_deadline ", id="phase in a loop"
+        ),
+        pytest.param(1, 'seconds="$1"', "seconds=$(($1 * 9))", id="deadline from a sum"),
+        pytest.param(1, "\tshift\n", "\tshift\n\tseconds+=9\n", id="deadline added to"),
+        pytest.param(1, 'timeout_seconds="$3"', "timeout_seconds=900", id="fallback limit"),
+        pytest.param(1, FALLBACK_CALL, "run_with_deadline 900 gh ", id="phase with its own limit"),
+        pytest.param(1, "\tactual=", "\trun_with_deadline 900 true\n\tactual=", id="added phase"),
         pytest.param(1, '"$timeout_seconds" ', "120 ", id="no phase"),
     ],
 )

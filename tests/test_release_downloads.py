@@ -136,7 +136,12 @@ def find_all_workflow_steps() -> list[tuple[Path, str, dict[str, Any], dict[str,
 
 
 # A step can build the address from a variable, so the library and its function count too.
-DOWNLOAD_MARKS = ("releases/download/", "fetch_verified", "verified-download.sh")
+DOWNLOAD_MARKS = (
+    "releases/download/",
+    "release download",
+    "fetch_verified",
+    "verified-download.sh",
+)
 
 
 def is_release_download(step: dict[str, Any]) -> bool:
@@ -296,6 +301,7 @@ def test_static_release_download_steps_pass_the_job_token_to_gh() -> None:
         pytest.param('fetch_verified "$URL" "$SHA" 1 2 out', id="address from a variable"),
         pytest.param(". actions/verified-download/verified-download.sh", id="library only"),
         pytest.param("curl https://github.com/o/r/releases/download/v1/a", id="literal address"),
+        pytest.param("gh release download v1 --repo o/r", id="gh itself"),
     ],
 )
 def test_a_download_step_needs_the_job_token(run: str) -> None:
