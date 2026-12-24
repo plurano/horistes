@@ -25,6 +25,7 @@ path = [
     "requirements/tools.txt",
     "settings-sync.json",
     "suppression-baseline.json",
+    "tests/update_age_table.json",
 ]
 precedence = "aggregate"
 SPDX-FileCopyrightText = "2026 Lusoris <lusoris@pm.me>"
