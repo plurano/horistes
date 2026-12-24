@@ -253,26 +253,33 @@ def refreshed_locks(names: list[str], config: dict) -> list[str]:
     return [name for name in names if any(pattern.search(name) for pattern in patterns)]
 
 
+def tables(data: dict) -> list[dict]:
+    """`data` and every table inside it, at any depth."""
+    out, parts = [], [data]
+    for part in parts:  # grows while it runs; a parsed file is finite, so the list is as well
+        if isinstance(part, dict):
+            out.append(part)
+            parts += part.values()
+        elif isinstance(part, list):
+            parts += part
+    return out
+
+
 def uv_cutoffs(name: str, text: str) -> list[str]:
     """The release cutoffs a uv configuration file sets beside the lock command."""
     data = tomllib.loads(text)
     if Path(name).name == "pyproject.toml":
         data = data.get("tool", {}).get("uv", {})
-    keys = [*data, *(f"pip.{key}" for key in data.get("pip", {}))]
-    return [key for key in keys if key.removeprefix("pip.").startswith("exclude-newer")]
+    return [key for table in tables(data) for key in table if key.startswith("exclude-newer")]
 
 
 def age_changes(config: dict) -> list[dict]:
-    """The parts of one repository's configuration that change the waiting time."""
-    out, parts = [], [config]
-    for part in parts:  # grows while it runs; the file is finite, so the list is as well
-        if isinstance(part, dict):
-            if any(key.startswith("minimumReleaseAge") for key in part):
-                out.append({key: value for key, value in part.items() if key != "description"})
-            parts += part.values()
-        elif isinstance(part, list):
-            parts += part
-    return out
+    """The parts of one repository's configuration that set a release age."""
+    return [
+        {key: value for key, value in table.items() if key != "description"}
+        for table in tables(config)
+        if any(key.startswith("minimumReleaseAge") for key in table)
+    ]
 
 
 def outside_the_preset(preset: dict) -> list[str]:
@@ -1501,8 +1508,9 @@ def test_every_lock_the_bot_refreshes_waits_three_days_by_its_own_command():
 
 
 def test_planted_lock_in_another_folder_is_found():
-    config = {"pip-compile": {"managerFilePatterns": [r"/^apps/x\.txt$/"]}}
-    assert refreshed_locks(["apps/x.txt", TOOLS], config) == ["apps/x.txt"]
+    config = {"pip-compile": {"managerFilePatterns": [r"/(^|/)x\.txt$/", r"/lock$/"]}}
+    names = ["apps/x.txt", "apps/lock", TOOLS]
+    assert refreshed_locks(names, config) == ["apps/x.txt", "apps/lock"]
 
 
 def test_planted_glob_for_the_locks_is_refused():
@@ -1528,9 +1536,12 @@ def test_no_uv_configuration_sets_a_cutoff_of_its_own():
             'exclude-newer-package = { attrs = "2099-01-01T00:00:00Z" }',
             ["exclude-newer-package"],
         ),
-        ("uv.toml", '[pip]\nexclude-newer = "P0D"', ["pip.exclude-newer"]),
+        ("uv.toml", '[pip]\nexclude-newer = "P0D"', ["exclude-newer"]),
+        ("uv.toml", '[[index]]\nname = "x"\nexclude-newer = "P0D"', ["exclude-newer"]),
+        ("pyproject.toml", '[[tool.uv.index]]\nexclude-newer = "P0D"', ["exclude-newer"]),
+        ("apps/pyproject.toml", '[tool.uv]\nexclude-newer = "P0D"', ["exclude-newer"]),
         ("pyproject.toml", '[tool.uv]\nexclude-newer = "P0D"', ["exclude-newer"]),
-        ("pyproject.toml", '[tool.uv.pip]\nexclude-newer = "P0D"', ["pip.exclude-newer"]),
+        ("pyproject.toml", '[tool.uv.pip]\nexclude-newer = "P0D"', ["exclude-newer"]),
         ("pyproject.toml", '[tool.other]\nexclude-newer = "P0D"', []),
         ("uv.toml", "offline = true", []),
     ],
@@ -1548,6 +1559,7 @@ def test_planted_cutoff_in_a_uv_configuration_is_seen(name, text, keys):
         ("--exclude-newer=PT72H", ["--exclude-newer=PT72H"]),
         ("--exclude-newer=2026-12-24", ["--exclude-newer=2026-12-24"]),
         ("--exclude-newer P3D", ["--exclude-newer"]),
+        ("--exclude-newer=P3DT0H", ["--exclude-newer=P3DT0H"]),
         ("--exclude-newer=P3D --exclude-newer=P0D", ["2 cutoffs"]),
         (
             "--exclude-newer=P3D --exclude-newer-package=attrs=P0D",
