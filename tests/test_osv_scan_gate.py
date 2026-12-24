@@ -185,7 +185,7 @@ def test_osv_workflow_is_recorded_in_the_interface_lock() -> None:
 # The step runs on a PATH that holds these tools and three stand-ins and nothing else.
 STEP_TOOLS = ("awk", "bash", "cat", "chmod", "head", "rm", "sha256sum", "tr", "wc")
 # Notes each wait of the step and returns at once. Any other sleep must be the one of a
-# deadline watcher: in an outage it first lets the stand-in download start, otherwise it
+# deadline watcher: if curl hangs it first lets the stand-in download start, otherwise it
 # waits until the watcher is stopped. One that ends in another way is noted as stray.
 SLEEP = """#!/bin/bash
 if [[ "$PPID" == "$STEP_PID" || "$$" == "$STEP_PID" ]]; then
@@ -193,7 +193,7 @@ if [[ "$PPID" == "$STEP_PID" || "$$" == "$STEP_PID" ]]; then
 	exit
 fi
 for ((i = 0; i < HOLD * 20; i++)); do
-	if [[ "$OUTAGE" == 1 && -s "$LIVE" ]] && kill -0 "$(<"$LIVE")" 2>/dev/null; then
+	if [[ "$CURL" == hang && -s "$LIVE" ]] && kill -0 "$(<"$LIVE")" 2>/dev/null; then
 		echo "wait $*" >>"$LOG"
 		exit
 	fi
@@ -201,22 +201,32 @@ for ((i = 0; i < HOLD * 20; i++)); do
 done
 echo "stray $*" >>"$LOG"
 """
-# In an outage curl and gh hang, ignore TERM and end only by KILL. Otherwise curl
-# fails and gh delivers the asset, so everything after the download runs too.
+# CURL and GH say what each download does: hang, ignoring TERM until KILL ends it, fail
+# like an HTTP error, or deliver these bytes.
 DOWNLOAD = """#!/bin/bash
-echo "start ${0##*/}" >>"$LOG"
-if [[ "$OUTAGE" == 1 ]]; then
+tool="${0##*/}" does="$CURL"
+echo "start $tool" >>"$LOG"
+[[ "$tool" == gh ]] && does="$GH"
+if [[ "$does" == hang ]]; then
 	trap "" TERM
 	echo "$$" >"$LIVE"
 	read -r -t "$HOLD" <>"$FIFO"
-	echo "endless ${0##*/}" >>"$LOG"
+	echo "endless $tool" >>"$LOG"
 	exit 1
 fi
-[[ "${0##*/}" == gh ]] && printf asset
+[[ "$does" == fail ]] && exit 22
+output=/dev/stdout
+while (($# > 1)); do
+	[[ "$tool" == curl && "$1" == --output ]] && output="$2"
+	shift
+done
+printf %s "$does" >"$output"
 """
 
 
-def run_download(place: Path, run: str, library: str, outage: bool, hold: int) -> list[str]:
+def run_download(
+    place: Path, run: str, library: str, env: dict, hold: int, curl: str, gh: str
+) -> list[str]:
     """Run the download step on stand-ins and return the events it left."""
     tools, source = place / "bin", place / "osv-scan-source/actions/verified-download"
     tools.mkdir(parents=True)
@@ -231,16 +241,15 @@ def run_download(place: Path, run: str, library: str, outage: bool, hold: int) -
     script.write_text(f"export STEP_PID=$$\n{run}", encoding="utf-8")
     log.touch()
     os.mkfifo(place / "fifo")
-    env = {
+    env = env | {
         "PATH": str(tools),
         "RUNNER_TEMP": str(place),
-        "OSV_SCANNER_VERSION": "v1.2.3",
         "OSV_SCANNER_SHA256": hashlib.sha256(b"asset").hexdigest(),
-        "GH_TOKEN": "stand-in",
         "LOG": str(log),
         "LIVE": str(place / "live"),
         "FIFO": str(place / "fifo"),
-        "OUTAGE": str(int(outage)),
+        "CURL": curl,
+        "GH": gh,
         "HOLD": str(hold),
     }
     done = subprocess.run(
@@ -255,32 +264,47 @@ def run_download(place: Path, run: str, library: str, outage: bool, hold: int) -
     )
     output = done.stdout + done.stderr
     assert "command not found" not in output, f"add the tool or a stand-in for it: {output}"
-    assert (done.returncode != 0) is outage, f"exit status {done.returncode}: {output}"
+    passes = "asset" in (curl, gh)
+    assert (done.returncode == 0) is passes, f"exit status {done.returncode}: {output}"
     return log.read_text(encoding="utf-8").splitlines()
 
 
 def waited(events: list[str]) -> int:
     """Add up the noted waits and refuse a download that no deadline ends."""
-    endless = [event for event in events if event.startswith(("endless", "stray"))]
+    endless = [event for event in events if event.startswith("endless")]
     assert not endless, f"no deadline ends it: {endless}"
+    stray = [event for event in events if event.startswith("stray")]
+    assert not stray, f"a wait outside the step and its deadlines: {stray}"
     waits = [event.split(maxsplit=1)[1] for event in events if event.startswith("wait ")]
     assert all(re.fullmatch(r"[0-9]+", wait) for wait in waits), f"no whole seconds: {waits}"
     return sum(map(int, waits))
 
 
-def download_seconds(place: Path, run: str, library: str, hold: int = 20) -> int:
-    """Measure the longest scanner download by running its step on stand-ins.
+# The runs in which no download hangs, and the downloads that each may start: the
+# fallback delivers the asset, the fallback delivers other bytes, curl delivers them.
+ANSWERS = (
+    ("fail", "asset", ["start curl", "start gh"]),
+    ("fail", "other", ["start curl", "start gh"]),
+    ("other", "other", ["start curl"]),
+)
+
+
+def download_seconds(place: Path, run: str, library: str, env: dict, hold: int = 20) -> int:
+    """Bound the scanner download from above by running its step on stand-ins.
 
     The outage run reaches every deadline and every wait between downloads. The
-    second run adds the waits after a download that worked. A wait without sleep
-    takes its real time here, so a long one ends in the timeout of run_download.
+    longest of the runs in ANSWERS is added for the waits after a download, so a wait
+    that both reach counts twice. A wait on any other error path is not seen. A wait
+    without sleep takes its real time, so a long one ends in the timeout of run_download.
     """
-    outage = run_download(place / "outage", run, library, outage=True, hold=hold)
-    seconds = waited(outage)
-    worked = run_download(place / "worked", run, library, outage=False, hold=hold)
-    starts = [event for event in worked if event.startswith("start ")]
-    assert starts == ["start curl", "start gh"], f"more than one download: {starts}"
-    return seconds + waited(worked)
+    seconds = waited(run_download(place / "outage", run, library, env, hold, "hang", "hang"))
+    after = []
+    for number, (curl, gh, allowed) in enumerate(ANSWERS):
+        events = run_download(place / str(number), run, library, env, hold, curl, gh)
+        starts = [event for event in events if event.startswith("start ")]
+        assert starts == allowed, f"more than one download: {starts}"
+        after.append(waited(events))
+    return seconds + max(after)
 
 
 def scan_job_seconds(scanner_seconds: int) -> int:
@@ -289,12 +313,18 @@ def scan_job_seconds(scanner_seconds: int) -> int:
     return seconds + 5 * osv_scan.SCAN_SECONDS + 3 * osv_locks.LOCAL_IO_SECONDS
 
 
-def download_sources() -> tuple[str, str]:
-    """Return the one run script that downloads the scanner and the library it sources."""
-    runs = [step.get("run", "") for step in scan_steps().values()]
-    runs = [run for run in runs if "fetch_verified" in run]
-    assert len(runs) == 1, f"the time budget holds one download step, found {len(runs)}"
-    return runs[0], VERIFIED_DOWNLOAD_SH.read_text(encoding="utf-8")
+def download_sources(doc: dict | None = None) -> tuple[str, str, dict[str, str]]:
+    """Return the run script that downloads the scanner, its library and its environment.
+
+    An expression stays as it is written, so a limit taken from one is refused.
+    """
+    doc = doc or ciwf.load(WORKFLOW)
+    job = doc["jobs"]["scan"]
+    steps = [step for step in job["steps"] if "fetch_verified" in step.get("run", "")]
+    assert len(steps) == 1, f"the time budget holds one download step, found {len(steps)}"
+    levels = [level.get("env", {}) for level in (doc, job, steps[0])]
+    env = {name: str(value) for level in levels for name, value in level.items()}
+    return steps[0]["run"], VERIFIED_DOWNLOAD_SH.read_text(encoding="utf-8"), env
 
 
 def job_seconds() -> int:
@@ -303,7 +333,7 @@ def job_seconds() -> int:
 
 @BASH_STEP
 def test_workflow_allows_both_scans(tmp_path: Path) -> None:
-    """The job outlasts every deadline that its steps can use up."""
+    """The job outlasts the scanner download, the database and all scans at their limits."""
     assert job_seconds() > scan_job_seconds(download_seconds(tmp_path, *download_sources()))
 
 
@@ -314,10 +344,11 @@ def present_seconds(tmp_path_factory: pytest.TempPathFactory) -> int:
 
 
 FALLBACK_CALL = 'run_with_deadline "$timeout_seconds" gh '
+MISMATCH = "\t\tprintf 'archive digest mismatch"
 FETCH = "fetch_verified \\\n"
 
 
-def edited(source: int, old: str, new: str) -> list[str]:
+def edited(source: int, old: str, new: str) -> list:
     """Plant one edit in the step (0) or in the library (1)."""
     sources = list(download_sources())
     assert sources[source].count(old) == 1, f"{old!r} is not there once"
@@ -337,10 +368,18 @@ def edited(source: int, old: str, new: str) -> list[str]:
         pytest.param(1, 'timeout_seconds="$3"', "timeout_seconds=900", 780, id="fallback limit"),
         pytest.param(1, FALLBACK_CALL, "run_with_deadline 900 gh ", 780, id="own phase limit"),
         pytest.param(
-            1, '"$url" || fetch', '"$url" || sleep 60 && false || fetch', 120, id="wait between"
+            1, '"$url" || fetch', '"$url" || { sleep 60; false; } || fetch', 120, id="wait between"
         ),
         pytest.param(1, "\tactual=", "\tsleep 400\n\tactual=", 400, id="wait after a download"),
         pytest.param(0, "chmod +x", "sleep 20\nchmod +x", 20, id="wait in the step"),
+        pytest.param(1, MISMATCH, "\t\tsleep 600\n" + MISMATCH, 600, id="wait on wrong bytes"),
+        pytest.param(
+            1,
+            '"$url" || fetch',
+            '"$url" || { [[ $? != 22 ]] || sleep 300; false; } || fetch',
+            300,
+            id="wait on an HTTP error",
+        ),
         pytest.param(
             0,
             FETCH,
@@ -356,7 +395,7 @@ def edited(source: int, old: str, new: str) -> list[str]:
 def test_the_download_bound_follows_the_code(
     tmp_path: Path, present_seconds: int, source: int, old: str, new: str, added: int
 ) -> None:
-    """Every edit that waits longer raises the bound by that time; wording does not."""
+    """Every edit that waits longer raises the bound by at least that; wording does not."""
     assert download_seconds(tmp_path, *edited(source, old, new)) == present_seconds + added
 
 
@@ -381,13 +420,21 @@ def test_the_download_bound_follows_the_code(
             id="second download",
         ),
         pytest.param(
+            1,
+            MISMATCH,
+            '\t\tfetch_release_fallback "$url" "$max_bytes" "$timeout_seconds" "$output"\n'
+            + MISMATCH,
+            "more than one download",
+            id="second download on wrong bytes",
+        ),
+        pytest.param(
             1, "\tactual=", "\ttimeout 900 true\n\tactual=", "add the tool", id="unknown tool"
         ),
         pytest.param(
             1,
             "\tactual=",
             "\t(sleep 400; true)\n\tactual=",
-            "no deadline ends it",
+            "a wait outside the step",
             id="hidden wait",
         ),
         pytest.param(0, " 67108864 120 ", " 67108864 ", "exit status", id="no timeout"),
@@ -400,6 +447,35 @@ def test_a_download_without_a_bound_is_refused(
     """A download that the bound cannot count is an error, never a default."""
     with pytest.raises(AssertionError, match=reason):
         download_seconds(tmp_path, *edited(source, old, new), hold=3)
+
+
+def with_env_grace(level: str, value: str) -> tuple[str, str, dict[str, str]]:
+    """Let the library read its stop delay from a variable set at one level."""
+    doc = ciwf.load(WORKFLOW)
+    job = doc["jobs"]["scan"]
+    step = next(step for step in job["steps"] if "fetch_verified" in step.get("run", ""))
+    place = {"workflow": doc, "job": job, "step": step}[level]
+    place["env"] = place.get("env", {}) | {"GRACE": value}
+    run, library, env = download_sources(doc)
+    assert library.count("grace_seconds=5") == 1
+    return run, library.replace("grace_seconds=5", 'grace_seconds="${GRACE:-5}"'), env
+
+
+@BASH_STEP
+@pytest.mark.parametrize("level", ["workflow", "job", "step"])
+def test_a_limit_from_the_environment_is_measured(
+    tmp_path: Path, present_seconds: int, level: str
+) -> None:
+    """A limit set in the env of the workflow, the job or the step counts."""
+    sources = with_env_grace(level, "900")
+    assert download_seconds(tmp_path, *sources) == present_seconds + 2 * 895
+
+
+@BASH_STEP
+def test_a_limit_from_an_expression_is_refused(tmp_path: Path) -> None:
+    """The test cannot know the value of an expression, so it never takes a default."""
+    with pytest.raises(AssertionError, match="no whole seconds"):
+        download_seconds(tmp_path, *with_env_grace("step", "${{ inputs.grace }}"), hold=3)
 
 
 @BASH_STEP
