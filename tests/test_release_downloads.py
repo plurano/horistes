@@ -152,9 +152,12 @@ GH_DOWNLOAD = re.compile(r"\brelease\b[^\n;&|]*\bdownload\b")
 
 
 def is_release_download(step: dict[str, Any]) -> bool:
-    """Tell whether the run script of a step downloads a release asset."""
-    run = step.get("run", "").replace("\\\n", " ")
-    return any(mark in run for mark in DOWNLOAD_MARKS) or GH_DOWNLOAD.search(run) is not None
+    """Tell whether the run script of a step, or its environment, names a release download."""
+    if "run" not in step:
+        return False
+    run = step["run"].replace("\\\n", " ")
+    text = "\n".join([run, *map(str, step.get("env", {}).values())])
+    return any(mark in text for mark in DOWNLOAD_MARKS) or GH_DOWNLOAD.search(run) is not None
 
 
 def find_release_download_steps() -> list[tuple[Path, str, dict[str, Any], dict[str, str]]]:
@@ -325,6 +328,14 @@ def test_a_download_step_needs_the_job_token(run: str) -> None:
         for name in ("secrets.OTHER", "github.token")
     )
     assert steps_without_job_token([bare, other, good]) == [bare, other]
+
+
+def test_an_address_in_the_step_environment_counts() -> None:
+    """The address can sit in env while the script names only the variable."""
+    env = {"URL": "https://github.com/o/r/releases/download/v1/a", "TRIES": 3}
+    bare = {"run": 'curl -o a "$URL"', "env": env}
+    good = {"run": 'curl -o a "$URL"', "env": env | {"GH_TOKEN": "${{ github.token }}"}}
+    assert steps_without_job_token([bare, good]) == [bare]
 
 
 def test_a_step_without_a_download_needs_no_token() -> None:
