@@ -159,7 +159,7 @@ def find_all_workflow_steps() -> list[tuple[Path, str, dict[str, Any], dict[str,
 
 def library_functions(source: str) -> list[str]:
     """Name every function the download library defines."""
-    header = r"^[ \t]*(?:function[ \t]+([A-Za-z_]\w*)|([A-Za-z_]\w*)\s*\(\))"
+    header = r"^[ \t]*(?:function[ \t]+([A-Za-z_][\w-]*)|([A-Za-z_][\w-]*)\s*\(\))"
     return [a or b for a, b in re.findall(header, source, re.MULTILINE)]
 
 
@@ -171,12 +171,15 @@ DOWNLOAD_MARKS = (
 # The value every download step hands to gh.
 JOB_VALUE = "${{ github.token }}"
 # `gh release download`, with options before each word; other subcommands do not count.
-OPTIONS = r"(?:-\S+[ \t]+(?:(?!release\b|download\b)[^-\s]\S*[ \t]+)?)*"
+VALUE = r"""(?:"[^"\n]*"|'[^'\n]*'|\$\{\{[^}\n]*\}\}|[^-\s"']\S*)"""
+OPTIONS = rf"(?:-\S+[ \t]+(?:{VALUE}[ \t]+)?)*"
 GH_DOWNLOAD = re.compile(
-    rf"(?:\bgh|\$\w+|\$\{{\w+\}})\"?[ \t]+{OPTIONS}release[ \t]+{OPTIONS}download(?![\w-])"
+    r"(?:\bgh|\$\w+|\$\{[^}\n]*\})\"?[ \t]+"
+    rf"{OPTIONS}release[ \t]+{OPTIONS}download(?![\w-])"
 )
-# The tail of an address whose head comes from a variable, as in "${base}download/v1/a".
-VARIABLE_DOWNLOAD = re.compile(r"\$(?:\w+|\{[^}\n]*\})\"?download/")
+# The tail of an address whose head comes from a variable, as in "${base}download/v1/a". A slash
+# before `download/` does not count, because "$RUNNER_TEMP/download/" is a local folder.
+VARIABLE_DOWNLOAD = re.compile(r"\$(?:\w+|\{[^}\n]*\}\}?)\"?download/")
 
 
 def is_release_download(step: dict[str, Any]) -> bool:
@@ -354,6 +357,15 @@ def test_static_release_download_steps_pass_the_job_token_to_gh() -> None:
         pytest.param("gh release --repo o/r download v1", id="gh with an option between"),
         pytest.param("gh -R o/r release download v1", id="gh with an option first"),
         pytest.param('"$GH" release download v1', id="gh from a variable"),
+        pytest.param("${GH:-gh} release download v1", id="gh from a variable with a default"),
+        pytest.param(
+            'gh -R "${{ github.repository }}" release download v1', id="quoted option value first"
+        ),
+        pytest.param(
+            "gh release -R ${{ github.repository }} download v1", id="expression as option value"
+        ),
+        pytest.param("gh -R download-org/x release download v1", id="option value named download"),
+        pytest.param("curl ${{ env.BASE }}download/v1/a", id="head from an expression"),
         pytest.param('curl "${base}download/v1/a"', id="head of the address from elsewhere"),
         pytest.param(
             'base="https://github.com/o/r/releases"\ncurl "$base/download/v1/a"',
@@ -362,7 +374,7 @@ def test_static_release_download_steps_pass_the_job_token_to_gh() -> None:
     ],
 )
 def test_a_download_step_needs_the_job_token(run: str) -> None:
-    """A download step passes only with the job token, however it names the address."""
+    """A download step in any of these forms passes only with the job token."""
     bare = {"run": run}
     other, good = (
         {"run": run, "env": {"GH_TOKEN": f"${{{{ {name} }}}}"}}
@@ -414,6 +426,7 @@ def test_the_workflow_reader_hands_inherited_values_to_the_step(
     step = "{name: get, run: 'curl \"$URL\"'}"
     (folder / "a.yml").write_text(f"env: {address}\njobs: {{j: {{steps: [{step}]}}}}\n")
     (folder / "b.yml").write_text(f"env:\njobs: {{j: {{env: {address}, steps: [{step}]}}}}\n")
+    (folder / "c.yml").write_text("jobs: {j: {env: , steps: [{run: make test}]}}\n")
     monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
     assert [entry[0].name for entry in find_release_download_steps()] == ["a.yml", "b.yml"]
 
@@ -433,6 +446,7 @@ def test_a_step_without_a_download_needs_no_token() -> None:
         {"run": "gh release view v1\nmake download"},
         {"run": 'gh release create v1 --notes "download the binaries"'},
         {"run": "gh release view v1 > release-download.txt"},
+        {"run": "gh release download-count v1"},
     ]
     assert steps_without_job_token(others) == []
 
@@ -441,6 +455,7 @@ def test_the_marks_follow_the_functions_of_the_download_library() -> None:
     """A function the library gains is a mark at once; a call or a comment is none."""
     planted = "one() {\n  two\n}\n# three() is gone\nfour_4 () {\n  :\n}\n"
     assert library_functions(planted) == ["one", "four_4"]
+    assert library_functions("function my-fn {\n") == ["my-fn"]
     keyword = "function five {\n  :\n}\n  function six() {\n  :\n}\n\tseven()\n{\n  :\n}\n"
     assert library_functions(keyword) == ["five", "six", "seven"]
     assert library_functions("") == []
