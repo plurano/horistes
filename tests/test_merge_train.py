@@ -13334,6 +13334,18 @@ def _coderabbit_titled_group(title: str) -> str:
 
 ARCHITECTURE_SECTION = "## Review comments\n\n#### Architecture Findings\n\ntext\n"
 INLINE_SECTION = "## Review comments\n\n#### Inline Comments\n\n"
+# The groups of a CodeRabbit review of 2026-05-22 that only announced threads.
+EMOJI_LAYOUT = "**Actionable comments posted: 2**\n" + "".join(
+    f"<details>\n<summary>{title}</summary>\n</details>\n"
+    for title in (
+        "🤖 Prompt for all review comments with AI agents",
+        "🪄 Autofix (Beta)",
+        "\u2139\ufe0f Review info",
+        "⚙️ Run configuration",
+        "📥 Commits",
+        "📒 Files selected for processing (2)",
+    )
+)
 
 
 @pytest.mark.parametrize(
@@ -13368,6 +13380,10 @@ INLINE_SECTION = "## Review comments\n\n#### Inline Comments\n\n"
         (_coderabbit_titled_group("📥 COMMITS (12)"), False),
         (_coderabbit_titled_group("&nbsp;·&nbsp;Prompt to fix all issues"), False),
         (f"````text\n```\n{ARCHITECTURE_SECTION}````\n", False),
+        (EMOJI_LAYOUT, False),
+        (EMOJI_LAYOUT + ARCHITECTURE_SECTION, True),
+        (_coderabbit_titled_group("\u2139\ufe0f Outside diff"), True),
+        (f"``\n{ARCHITECTURE_SECTION}``\n", True),
     ],
     ids=[
         "architecture",
@@ -13399,6 +13415,10 @@ INLINE_SECTION = "## Review comments\n\n#### Inline Comments\n\n"
         "titled-commits-with-sign-and-count",
         "titled-prompt-after-spaces",
         "longer-fence-holds-a-shorter",
+        "emoji-layout",
+        "emoji-layout-with-architecture",
+        "titled-outside-diff-after-information-sign",
+        "two-backticks-are-no-fence",
     ],
 )
 def test_coderabbit_section_without_thread_is_a_finding(tmp_path, monkeypatch, body, expected):

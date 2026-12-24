@@ -410,6 +410,7 @@ _CODERABBIT_GROUPS = frozenset(
     {
         "",
         "architecture context",
+        "autofix",
         "commits",
         "files ignored due to path filters",
         "files selected for processing",
@@ -417,6 +418,7 @@ _CODERABBIT_GROUPS = frozenset(
         "files with no reviewable changes",
         "pre-merge checks",
         "prompt for ai agents",
+        "prompt for all review comments with ai agents",
         "prompt to fix all issues",
         "prompt to fix issue",
         "prompt to fix issues",
@@ -427,7 +429,8 @@ _CODERABBIT_GROUPS = frozenset(
 )
 _IMAGE_LABEL = re.compile(r'alt="([^"]*)"')
 _TAG = re.compile(r"<[^<>]*>")
-_LEADING_SIGNS = re.compile(r"[\W_]*")
+# The information sign U+2139 counts as a letter in Unicode.
+_LEADING_SIGNS = re.compile("[\\W_\u2139]*")
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _SOURCERY_MARKERS = re.compile(
     r"high level feedback|## Overall Comments|security issue|"
@@ -2675,9 +2678,10 @@ def _heading(line):
 
 
 def _group_title(summary):
-    """The lower-case text of a <summary> without tags, leading signs and count."""
+    """The lower-case text of a <summary> without tags, leading signs, count and (Beta)."""
     text = " ".join(_TAG.sub(" ", summary).replace("&nbsp;", " ").split())
-    return text[_LEADING_SIGNS.match(text).end() :].rstrip("0123456789():· ").lower()
+    title = text[_LEADING_SIGNS.match(text).end() :].lower().removesuffix(" (beta)")
+    return title.rstrip("0123456789():· ")
 
 
 def _unknown_section(body):
