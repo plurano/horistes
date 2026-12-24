@@ -75,37 +75,6 @@ on the Dependency Dashboard ([ADR-0117](adr/0117-undated-images-outside-docker-h
 Fork image digests still keep three days through the last package rule.
 The digest rule adds a `prBodyNotes` explanation to the proposal.
 
-#### Own npm packages in a pnpm repository
-
-With `minimumReleaseAgePackageManagerSync`, Renovate passes the three-day age to
-pnpm. From version 11.1.3 on, pnpm also checks every package that
-`pnpm-lock.yaml` already holds. An own release merged on its first day is still
-too young when the next update runs, so that update fails with
-`ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION` until the release is three days old.
-
-pnpm 11 also has an age of its own, one day by default. The preset cannot turn it
-off, so an own release can wait that day before Renovate proposes it.
-
-A repository that locks own packages lists them by scope in
-`pnpm-workspace.yaml`, which lifts both. Scope patterns need pnpm 10.17 or later:
-
-```yaml
-minimumReleaseAgeExclude:
-  - '@plurano/*'
-```
-
-Use the scopes that the repository installs. Every other package keeps the
-three-day age. A fix of a known vulnerability that was merged early can fail the
-next update in the same way. Add that one version to the list, such as
-`semver@7.7.3`, and remove it after three days.
-
-Renovate describes the check in
-[Minimum Release Age](https://docs.renovatebot.com/key-concepts/minimum-release-age/#pnpm),
-pnpm the list in
-[minimumReleaseAgeExclude](https://pnpm.io/settings/dependency-resolution#minimumreleaseageexclude)
-and the check of locked packages in its
-[11.1.3 release notes](https://github.com/pnpm/pnpm/releases/tag/v11.1.3).
-
 #### Vulnerability fixes
 
 A fix of a known vulnerability skips the waiting time
@@ -131,6 +100,37 @@ first.
 After a Go module update Renovate runs `go mod tidy` (`postUpdateOptions`,
 [ADR-0051](adr/0051-a-go-module-update-is-tidied.md)), so the proposal
 carries every module hash the build needs.
+
+#### Own npm packages in a pnpm repository
+
+With `minimumReleaseAgePackageManagerSync`, Renovate passes the three-day age to
+pnpm. From version 11.1.3 on, pnpm also checks every package that
+`pnpm-lock.yaml` already holds. An own release merged earlier than that is
+still too young when the next update runs, so that update fails with
+`ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION` until the release is three days old.
+
+pnpm 11 also has an age of its own, one day by default. The preset cannot turn it
+off, so an own release can wait that day before Renovate proposes it.
+
+A repository that locks own packages lists them by scope in
+`pnpm-workspace.yaml`, which lifts both. Scope patterns need pnpm 10.17 or later:
+
+```yaml
+minimumReleaseAgeExclude:
+  - '@plurano/*'
+```
+
+Use the scopes that the repository installs. Every other package keeps the
+three-day age. A fix of a known vulnerability that was merged early can fail the
+next update in the same way. Add that one version to the list, such as
+`semver@7.7.3`, and remove it after three days.
+
+Renovate describes the check in
+[Minimum Release Age](https://docs.renovatebot.com/key-concepts/minimum-release-age/#pnpm),
+pnpm the list in
+[minimumReleaseAgeExclude](https://pnpm.io/settings/dependency-resolution#minimumreleaseageexclude)
+and the check of locked packages in its
+[11.1.3 release notes](https://github.com/pnpm/pnpm/releases/tag/v11.1.3).
 
 #### Archive pins
 
