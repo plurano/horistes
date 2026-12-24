@@ -864,8 +864,8 @@ def read_body(answer, deadline=None):
     """The body, up to one byte over the cap; a body still arriving at a deadline times out.
 
     The socket timeout bounds each wait, not their sum: a body sent in small pieces could
-    otherwise run past the deadline. One wait, at most TIMEOUT, can still end after it, and a
-    body that then arrives in one piece is used.
+    otherwise run past the deadline. The wait for a piece can still end after it, and a body
+    that then arrives in one piece is used.
     """
     limit = MAX_ARTIFACT_BYTES + 1
     if deadline is None:
