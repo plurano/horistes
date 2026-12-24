@@ -235,11 +235,16 @@ def test_a_name_below_a_regular_file_counts_as_missing(tmp_path, form):
 
 
 @POSIX_SHELL
-def test_an_unreadable_file_with_the_quoted_name_is_refused(tmp_path):
+@pytest.mark.parametrize(
+    "block",
+    [Path.mkdir, lambda path: path.symlink_to(path.name)],
+    ids=["directory", "link to itself"],
+)
+def test_an_unreadable_file_with_the_quoted_name_is_refused(tmp_path, block):
     """Only a missing file lets the judge read the unquoted name, never another error."""
     quoted = shlex.quote(SPACED)
     tree = planted(tmp_path, RUN.replace("{1}", quoted))
-    (tree.root / quoted).mkdir()
+    block(tree.root / quoted)
     done = hook(tree, CLEAN)
     assert done.returncode != 0
     assert quoted in done.stdout + done.stderr
