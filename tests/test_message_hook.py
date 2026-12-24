@@ -42,6 +42,8 @@ SPACED = "message file.txt"
 HOSTILE = "a'$(touch planted)'b c.txt"
 # The same without a quote or a space outside the command substitution.
 BARE = "a$(touch planted)b"
+# Names that both a raw and a shell-quoted {1} must keep: $, quotes, backslash, last space.
+PLAIN_PATHS = ("a $HOME b", "a' b", "'q'", 'a"b c', "a\\b c", "end ")
 OTHER = "Other Person <other@example.org>"
 OTHER_CLEAN = CLEAN.replace(SIGN_OFF, f"Signed-off-by: {OTHER}")
 UNSIGNED = "Merge branch 'side'\n"
@@ -145,14 +147,56 @@ def test_planted_pasted_file_runs_shell_syntax_in_the_name(tmp_path, name, value
 
 
 @POSIX_SHELL
-@pytest.mark.parametrize("name", [SPACED, HOSTILE, BARE])
-def test_escaped_argument_reads_the_actual_message(tmp_path, name):
-    """Replay the 2.3.3 representation even on releases that paste raw paths."""
-    tree = planted(tmp_path, RUN.replace("{1}", shlex.quote(name)))
+@pytest.mark.parametrize("name", [SPACED, HOSTILE, BARE, *PLAIN_PATHS])
+@pytest.mark.parametrize("form", [str, shlex.quote], ids=["raw", "quoted"])
+def test_both_argument_forms_read_the_actual_message(tmp_path, form, name):
+    """The raw path of 2.2.2 and the quoted path of 2.3.3 name one file on any release."""
+    tree = planted(tmp_path, RUN.replace("{1}", form(name)))
+    done = hook(tree, CLEAN, name=name)
+    assert done.returncode == 0, done.stdout + done.stderr
     done = hook(tree, PLANTED, name=name)
     assert done.returncode != 0
     assert "trailer Co-authored-by" in done.stdout + done.stderr
     assert not (tree.root / "planted").exists()
+
+
+@POSIX_SHELL
+@pytest.mark.parametrize("name", PLAIN_PATHS)
+def test_installed_release_passes_every_path(tmp_path, name):
+    """The lefthook on PATH hands over each name in its own form."""
+    tree = planted(tmp_path)
+    done = hook(tree, CLEAN, name=name)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "trailer Co-authored-by" in hook(tree, PLANTED, name=name).stdout
+
+
+@POSIX_SHELL
+@pytest.mark.parametrize(
+    "line",
+    [f'"{SPACED}"', f"''{SPACED}''", "'message'' file.txt'", f"'{SPACED}", f"{SPACED}'", "''"],
+)
+def test_other_quoting_is_refused(tmp_path, line):
+    """Quoting that no lefthook release writes is a missing file, never the clean one."""
+    done = hook(planted(tmp_path, RUN.replace("{1}", line)), CLEAN)
+    assert done.returncode != 0
+    assert "No such file" in done.stdout + done.stderr
+
+
+@POSIX_SHELL
+def test_quotes_around_a_name_that_needs_none_are_refused(tmp_path):
+    """Lefthook quotes only a name that needs it, so these quotes belong to another file."""
+    done = hook(planted(tmp_path, RUN.replace("{1}", "'plain'")), CLEAN, name="plain")
+    assert done.returncode != 0
+    assert "No such file" in done.stdout + done.stderr
+
+
+@POSIX_SHELL
+def test_quoted_path_without_the_hook_marker_is_a_literal_name(tmp_path):
+    """A direct make call reads its path as it is: only the hook's job sets the marker."""
+    run = RUN.replace("LEFTHOOK_MESSAGE=1 ", "").replace("{1}", shlex.quote(SPACED))
+    done = hook(planted(tmp_path, run), CLEAN)
+    assert done.returncode != 0
+    assert "No such file" in done.stdout + done.stderr
 
 
 @POSIX_SHELL
