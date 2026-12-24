@@ -290,9 +290,11 @@ def scan_job_seconds(scanner_seconds: int) -> int:
 
 
 def download_sources() -> tuple[str, str]:
-    """Return the run script that downloads the scanner and the library it sources."""
-    run = scan_steps()["Install the pinned OSV scanner"]["run"]
-    return run, VERIFIED_DOWNLOAD_SH.read_text(encoding="utf-8")
+    """Return the one run script that downloads the scanner and the library it sources."""
+    runs = [step.get("run", "") for step in scan_steps().values()]
+    runs = [run for run in runs if "fetch_verified" in run]
+    assert len(runs) == 1, f"the time budget holds one download step, found {len(runs)}"
+    return runs[0], VERIFIED_DOWNLOAD_SH.read_text(encoding="utf-8")
 
 
 def job_seconds() -> int:
@@ -303,6 +305,12 @@ def job_seconds() -> int:
 def test_workflow_allows_both_scans(tmp_path: Path) -> None:
     """The job outlasts every deadline that its steps can use up."""
     assert job_seconds() > scan_job_seconds(download_seconds(tmp_path, *download_sources()))
+
+
+@pytest.fixture(scope="module")
+def present_seconds(tmp_path_factory: pytest.TempPathFactory) -> int:
+    """Measure the download as it is, so a changed limit needs no change in the cases."""
+    return download_seconds(tmp_path_factory.mktemp("present"), *download_sources())
 
 
 FALLBACK_CALL = 'run_with_deadline "$timeout_seconds" gh '
@@ -319,37 +327,37 @@ def edited(source: int, old: str, new: str) -> list[str]:
 
 @BASH_STEP
 @pytest.mark.parametrize(
-    ("source", "old", "new", "seconds"),
+    ("source", "old", "new", "added"),
     [
-        pytest.param(0, " 67108864 120 ", " 67108864 900 ", 1810, id="longer timeout"),
-        pytest.param(1, "grace_seconds=5", "grace_seconds=400", 1040, id="longer grace"),
-        pytest.param(1, "\tshift\n", "\tshift\n\t((seconds *= 9))\n", 2170, id="deadline times 9"),
-        pytest.param(1, "\tshift\n", "\tshift\n\tlet seconds+=9\n", 268, id="deadline plus 9"),
-        pytest.param(1, 'sleep "$grace_seconds"', "sleep 400", 1040, id="grace not used"),
-        pytest.param(1, 'timeout_seconds="$3"', "timeout_seconds=900", 1030, id="fallback limit"),
-        pytest.param(1, FALLBACK_CALL, "run_with_deadline 900 gh ", 1030, id="own phase limit"),
+        pytest.param(0, " 67108864 120 ", " 67108864 900 ", 1560, id="longer timeout"),
+        pytest.param(1, "grace_seconds=5", "grace_seconds=400", 790, id="longer grace"),
+        pytest.param(1, "\tshift\n", "\tshift\n\t((seconds *= 9))\n", 1920, id="deadline times 9"),
+        pytest.param(1, "\tshift\n", "\tshift\n\tlet seconds+=9\n", 18, id="deadline plus 9"),
+        pytest.param(1, 'sleep "$grace_seconds"', "sleep 400", 790, id="grace not used"),
+        pytest.param(1, 'timeout_seconds="$3"', "timeout_seconds=900", 780, id="fallback limit"),
+        pytest.param(1, FALLBACK_CALL, "run_with_deadline 900 gh ", 780, id="own phase limit"),
         pytest.param(
-            1, '"$url" || fetch', '"$url" || sleep 60 && false || fetch', 370, id="wait between"
+            1, '"$url" || fetch', '"$url" || sleep 60 && false || fetch', 120, id="wait between"
         ),
-        pytest.param(1, "\tactual=", "\tsleep 400\n\tactual=", 650, id="wait after a download"),
-        pytest.param(0, "chmod +x", "sleep 20\nchmod +x", 270, id="wait in the step"),
+        pytest.param(1, "\tactual=", "\tsleep 400\n\tactual=", 400, id="wait after a download"),
+        pytest.param(0, "chmod +x", "sleep 20\nchmod +x", 20, id="wait in the step"),
         pytest.param(
             0,
             FETCH,
             "for i in 1 2 3; do fetch_verified u d 9 9 o || sleep 7; done\n" + FETCH,
-            292,
+            42,
             id="waits in a loop",
         ),
-        pytest.param(0, "scanner=", 'echo "sleep 9 for this job"\nscanner=', 250, id="message"),
-        pytest.param(0, "scanner=", "# fetch_verified, sleep 9\nscanner=", 250, id="comment"),
-        pytest.param(1, "|| fetch_release", "|| \\\n\t\tfetch_release", 250, id="wrapped line"),
+        pytest.param(0, "scanner=", 'echo "sleep 9 for this job"\nscanner=', 0, id="message"),
+        pytest.param(0, "scanner=", "# fetch_verified, sleep 9\nscanner=", 0, id="comment"),
+        pytest.param(1, "|| fetch_release", "|| \\\n\t\tfetch_release", 0, id="wrapped line"),
     ],
 )
 def test_the_download_bound_follows_the_code(
-    tmp_path: Path, source: int, old: str, new: str, seconds: int
+    tmp_path: Path, present_seconds: int, source: int, old: str, new: str, added: int
 ) -> None:
     """Every edit that waits longer raises the bound by that time; wording does not."""
-    assert download_seconds(tmp_path, *edited(source, old, new)) == seconds
+    assert download_seconds(tmp_path, *edited(source, old, new)) == present_seconds + added
 
 
 @BASH_STEP
