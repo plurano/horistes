@@ -122,16 +122,17 @@ When a hold releases drafts, `ready_batch` (default 1, whole number 1–100)
 caps the `READY` writes in a repository per sweep to `ready_batch` minus the
 repository's queued workflow runs. A first-attempt run of a `workflow_dispatch`,
 `push` or `dynamic` event that is idle for more than six hours stops counting
-only when the jobs API confirms zero jobs and a fresh read of the run shows that
-nobody re-ran it. When one of these reads fails or gives no usable answer, the
-run still counts and the sweep goes on. The train checks one run at a
-time, and only while a release has no free slot and the runs left to check could
-still open one. These reads end five minutes before the sweep budget does, which
-leaves that time for the run cancels on held drafts. The summary names each run
-that left the count or could not be verified, also when the repository is
-refused later in the sweep. This accounting step never cancels
-a run. The separate cancellation rule still applies to not-started runs on held
-drafts
+only when the jobs API confirms zero jobs and a fresh read of the run still
+shows a queued first attempt, idle for more than six hours. When one of these
+reads fails or gives no usable answer, or the run list shows an unusable ID,
+attempt or time, the run still counts and the sweep goes on. The train checks
+one run at a time, and only while a release has no free slot and the runs left
+to check could still open one. These reads end five minutes before the sweep
+budget does, which leaves that time for the run cancels on held drafts. The
+summary names each run that left the count or could not be verified, also when
+the repository is refused later in the sweep. This accounting step never
+cancels a run. The separate cancellation rule still applies to not-started runs
+on held drafts
 ([ADR-0106](adr/0106-the-train-cancels-queued-runs-on-a-held-draft.md),
 [ADR-0137](adr/0137-queued-runs-without-jobs-leave-the-release-count.md)).
 GITHUB_TOKEN gets `actions: write` only, to dispatch the release caller from the

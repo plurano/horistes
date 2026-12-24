@@ -35,9 +35,10 @@ Runs of other events always count. No run of another event was measured to stay
 queued without jobs. If one does, it still holds releases back.
 
 A read that is refused, fails or gives an unusable answer leaves the run in the
-count, and the summary names the run and the reason. The train reads jobs only
-while no slot is free and the runs left to check could open one. These reads end
-300 seconds before the sweep budget.
+count, and the summary names the run and the reason. The same holds for a run
+whose ID, attempt or times in the run list are unusable. The train reads jobs
+only while no slot is free and the runs left to check could open one. These
+reads end 300 seconds before the sweep budget.
 
 When the forge gives no usable total, the train counts the runs on the page. If
 that page is full, more runs may follow, so no run leaves the count.
@@ -50,4 +51,5 @@ count does not cancel the run; runs on the head of a held draft still follow
 names each run that left the count.
 
 The [train tests](../../tests/test_merge_train.py) cover each event, a run with
-a job, a run that was re-run, and unusable answers to both reads.
+a job, a run that was re-run, an unusable entry in the run list, and unusable
+answers to both reads.

@@ -20212,6 +20212,75 @@ def test_unusable_fresh_read_keeps_and_names_the_run(tmp_path, monkeypatch, answ
     )
 
 
+@pytest.mark.parametrize("event", ["workflow_dispatch", "push", "dynamic"])
+@pytest.mark.parametrize(
+    ("fields", "named"),
+    [
+        ({"created_at": YOUNG}, "queued run 601"),
+        ({"updated_at": "bad"}, "queued run 601"),
+        ({"created_at": None}, "queued run 601"),
+        ({"updated_at": NOW.replace(tzinfo=None).isoformat()}, "queued run 601"),
+        ({"run_attempt": None}, "queued run 601"),
+        ({"run_attempt": True}, "queued run 601"),
+        ({"run_attempt": 0}, "queued run 601"),
+        ({"id": "601|x"}, "a listed queued run"),
+        ({"id": 0}, "a listed queued run"),
+        ({"id": True}, "a listed queued run"),
+    ],
+)
+def test_unusable_list_entry_keeps_and_names_the_run(tmp_path, monkeypatch, fields, named, event):
+    """An entry the train cannot judge costs a slot without a jobs read, and is named once."""
+    mod = load_train(tmp_path, monkeypatch)
+    run = stale_run(event=event) | fields
+    monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": [run, run]})
+    monkeypatch.setattr(mod, "read_job_page", lambda *_: pytest.fail("jobs of an unusable run"))
+    count, wait, [note] = first_release(mod)
+    assert (count, bool(wait)) == (2, True)
+    assert note.startswith(f"{named} ({event}) still counts, not verified: its ")
+    assert "|" not in note
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        None,
+        stale_run() | {"created_at": YOUNG, "updated_at": YOUNG},
+        stale_run() | {"run_attempt": 2, "updated_at": "bad"},
+        stale_run() | {"event": "pull_request", "updated_at": "bad"},
+        stale_run() | {"event": ["push"], "updated_at": "bad"},
+        stale_run() | {"status": "in_progress", "updated_at": "bad"},
+    ],
+    ids=["no-object", "recent", "re-run", "other-event", "list-event", "started"],
+)
+def test_run_that_counts_by_rule_is_not_named(tmp_path, monkeypatch, run):
+    """A run that counts whatever its times say needs no note."""
+    mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": [run]})
+    count, wait, evidence = first_release(mod)
+    assert (count, bool(wait), evidence) == (1, True, [])
+
+
+@pytest.mark.parametrize("fault", [None, "refused"])
+def test_unusable_list_entry_reaches_the_summary(tmp_path, fault):
+    """The note is in the section, once, and in the refusal when the repository is refused later."""
+    held = [
+        pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        for n in (1, 2)
+    ]
+    forge = Forge(repository(*held, rules=LINEAR))
+    forge.runs = [stale_run(event="push") | {"created_at": YOUNG}]
+    if fault:
+        forge.rest_faults["Ready"] = [502]
+    batch = "2" if fault else "1"
+    done, summary = train(tmp_path, forge, session_authors="lusoris", ready_batch=batch)
+    assert done.returncode == (1 if fault else 0), done.stdout + done.stderr
+    name = "queued run 601 (push) still counts, not verified: its attempt or times"
+    assert summary.count(name) == 1
+    if fault:
+        [refusal] = [line for line in summary.splitlines() if line.startswith("- fleet/app: ")]
+        assert name in refusal
+
+
 def test_run_listed_twice_leaves_the_count_once(tmp_path, monkeypatch):
     """Planted: a run listed twice is one stale run, too few to open a slot, so the draft waits."""
     mod = load_train(tmp_path, monkeypatch)

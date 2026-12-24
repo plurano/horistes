@@ -1553,6 +1553,28 @@ def stale_dispatch(run, now):
     return times is not None and times[0] <= times[1] < now - timedelta(hours=6)
 
 
+def unusable_listing(run):
+    """Name a listed queued run of STALE_EVENTS that cannot be judged; empty when it can.
+
+    A re-run is silent: it counts because somebody started it again, whatever its times say.
+    """
+    if not isinstance(run, dict) or run.get("status") != "queued":
+        return ""
+    event, attempt, run_id = (run.get(name) for name in ("event", "run_attempt", "id"))
+    if event not in STALE_EVENTS or (dispatch_integer(attempt) and attempt > 1):
+        return ""
+    if not dispatch_integer(run_id) or run_id <= 0:
+        # The value is not repeated: it is no number, so it could be any text.
+        return f"a listed queued run ({event}) still counts, not verified: its run ID is unusable"
+    times = run_times(run)
+    if dispatch_integer(attempt) and attempt == 1 and times and times[0] <= times[1]:
+        return ""
+    return (
+        f"queued run {run_id} ({event}) still counts, not verified: "
+        "its attempt or times in the run list are unusable"
+    )
+
+
 def dispatch_deadline(started):
     """When the optional reads of stale runs end; None for a sweep that records no start."""
     return None if started is None else started + SWEEP_SECONDS - CANCEL_RESERVE_SECONDS
@@ -1626,8 +1648,10 @@ def read_release_queue(env, started):
         return ReleaseQueue(count)
     now = datetime.now(UTC)
     # Keyed by ID: a run listed twice must not leave the count twice.
-    stale = {run["id"]: run["event"] for run in list(runs)[:RUN_PAGE] if stale_dispatch(run, now)}
-    return ReleaseQueue(count, stale=sorted(stale.items()))
+    listed = list(runs)[:RUN_PAGE]
+    stale = {run["id"]: run["event"] for run in listed if stale_dispatch(run, now)}
+    unusable = dict.fromkeys(note for run in listed if (note := unusable_listing(run)))
+    return ReleaseQueue(count, stale=sorted(stale.items()), evidence=list(unusable))
 
 
 def check_dispatch(env, queue, stale, deadline=None):
@@ -1697,18 +1721,20 @@ def apply_hold_removals(env, removals, remaining, drafts, changes, conf):
     batch = conf.get("ready_batch", 1)
     started = conf.get("sweep_started")
     queue = None
+    notes = conf.get("dispatch_notes", [])
     readied = 0
     for pull, label, note in removals:
         number = pull["number"]
         evidence = []
         would_ready = number in drafts and not (remaining[number] - {label}) & HOLD_LABELS
         if would_ready:
+            reported = len(notes)
             if queue is None:
                 queue = read_release_queue(env, started)
-                queue.evidence = conf.get("dispatch_notes", queue.evidence)
-            reported = len(queue.evidence)
+                notes.extend(queue.evidence)
+                queue.evidence = notes
             wait = release_wait(env, queue, started, readied, batch)
-            evidence = queue.evidence[reported:]
+            evidence = notes[reported:]
             # Checked again before every READY write: the reads or earlier writes may spend it.
             if not wait and budget_spent(started):
                 wait = RELEASE_BUDGET_NOTE
