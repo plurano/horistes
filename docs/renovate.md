@@ -74,6 +74,12 @@ on the Dependency Dashboard ([ADR-0117](adr/0117-undated-images-outside-docker-h
 Fork image digests still keep three days through the last package rule.
 The digest rule adds a `prBodyNotes` explanation to the proposal.
 
+The weekly refresh of this repository's own lock file skips Renovate's waiting
+time, because its `uv` command already leaves out releases younger than three
+days. A test fails when the command loses that cutoff or shortens it
+([ADR-0139](adr/0139-the-lock-refresh-waits-by-its-own-command.md)). The rule is
+in `renovate.json`, not in the shared preset.
+
 #### Vulnerability fixes
 
 A fix of a known vulnerability skips the waiting time
