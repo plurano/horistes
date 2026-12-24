@@ -36,12 +36,22 @@ CopyrightText = "2026 Owner <owner@example.org>"
 Identifier = "EUPL-1.2"
 ```
 
-Replace the commit placeholder with the output of `git rev-parse HEAD`
-from a reviewed checkout of Horistes on `main`. Use `main` for the version
-comment until the first release. Set the copyright and licence fields to
-match the consumer.
+Replace the commit placeholder with the full commit of a
+[release](https://github.com/plurano/horistes/releases) and the version
+placeholder with its tag, such as `v0.1.0`.
+[Upgrading a pinned caller](#upgrading-a-pinned-caller) shows how to read the
+commit. If no release is listed, use the output of `git rev-parse HEAD` from a
+reviewed checkout of `main`, and `main` as the version. Set the copyright and
+licence fields to match the consumer.
 
 The licence caller uses `DefaultBranch` as its literal push branch. Existing contexts that omit it continue to use `main`.
+The other callers that run on a push name `main` in the template. If your
+default branch has another name, edit `branches:` in those callers after
+rendering.
+
+The OSV caller lists two requirements files as an example. Replace them with
+your own files, as [Python dependency scans](workflows.md#python-dependency-scans)
+describes.
 
 Every rendered caller starts with the consumer's own licence header, written
 from `.Licence`, so the consumer's licence check accepts the file
@@ -181,6 +191,61 @@ file, so `--runs` judges them again after the artifacts expired.
 `--root` is the consumer's checkout and `--called-root` the checkout of this
 repository when the two differ. `--runs FILE` judges a recorded file instead of
 the forge. Exit code 0 allows the switch; 1, 2 and 3 do not.
+
+## Upgrading a pinned caller
+
+A caller names one full commit, with the version as a comment behind it.
+Nothing changes in your repository until you change that commit. There is no
+moving tag such as `v0` to follow.
+
+1. Pick a version on the [releases page](https://github.com/plurano/horistes/releases)
+   and read its notes, breaking changes first.
+2. Read the commit of its tag. For `v0.1.0`:
+
+   ```sh
+   git ls-remote --tags https://github.com/plurano/horistes.git 'v0.1.0*'
+   ```
+
+   The commit is the first column. If a second line ends in `^{}`, use the
+   commit on that line. No output means that the tag does not exist.
+3. Set `Commit` and `Version` in `context.toml` to the new values, check out
+   that commit in your Horistes checkout, and render the callers again. For a
+   caller you maintain by hand, replace the commit and the comment in every
+   `uses:` line that names Horistes. Keep all callers on the same commit.
+4. Open a pull request with the change. Check that the required checks
+   report under the names your branch rules expect, then merge.
+
+To go back, restore the previous commit and comment in the callers and merge
+that change the same way.
+
+### What can break
+
+A break is a removed file, input, secret, output or job, a changed input type
+or check name, an input or secret that becomes required, or a new write scope
+([ADR-0002](adr/0002-versioning-and-pinning.md)). Below version 1.0 a break
+raises the minor version, so read the notes before moving from 0.1 to 0.2.
+
+If your caller is pinned to a commit from before 0.1.0, check these changes:
+
+- **Licence check with a `root`.** The check is now named
+  `REUSE lint (<root>)`. Update your required checks if they name it
+  ([ADR-0027](adr/0027-a-narrowed-licence-run-is-named-for-its-folder.md)).
+- **Scorecard with `outside_hosts` set to false.** The run now fails instead
+  of passing without an analysis. Keep this caller in public repositories only
+  ([ADR-0026](adr/0026-a-call-that-analyses-nothing-fails.md)).
+- **Sign-off.** A pull request now fails if a commit message has a trailer
+  other than `Signed-off-by` or `Migration`, or a line that starts with
+  `Co-authored-by:` or `Generated with`
+  ([ADR-0129](adr/0129-the-pull-request-range-judges-credit.md)).
+- **Merge train releases.** Releases run in a separate workflow. Add the
+  [release caller](../templates/callers/merge-train-release.yml.tmpl), grant
+  `actions: write` to the train caller, and move `release_runner` and
+  `release_max_parallel` out of the train call
+  ([ADR-0098](adr/0098-the-release-fan-out-runs-in-its-own-workflow-run.md)).
+- **Merge train and generated files.** The train accepts generated files only
+  from the workflows named in `regenerate_workflows`. Set this input if yours
+  is not `regenerate.yml` or `generated-files.yml`
+  ([ADR-0130](adr/0130-the-train-checks-the-artifact-producer.md)).
 
 ## Reading a release back
 
