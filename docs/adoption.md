@@ -106,8 +106,15 @@ side by side and decided the same
 ([ADR-0004](adr/0004-same-verdict-before-a-switch.md)):
 
 ```sh
-python3 tools/verdict.py --map trial.toml --live --record runs.json --markdown verdict.md
+python3 tools/verdict.py --map trial.toml --root ../your-repository --called-root . \
+  --live --record runs.json --markdown verdict.md
 ```
+
+Run it in your Horistes checkout. `--root` is a checkout of the repository
+that switches, on a commit that holds the old and the new workflow file.
+`--called-root` is the Horistes checkout. In this repository itself, where
+both are the same folder, leave the two out. `--live` reads the forge with your
+`gh` login.
 
 `trial.toml` names the repository, the trial's branches, each pair of old and
 new check with their workflow files, and the planted commits:
@@ -199,9 +206,7 @@ A finding is one line: its rule, its places, the first line of its message
 and a digest of the other lines. `--record` keeps the results in the recorded
 file, so `--runs` judges them again after the artifacts expired.
 
-`--root` is the consumer's checkout and `--called-root` the checkout of this
-repository when the two differ. `--runs FILE` judges a recorded file instead of
-the forge. Exit code 0 allows the switch; 1, 2 and 3 do not.
+`--runs FILE` judges a recorded file instead of the forge. Exit code 0 allows the switch; 1, 2 and 3 do not.
 
 ## Upgrading a pinned caller
 
@@ -219,8 +224,9 @@ moving tag such as `v0` to follow.
 
    The commit is the first column. If a second line ends in `^{}`, use the
    commit on that line. No output means that the tag does not exist.
-3. Set `Commit` and `Version` in `context.toml` to the new values, check out
-   that commit in your Horistes checkout, and render the callers again. A new
+3. Set `Commit` and `Version` in `context.toml` to the new values. In your
+   Horistes checkout run `git fetch`, check out that commit, run `make tools`
+   and render the callers again. A new
    render does not know the edits you made by hand, such as another branch name
    or your own list of requirements files. Compare each new file with the old
    one and carry those edits over. For a
@@ -239,6 +245,8 @@ or check name, an input or secret that becomes required, or a new write scope
 ([ADR-0002](adr/0002-versioning-and-pinning.md)). Below version 1.0 the release
 tool raises the minor version for a break (`bump-minor-pre-major` in
 `release-please-config.json`), so read the notes before moving from 0.1 to 0.2.
+A check can also become stricter without a break in that sense, as the sign-off
+check below did.
 
 If your caller is pinned to a commit from before 0.1.0, check these changes:
 
@@ -255,7 +263,9 @@ If your caller is pinned to a commit from before 0.1.0, check these changes:
 - **Merge train releases.** Releases run in a separate workflow. Add the
   [release caller](../templates/callers/merge-train-release.yml.tmpl) as
   `.github/workflows/merge-train-release.yml`, or name your file in the input
-  `release_workflow` of the train. Grant `actions: write` to the train caller.
+  `release_workflow` of the train. If your train file is not called
+  `merge-train.yml`, name it in the input `train_workflow` of the release call.
+  Grant `actions: write` to the train caller.
   Move `release_runner` and `release_max_parallel` from the train call to the
   release call, where the first one is called `runner`
   ([ADR-0098](adr/0098-the-release-fan-out-runs-in-its-own-workflow-run.md)).
