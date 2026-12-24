@@ -115,6 +115,26 @@ sys.exit(1)
 """
 
 
+def step_env(step: dict[str, Any]) -> dict[str, Any]:
+    """Return the environment of a step; an empty `env:` key reads as none set."""
+    return step.get("env") or {}
+
+
+def with_inherited_env(
+    step: dict[str, Any], wf_env: dict[str, Any], job_env: dict[str, Any]
+) -> dict[str, Any]:
+    """Return the step with the inherited values it names, and the token gh reads by itself.
+
+    The nearest level wins, as on the runner. A value the step never names is left out, so one
+    address at the top of a workflow does not turn every step below it into a download.
+    """
+    own = step_env(step)
+    text = "\n".join(map(str, [step.get("run", ""), *own.values()]))
+    named = {"GH_TOKEN", *re.findall(r"\w+", text)}
+    inherited = {k: v for k, v in {**wf_env, **job_env}.items() if k in named}
+    return {**step, "env": {**inherited, **own}}
+
+
 def find_all_workflow_steps() -> list[tuple[Path, str, dict[str, Any], dict[str, str]]]:
     """Find all workflow steps across .github/workflows/*.yml."""
     results = []
@@ -125,37 +145,38 @@ def find_all_workflow_steps() -> list[tuple[Path, str, dict[str, Any], dict[str,
         data = yaml.safe_load(path.read_text(encoding="utf-8"))
         if not isinstance(data, dict):
             continue
-        wf_env = data.get("env", {})
+        wf_env = data.get("env") or {}
         jobs = data.get("jobs", {})
         for _, job in list(jobs.items())[:100]:
             if not isinstance(job, dict):
                 continue
             for step in job.get("steps", [])[:100]:
                 if isinstance(step, dict):
-                    results.append((path, step.get("name", "step"), step, wf_env))
+                    full = with_inherited_env(step, wf_env, job.get("env") or {})
+                    results.append((path, step.get("name", "step"), full, wf_env))
     return results
 
 
 def library_functions(source: str) -> list[str]:
     """Name every function the download library defines."""
-    return re.findall(r"^([A-Za-z_]\w*)\s*\(\)", source, re.MULTILINE)
+    header = r"^[ \t]*(?:function[ \t]+([A-Za-z_]\w*)|([A-Za-z_]\w*)\s*\(\))"
+    return [a or b for a, b in re.findall(header, source, re.MULTILINE)]
 
 
 # A step can build the address from a variable, so the library and its functions count too.
 DOWNLOAD_MARKS = (
-    "releases/download/",
-    "releases/latest/download/",
     "verified-download.sh",
     *library_functions(VERIFIED_DOWNLOAD_SH.read_text(encoding="utf-8")),
 )
 # The value every download step hands to gh.
 JOB_VALUE = "${{ github.token }}"
-GH_DOWNLOAD = re.compile(r"\brelease\b[^\n;&|]*\bdownload\b")
-
-
-def step_env(step: dict[str, Any]) -> dict[str, Any]:
-    """Return the environment of a step; an empty `env:` key reads as none set."""
-    return step.get("env") or {}
+# `gh release download`, with options before each word; other subcommands do not count.
+OPTIONS = r"(?:-\S+[ \t]+(?:(?!release\b|download\b)[^-\s]\S*[ \t]+)?)*"
+GH_DOWNLOAD = re.compile(
+    rf"(?:\bgh|\$\w+|\$\{{\w+\}})\"?[ \t]+{OPTIONS}release[ \t]+{OPTIONS}download(?![\w-])"
+)
+# The tail of an address whose head comes from a variable, as in "${base}download/v1/a".
+VARIABLE_DOWNLOAD = re.compile(r"\$(?:\w+|\{[^}\n]*\})\"?download/")
 
 
 def is_release_download(step: dict[str, Any]) -> bool:
@@ -164,7 +185,13 @@ def is_release_download(step: dict[str, Any]) -> bool:
         return False
     run = step["run"].replace("\\\n", " ")
     text = "\n".join([run, *map(str, step_env(step).values())])
-    return any(mark in text for mark in DOWNLOAD_MARKS) or GH_DOWNLOAD.search(run) is not None
+    return (
+        any(mark in text for mark in DOWNLOAD_MARKS)
+        # The two halves of an address may stand apart, joined by a variable.
+        or ("releases" in text and "download/" in text)
+        or GH_DOWNLOAD.search(run) is not None
+        or VARIABLE_DOWNLOAD.search(text) is not None
+    )
 
 
 def find_release_download_steps() -> list[tuple[Path, str, dict[str, Any], dict[str, str]]]:
@@ -325,6 +352,13 @@ def test_static_release_download_steps_pass_the_job_token_to_gh() -> None:
         pytest.param("gh release \\\n  download v1", id="gh over two lines"),
         pytest.param("gh release  download v1", id="gh with two spaces"),
         pytest.param("gh release --repo o/r download v1", id="gh with an option between"),
+        pytest.param("gh -R o/r release download v1", id="gh with an option first"),
+        pytest.param('"$GH" release download v1', id="gh from a variable"),
+        pytest.param('curl "${base}download/v1/a"', id="head of the address from elsewhere"),
+        pytest.param(
+            'base="https://github.com/o/r/releases"\ncurl "$base/download/v1/a"',
+            id="address in two halves",
+        ),
     ],
 )
 def test_a_download_step_needs_the_job_token(run: str) -> None:
@@ -345,6 +379,45 @@ def test_an_address_in_the_step_environment_counts() -> None:
     assert steps_without_job_token([bare, good]) == [bare]
 
 
+@pytest.mark.parametrize("level", ["workflow", "job"])
+def test_an_inherited_address_counts_for_the_step_that_names_it(level: str) -> None:
+    """An address set above the step counts where it is named, there only."""
+    address = {"URL": "https://github.com/o/r/releases/download/v1/a"}
+    levels = (address, {}) if level == "workflow" else ({}, address)
+    direct = {"run": 'curl -o a "$URL"'}
+    renamed = {"run": 'curl -o a "$FROM"', "env": {"FROM": "${{ env.URL }}"}}
+    other = {"run": "make test"}
+    judged = [with_inherited_env(step, *levels) for step in (direct, renamed, other)]
+    assert [step["run"] for step in steps_without_job_token(judged)] == [
+        direct["run"],
+        renamed["run"],
+    ]
+
+
+def test_the_nearest_environment_level_wins() -> None:
+    """The token may come from above, but a nearer value replaces it, as on the runner."""
+    good, bad = {"GH_TOKEN": JOB_VALUE}, {"GH_TOKEN": "${{ secrets.OTHER }}"}
+    step = {"run": "gh release download v1"}
+    assert steps_without_job_token([with_inherited_env(step, good, {})]) == []
+    assert steps_without_job_token([with_inherited_env(step, bad, good)]) == []
+    assert len(steps_without_job_token([with_inherited_env(step, good, bad)])) == 1
+    assert len(steps_without_job_token([with_inherited_env(step | {"env": bad}, {}, good)])) == 1
+
+
+def test_the_workflow_reader_hands_inherited_values_to_the_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reader itself merges the levels, so the token check sees an inherited address."""
+    folder = tmp_path / ".github/workflows"
+    folder.mkdir(parents=True)
+    address = "{URL: https://github.com/o/r/releases/download/v1/a}"
+    step = "{name: get, run: 'curl \"$URL\"'}"
+    (folder / "a.yml").write_text(f"env: {address}\njobs: {{j: {{steps: [{step}]}}}}\n")
+    (folder / "b.yml").write_text(f"env:\njobs: {{j: {{env: {address}, steps: [{step}]}}}}\n")
+    monkeypatch.setattr(sys.modules[__name__], "ROOT", tmp_path)
+    assert [entry[0].name for entry in find_release_download_steps()] == ["a.yml", "b.yml"]
+
+
 def test_an_empty_step_environment_is_read_as_none_set() -> None:
     """A step whose `env:` key has no value is judged, not a crash."""
     download = {"run": "gh release download v1", "env": None}
@@ -358,6 +431,8 @@ def test_a_step_without_a_download_needs_no_token() -> None:
         {"uses": "actions/checkout@v7"},
         {"run": "gh release create v1 out/*"},
         {"run": "gh release view v1\nmake download"},
+        {"run": 'gh release create v1 --notes "download the binaries"'},
+        {"run": "gh release view v1 > release-download.txt"},
     ]
     assert steps_without_job_token(others) == []
 
@@ -366,6 +441,8 @@ def test_the_marks_follow_the_functions_of_the_download_library() -> None:
     """A function the library gains is a mark at once; a call or a comment is none."""
     planted = "one() {\n  two\n}\n# three() is gone\nfour_4 () {\n  :\n}\n"
     assert library_functions(planted) == ["one", "four_4"]
+    keyword = "function five {\n  :\n}\n  function six() {\n  :\n}\n\tseven()\n{\n  :\n}\n"
+    assert library_functions(keyword) == ["five", "six", "seven"]
     assert library_functions("") == []
     assert {"fetch_verified", "fetch_release_fallback"} <= set(DOWNLOAD_MARKS)
 
