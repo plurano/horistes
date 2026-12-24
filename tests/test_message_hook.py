@@ -221,6 +221,20 @@ def test_a_lone_file_with_quotes_in_its_name_is_judged(tmp_path):
 
 
 @POSIX_SHELL
+@pytest.mark.parametrize("form", [str, shlex.quote], ids=["plain", "quoted"])
+def test_a_name_below_a_regular_file_counts_as_missing(tmp_path, form):
+    """The one file that exists is judged when the other name runs through a file."""
+    plain = "messages/message file"
+    quoted = shlex.quote(plain)
+    tree = planted(tmp_path, RUN.replace("{1}", quoted))
+    other = quoted if form is str else plain
+    tree.write({other.split("/")[0]: "no directory"})
+    done = hook(tree, CLEAN, name=form(plain))
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "trailer Co-authored-by" in hook(tree, PLANTED, name=form(plain)).stdout
+
+
+@POSIX_SHELL
 def test_an_unreadable_file_with_the_quoted_name_is_refused(tmp_path):
     """Only a missing file lets the judge read the unquoted name, never another error."""
     quoted = shlex.quote(SPACED)

@@ -478,7 +478,7 @@ def _text_if_present(name: str) -> str | None:
     try:
         return message_text(name)
     except JudgeError as err:
-        if isinstance(err.__cause__, FileNotFoundError):
+        if isinstance(err.__cause__, (FileNotFoundError, NotADirectoryError)):
             return None
         raise
 
