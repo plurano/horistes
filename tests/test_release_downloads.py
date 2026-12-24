@@ -121,11 +121,15 @@ def step_env(step: dict[str, Any]) -> dict[str, Any]:
 
 
 def resolve_env(value: Any, above: dict[str, Any]) -> Any:
-    """Put the inherited values into a step value, as the runner does before it sets the step's."""
+    """Put the inherited values into the expressions of a step value; other text stays."""
     if not isinstance(value, str):
         return value
-    reference = r"\$\{\{\s*env\.(\w+)\s*\}\}|\benv\.(\w+)"
-    return re.sub(reference, lambda m: str(above.get(m[1] or m[2], m[0])), value)
+
+    def known(match: re.Match[str]) -> str:
+        return str(above.get(match[1], match[0]))
+
+    whole = re.sub(r"\$\{\{\s*env\.(\w+)\s*\}\}", known, value)
+    return re.sub(r"\$\{\{.*?\}\}", lambda m: re.sub(r"\benv\.(\w+)", known, m[0]), whole)
 
 
 def with_inherited_env(
@@ -185,7 +189,7 @@ OTHER_VALUE = "${{ secrets.OTHER }}"
 # drops quotes around a word, so each word may carry them.
 # Each value fits one alternative only, or the search time doubles with every option.
 VALUE = r"""(?:"[^"\n]*"|'[^'\n]*'|\$\{\{[^}\n]*\}\}\S*|(?!\$\{\{)[^-\s"']\S*)"""
-OPTIONS = rf"(?:-\S+[ \t]+(?:{VALUE}[ \t]+)?)*"
+OPTIONS = rf"(?:-[^\s=]+(?:(?:=-*|[ \t]+){VALUE})?[ \t]+)*"
 GH_DOWNLOAD = re.compile(
     r"(?:\bgh|\$\w+|\$\{[^}\n]*\})[\"']?[ \t]+"
     rf"{OPTIONS}[\"']?release[\"']?[ \t]+{OPTIONS}[\"']?download(?![\w-])"
@@ -378,6 +382,13 @@ def test_static_release_download_steps_pass_the_job_token_to_gh() -> None:
             "gh release -R ${{ github.repository }} download v1", id="expression as option value"
         ),
         pytest.param("gh -R download-org/x release download v1", id="option value named download"),
+        pytest.param(
+            "gh --repo=${{ github.repository }} release download v1", id="expression after equals"
+        ),
+        pytest.param('gh --repo="${{ x }}" release download v1', id="quoted value after equals"),
+        pytest.param(
+            "gh --repo=o/r release --limit=-1 download v1", id="plain values after equals"
+        ),
         pytest.param('gh release "download" v1', id="quoted download"),
         pytest.param("gh 'release' download v1", id="quoted release"),
         pytest.param("'gh' -R o/r \"release\" 'download' v1", id="every word quoted"),
@@ -441,12 +452,21 @@ def test_a_step_value_is_resolved_before_it_replaces_the_inherited_one(
     assert is_release_download(with_inherited_env(step, address, {})) is counts
 
 
-def test_an_inherited_token_handed_on_by_the_step_counts() -> None:
-    """The step may name the job token through a value from above."""
-    step = {"run": "gh release download v1", "env": {"GH_TOKEN": "${{ env.TOKEN }}"}}
-    good, bad = {"TOKEN": JOB_VALUE}, {"TOKEN": OTHER_VALUE}
-    assert steps_without_job_token([with_inherited_env(step, good, {})]) == []
-    assert len(steps_without_job_token([with_inherited_env(step, bad, {})])) == 1
+@pytest.mark.parametrize(
+    ("value", "above", "accepted"),
+    [
+        ("${{ env.TOKEN }}", JOB_VALUE, True),
+        ("${{env.TOKEN}}", JOB_VALUE, True),
+        ("${{ env.TOKEN }}", OTHER_VALUE, False),
+        ("${{ env.UNSET }}", JOB_VALUE, False),
+        ("env.TOKEN", JOB_VALUE, False),
+    ],
+)
+def test_a_token_handed_on_by_the_step_counts(value: str, above: str, accepted: bool) -> None:
+    """The step may name the job token through a value from above, in an expression only."""
+    step = {"run": "gh release download v1", "env": {"GH_TOKEN": value}}
+    judged = with_inherited_env(step, {"TOKEN": above}, {})
+    assert (steps_without_job_token([judged]) == []) is accepted
 
 
 def test_the_nearest_environment_level_wins() -> None:
@@ -500,7 +520,7 @@ def test_a_step_without_a_download_needs_no_token() -> None:
 @pytest.mark.parametrize("value", ["${{x}}", "${{ x }}", "${{x}}.zip", '"b c"', "b"])
 def test_many_options_keep_the_search_fast(value: str) -> None:
     """An ambiguous pattern needs twice the time per option, so sixty of them would not end."""
-    options = f"-a {value} " * 60
+    options = f"-a {value} --b={value} " * 30
     assert is_release_download({"run": f"gh {options}release {options}download v1"})
     assert not is_release_download({"run": f"gh {options}release {options}view v1"})
 
