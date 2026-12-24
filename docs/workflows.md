@@ -127,10 +127,11 @@ shows a queued first attempt, idle for more than six hours. When one of these
 reads fails or gives no usable answer, or the run list shows an unusable ID,
 attempt or time, the run still counts and the sweep goes on. The train checks
 one run at a time, and only while a release has no free slot and the runs left
-to check could still open one. These reads end five minutes before the sweep
-budget does, which leaves that time for the run cancels on held drafts. The
-summary names each run that left the count or could not be verified, also when
-the repository is refused later in the sweep. This accounting step never
+to check could still open one. In the last five minutes of the sweep budget no
+such read starts, and an answer still arriving then is given up. That leaves the
+time for the run cancels on held drafts, less one wait of at most 30 seconds.
+The summary names each run that left the count or could not be verified, also
+when the repository is refused later in the sweep. This accounting step never
 cancels a run. The separate cancellation rule still applies to not-started runs
 on held drafts
 ([ADR-0106](adr/0106-the-train-cancels-queued-runs-on-a-held-draft.md),

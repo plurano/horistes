@@ -129,6 +129,7 @@ DEFAULT_REGENERATE_WORKFLOWS = (
 )
 ARTIFACT_PAGE = 100
 MAX_ARTIFACT_BYTES = 16 * 1024 * 1024
+READ_CHUNK_BYTES = 64 * 1024
 DEFAULT_PORTS = {"http": 80, "https": 443}
 # NIST SP 800-57 Part 1: 112-bit security is 2048-bit RSA; OpenSSF Best Practices crypto_keylength.
 MIN_KEY_BITS = 2048
@@ -846,20 +847,41 @@ def call(url, token=None, method="POST", body=None, raw=False, redirect=True, *,
     retries = READ_ATTEMPTS - 1 if method == "GET" else 0
     for _ in range(retries):
         try:
-            return request_once(url, token, method, body, raw, redirect, timeout)
+            return request_once(url, token, method, body, raw, redirect, timeout, deadline)
         except RefusedError as err:
             if not transient(err):
                 raise
             timeout = retry_timeout(deadline, err)
     try:
-        return request_once(url, token, method, body, raw, redirect, timeout)
+        return request_once(url, token, method, body, raw, redirect, timeout, deadline)
     except RefusedError as err:
         if method == "GET" and transient(err):
             raise UnreadError(str(err)) from err.__cause__
         raise
 
 
-def request_once(url, token, method, body, raw, redirect, timeout=TIMEOUT):
+def read_body(answer, deadline=None):
+    """The body, up to one byte over the cap; a body still arriving at a deadline times out.
+
+    The socket timeout bounds each wait, not their sum: a body sent in small pieces could
+    otherwise run past the deadline. One wait, at most TIMEOUT, can still end after it, and a
+    body that then arrives in one piece is used.
+    """
+    limit = MAX_ARTIFACT_BYTES + 1
+    if deadline is None:
+        return answer.read(limit)
+    content = bytearray()
+    while len(content) < limit:
+        part = answer.read1(min(READ_CHUNK_BYTES, limit - len(content)))
+        if not part:
+            break
+        if content and time.monotonic() >= deadline:
+            raise TimeoutError("read deadline reached before the end of the body")
+        content += part
+    return bytes(content)
+
+
+def request_once(url, token, method, body, raw, redirect, timeout=TIMEOUT, deadline=None):
     """One request to the forge; the parsed answer, or RefusedError with what it said."""
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(url, data=data, method=method)
@@ -872,7 +894,7 @@ def request_once(url, token, method, body, raw, redirect, timeout=TIMEOUT):
     )
     try:
         with forge_opener.open(request, timeout=timeout) as answer:
-            content = answer.read(MAX_ARTIFACT_BYTES + 1)
+            content = read_body(answer, deadline)
             if len(content) > MAX_ARTIFACT_BYTES:
                 raise RefusedError(f"{method} {url}: response exceeds {MAX_ARTIFACT_BYTES} bytes")
             # read(amt) returns a short body without error if the peer closes early.
@@ -1591,11 +1613,12 @@ def unchanged_dispatch(env, run_id, deadline=None):
         run = call(url, env["TRAIN_TOKEN"], "GET", deadline=deadline)
     if not isinstance(run, dict) or not dispatch_integer(run.get("id")) or run["id"] != run_id:
         raise RefusedError(f"run {run_id}: the answer is not this run")
-    named = all(isinstance(run.get(name), str) for name in ("event", "status"))
-    times = run_times(run)
+    named = all(isinstance(run.get(name), str) and run[name] for name in ("event", "status"))
+    attempt, times = run.get("run_attempt"), run_times(run)
     if (
         not named
-        or not dispatch_integer(run.get("run_attempt"))
+        or not dispatch_integer(attempt)
+        or attempt < 1
         or not times
         or times[0] > times[1]
     ):

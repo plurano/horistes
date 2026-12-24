@@ -8034,6 +8034,81 @@ def test_call_spent_deadline_before_first_attempt_refuses(tmp_path, monkeypatch,
     assert timeouts == clock.sleeps == []
 
 
+class _TrickledAnswer:
+    """An answer whose body arrives in small pieces, one second of the fake clock apart."""
+
+    def __init__(self, clock: _FakeClock, body: bytes):
+        self.clock = clock
+        self.body = io.BytesIO(body)
+        self.headers = {"Content-Length": str(len(body))}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return None
+
+    def read(self, amt):
+        """The whole body at once, as a read without a deadline asks for it."""
+        self.clock.now += len(self.body.getvalue())
+        return self.body.read(amt)
+
+    def read1(self, amt):
+        """One byte, one second later; the end of the body takes no time."""
+        part = self.body.read(min(1, amt))
+        self.clock.now += len(part)
+        return part
+
+
+@pytest.mark.parametrize(
+    ("allowance", "answered"),
+    [(None, True), (5.0, True), (4.0, False), (2.0, False)],
+    ids=["no-deadline", "in-time", "at-the-deadline", "past-the-deadline"],
+)
+def test_a_body_in_small_pieces_ends_at_the_deadline(tmp_path, monkeypatch, allowance, answered):
+    """Every wait is short, so only the elapsed time can end the read; it is not tried again."""
+    mod = load_train(tmp_path, monkeypatch)
+    clock = _FakeClock(start=50.0)
+    opened: list[float] = []
+
+    class Opener:
+        """An opener that answers each request with a new trickled body."""
+
+        def open(self, request, timeout=None):
+            """Record the start and answer."""
+            opened.append(clock.now)
+            return _TrickledAnswer(clock, b"[1]\n")
+
+    monkeypatch.setattr(mod, "time", clock)
+    monkeypatch.setattr(mod.urllib.request, "build_opener", lambda *_: Opener())
+    deadline = None if allowance is None else clock.now + allowance
+    if answered:
+        assert mod.call("http://127.0.0.1/run", "tok", "GET", deadline=deadline) == [1]
+    else:
+        with pytest.raises(mod.UnreadError, match="read deadline reached"):
+            mod.call("http://127.0.0.1/run", "tok", "GET", deadline=deadline)
+        assert clock.now == 50.0 + allowance
+    assert opened == [50.0]
+    assert clock.sleeps == []
+
+
+def test_a_body_with_a_deadline_keeps_the_size_cap(tmp_path, monkeypatch):
+    """The read stops one byte over the cap, so the caller can refuse the answer."""
+    mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "MAX_ARTIFACT_BYTES", 6)
+    monkeypatch.setattr(mod, "READ_CHUNK_BYTES", 4)
+    later = mod.time.monotonic() + 60
+    assert mod.read_body(io.BytesIO(b"123456789"), later) == b"1234567"
+    assert mod.read_body(io.BytesIO(b"123456"), later) == b"123456"
+    assert mod.read_body(io.BytesIO(b""), later) == b""
+
+
+def test_a_late_body_in_one_piece_is_used(tmp_path, monkeypatch):
+    """Nothing is left to wait for, so the deadline takes no complete answer away."""
+    mod = load_train(tmp_path, monkeypatch)
+    assert mod.read_body(io.BytesIO(b"[1]"), mod.time.monotonic() - 1) == b"[1]"
+
+
 def test_producer_deadline_summed_spent_stays_at_allowance(tmp_path, monkeypatch):
     """A late producer read started at 119 s spends only 1 s instead of ~100 s."""
     mod = load_train(tmp_path, monkeypatch)
@@ -20182,6 +20257,10 @@ def test_only_an_unchanged_dispatch_leaves_the_count(tmp_path, monkeypatch, fres
         stale_run() | {"event": None},
         stale_run() | {"event": 5},
         stale_run() | {"created_at": YOUNG},
+        stale_run() | {"run_attempt": 0},
+        stale_run() | {"run_attempt": -1},
+        stale_run() | {"event": ""},
+        stale_run() | {"status": ""},
     ],
     ids=[
         "null",
@@ -20197,6 +20276,10 @@ def test_only_an_unchanged_dispatch_leaves_the_count(tmp_path, monkeypatch, fres
         "no-event",
         "number-event",
         "created-after-update",
+        "attempt-zero",
+        "attempt-negative",
+        "empty-event",
+        "empty-status",
     ],
 )
 def test_unusable_fresh_read_keeps_and_names_the_run(tmp_path, monkeypatch, answer):
