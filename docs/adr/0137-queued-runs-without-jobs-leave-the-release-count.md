@@ -38,10 +38,10 @@ A read that is refused, fails or gives an unusable answer leaves the run in the
 count, and the summary names the run and the reason. The same holds for a run
 whose ID, attempt or times in the run list are unusable. The train reads jobs
 only while no slot is free and the runs left to check could open one. From 300
-seconds before the end of the sweep budget no such read starts, and one whose
-body is still arriving is given up. A read that started before can still end
-later while it connects or waits for the first part of the answer. Each of those
-waits is at most 30 seconds.
+seconds before the end of the sweep budget no such read starts. A read that
+started before is given up when a further part of the body arrives after that
+point. The train looks at the clock only between parts of the body, so such a
+read can still end later. Each single wait for the forge is at most 30 seconds.
 
 When the forge gives no usable total, the train counts the runs on the page. If
 that page is full, more runs may follow, so no run leaves the count. The summary

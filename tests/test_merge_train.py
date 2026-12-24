@@ -8092,6 +8092,32 @@ def test_a_body_in_small_pieces_ends_at_the_deadline(tmp_path, monkeypatch, allo
     assert clock.sleeps == []
 
 
+@pytest.mark.parametrize("dropped", [1, 2], ids=["second-attempt", "last-attempt"])
+def test_a_repeated_read_ends_its_body_at_the_deadline(tmp_path, monkeypatch, dropped):
+    """An attempt after dropped connections gets the same deadline for its body."""
+    mod = load_train(tmp_path, monkeypatch)
+    clock = _FakeClock(start=50.0)
+    opened: list[float] = []
+
+    class Opener:
+        """An opener that drops the first connections and then trickles a body."""
+
+        def open(self, request, timeout=None):
+            """Record the start, then fail or answer."""
+            opened.append(clock.now)
+            if len(opened) <= dropped:
+                raise mod.urllib.error.URLError(ConnectionResetError("dropped"))
+            return _TrickledAnswer(clock, b"[1]\n")
+
+    monkeypatch.setattr(mod, "time", clock)
+    monkeypatch.setattr(mod.urllib.request, "build_opener", lambda *_: Opener())
+    deadline = clock.now + dropped * mod.READ_BACKOFF_SECONDS + 2
+    with pytest.raises(mod.UnreadError, match="read deadline reached"):
+        mod.call("http://127.0.0.1/run", "tok", "GET", deadline=deadline)
+    assert len(opened) == dropped + 1 <= mod.READ_ATTEMPTS
+    assert clock.now == deadline
+
+
 def test_a_body_with_a_deadline_keeps_the_size_cap(tmp_path, monkeypatch):
     """The read stops one byte over the cap, so the caller can refuse the answer."""
     mod = load_train(tmp_path, monkeypatch)

@@ -128,11 +128,12 @@ reads fails or gives no usable answer, or the run list shows an unusable ID,
 attempt or time, the run still counts and the sweep goes on. The train checks
 one run at a time, and only while a release has no free slot and the runs left
 to check could still open one. In the last five minutes of the sweep budget no
-such read starts, and a body still arriving then is given up. That keeps the time
-for the run cancels on held drafts, less what a read that has started still
-waits for its first part, at most 30 seconds per wait. The summary names each
-run that left the count or could not be verified, also when the repository is
-refused later in the sweep. This accounting step never
+such read starts, which keeps the time for the run cancels on held drafts. A read
+that started before is given up when a further part of its body arrives after
+that point. It can use some of that time, because the clock is checked only
+between parts and each single wait for the forge can take up to 30 seconds. The
+summary names each run that left the count or could not be verified, also when
+the repository is refused later in the sweep. This accounting step never
 cancels a run. The separate cancellation rule still applies to not-started runs
 on held drafts
 ([ADR-0106](adr/0106-the-train-cancels-queued-runs-on-a-held-draft.md),

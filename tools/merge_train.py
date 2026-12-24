@@ -861,11 +861,11 @@ def call(url, token=None, method="POST", body=None, raw=False, redirect=True, *,
 
 
 def read_body(answer, deadline=None):
-    """The body, up to one byte over the cap; a body still arriving at a deadline times out.
+    """The body, up to one byte over the cap; a further piece after the deadline times out.
 
-    The socket timeout bounds each wait, not their sum: a body sent in small pieces could
-    otherwise run past the deadline. The wait for a piece can still end after it, and a body
-    that then arrives in one piece is used.
+    The socket timeout bounds each wait, not their sum, so the clock is checked between the
+    pieces read1 returns. One read1 call can itself wait more than once and end after the
+    deadline; a body that is complete after its first piece is used even then.
     """
     limit = MAX_ARTIFACT_BYTES + 1
     if deadline is None:
