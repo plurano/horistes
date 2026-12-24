@@ -75,6 +75,28 @@ on the Dependency Dashboard ([ADR-0117](adr/0117-undated-images-outside-docker-h
 Fork image digests still keep three days through the last package rule.
 The digest rule adds a `prBodyNotes` explanation to the proposal.
 
+#### Own npm packages in a pnpm repository
+
+With `minimumReleaseAgePackageManagerSync`, Renovate passes the three-day age to
+pnpm, and pnpm checks every package that `pnpm-lock.yaml` already holds. An own
+release merged on its first day is still too young when the next update runs, so
+that update fails with `ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION` until the release
+is three days old. The same can follow a vulnerability fix that was merged early.
+
+A repository that locks own packages with pnpm 10.16 or later lists them by scope
+in `pnpm-workspace.yaml`:
+
+```yaml
+minimumReleaseAgeExclude:
+  - '@plurano/*'
+```
+
+Use the scopes that the repository installs. Every other package keeps the
+three-day age. Renovate describes the check in
+[Minimum Release Age](https://docs.renovatebot.com/key-concepts/minimum-release-age/#pnpm),
+pnpm the list in
+[minimumReleaseAgeExclude](https://pnpm.io/settings/dependency-resolution#minimumreleaseageexclude).
+
 #### Vulnerability fixes
 
 A fix of a known vulnerability skips the waiting time
