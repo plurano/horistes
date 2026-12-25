@@ -474,7 +474,7 @@ class UnreadError(RefusedError):
 
 
 class ReadTimeOverError(RefusedError):
-    """A read that failed once and is not tried again, because its time is over."""
+    """A read that its time cut, or that failed and has no time left for another attempt."""
 
 
 class UnsignedBotError(RefusedError):
@@ -985,13 +985,14 @@ def graphql_name(query):
     return operation[1]
 
 
-def graphql(env, query, variables):
+def graphql(env, query, variables, *, deadline=None):
     prefix = f"graphql {graphql_name(query)}: "
     try:
         answer = call(
             env["GITHUB_GRAPHQL_URL"],
             env["TRAIN_TOKEN"],
             body={"query": query, "variables": variables},
+            deadline=deadline,
         )
     except RefusedError as err:
         err.args = (prefix + str(err),)
@@ -1029,12 +1030,27 @@ def add_refusal_context(err, context):
         err.args = (f"{context}: {message}",)
 
 
-def read_graphql(env, query, variables, *, started=None):
+@contextlib.contextmanager
+def read_in_time(deadline):
+    """Raise ReadTimeOverError for a refusal after which no attempt fits before the deadline."""
+    try:
+        yield
+    except RefusedError as err:
+        if deadline is None or time.monotonic() + READ_BACKOFF_SECONDS < deadline:
+            raise
+        raise ReadTimeOverError(str(err)) from err
+
+
+def read_graphql(env, query, variables, *, started=None, deadline=None):
     """A GraphQL read; a gateway error, a dropped connection or a cut body is tried again,
-    at most READ_ATTEMPTS times (record 0080). Mutations go through graphql and run once."""
+    at most READ_ATTEMPTS times (record 0080). Mutations go through graphql and run once.
+    A deadline ends a running answer too; started only stops the next attempt."""
     for attempt in range(1, READ_ATTEMPTS + 1):
         try:
-            return graphql(env, query, variables)
+            with read_in_time(deadline):
+                return graphql(env, query, variables, deadline=deadline)
+        except ReadTimeOverError:
+            raise
         except RefusedError as err:
             if not transient(err):
                 raise
@@ -2892,6 +2908,8 @@ def _maintainer_unanswered(pr_author, detail, unanswered, right):
             continue
         try:
             granted = right(candidate)
+        except ReadTimeOverError:
+            raise
         except RefusedError as err:
             raise RefusedError(f"cannot read the right of {candidate}: {err}") from err
         if granted:
@@ -2982,6 +3000,8 @@ def _unanswered_body_hold(pull, detail, right):
     if unanswered and is_bot(pull) and right is not None:
         try:
             unanswered = _maintainer_unanswered(pr_author, detail, unanswered, right)
+        except ReadTimeOverError:
+            raise
         except RefusedError as err:
             return f"{REVIEW_BODY}{err}"[:200]
     if not unanswered:
@@ -2996,22 +3016,23 @@ def _unanswered_body_hold(pull, detail, right):
     return reason
 
 
-def pull_review_bodies(env, number, started=None):
+def pull_review_bodies(env, number, deadline=None):
     """The reviews, issue comments, and commits of one pull request for body-hold checks."""
     owner, name = env["GITHUB_REPOSITORY"].split("/", 1)
     asked = {"owner": owner, "name": name, "number": number}
-    data = read_graphql(env, REVIEW_BODIES, asked, started=started)
+    data = read_graphql(env, REVIEW_BODIES, asked, deadline=deadline)
     return (data.get("repository") or {}).get("pullRequest")
 
 
-def collaborator_right(env, login):
+def collaborator_right(env, login, deadline=None):
     """Whether the collaborator has write or admin permission; a missing user does not."""
     user = urllib.parse.quote(login, safe="")
     url = (
         f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/collaborators/{user}/permission"
     )
     try:
-        answer = call(url, env["TRAIN_TOKEN"], "GET")
+        with read_in_time(deadline):
+            answer = call(url, env["TRAIN_TOKEN"], "GET", deadline=deadline)
     except RefusedError as err:
         if "HTTP 404" in str(err):
             return False
@@ -3023,9 +3044,11 @@ def read_review_hold(env, pull, review_bots=frozenset(), started=None):
     """The review-body hold of one pull request, or None; a failed read holds it.
 
     A read that the end of its time cut raises: the pull request was not reached.
+    The reads of rights end at the same time.
     """
+    deadline = None if started is None else started + SWEEP_SECONDS
     try:
-        detail = pull_review_bodies(env, pull["number"], started)
+        detail = pull_review_bodies(env, pull["number"], deadline)
     except ReadTimeOverError:
         raise
     except RefusedError as err:
@@ -3033,7 +3056,10 @@ def read_review_hold(env, pull, review_bots=frozenset(), started=None):
     if not detail:
         return f"{REVIEW_BODY}cannot read: the forge returned no pull request"
     return review_body_hold(
-        pull, detail, right=lambda login: collaborator_right(env, login), review_bots=review_bots
+        pull,
+        detail,
+        right=lambda login: collaborator_right(env, login, deadline),
+        review_bots=review_bots,
     )
 
 
@@ -3063,7 +3089,7 @@ def review_read_picks(env, eligible):
 
 
 def review_reads_started(sweep_started):
-    """A start from which over_budget ends the review reads of one repository.
+    """A start from which SWEEP_SECONDS end the review reads of one repository.
 
     They end after REVIEW_READ_SECONDS, or with the sweep when that is earlier.
     """

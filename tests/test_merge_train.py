@@ -3651,7 +3651,7 @@ def test_pull_met_on_two_pages_keeps_both_rows(tmp_path, monkeypatch, count, sta
     pages[0]["pullRequests"]["pageInfo"] = {"hasNextPage": True, "endCursor": "A"}
     rows = [node for page in pages for node in page["pullRequests"]["nodes"]]
     answers = iter(pages)
-    monkeypatch.setattr(mod, "graphql", lambda *_: {"repository": next(answers)})
+    monkeypatch.setattr(mod, "graphql", lambda *_, **_kw: {"repository": next(answers)})
     reader = mod.PullPageReader(mod.time.monotonic())
     fetched = mod.fetch({"GITHUB_REPOSITORY": "fleet/app"}, {}, reader)
     assert repr(fetched["pullRequests"]["nodes"]) == repr(rows)
@@ -3756,7 +3756,7 @@ def test_last_pull_page_ignores_cursor(tmp_path, monkeypatch, cursor):
     mod = load_train(tmp_path, monkeypatch)
     repo = repository(pull(1, "CLEAN"))
     repo["pullRequests"]["pageInfo"]["endCursor"] = cursor
-    monkeypatch.setattr(mod, "graphql", lambda *_: {"repository": repo})
+    monkeypatch.setattr(mod, "graphql", lambda *_, **_kw: {"repository": repo})
     reader = mod.PullPageReader(mod.time.monotonic())
     fetched = mod.fetch({"GITHUB_REPOSITORY": "fleet/app"}, {}, reader)
     assert [node["number"] for node in fetched["pullRequests"]["nodes"]] == [1]
@@ -3766,7 +3766,7 @@ def test_unknown_merge_state_name_is_served(tmp_path, monkeypatch):
     """A state name the forge may add later passes the page check."""
     mod = load_train(tmp_path, monkeypatch)
     repo = repository(pull(1, "NEW_STATE"))
-    monkeypatch.setattr(mod, "graphql", lambda *_: {"repository": repo})
+    monkeypatch.setattr(mod, "graphql", lambda *_, **_kw: {"repository": repo})
     reader = mod.PullPageReader(mod.time.monotonic())
     fetched = mod.fetch({"GITHUB_REPOSITORY": "fleet/app"}, {}, reader)
     assert [node["number"] for node in fetched["pullRequests"]["nodes"]] == [1]
@@ -4124,10 +4124,10 @@ tick = 0.0
 request = graphql
 READ_BACKOFF_SECONDS = 2
 
-def timed_graphql(env, query, variables):
+def timed_graphql(env, query, variables, **limits):
     global tick
     try:
-        return request(env, query, variables)
+        return request(env, query, variables, **limits)
     finally:
         if variables.get("first") == PULL_PAGE // 2:
             tick = SWEEP_SECONDS - 1
@@ -14495,6 +14495,16 @@ def test_a_refused_known_hold_does_not_stop_the_review_reads(tmp_path, monkeypat
     assert notes[3] == "disarmed: review body: finding"
 
 
+def test_a_dry_run_writes_no_known_hold(tmp_path, monkeypatch):
+    """What a label holds is reported; its auto-merge stays as it is."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, notes, phase = _read_phase(merge_train, monkeypatch, held=(3,))
+    rows[0][0]["labels"] = {"totalCount": 1, "nodes": [{"name": "hold"}]}
+    phase(live=False)
+    assert {kind for kind, _ in events} == {"read"}
+    assert not any(note.startswith(("disarmed: ", "dequeued: ")) for note in notes.values())
+
+
 def test_a_refused_dequeue_does_not_stop_the_other_holds(tmp_path, monkeypatch):
     """The entry stays in the queue and in the report; the pull requests after it are tried."""
     merge_train = load_train(tmp_path, monkeypatch)
@@ -14554,23 +14564,125 @@ def test_a_read_that_its_time_cut_keeps_auto_merge(tmp_path, monkeypatch):
     assert all(listed["autoMergeRequest"] for listed, _ in rows)
 
 
-def test_a_slow_review_read_is_not_repeated_after_the_time(tmp_path, monkeypatch):
-    """The time also ends the repeats of one read."""
+def _slow_reviews(merge_train, monkeypatch, *, slow="", refuse=None):
+    """A forge with one finding answered by a maintainer; one answer takes a second per byte.
+
+    slow is the end of the address that answers slowly. Returns the clock, the requests in
+    order and the environment.
+    """
+    clock, opened = _FakeClock(start=5000.0), []
+    detail = _detail(
+        reviews=[_bot_review(1701, "coderabbitai", "Nitpick comments: 1")],
+        comments=[_maintainer_answer()],
+    )
+
+    class Opener:
+        """An opener that serves the review query and the rights of one login."""
+
+        def open(self, request, timeout=None):
+            """Record the kind of read, then answer or fail."""
+            opened.append(request.full_url.rsplit("/", 1)[1])
+            if refuse is not None:
+                raise merge_train.urllib.error.HTTPError(
+                    request.full_url, refuse, "refused", {}, io.BytesIO(b"no")
+                )
+            answer = {"permission": "write"}
+            if opened[-1] == "graphql":
+                answer = {"data": {"repository": {"pullRequest": detail}}}
+            pace = clock if opened[-1] == slow else _FakeClock()
+            return _TrickledAnswer(pace, json.dumps(answer).encode())
+
+    monkeypatch.setattr(merge_train, "time", clock)
+    monkeypatch.setattr(merge_train.urllib.request, "build_opener", lambda *_: Opener())
+    env = {
+        "GITHUB_REPOSITORY": "acme/widgets",
+        "GITHUB_API_URL": "http://127.0.0.1",
+        "GITHUB_GRAPHQL_URL": "http://127.0.0.1/graphql",
+        "TRAIN_TOKEN": "tok",
+    }
+    return clock, opened, env
+
+
+APP_AUTHOR = {"login": "vmafx-release-bot", "__typename": "Bot"}
+
+
+@pytest.mark.parametrize(
+    ("slow", "reads"),
+    [("graphql", ["graphql"]), ("permission", ["graphql", "permission"])],
+)
+def test_a_slow_answer_ends_with_the_time_of_the_review_reads(tmp_path, monkeypatch, slow, reads):
+    """The time also cuts an answer that keeps arriving, for the reviews and for the rights."""
     merge_train = load_train(tmp_path, monkeypatch)
-    calls = []
+    clock, opened, env = _slow_reviews(merge_train, monkeypatch, slow=slow)
+    started = clock.now + 10 - merge_train.SWEEP_SECONDS
+    listed = pull(1, "CLEAN", author=APP_AUTHOR)
+    with pytest.raises(merge_train.ReadTimeOverError, match="read deadline reached"):
+        merge_train.read_review_hold(env, listed, frozenset(), started)
+    assert opened == reads
+    assert clock.now == 5010.0
+    assert clock.sleeps == []
 
-    def cut(*_args):
-        calls.append(1)
-        raise merge_train.RefusedError("HTTP 502")
 
-    monkeypatch.setattr(merge_train, "graphql", cut)
-    monkeypatch.setattr(merge_train.time, "sleep", lambda _seconds: None)
-    monkeypatch.setattr(merge_train, "transient", lambda _err: True)
-    monkeypatch.setattr(merge_train, "over_budget", lambda started: started == 7)
-    env = {"GITHUB_REPOSITORY": "acme/widgets"}
-    with pytest.raises(merge_train.ReadTimeOverError):
-        merge_train.read_review_hold(env, pull(1, "CLEAN"), frozenset(), 7)
-    assert len(calls) == 1
+@pytest.mark.parametrize("slow", ["graphql", "permission"])
+def test_a_slow_answer_without_a_limit_is_read_to_its_end(tmp_path, monkeypatch, slow):
+    """The read just before a landing has no time of its own."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    clock, opened, env = _slow_reviews(merge_train, monkeypatch, slow=slow)
+    assert merge_train.read_review_hold(env, pull(1, "CLEAN", author=APP_AUTHOR)) is None
+    assert opened == ["graphql", "permission"]
+    assert clock.now > 5010.0
+
+
+@pytest.mark.parametrize("slow", ["graphql", "permission"])
+def test_a_slow_answer_leaves_auto_merge_on_and_ends_the_reads(tmp_path, monkeypatch, slow):
+    """The pull request counts as not reached: no write, and no read of the next one."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    clock, opened, env = _slow_reviews(merge_train, monkeypatch, slow=slow)
+    monkeypatch.setattr(merge_train, "disarm", lambda *_: pytest.fail("a write"))
+    armed = {"enabledAt": OLD}
+    picks = [pull(n, "CLEAN", author=APP_AUTHOR, autoMergeRequest=armed) for n in (1, 2)]
+    conf = {"sweep_started": clock.now + 10 - merge_train.SWEEP_SECONDS}
+    notes, refused = {}, []
+    assert merge_train.read_review_holds(env, conf, picks, notes, refused) == {}
+    assert (notes, refused) == ({}, [])
+    assert opened.count("graphql") == 1
+    assert clock.now == 5010.0
+
+
+@pytest.mark.parametrize(
+    ("left", "attempts", "over"), [(5.0, 1, True), (5.5, 2, True), (100.0, 3, False)]
+)
+def test_a_failed_review_read_is_repeated_only_in_time(tmp_path, monkeypatch, left, attempts, over):
+    """No wait of five seconds starts that would end at or after the deadline."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    clock, opened, env = _slow_reviews(merge_train, monkeypatch, refuse=502)
+    started = clock.now + left - merge_train.SWEEP_SECONDS
+    listed = pull(1, "CLEAN", author=APP_AUTHOR)
+    if over:
+        with pytest.raises(merge_train.ReadTimeOverError, match="HTTP 502"):
+            merge_train.read_review_hold(env, listed, frozenset(), started)
+    else:
+        hold = merge_train.read_review_hold(env, listed, frozenset(), started)
+        assert hold.startswith("review body: cannot read: ")
+    assert opened == ["graphql"] * attempts
+    assert clock.sleeps == [merge_train.READ_BACKOFF_SECONDS] * (attempts - 1)
+
+
+def test_a_spent_time_starts_no_read_of_rights(tmp_path, monkeypatch):
+    """At the deadline no request goes out; the answer stays unread, not refused."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    clock, opened, env = _slow_reviews(merge_train, monkeypatch)
+    with pytest.raises(merge_train.ReadTimeOverError, match="read deadline spent"):
+        merge_train.collaborator_right(env, "maintainer", clock.now)
+    assert opened == []
+
+
+def test_a_missing_collaborator_is_an_answer_even_at_the_end_of_the_time(tmp_path, monkeypatch):
+    """HTTP 404 is complete: the login has no right, however little time is left."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    clock, opened, env = _slow_reviews(merge_train, monkeypatch, refuse=404)
+    assert merge_train.collaborator_right(env, "maintainer", clock.now + 1) is False
+    assert opened == ["permission"]
 
 
 def test_a_known_hold_leaves_auto_merge_before_any_review_is_read(tmp_path, monkeypatch):

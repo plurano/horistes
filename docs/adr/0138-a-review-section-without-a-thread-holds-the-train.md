@@ -71,11 +71,13 @@ from a review turns it off before the next review is read. What makes a held
 update a draft still runs after the reads.
 
 These reads end for one repository after `REVIEW_READ_SECONDS` (300), or with the
-sweep when that is earlier. A query that is running may end later, with the
-lookups of rights for that one pull request; the query is not repeated. What was
-not reached is held for this run and keeps its auto-merge, as in a repository that
-the sweep did not reach. The one read just before a landing is separate and has
-no such limit.
+sweep when that is earlier. The same end applies to an answer that is still
+arriving, and to the lookups of rights. The clock is checked between the pieces of
+an answer, and a single wait for the forge is never longer than the time that was
+left when its request began. A pull request whose read was cut counts as not
+reached. What was not reached is held for this run and keeps its auto-merge, as in
+a repository that the sweep did not reach. The one read just before a landing is
+separate and has no such limit.
 
 ## Consequences
 
