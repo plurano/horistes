@@ -29,9 +29,9 @@ on:
 permissions: {}
 
 env:
-  OSV_SCANNER_VERSION: "v2.8.0"
+  OSV_SCANNER_VERSION: "v2.8.1"
   # SHA-256 of osv-scanner_linux_amd64, from the release's checksum file.
-  OSV_SCANNER_SHA256: "8ef2f8645e489d8801cfa658c6e7baca2a51e8972170a09e80bedd4ccb768494"
+  OSV_SCANNER_SHA256: "57f5f728d1d2e5fe74c38e9e900d3ce707316b206360cfc3a798eb997d183b1f"
 
 jobs:
   scan:
