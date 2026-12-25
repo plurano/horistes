@@ -23,7 +23,8 @@ import forge
 
 OWN = "Own GitHub releases "
 FORKS = "Forks of outside projects "
-OWNERS = re.compile(r"/\^\(([a-z0-9-]+(?:\|[a-z0-9-]+)*)\)\\//i")
+OWNERS_START, OWNERS_END = "/^(", ")\\//i"
+OWNER = re.compile(r"[a-z0-9-]+")
 FORMS = ("{}", "github.com/{}", "ghcr.io/{}")
 MAX_OWNERS = 50
 
@@ -39,10 +40,12 @@ def names(preset: dict, start: str) -> list[str]:
 
 def own_organisations(preset: dict) -> list[str]:
     """The organisations whose releases skip the waiting time."""
-    match = OWNERS.fullmatch(names(preset, OWN)[0])
-    if match is None:
+    pattern = names(preset, OWN)[0]
+    listed = pattern.removeprefix(OWNERS_START).removesuffix(OWNERS_END)
+    owners = listed.split("|")
+    plain = pattern == f"{OWNERS_START}{listed}{OWNERS_END}"
+    if not plain or not all(OWNER.fullmatch(owner) for owner in owners):
         raise ValueError(f"the rule '{OWN}...' is no plain list of organisations")
-    owners = match[1].split("|")
     if len(owners) > MAX_OWNERS:
         raise ValueError(f"more than {MAX_OWNERS} organisations")
     return owners

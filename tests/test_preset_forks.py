@@ -136,6 +136,19 @@ def test_an_unreadable_rule_is_refused(run, start, names):
     assert "the rule" in err or "no rule" in err
 
 
+@pytest.mark.parametrize(
+    "pattern",
+    ["/^(a|)\\//i", "/^()\\//i", "/^(a|B)\\//i", "/^(a|b.*)\\//i", "(a)\\//i", "/^(a)/i", "/^(a"],
+    ids=["empty-name", "no-name", "capital", "wildcard", "no-start", "no-slash", "no-end"],
+)
+def test_a_rule_without_a_plain_list_of_organisations_is_refused(run, pattern):
+    code, out, err, asked = run(
+        preset=without(PRESET, preset_forks.OWN, matchPackageNames=[pattern])
+    )
+    assert (code, out, asked) == (2, "", [])
+    assert "is no plain list of organisations" in err
+
+
 def test_a_broken_expression_is_refused(run):
     code, out, err, _ = run(preset=without(PRESET, preset_forks.FORKS, matchPackageNames=["/(/i"]))
     assert (code, out) == (2, "")
