@@ -12,8 +12,9 @@ The sign-off is read here too, on a person's machine and on a pull request. A
 merge queue or push run judges the squash commit the forge wrote, and the forge
 may add a co-author line to it. The required `Sign-off` check judged every
 commit of that pull request before, so these two runs pass over the range test
-(ADR-0107). A message without a `Signed-off-by` trailer is refused. The sign-off must name the author's email; names may
-differ because the forge writes the account name on squash commits. A merge
+(ADR-0107). A message without a `Signed-off-by` trailer is refused. The
+sign-off must name the author's email; names may differ because the forge
+writes the account name on squash commits. A merge
 commit without a sign-off passes only when its tree is the clean merge of its
 two parents (it adds no content of its own: the forge's test merge of a pull
 request, an update-branch merge); a merge that carries a sign-off is checked
