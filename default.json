@@ -1,7 +1,7 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "description": [
-    "Defaults for every repository of the family: the recommended base, a sign-off line on the commits of the bot, non-major updates in one batch per manager, proposed at any time (pin updates on the same batch branch), major updates in their own proposals, vulnerability fixes and own releases in their own immediate proposals, three days of waiting after a release except for a fix of a known vulnerability, which carries the label security for the merge train and is rebased as soon as it falls behind and, for a Go module, may move the required version itself because go.mod holds no locked version, no edit mark for the generated-file commits of the merge-train app, the bot merges minor, patch, pin and digest updates once every check on the head is green and the release age is met, major updates and lock file refreshes are never merged by the bot, go mod tidy after a Go module update, updates to tool versions paired with archive checksums, the commit a workflow pins the Praetor engine by, no proposal for other engine packages or for the development container files the engine writes, no proposal for the machine a job runs on, and no lookup at a registry name reserved for examples; own releases of the family's organisations wait for no release age; digest updates of container images wait for no release age, and those of outside images are proposed in their own batch, which the bot does not merge; forks of outside projects keep three days.",
+    "Defaults for every repository of the family: the recommended base, a sign-off line on the commits of the bot, non-major updates in one batch per manager, proposed at any time (pin and digest updates in a batch of their own), major updates in their own proposals, vulnerability fixes and own releases in their own immediate proposals, three days of waiting after a release except for a fix of a known vulnerability, which carries the label security for the merge train and is rebased as soon as it falls behind and, for a Go module, may move the required version itself because go.mod holds no locked version, no edit mark for the generated-file commits of the merge-train app, the bot merges minor and patch updates, digest updates of Go modules, and pin and digest updates of own releases once every check on the head is green and the release age is met, other pin and digest updates carry no release date and are not merged by the bot, major updates and lock file refreshes are never merged by the bot, go mod tidy after a Go module update, updates to tool versions paired with archive checksums, the commit a workflow pins the Praetor engine by, no proposal for other engine packages or for the development container files the engine writes, no proposal for the machine a job runs on, and no lookup at a registry name reserved for examples; own releases of the family's organisations wait for no release age; digest updates of container images wait for no release age, and those of outside images are proposed in their own batch, which the bot does not merge; forks of outside projects keep three days.",
     "The PR header carries the repository template's description and verification checklist, with every box unticked; CI runs the required checks."
   ],
   "extends": [
@@ -146,7 +146,7 @@
       "enabled": false
     },
     {
-      "description": "Non-major updates share one batch per manager, are proposed at any time and are merged by the bot on green checks; a major update stays its own proposal; pin updates share their manager's batch branch; a repository rule that names its own group keeps its own branch (a templated group name needs its own groupSlug).",
+      "description": "Non-major updates share one batch per manager, are proposed at any time and are merged by the bot on green checks; a major update stays its own proposal; a repository rule that names its own group keeps its own branch (a templated group name needs its own groupSlug).",
       "matchUpdateTypes": [
         "minor",
         "patch",
@@ -157,6 +157,55 @@
       "groupName": "{{manager}} non-major",
       "groupSlug": "{{{groupName}}}",
       "automerge": true
+    },
+    {
+      "description": "Digest and pin updates carry no release date, so their release age never counts as met. Outside Go modules, whose digests are dated, the bot does not merge them and they get their own batch: one of them would hold back a whole batch.",
+      "matchDatasources": [
+        "!go"
+      ],
+      "matchUpdateTypes": [
+        "digest",
+        "pin",
+        "pinDigest"
+      ],
+      "automerge": false,
+      "groupName": "{{manager}} pins and digests",
+      "groupSlug": "{{{groupName}}}"
+    },
+    {
+      "description": "Digest and pin updates of own releases wait for no release age, so the bot merges them.",
+      "matchDatasources": [
+        "github-tags",
+        "github-releases",
+        "github-digest",
+        "github-release-attachments",
+        "docker",
+        "npm"
+      ],
+      "matchUpdateTypes": [
+        "digest",
+        "pin",
+        "pinDigest"
+      ],
+      "matchPackageNames": [
+        "/^(ghcr\\.io\\/|@)?(lusoris|cordanallm|golusoris|vmafx|tekmora|plurano|vidiko|jellysin|goph-arr)\\//i"
+      ],
+      "automerge": true
+    },
+    {
+      "description": "Forks of outside projects keep the release age, so the bot does not merge their undated digest and pin updates.",
+      "matchDatasources": [
+        "!go"
+      ],
+      "matchUpdateTypes": [
+        "digest",
+        "pin",
+        "pinDigest"
+      ],
+      "matchPackageNames": [
+        "/^(github\\.com\\/|ghcr\\.io\\/)?(lusoris\\/(llama-swap|controller-tools|hindsight|vulkan-validationlayers|helm-charts|paperclip|model_server|paperclip-aperture)|vmafx\\/netflix-vmaf-contributions)(\\/|$)/i"
+      ],
+      "automerge": false
     },
     {
       "description": "Own GitHub releases wait for no release age and stay their own proposals at any time.",

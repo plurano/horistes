@@ -36,9 +36,15 @@ required checks pass.
 
 ## Decision
 
-- The package rule for `minor`, `patch`, `digest`, `pin` and `pinDigest` sets
-  `automerge: true`. This covers own releases and vulnerability fixes of these
-  types.
+- The bot merges `minor` and `patch` updates. This covers own releases and
+  vulnerability fixes of these types.
+- The bot merges `digest`, `pin` and `pinDigest` updates only where they can
+  turn green: digests of Go modules, which carry a date, and own releases,
+  which wait for no age. All others carry no date. Renovate then reports
+  `renovate/stability-days` as pending for good, and one such update holds back
+  its whole batch. They stay proposals in a batch of their own per manager,
+  `{{manager}} pins and digests`. The merge train lands them three days after
+  the pull request opened.
 - The top-level `automerge` stays `false`. Major updates, replacements,
   rollbacks and lock file refreshes stay proposals, also when they fix a
   vulnerability.
@@ -67,6 +73,8 @@ required checks pass.
   The status exists only on pull requests of the bot, so every other pull
   request would wait for it forever.
 - **Merge outside image digests as well.** Needs an age for a digest first.
+- **Accept updates without a date (`minimumReleaseAgeBehaviour:
+  timestamp-optional`).** A tag moved minutes earlier would then merge at once.
 - **Put `automerge` into `vulnerabilityAlerts`.** Renovate forces that block
   onto every fix, so a major fix would merge as well.
 
@@ -74,6 +82,8 @@ required checks pass.
 
 - **Positive**: a non-major update whose age is met and whose checks are green
   merges without a person or the merge train.
+- **Negative**: in a repository without the merge train, a person merges the
+  undated pin and digest updates.
 - **Negative**: a merge waits for the next run of the bot instead of following
   the last check at once.
 - **Negative**: Renovate waits for optional checks too, so one that never
@@ -86,14 +96,15 @@ required checks pass.
   reads a branch without checks as pending.
 
 `merge_problems` in [`tests/test_update_bot.py`](../../tests/test_update_bot.py)
-holds the merge decision for each type of update and refuses each setting that
-would merge too early.
+holds the merge decision for each type of update. It refuses each setting that
+would merge too early, a merge that could never happen, and a batch that mixes
+updates the bot merges with updates it does not.
 
 ## Revisit trigger
 
 Reconsider `platformAutomerge` when Renovate opens no pull request while
-`renovate/stability-days` is pending. Reconsider outside image digests when
-Renovate dates a digest by its own push.
+`renovate/stability-days` is pending. Reconsider undated pin and digest updates
+when Renovate dates a digest by its own push.
 
 ## References
 

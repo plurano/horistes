@@ -37,7 +37,7 @@ stops writing its copy for repositories that extend this preset.
   that repository.
 - [ADR-0132](0132-the-engine-pin-skips-the-waiting-time.md) applies to the
   pin: it waits for no release age and stays its own proposal.
-- The bot does not merge the pin, unlike other digest updates
+- The bot does not merge the pin, although it waits for no release age
   ([ADR-0140](0140-the-bot-merges-non-major-updates-after-their-age.md)). The
   pin alone does not renew the files the engine writes, and in some
   repositories no check runs the pinned engine. The checks then stay green
