@@ -5,7 +5,7 @@ SPDX-License-Identifier: EUPL-1.2
 
 # ADR-0127: Non-major batches carry no schedule
 
-- **Status**: Accepted (amends [ADR-0099](0099-non-major-updates-wait-for-a-weekly-batch-per-manager.md))
+- **Status**: Accepted (amends [ADR-0099](0099-non-major-updates-wait-for-a-weekly-batch-per-manager.md)). Superseded in part by [ADR-0140](0140-the-bot-merges-non-major-updates-after-their-age.md): pin and digest updates have a batch of their own.
 - **Date**: 2026-12-20
 - **Authors**: Lusoris
 
