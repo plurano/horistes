@@ -332,6 +332,8 @@ REGENERATION_REQUESTED_LABEL = "merge-train: regeneration requested"
 REVIEW_BODY = "review body: "
 # Pull requests whose review bodies one run reads in one repository (ADR-0070).
 REVIEW_READS = 10
+# Of these, the reads in serving order; the others change with each run (ADR-0138).
+REVIEW_FIRST = 5
 # advance arms at most one pull per sweep; a small allowance covers held candidates before it.
 ARMING_READS = 3
 # Distinct maintainer logins whose rights one pull request checks (ADR-0077).
@@ -427,7 +429,8 @@ _CODERABBIT_GROUPS = frozenset(
         "suggested fix",
     }
 )
-_IMAGE_LABEL = re.compile(r'alt="([^"]*)"')
+_IMAGE_LABEL = re.compile(r"""alt\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+))""", re.I | re.A)
+_SUMMARY_TAG = re.compile(r"<(/?)summary(?:\s[^<>]*)?>", re.I | re.A)
 _TAG = re.compile(r"<[^<>]*>")
 # The information sign U+2139 counts as a letter in Unicode.
 _LEADING_SIGNS = re.compile("[\\W_\u2139]*")
@@ -2620,15 +2623,17 @@ def _strip_html_comments(text):
 
 
 def _summaries(text):
-    """The content of each closed <summary> element, in one pass over the text."""
-    out, pos = [], 0
-    for _ in range(text.count("<summary>")):
-        start = text.find("<summary>", pos)
-        end = -1 if start < 0 else text.find("</summary>", start + 9)
-        if end < 0:
-            break
-        out.append(text[start + 9 : end])
-        pos = end + 10
+    """The content of each closed <summary> element, in one pass over the text.
+
+    The tag may have attributes and letters of any case.
+    """
+    out, start = [], None
+    for tag in _SUMMARY_TAG.finditer(text):
+        if start is None and not tag[1]:
+            start = tag.end()
+        elif start is not None and tag[1]:
+            out.append(text[start : tag.start()])
+            start = None
     return out
 
 
@@ -2695,7 +2700,11 @@ def _unknown_section(body):
         return True
     headings = {_heading(line) for line in lines} - {None}
     summaries = _summaries("\n".join(lines))
-    labels = {label.strip().lower() for text in summaries for label in _IMAGE_LABEL.findall(text)}
+    labels = {
+        (label[1] or label[2] or label[3] or "").strip().lower()
+        for text in summaries
+        for label in _IMAGE_LABEL.finditer(text)
+    }
     groups = {_group_title(text) for text in summaries}
     return not (
         headings <= _CODERABBIT_HEADINGS
@@ -2959,11 +2968,25 @@ def review_body_eligible(pull, reason, conf):
     return served and not is_bot_dependency(pull, conf)
 
 
+def review_read_picks(env, eligible):
+    """The pull requests whose review bodies this run reads, at most REVIEW_READS.
+
+    The first REVIEW_FIRST go in serving order. When more are eligible than one run
+    reads, the run's own number picks the others, so that held pull requests cannot
+    keep a later one unread in every run.
+    """
+    first, later = eligible[:REVIEW_FIRST], eligible[REVIEW_FIRST:PULL_LIMIT]
+    if len(eligible) > REVIEW_READS:
+        run = env["GITHUB_RUN_ID"]
+        later.sort(key=lambda pull: hashlib.sha256(f"{run} {pull['number']}".encode()).digest())
+    return first + later[: REVIEW_READS - REVIEW_FIRST]
+
+
 def hold_review_bodies(env, conf, rows):
     """Replace verdict reasons with review-body holds; read at most REVIEW_READS pull requests.
 
-    Reads go in serving order, security updates and the oldest first. An eligible pull
-    request past the bound is held unread and read in a later run.
+    review_read_picks chooses them. An eligible pull request that is not chosen is held
+    unread and read in a later run.
     """
     eligible = [
         pull
@@ -2972,10 +2995,10 @@ def hold_review_bodies(env, conf, rows):
     ]
     holds = {
         pull["number"]: read_review_hold(env, pull, conf.get("review_bots", frozenset()))
-        for pull in eligible[:REVIEW_READS]
+        for pull in review_read_picks(env, eligible)
     }
     conf["review_reads"] = len(holds)
-    unread = frozenset(pull["number"] for pull in eligible[REVIEW_READS:PULL_LIMIT])
+    unread = frozenset(pull["number"] for pull in eligible) - holds.keys()
     over = f"{REVIEW_BODY}not read: more than {REVIEW_READS} pull requests to read in one run"
     updated = []
     for pull, reason in rows[:PULL_LIMIT]:

@@ -49,13 +49,24 @@ findings there as a prompt. A fence that never closes makes the body a finding.
 The checks of [ADR-0070](0070-the-train-holds-on-unanswered-review-bodies.md)
 stay in place, and so does its way to answer a review.
 
+One run still reads the reviews of at most `REVIEW_READS` (10) pull requests in
+a repository. More held pull requests would now use up these reads in every run,
+and a later one would never be read. So only the first `REVIEW_FIRST` (5) go in
+serving order, security updates and the oldest first. When more than ten wait,
+the number of the workflow run picks the other five from the rest, a new choice
+in each run.
+
 ## Consequences
 
 - More pull requests wait for an answer. Of the 145 bodies above, the new rule
   holds the 46 and every body that the old rule held.
 - A section or group that CodeRabbit adds later holds pull requests until
   someone adds it to the list. That costs an answer, not a missed finding.
-- The rule reads Markdown headings that start with `#`, and `<summary>` elements.
+- With more than ten waiting pull requests, the sixth oldest and later ones can
+  stay unread for some runs. None of them has to wait for an older one to be
+  answered.
+- The rule reads Markdown headings that start with `#`, and closed `<summary>`
+  elements, also with attributes or in capitals.
   It does not see a section that is named only in bold, in a quote or in an HTML
   heading.
 - Failed pre-merge checks do not hold a pull request through the review body.
@@ -64,6 +75,9 @@ stay in place, and so does its way to answer a review.
 
 - A list of the sections with findings would miss the next new section in the
   same way.
+- A higher limit of reads would only move the point at which held pull requests
+  use all of them. Not counting held ones would leave the reads of a run without
+  a limit.
 - Holding on every CodeRabbit body would also ask for an answer to reviews
   whose findings all have threads.
 
@@ -72,6 +86,9 @@ stay in place, and so does its way to answer a review.
 [The merge train tests](../../tests/test_merge_train.py) check both directions:
 
 - `test_coderabbit_section_without_thread_is_a_finding` checks each section,
-  label and title above, unknown ones, code fences and Windows line endings.
+  label and title above, unknown ones, tag forms, code fences and Windows line
+  endings.
 - `test_planted_coderabbit_architecture_body_held_until_answered` checks that
   the pull request stays open until the author's answer names the review.
+- `test_held_pull_requests_do_not_keep_a_later_one_unread` holds every pull
+  request and checks that each one is read in some run, ten in each.

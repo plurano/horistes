@@ -2237,6 +2237,7 @@ TRAIN_DEFAULTS = {
     "TRAIN_SESSION_AUTHORS": "",
     "TRAIN_SESSION_HOLD_HOURS": "4",
     "TRAIN_READY_BATCH": "1",
+    "GITHUB_RUN_ID": "51000000001",
 }
 
 
@@ -13366,6 +13367,15 @@ EMOJI_LAYOUT = "**Actionable comments posted: 2**\n" + "".join(
         ("```text\nprompt\n" + ARCHITECTURE_SECTION, True),
         ("```inline```\n" + ARCHITECTURE_SECTION + "```\n", True),
         ("    ```\n" + ARCHITECTURE_SECTION + "    ```\n", True),
+        ("<SUMMARY>Outside diff</SUMMARY>\n", True),
+        ('<summary class="group">Outside diff</summary>\n', True),
+        ("<summary\nopen>Outside diff</summary >\n", True),
+        ('<summary title="a>b">Commits</summary>\n', True),
+        ("<summary><img alt='Nitpick'></summary>\n", True),
+        ("<summary><img ALT = Nitpick></summary>\n", True),
+        ('<Summary class="group">Commits</Summary>\n', False),
+        ("<summary><img alt='Major'></summary>\n", False),
+        ("<summary-list>Outside diff</summary-list>\n", False),
         (INLINE_SECTION + _coderabbit_group("Major") + _coderabbit_group("Minor"), False),
         ((INLINE_SECTION + _coderabbit_group("Trivial")).replace("\n", "\r\n"), False),
         ("## Actionable comments ##\n" + _coderabbit_group("Critical"), False),
@@ -13403,6 +13413,15 @@ EMOJI_LAYOUT = "**Actionable comments posted: 2**\n" + "".join(
         "unclosed-fence",
         "inline-code-is-no-fence",
         "indented-code-is-no-fence",
+        "summary-in-capitals",
+        "summary-with-an-attribute",
+        "summary-tag-over-two-lines",
+        "summary-attribute-holds-a-bracket",
+        "label-in-single-quotes",
+        "label-without-quotes",
+        "known-title-with-an-attribute",
+        "known-label-in-single-quotes",
+        "other-element-with-the-same-start",
         "inline-major-minor",
         "inline-crlf",
         "actionable-critical",
@@ -14068,18 +14087,67 @@ def test_unreadable_review_bodies_hold_that_pull_request_alone(tmp_path, unreada
 
 
 def test_review_body_reads_stop_at_the_bound_security_update_first(tmp_path):
-    """Ten reads a run, security update first; the pull request past the bound is held unread."""
+    """Ten reads a run, security update first; the pull request past the bound is held unread.
+
+    The run number of TRAIN_DEFAULTS picks five of the six pull requests after the first five.
+    """
     people = [pull(n, "CLEAN", author={"login": "person"}) for n in range(1, 11)]
     fix = pull(11, "CLEAN", headRefName="renovate/x-net", title="fix(deps): x/net [security]")
     forge = Forge(repository(*people, fix))
     done, summary = train(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
-    assert forge.review_body_calls == [11, *range(1, 10), 11], forge.review_body_calls
+    calls = forge.review_body_calls
+    assert calls[:5] == [11, 1, 2, 3, 4], calls
+    assert len(calls) == 11, calls
+    assert calls[-1] == 11, calls
     assert forge.writes == [landed(11)], forge.writes
+    unread = set(range(1, 12)) - set(calls)
+    assert len(unread) == 1, calls
     expected = (
-        "| #10 | CLEAN | review body: not read: more than 10 pull requests to read in one run |"
+        f"| #{unread.pop()} | CLEAN | "
+        "review body: not read: more than 10 pull requests to read in one run |"
     )
     assert expected in summary, summary
+
+
+def _read_by_run(merge_train, monkeypatch, count, run):
+    """The rows of one run over `count` clean pull requests of people, and the numbers it read."""
+    reads = []
+
+    def held(_env, pull, _bots):
+        reads.append(pull["number"])
+        return "review body: stand-in hold"
+
+    monkeypatch.setattr(merge_train, "read_review_hold", held)
+    rows = [(pull(n, "CLEAN", author={"login": "person"}), "land") for n in range(1, count + 1)]
+    conf = {"dependency": ("renovate/",), "security": frozenset({"security"})}
+    rows = merge_train.hold_review_bodies({"GITHUB_RUN_ID": str(run)}, conf, rows)
+    assert conf["review_reads"] == len(reads)
+    return rows, reads
+
+
+@pytest.mark.parametrize("count", [0, 1, 5, 6, 10])
+def test_review_reads_up_to_the_bound_go_in_serving_order(tmp_path, monkeypatch, count):
+    """While one run can read every pull request, it does, oldest first."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    rows, reads = _read_by_run(merge_train, monkeypatch, count, 7)
+    assert reads == list(range(1, count + 1))
+    assert [reason for _, reason in rows] == ["review body: stand-in hold"] * count
+
+
+@pytest.mark.parametrize("count", [11, 12, 30, 100])
+def test_held_pull_requests_do_not_keep_a_later_one_unread(tmp_path, monkeypatch, count):
+    """With every pull request held, each one is read in some run; a run reads ten."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    seen = set()
+    for run in range(51000000000, 51000000400, 2):
+        rows, reads = _read_by_run(merge_train, monkeypatch, count, run)
+        assert reads[:5] == [1, 2, 3, 4, 5]
+        assert len(reads) == len(set(reads)) == 10
+        unread = {pull["number"] for pull, reason in rows if ": not read: " in reason}
+        assert unread == set(range(1, count + 1)) - set(reads)
+        seen.update(reads)
+    assert seen == set(range(1, count + 1))
 
 
 def _maintainer_answer(login="maintainer", typename="User", review_id=1701, association=None):
