@@ -106,6 +106,13 @@ def _single_document(text: str) -> object:
         loader.dispose()
 
 
+def node_pairs(node: yaml.Node | None) -> dict[str, tuple[yaml.Node, yaml.Node]]:
+    """Key and value nodes of a mapping by key. The strict loader refuses a merge key."""
+    if not isinstance(node, yaml.MappingNode):
+        return {}
+    return {key.value: (key, value) for key, value in node.value}
+
+
 def loads(text: str, origin: object) -> dict:
     """Read strict YAML text, naming its origin in every diagnostic."""
     try:
