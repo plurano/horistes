@@ -13350,6 +13350,15 @@ EMOJI_LAYOUT = "**Actionable comments posted: 2**\n" + "".join(
 )
 
 
+def test_only_signs_outside_ascii_and_blanks_stand_before_a_review_title(tmp_path, monkeypatch):
+    """No ASCII sign, letter or digit is skipped, whatever pattern reads the start of a title."""
+    signs = load_train(tmp_path, monkeypatch)._LEADING_SIGNS
+    skipped = {chr(code) for code in range(0x20000) if signs.fullmatch(chr(code))}
+    assert {sign for sign in skipped if sign.isascii()} == {" "}
+    assert {sign for sign in skipped if sign.isalnum()} == {"\u2139"}
+    assert {"\u26a0", "\ufe0f", "\u200d", "\U0001f9f9", "\u00a0"} <= skipped
+
+
 @pytest.mark.parametrize(
     ("body", "expected"),
     [
@@ -13407,6 +13416,9 @@ EMOJI_LAYOUT = "**Actionable comments posted: 2**\n" + "".join(
         ("<summary>\n```\n<b>Outside diff</b>\n```\nCommits</summary>\n", True),
         ("<!-- a --> <!-- b -->\n<summary>Commits</summary>\n", False),
         ("```html\n<!-- a\n-->\n```\n", False),
+        ("```html\n<!-- Nitpick comments: 1 -->\n```\n", False),
+        ("```html\n<!-- [!CAUTION] -->\n```\n", False),
+        ("```html\nx\n```\n<img alt='<!--'>Nitpick comments (2)<img alt='-->'>\n", True),
         (
             '<summary><img a=b"c alt="></summary>">Outside diff<img alt="<summary>"></summary>\n',
             True,
@@ -13511,6 +13523,9 @@ EMOJI_LAYOUT = "**Actionable comments posted: 2**\n" + "".join(
         "summary-holds-a-fence",
         "comments-of-one-line",
         "comment-of-two-lines-in-a-fence",
+        "count-in-a-comment-in-a-fence",
+        "caution-in-a-comment-in-a-fence",
+        "count-between-comment-marks-after-a-fence",
         "image-quote-in-a-bare-value",
         "summary-quote-in-a-bare-value",
         "summary-quote-in-a-bare-value-beside-known-titles",
@@ -14297,6 +14312,27 @@ def test_an_armed_pull_request_is_read_before_the_run_picks_the_others(tmp_path,
         assert reads[:5] == [1, 2, 3, 4, 5]
         assert set(reads[5:7]) == {9, 30}
         assert len(reads) == 10
+
+
+@pytest.mark.parametrize(("count", "armed"), [(11, range(6, 11)), (30, range(6, 15))])
+def test_armed_pull_requests_leave_one_read_to_the_others(tmp_path, monkeypatch, count, armed):
+    """However many keep auto-merge on, one without it is read in each run, and each in some run."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    others, seen = set(range(1, count + 1)) - set(armed), set()
+    for run in range(51000000000, 51000000200):
+        _, reads = _read_by_run(merge_train, monkeypatch, count, run, armed=armed)
+        assert reads[:5] == [1, 2, 3, 4, 5]
+        assert len(set(reads[5:]) & set(armed)) == 4
+        assert len(set(reads[5:]) & others) == 1
+        seen.update(reads)
+    assert seen == set(range(1, count + 1))
+
+
+def test_only_armed_pull_requests_use_every_read(tmp_path, monkeypatch):
+    """With auto-merge on for all later ones, no read is left unused."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    _, reads = _read_by_run(merge_train, monkeypatch, 12, 51000000000, armed=range(6, 13))
+    assert len(set(reads)) == 10
 
 
 def test_another_attempt_of_a_run_reads_other_pull_requests(tmp_path, monkeypatch):

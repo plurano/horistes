@@ -45,7 +45,9 @@ an answer names the review. This includes `Architecture Findings`,
 `Minor comments`.
 
 Text inside a closed code fence does not count, because CodeRabbit repeats its
-findings there as a prompt. A fence that never closes makes the body a finding.
+findings there as a prompt. The one exception is a count or a caution mark
+outside HTML comments, which counts in a fence as well, as it did before. A
+fence that never closes makes the body a finding.
 The rule reads the body with its HTML comments. All 2,094 comments in the 280
 bodies have one line, and none has a heading, a `<summary>` or a fence.
 
@@ -57,8 +59,9 @@ a repository. More held pull requests would now use up these reads in every run,
 and a later one would never be read. So only the first `REVIEW_FIRST` (5) go in
 serving order, security updates and the oldest first. When more than ten wait,
 those with auto-merge on go next, because the train turns auto-merge off on a
-pull request it has not read. The number and the attempt of the workflow run pick
-the others of the ten from the rest, a new draw each time.
+pull request it has not read. They leave one of the ten reads to those without
+it, so they cannot keep them unread for as long as they wait. The number and the
+attempt of the workflow run pick among each kind, a new draw each time.
 
 ## Consequences
 
@@ -71,7 +74,7 @@ the others of the ten from the rest, a new draw each time.
   to be answered. There is no fixed longest wait: a counter that moves with each
   run would skip the same ones again where runs are cancelled in a steady rhythm.
 - A pull request with auto-merge on can lose it unread only when at least
-  five others with auto-merge on wait in that run, besides the first five.
+  four others with auto-merge on wait in that run, besides the first five.
 - The rule reads Markdown headings that start with `#`, and closed `<summary>`
   elements, also with attributes or in capitals. What can hide a section holds
   the pull request: a comment of several lines, a `<summary>` tag without its

@@ -442,7 +442,7 @@ _SUMMARY_START = re.compile(r"</?summary(?=[\s/>])", re.I | re.A)
 _TAG = re.compile(rf"</?[a-z][a-z0-9-]*{_TAG_ATTRIBUTES}/?>", re.I | re.A)
 # Emoji and blanks before a title. An ASCII sign stays in the title, because it can open a
 # comment, code or a link that hides the end of the <summary>. U+2139 is a letter in Unicode.
-_LEADING_SIGNS = re.compile("(?:[^\\w\x00-\x7f]|[ \u2139])*")
+_LEADING_SIGNS = re.compile(r"(?:(?=[^\x00-\x7f])\W|[ \u2139])*")
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _SOURCERY_MARKERS = re.compile(
     r"high level feedback|## Overall Comments|security issue|"
@@ -2749,8 +2749,13 @@ def _unknown_section(body):
 
 
 def _coderabbit_finding(body, posted):
-    """Whether a CodeRabbit review carries a finding, from its body without and with comments."""
-    for text in (body, posted):
+    """Whether a CodeRabbit review carries a finding, from its body without and with comments.
+
+    A comment in a closed code fence is an example. Lines that hide each other make the
+    section unknown.
+    """
+    shown = "\n".join(_outside_fences(posted) or ())
+    for text in (body, shown):
         if any(int(n) > 0 for n in _CODERABBIT_COUNTS.findall(text)) or "[!CAUTION]" in text:
             return True
     if _unknown_section(posted):
@@ -3009,20 +3014,19 @@ def review_read_picks(env, eligible):
     """The pull requests whose review bodies this run reads, at most REVIEW_READS.
 
     The first REVIEW_FIRST go in serving order. When more are eligible than one run
-    reads, the others with auto-merge on go next: unread, they would lose it. The run's
-    own number and attempt pick the rest, so that held pull requests cannot keep a later
-    one unread in every run.
+    reads, others with auto-merge on go next: unread, they would lose it. They leave one
+    read to those without it. The run's own number and attempt pick among each kind, so
+    that neither held nor armed pull requests can keep a later one unread in every run.
     """
     first, later = eligible[:REVIEW_FIRST], eligible[REVIEW_FIRST:PULL_LIMIT]
+    left = REVIEW_READS - REVIEW_FIRST
     if len(eligible) > REVIEW_READS:
         run = f"{env['GITHUB_RUN_ID']} {env['GITHUB_RUN_ATTEMPT']}"
-        later.sort(
-            key=lambda pull: (
-                not pull.get("autoMergeRequest"),
-                hashlib.sha256(f"{run} {pull['number']}".encode()).digest(),
-            )
-        )
-    return first + later[: REVIEW_READS - REVIEW_FIRST]
+        later.sort(key=lambda pull: hashlib.sha256(f"{run} {pull['number']}".encode()).digest())
+        armed = [pull for pull in later if pull.get("autoMergeRequest")]
+        others = [pull for pull in later if not pull.get("autoMergeRequest")]
+        later = armed[: left - 1] + others + armed[left - 1 :]
+    return first + later[:left]
 
 
 def hold_review_bodies(env, conf, rows):
