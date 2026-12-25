@@ -6,12 +6,12 @@
 # fails the gate on an entry without them and on an expired one.
 rules:
   # The forge's `$/` form for a call inside the repository: actionlint 1.7.12,
-  # the newest release, refuses it (upstream issues 711 and 732).
+  # the newest release, refuses it (upstream issue 711, pull request 732).
   self-repository:
     ignore:
       - ci.yml # expires 2027-04-23 category D: actionlint refuses the `$/` form
       - licence-check.yml # expires 2027-04-23 category D: actionlint refuses the `$/` form
       - osv-scan-check.yml # expires 2027-04-23 category D: actionlint refuses the `$/` form
       - scorecard-check.yml # expires 2027-04-23 category D: actionlint refuses the `$/` form
-      - secret-scan.yml # expires 2027-04-23 category D: the path is our checkout; `$/` names the caller
+      - secret-scan.yml # expires 2027-04-23 category D: actionlint refuses the `$/` form
       - sign-off-check.yml # expires 2027-04-23 category D: actionlint refuses the `$/` form
