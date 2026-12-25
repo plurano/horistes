@@ -437,6 +437,12 @@ class UnsignedBotError(RefusedError):
         self.note = note
 
 
+class UnreadLabelsError(RefusedError):
+    """A pull request whose labels were not read in full; an unread one may be a hold."""
+
+    note = HOLD_LABELS_INCOMPLETE
+
+
 class MergeInProgressError(RefusedError):
     """The forge answered that it is already merging the pull request."""
 
@@ -1281,10 +1287,13 @@ def dry_note_unsigned_dependencies(env, conf, repo, rows, notes):
 
 
 def signed_message(env, conf, pull):
-    """The headline and body for a signed pull request; raises when unsigned or invalid."""
+    """The headline and body for a signed pull request; raises when unsigned or invalid.
+
+    Every merge, queue entry and arming asks for them, so unread labels end here (record 0144).
+    """
     read_head, messages = pull_commits(env, pull["number"])
     try:
-        return squash_message(pull["title"], pull["number"], messages)
+        message = squash_message(pull["title"], pull["number"], messages)
     except NoSignOffError as err:
         if pull["headRefName"].startswith(conf["dependency"]):
             note = unsigned_update_note(env, conf, pull, read_head)
@@ -1294,6 +1303,9 @@ def signed_message(env, conf, pull):
         raise RefusedError(f"#{pull['number']}: {err}") from err
     except ValueError as err:
         raise RefusedError(f"#{pull['number']}: {err}") from err
+    if not labels_complete(pull):
+        raise UnreadLabelsError(f"#{pull['number']}: {HOLD_LABELS_INCOMPLETE}")
+    return message
 
 
 def commit_variables(env, conf, pull):
@@ -2012,7 +2024,10 @@ def apply_dependency_holds(env, rows, additions, removals, notes, conf=None, unr
             drafts.add(number)
         changes.setdefault(number, []).append(note)
     apply_hold_removals(env, removals, remaining, drafts, changes, conf)
-    notes.update({number: "; ".join(messages) for number, messages in changes.items()})
+    for number, messages in changes.items():
+        # The report keeps that the entry left the queue in this sweep.
+        left = [notes[number]] if notes.get(number, "").startswith("dequeued: ") else []
+        notes[number] = "; ".join(left + messages)
     conf = conf or {}
     # Only same-repository dependency branches are the train's: a hold label alone is not.
     held_drafts = [
@@ -2513,17 +2528,20 @@ def re_arm_after_review(env, conf, pull, notes):
     return f"re-armed #{pull['number']}"
 
 
+def label_hold(pull, conf):
+    """The hold label of a pull request as a reason, or that its labels were not fully read."""
+    label = min(label_names(pull) & (conf["hold"] | HOLD_LABELS), default=None)
+    if label is not None:
+        return f"labelled {label}"
+    return None if labels_complete(pull) else HOLD_LABELS_INCOMPLETE
+
+
 def auto_merge_hold(pull, reason, conf):
     """Return the auto-merge hold reason, including for an incomplete label read."""
     if needs_publication(pull, conf):
         return "the train verifies release evidence on the exact head before merging"
     cause = (reason if reason.startswith(REVIEW_BODY) else None) or required_status_hold(pull, conf)
-    if cause:
-        return cause
-    label = min(label_names(pull) & (conf["hold"] | HOLD_LABELS), default=None)
-    if label is not None:
-        return f"labelled {label}"
-    return None if labels_complete(pull) else HOLD_LABELS_INCOMPLETE
+    return cause or label_hold(pull, conf)
 
 
 def re_arm_drifted(env, conf, served, held, notes):
@@ -2554,15 +2572,16 @@ def re_arm_drifted(env, conf, served, held, notes):
 
 
 def disarm_red_scanning(env, rows, notes, conf):
-    """Disarm or dequeue a held pull request (decision records 0068, 0070, 0076 and 0122)."""
+    """Disarm or dequeue a held pull request (decision records 0068, 0070, 0076, 0122 and 0144)."""
     for pull, reason in rows:
         if pull.get("isInMergeQueue"):
             status_hold = required_status_hold(pull, conf)
             if needs_publication(pull, conf) and reason.startswith("dependency release "):
                 status_hold = reason
-            if status_hold:
+            queue_hold = status_hold or label_hold(pull, conf)
+            if queue_hold:
                 graphql(env, DEQUEUE, {"id": pull["id"]})
-                notes[pull["number"]] = f"dequeued: {status_hold}"
+                notes[pull["number"]] = f"dequeued: {queue_hold}"
         if not pull.get("autoMergeRequest"):
             continue
         cause = has_red_code_scanning(pull) or auto_merge_hold(pull, reason, conf)
@@ -2921,7 +2940,7 @@ def land_clean(env, conf, repo, served, notes):
                 return hold
             try:
                 done = notes[pull["number"]] = land(env, conf, pull, repo.get("mergeQueue"))
-            except UnsignedBotError as err:
+            except (UnsignedBotError, UnreadLabelsError) as err:
                 notes[pull["number"]] = err.note
                 continue
             return f"{done} #{pull['number']}"

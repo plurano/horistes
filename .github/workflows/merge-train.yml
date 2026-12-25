@@ -70,7 +70,9 @@
 #   (decision record 0039). Same repository only; an issue reopened after the
 #   merge stays open.
 # - An armed pull request with a label in `hold_labels` or a managed security
-#   or session hold label is disarmed (decision record 0122).
+#   or session hold label is disarmed (decision record 0122); an entry of the
+#   merge queue with one leaves the queue (decision record 0144). Labels the
+#   train could not read in full count as a hold for both, and for a landing.
 #
 # Left alone: drafts, superseded pull requests (label `superseded`, a body
 # that says "Superseded by #N", or another open pull request whose body says

@@ -14829,6 +14829,55 @@ def test_merge_queue_held_by_required_status(tmp_path):
     assert forge3.writes == []
 
 
+@pytest.mark.parametrize("label", ["hold", "do-not-merge"])
+def test_a_queued_pull_request_with_a_hold_label_leaves_the_queue(tmp_path, label):
+    """A hold label takes an entry out of the queue; the other entry stays."""
+    held = pull(1, "CLEAN", labels=(label,), isInMergeQueue=True)
+    other = pull(2, "CLEAN", labels=("enhancement",), isInMergeQueue=True)
+    forge = Forge(repository(held, other, queue=True))
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [dequeued(1)]
+    assert f"dequeued: labelled {label} |" in summary
+
+
+@pytest.mark.parametrize("label", ["merge-train: session hold", "merge-train: security hold"])
+def test_a_queued_pull_request_with_a_label_of_the_train_leaves_the_queue(tmp_path, label):
+    """The train takes its own label off again when nothing waits; the entry still leaves."""
+    forge = Forge(repository(pull(1, "CLEAN", labels=(label,), isInMergeQueue=True), queue=True))
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [dequeued(1), ("unlabel", 1, label)]
+    assert f"| dequeued: labelled {label}; released from the " in summary
+
+
+def test_a_queued_pull_request_with_unread_labels_leaves_the_queue(tmp_path):
+    """The hold label may be past the first page."""
+    entry = pull(1, "CLEAN", isInMergeQueue=True)
+    entry["labels"]["totalCount"] += 1
+    forge = Forge(repository(entry, queue=True))
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [dequeued(1)]
+    assert "dequeued: labels not fully read |" in summary
+
+
+@pytest.mark.parametrize("queue", [True, False], ids=["queue", "direct"])
+@pytest.mark.parametrize("missing", [0, 1], ids=["read", "unread"])
+def test_a_clean_pull_request_with_unread_labels_is_not_landed(tmp_path, missing, queue):
+    """The sweep after a dequeue must not queue the entry again; no direct landing either."""
+    waiting = pull(1, "CLEAN")
+    waiting["labels"]["totalCount"] += missing
+    forge = Forge(repository(waiting, pull(2, "CLEAN"), queue=queue))
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    landed = 2 if missing else 1
+    assert [write[:2] for write in forge.writes] == [
+        ("enqueue" if queue else "merge", f"PR_{landed}")
+    ]
+    assert ("| #1 | CLEAN | labels not fully read |" in summary) == bool(missing)
+
+
 def test_dependency_pull_held_by_required_status_commits_generated_files(tmp_path):
     """A candidate dependency pull request held by required status commits regenerated files."""
     head = f"{1:040x}"
