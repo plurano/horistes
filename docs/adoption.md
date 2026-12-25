@@ -227,7 +227,8 @@ moving tag such as `v0` to follow.
    commit on that line. No output means that the tag does not exist.
 3. Set `Commit` and `Version` in `context.toml` to the new values. In your
    Horistes checkout run `git fetch`, check out that commit, run `make tools`
-   and render the callers again. A new
+   and render the callers again, as [Caller templates](#caller-templates)
+   describes. A new
    render does not know the edits you made by hand, such as another branch name
    or your own list of requirements files. Compare each new file with the old
    one and carry those edits over. For a
@@ -260,6 +261,10 @@ If your caller is pinned to a commit from before 0.1.0, check these changes:
 - **Scorecard with `outside_hosts` left out or set to false.** The run now
   fails instead of passing without an analysis. Keep this caller in public repositories only
   ([ADR-0026](adr/0026-a-call-that-analyses-nothing-fails.md)).
+- **Workflow check.** The check now refuses a commit pin of an outside action
+  or workflow unless the comment behind it is exactly one tag or branch name.
+  A pin with no comment, or with more than one name, fails
+  ([ADR-0075](adr/0075-caller-pins-name-one-ref.md)).
 - **Sign-off.** A pull request now fails if a commit message has a trailer
   other than `Signed-off-by` or `Migration`, or a line that starts with
   `Co-authored-by:` or `Generated with`
