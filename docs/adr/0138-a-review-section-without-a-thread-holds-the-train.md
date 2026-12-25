@@ -75,9 +75,12 @@ the others of the ten from the rest, a new draw each time.
   elements, also with attributes or in capitals. What can hide a section holds
   the pull request: a comment of several lines, a `<summary>` tag without its
   partner, a comment or a code fence in a `<summary>`, and a tag in or of a
-  `<summary>` with `<` or `>` in an attribute.
+  `<summary>` with `<` or `>` in an attribute. Before the title of a `<summary>`
+  only tags, blanks, emoji and other signs outside ASCII are allowed. An ASCII
+  sign can open a comment, code or a link that hides the end of the `<summary>`.
 - Lines of three backticks or tildes count as a fence everywhere, also in raw
-  HTML, where Markdown would show the text between them.
+  HTML, where Markdown would show the text between them. A fence that opens
+  behind a list or quote mark is not seen.
 - The rule does not see a section that is named only in bold, in a quote or in
   an HTML heading.
 - Failed pre-merge checks do not hold a pull request through the review body.

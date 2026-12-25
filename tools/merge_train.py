@@ -440,8 +440,9 @@ _TAG_ATTRIBUTES = r"""(?:\s+[a-z_:][\w.:-]*(?:\s*=\s*(?:[^\s"'=<>`]+|"[^<>"]*"|'
 _SUMMARY_TAG = re.compile(rf"<(/?)summary{_TAG_ATTRIBUTES}>", re.I | re.A)
 _SUMMARY_START = re.compile(r"</?summary(?=[\s/>])", re.I | re.A)
 _TAG = re.compile(rf"</?[a-z][a-z0-9-]*{_TAG_ATTRIBUTES}/?>", re.I | re.A)
-# The information sign U+2139 counts as a letter in Unicode.
-_LEADING_SIGNS = re.compile("[\\W_\u2139]*")
+# Emoji and blanks before a title. An ASCII sign stays in the title, because it can open a
+# comment, code or a link that hides the end of the <summary>. U+2139 is a letter in Unicode.
+_LEADING_SIGNS = re.compile("(?:[^\\w\x00-\x7f]|[ \u2139])*")
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _SOURCERY_MARKERS = re.compile(
     r"high level feedback|## Overall Comments|security issue|"
@@ -2663,7 +2664,7 @@ def _fence_mark(line):
         return None
     rest = text.lstrip(mark)
     length = len(text) - len(rest)
-    return (mark, length, rest.strip()) if length >= 3 else None
+    return (mark, length, rest.strip(" \t")) if length >= 3 else None
 
 
 def _outside_fences(body):
@@ -2673,7 +2674,7 @@ def _outside_fences(body):
     can hide the start or the end of a fence.
     """
     out, opened = [], None
-    for line in body.split("\n"):
+    for line in body.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         mark = _fence_mark(line)
         if opened:
             if mark and mark[0] == opened[0] and mark[1] >= opened[1] and not mark[2]:
@@ -2710,7 +2711,8 @@ def _summary_labels(summary):
 def _group_title(summary):
     """The lower-case text of a <summary> without tags, leading signs, count and (Beta).
 
-    A tag that _TAG cannot read stays in the title, so no known title matches it.
+    A tag that _TAG cannot read and every other ASCII sign stay in the title, so no known
+    title matches.
     """
     text = " ".join(_TAG.sub(" ", summary).replace("&nbsp;", " ").split())
     title = text[_LEADING_SIGNS.match(text).end() :].lower().removesuffix(" (beta)")
@@ -2724,8 +2726,8 @@ def _unknown_section(body):
     request. The body still has its HTML comments, since a comment mark in an attribute
     hides nothing from a reader. What can hide a section holds the pull request too: a
     code fence that never closes, a comment of several lines, a <summary> tag without its
-    partner, and in a <summary> a comment, a code fence or a tag the train cannot read,
-    such as one with "<" or ">" in an attribute.
+    partner, and in a <summary> a comment, a code fence, an ASCII sign before the title or
+    a tag the train cannot read, such as one with "<" or ">" in an attribute.
     """
     lines = _outside_fences(body)
     if lines is None:
