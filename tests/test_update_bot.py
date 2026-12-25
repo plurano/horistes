@@ -396,20 +396,20 @@ BATCH_OWN = (
 )
 
 
-def undated(datasource: str, kind: str) -> bool:
-    """Whether Renovate sends this update without a release date.
+def undated(kind: str) -> bool:
+    """Whether Renovate can send this update without a release date.
 
-    Read in Renovate 45.51.1: `workers/repository/process/lookup` dates no digest and no pin; a
-    digest of a Go module takes the date of its pseudo-version.
+    Read in Renovate 45.51.1: `workers/repository/process/lookup` dates no pin and no digest,
+    except a Go module digest that a newer version on the module proxy stands for.
     """
-    return kind in ("digest", "pin", "pinDigest") and datasource != "go"
+    return kind in ("digest", "pin", "pinDigest")
 
 
 def outside_group(manager: str, source: str, kind: str) -> str:
     """Undated updates are not merged by the bot, so they leave the merged batch."""
     if source == "docker" and kind == "digest":
         return f"{manager} image digests"
-    return f"{manager} {'pins and digests' if undated(source, kind) else 'non-major'}"
+    return f"{manager} {'pins and digests' if undated(kind) else 'non-major'}"
 
 
 BATCH_CASES = (
@@ -695,7 +695,7 @@ MERGE_CASES = (
     ("minor", ("npm", "npm", "left-pad", "minor"), True, AGED),
     ("patch", ("npm", "npm", "left-pad", "patch"), True, AGED),
     ("action", ("github-actions", "github-tags", "actions/checkout", "minor"), True, AGED),
-    ("go-digest", ("gomod", "go", "golang.org/x/exp", "digest"), True, AGED),
+    ("go-digest", ("gomod", "go", "github.com/pkg/errors", "digest"), False, AGED),
     # Without a release date the age never counts as met, so the bot could never merge these.
     ("pin", ("npm", "npm", "left-pad", "pin"), False, AGED),
     ("digest", ("github-actions", "github-tags", "actions/checkout", "digest"), False, AGED),
@@ -706,9 +706,13 @@ MERGE_CASES = (
     ("fork-image", ("dockerfile", "docker", "ghcr.io/lusoris/llama-swap", "digest"), False, AGED),
     ("fork-digest", ("github-actions", "github-tags", "lusoris/llama-swap", "digest"), False, AGED),
     ("fork-minor", ("github-actions", "github-tags", "lusoris/llama-swap", "minor"), True, AGED),
-    ("fork-go", ("gomod", "go", "github.com/lusoris/llama-swap", "digest"), True, AGED),
+    ("fork-go", ("gomod", "go", "github.com/lusoris/llama-swap", "digest"), False, AGED),
     ("own-pin", ("npm", "npm", "@jellysin/pkg", "pin"), True, None),
     ("own-digest", ("github-actions", "github-tags", "plurano/horistes", "digest"), True, None),
+    ("own-go", ("gomod", "go", "github.com/plurano/x", "digest"), True, None),
+    ("own-image-pin", ("dockerfile", "docker", "ghcr.io/vmafx/img", "pinDigest"), True, None),
+    # The same name on Docker Hub is not an own image.
+    ("hub-image-pin", ("dockerfile", "docker", "plurano/x", "pinDigest"), False, AGED),
     ("own-image", ("dockerfile", "docker", "ghcr.io/vmafx/img", "digest"), True, None),
     # Green checks do not show that the repository was adopted again with the new engine.
     (
@@ -767,7 +771,7 @@ def blocked_merges(preset: dict) -> list[str]:
     for name, dependency, _, _ in MERGE_CASES:
         _, datasource, package, kind = dependency
         merged = merged_by_the_bot(preset, *dependency)
-        waits = undated(datasource, kind) and release_age(preset, datasource, package, kind)
+        waits = undated(kind) and release_age(preset, datasource, package, kind)
         if merged and waits:
             problems.append(f"{name} never dated")
         group, _ = batch(preset, *dependency)
@@ -1104,13 +1108,13 @@ def _rule(preset: dict, start: str) -> dict:
     return found
 
 
-UNDATED = ("pin", "digest", "pinDigest", "image-pin", "git-ref")
-UNDATED_FORKS = ("fork-image", "fork-digest")
+UNDATED = ("go-digest", "pin", "digest", "pinDigest", "image-pin", "git-ref", "hub-image-pin")
+UNDATED_FORKS = ("fork-image", "fork-digest", "fork-go")
 
 
 def _merge_undated(preset: dict) -> None:
     """The defect of the first version: these stay pending for good and block their batch."""
-    _rule(preset, "Digest and pin updates carry no")["automerge"] = True
+    _rule(preset, "Digest and pin updates mostly")["automerge"] = True
 
 
 def _merge_undated_forks(preset: dict) -> None:
@@ -1118,12 +1122,13 @@ def _merge_undated_forks(preset: dict) -> None:
 
 
 def _batch_undated(preset: dict) -> None:
-    rule = _rule(preset, "Digest and pin updates carry no")
+    rule = _rule(preset, "Digest and pin updates mostly")
     del rule["groupName"], rule["groupSlug"]
 
 
 def _hold_own_digests(preset: dict) -> None:
-    del _rule(preset, "Digest and pin updates of own")["automerge"]
+    del _rule(preset, "Digest and pin updates of own releases")["automerge"]
+    del _rule(preset, "Digest and pin updates of own container images")["automerge"]
 
 
 def _hold_own_images(preset: dict) -> None:
@@ -1150,7 +1155,7 @@ def _hold_own_images(preset: dict) -> None:
             [
                 f"{name} automerge"
                 for name, dependency, merged, _ in MERGE_CASES
-                if merged and not undated(dependency[1], dependency[3])
+                if merged and not undated(dependency[3])
             ],
         ),
         (_merge_majors, ["major automerge", "own-major automerge"]),
@@ -1169,7 +1174,16 @@ def _hold_own_images(preset: dict) -> None:
             _batch_undated,
             ["npm non-major mixed", "github-actions non-major mixed", "dockerfile non-major mixed"],
         ),
-        (_hold_own_digests, ["own-pin automerge", "own-digest automerge", "own-image automerge"]),
+        (
+            _hold_own_digests,
+            [
+                "own-pin automerge",
+                "own-digest automerge",
+                "own-go automerge",
+                "own-image-pin automerge",
+                "own-image automerge",
+            ],
+        ),
     ],
     ids=[
         "armed-on-the-forge",
@@ -2669,7 +2683,7 @@ def test_planted_batch_defect_is_refused(case, problems):
         case "c-majors-grouped":
             rules[1]["matchUpdateTypes"].append("major")
         case "d-own-group-inherited":
-            rules[5].pop("groupName")
+            _rule(planted, "Own GitHub releases").pop("groupName")
         case "e-batch-after-own":
             batch_rule = rules.pop(1)
             # Behind the last own-release rule, which is the npm one.
@@ -3003,8 +3017,10 @@ def test_planted_fork_rule_before_own_rules_leaves_fork_unheld():
 
 def test_planted_unanchored_own_rule_is_refused():
     planted = copy.deepcopy(PRESET)
-    patterns = planted["packageRules"][5]["matchPackageNames"]
-    planted["packageRules"][5]["matchPackageNames"] = [p.replace("/^", "/") for p in patterns]
+    patterns = _rule(planted, "Own GitHub releases")["matchPackageNames"]
+    _rule(planted, "Own GitHub releases")["matchPackageNames"] = [
+        p.replace("/^", "/") for p in patterns
+    ]
     problems = own_pattern_problems(planted)
     assert "github-tags:evilplurano/x" in problems
     assert release_age(planted, "github-tags", "evilplurano/x") is None

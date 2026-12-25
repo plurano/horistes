@@ -38,13 +38,15 @@ required checks pass.
 
 - The bot merges `minor` and `patch` updates. This covers own releases and
   vulnerability fixes of these types.
-- The bot merges `digest`, `pin` and `pinDigest` updates only where they can
-  turn green: digests of Go modules, which carry a date, and own releases,
-  which wait for no age. All others carry no date. Renovate then reports
-  `renovate/stability-days` as pending for good, and one such update holds back
-  its whole batch. They stay proposals in a batch of their own per manager,
-  `{{manager}} pins and digests`. The merge train lands them three days after
-  the pull request opened.
+- The bot merges `digest`, `pin` and `pinDigest` updates of own releases only,
+  because those wait for no age. For most others Renovate knows no release
+  date. It then reports `renovate/stability-days` as pending for good, and one
+  such update holds back its whole batch. They stay proposals in a batch of
+  their own per manager, `{{manager}} pins and digests`. The merge train lands
+  them three days after the pull request opened.
+- Digests of outside Go modules follow the same rule. Renovate dates one only
+  when the module proxy lists a newer version for it. A digest ahead of the
+  proxy, or past the last tag, has no date.
 - The top-level `automerge` stays `false`. Major updates, replacements,
   rollbacks and lock file refreshes stay proposals, also when they fix a
   vulnerability.
@@ -83,7 +85,10 @@ required checks pass.
 - **Positive**: a non-major update whose age is met and whose checks are green
   merges without a person or the merge train.
 - **Negative**: in a repository without the merge train, a person merges the
-  undated pin and digest updates.
+  pin and digest updates of outside projects.
+- **Negative**: Renovate knows no release date for images outside Docker Hub, so
+  it proposes their version updates only on request
+  ([ADR-0117](0117-undated-images-outside-docker-hub-keep-the-waiting-time.md)).
 - **Negative**: a merge waits for the next run of the bot instead of following
   the last check at once.
 - **Negative**: Renovate waits for optional checks too, so one that never
