@@ -70,9 +70,9 @@ the others of the ten from the rest, a new draw each time.
 - A pull request with auto-merge on can lose it unread only when at least
   five others with auto-merge on wait in that run, besides the first five.
 - The rule reads Markdown headings that start with `#`, and closed `<summary>`
-  elements, also with attributes or in capitals. A `<summary>` tag it cannot
-  read holds the pull request: one with `<` or `>` in an attribute, or one
-  without its partner.
+  elements, also with attributes or in capitals. What it cannot read holds the
+  pull request: a `<summary>` tag without its partner, and a tag in or of a
+  `<summary>` with `<` or `>` in an attribute.
   It does not see a section that is named only in bold, in a quote or in an HTML
   heading.
 - Failed pre-merge checks do not hold a pull request through the review body.

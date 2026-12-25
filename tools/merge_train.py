@@ -434,10 +434,12 @@ _CODERABBIT_GROUPS = frozenset(
 _ATTRIBUTE = re.compile(
     r"""(?<![^\s"'<>/=])([^\s"'<>/=]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+))""", re.A
 )
-# A bracket in an attribute's value or an odd quote makes the tag unreadable, never shorter.
-_SUMMARY_TAG = re.compile(r"""<(/?)summary(?:\s(?:[^<>"']|"[^<>"]*"|'[^<>']*')*)?>""", re.I | re.A)
+# The tag grammar of CommonMark, without "<" and ">" in a value. A tag that does not fit is
+# unreadable, never shorter.
+_TAG_ATTRIBUTES = r"""(?:\s+[a-z_:][\w.:-]*(?:\s*=\s*(?:[^\s"'=<>`]+|"[^<>"]*"|'[^<>']*'))?)*\s*"""
+_SUMMARY_TAG = re.compile(rf"<(/?)summary{_TAG_ATTRIBUTES}>", re.I | re.A)
 _SUMMARY_START = re.compile(r"</?summary(?=[\s/>])", re.I | re.A)
-_TAG = re.compile(r"<[^<>]*>")
+_TAG = re.compile(rf"</?[a-z][a-z0-9-]*{_TAG_ATTRIBUTES}/?>", re.I | re.A)
 # The information sign U+2139 counts as a letter in Unicode.
 _LEADING_SIGNS = re.compile("[\\W_\u2139]*")
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
@@ -2688,8 +2690,21 @@ def _heading(line):
     return title.strip().rstrip("#").rstrip().lower()
 
 
+def _summary_labels(summary):
+    """The lower-case alt values of the tags in a <summary>."""
+    return {
+        (found[2] or found[3] or found[4] or "").strip().lower()
+        for tag in _TAG.findall(summary)
+        for found in _ATTRIBUTE.finditer(tag)
+        if found[1].lower() == "alt"
+    }
+
+
 def _group_title(summary):
-    """The lower-case text of a <summary> without tags, leading signs, count and (Beta)."""
+    """The lower-case text of a <summary> without tags, leading signs, count and (Beta).
+
+    A tag that _TAG cannot read stays in the title, so no known title matches it.
+    """
     text = " ".join(_TAG.sub(" ", summary).replace("&nbsp;", " ").split())
     title = text[_LEADING_SIGNS.match(text).end() :].lower().removesuffix(" (beta)")
     return title.rstrip("0123456789():· ")
@@ -2700,8 +2715,8 @@ def _unknown_section(body):
 
     Such a section can hold findings without a review thread, so it holds the pull
     request. So does a code fence that never closes, since it hides what follows, and
-    a <summary> tag the train cannot read, such as one with "<" or ">" in an attribute,
-    or one without its partner.
+    a <summary> tag without its partner, and a tag in or of a <summary> that the train
+    cannot read, such as one with "<" or ">" in an attribute.
     """
     lines = _outside_fences(body)
     if lines is None:
@@ -2713,12 +2728,7 @@ def _unknown_section(body):
         return True
     headings = {_heading(line) for line in lines} - {None}
     summaries = _summaries(text)
-    labels = {
-        (found[2] or found[3] or found[4] or "").strip().lower()
-        for summary in summaries
-        for found in _ATTRIBUTE.finditer(summary)
-        if found[1].lower() == "alt"
-    }
+    labels = {label for summary in summaries for label in _summary_labels(summary)}
     groups = {_group_title(text) for text in summaries}
     return not (
         headings <= _CODERABBIT_HEADINGS
