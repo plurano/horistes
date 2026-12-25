@@ -45,9 +45,8 @@ an answer names the review. This includes `Architecture Findings`,
 `Minor comments`.
 
 Text inside a closed code fence does not count, because CodeRabbit repeats its
-findings there as a prompt. A mark of a clean review does not count there
-either, so an example cannot clear a body. The one exception is a count or a caution mark
-outside HTML comments, which counts in a fence as well, as it did before. A
+findings there as a prompt. That is also so for a count, a caution mark and a
+mark of a clean review, so an example can neither hold nor clear a body. A
 fence that never closes makes the body a finding.
 The rule reads the body with its HTML comments. All 2,094 comments in the 280
 bodies have one line, and none has a heading, a `<summary>` or a fence.
@@ -65,6 +64,19 @@ which can fail and stop the run for the whole repository. The rest of the ten
 reads, and at least one, go to those without auto-merge. The number and the
 attempt of the workflow run pick among them, a new draw each time.
 
+A hold must reach the forge soon, because the forge can merge a pull request with
+auto-merge on at any time. So the train first turns auto-merge off where the list
+of pull requests already shows the reason, and only then reads reviews. A hold
+from a review turns it off before the next review is read. What makes a held
+update a draft still runs after the reads.
+
+These reads end for one repository after `REVIEW_READ_SECONDS` (300), or with the
+sweep when that is earlier. A query that is running may end later, with the
+lookups of rights for that one pull request; the query is not repeated. What was
+not reached is held for this run and keeps its auto-merge, as in a repository that
+the sweep did not reach. The one read just before a landing is separate and has
+no such limit.
+
 ## Consequences
 
 - More pull requests wait for an answer. Of the 280 bodies above, the new rule
@@ -76,7 +88,14 @@ attempt of the workflow run pick among them, a new draw each time.
   to be answered. There is no fixed longest wait: a counter that moves with each
   run would skip the same ones again where runs are cancelled in a steady rhythm.
 - No pull request loses auto-merge because it was not read. A run with many of
-  them reads more than ten, up to the `PULL_LIMIT` pull requests it lists.
+  them reads more than ten, up to the `PULL_LIMIT` pull requests it lists, while
+  the time lasts. A forge that answers slowly can delay the hold of one that was
+  not reached until a later run. Its required checks and thread rules still apply.
+- When the forge refuses to turn auto-merge off or to take an entry out of the
+  queue, the train still reads the reviews and tries the other holds, within the
+  same time. Then the pass over that repository ends and is reported
+  as refused, as after every refused write: a train that cannot take back a
+  permission to merge should not move the default branch.
 - The rule reads Markdown headings that start with `#`, and closed `<summary>`
   elements, also with attributes or in capitals. What can hide a section holds
   the pull request: a comment of several lines, a `<summary>` tag without its
@@ -115,5 +134,14 @@ attempt of the workflow run pick among them, a new draw each time.
   request and checks that each one is read in some run, ten in each.
 - `test_no_clean_pull_request_loses_auto_merge_unread` checks that a run with
   more than ten armed pull requests reads each and turns none off.
+- `test_a_known_hold_leaves_auto_merge_before_any_review_is_read` and
+  `test_a_review_hold_takes_auto_merge_off_before_the_next_read` check the order
+  of the writes and the reads.
+- `test_reads_end_with_their_time_and_the_unread_stay_held_and_armed` and
+  `test_review_reads_of_one_repository_end_with_their_share_or_the_sweep` check
+  the time limit.
+- `test_a_refused_disarm_does_not_keep_the_other_holds_from_the_forge` and
+  `test_a_refused_known_hold_does_not_stop_the_review_reads` check that a refusal
+  ends the pass only after the last hold.
 - `test_a_clean_mark_in_an_example_does_not_clear_a_review` checks each mark
   inside and outside a fence and a comment.

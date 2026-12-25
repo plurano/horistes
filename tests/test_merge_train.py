@@ -4163,8 +4163,10 @@ graphql = timed_graphql
         assert refusal.endswith(f"HTTP 504 {FLATTENED_READ_ERROR}")
     else:
         assert done.returncode == 0, done.stdout + done.stderr
+        # The page is read once more. The time for reviews is over too, so nothing lands unread.
         assert calls == [*before_retry, (6, "cursor-25")]
-        assert forge.writes == [landed(26)]
+        assert "review body: not read: the time to read reviews in this run was over" in summary
+        assert forge.writes == []
 
 
 @pytest.mark.parametrize("keep_split", [True, False], ids=["split-note", "note-removed"])
@@ -13417,6 +13419,12 @@ def test_only_signs_outside_ascii_and_blanks_stand_before_a_review_title(tmp_pat
         ("<!-- a --> <!-- b -->\n<summary>Commits</summary>\n", False),
         ("```html\n<!-- a\n-->\n```\n", False),
         ("```html\n<!-- Nitpick comments: 1 -->\n```\n", False),
+        ("```text\nNitpick comments: 1\n```\n", False),
+        ("```text\n[!CAUTION]\n```\n", False),
+        ("Nitpick comments: 1\n```text\nx\n```\n", True),
+        ("Nitpick comments<!-- x --> (2)\n", True),
+        ("> [!CAU<!-- x -->TION]\n", True),
+        ("```text\nx\n```\n> [!CAUTION]\n", True),
         ("```html\n<!-- [!CAUTION] -->\n```\n", False),
         ("```html\nx\n```\n<img alt='<!--'>Nitpick comments (2)<img alt='-->'>\n", True),
         (
@@ -13524,6 +13532,12 @@ def test_only_signs_outside_ascii_and_blanks_stand_before_a_review_title(tmp_pat
         "comments-of-one-line",
         "comment-of-two-lines-in-a-fence",
         "count-in-a-comment-in-a-fence",
+        "count-in-a-fence",
+        "caution-in-a-fence",
+        "count-before-a-fence",
+        "count-split-by-a-comment",
+        "caution-split-by-a-comment",
+        "caution-after-a-fence",
         "caution-in-a-comment-in-a-fence",
         "count-between-comment-marks-after-a-fence",
         "image-quote-in-a-bare-value",
@@ -14287,7 +14301,7 @@ def _read_by_run(merge_train, monkeypatch, count, run, attempt=1, armed=()):
     """The rows of one run over `count` clean pull requests of people, and the numbers it read."""
     reads = []
 
-    def held(_env, pull, _bots):
+    def held(_env, pull, _bots, _started):
         reads.append(pull["number"])
         return "review body: stand-in hold"
 
@@ -14298,7 +14312,7 @@ def _read_by_run(merge_train, monkeypatch, count, run, attempt=1, armed=()):
             listed["autoMergeRequest"] = {"enabledAt": OLD}
     conf = {"dependency": ("renovate/",), "security": frozenset({"security"})}
     env = {"GITHUB_RUN_ID": str(run), "GITHUB_RUN_ATTEMPT": str(attempt)}
-    rows = merge_train.hold_review_bodies(env, conf, rows)
+    rows = merge_train.hold_review_bodies(env, conf, rows, None, [])
     assert conf["review_reads"] == len(reads)
     return rows, reads
 
@@ -14377,6 +14391,219 @@ def test_no_clean_pull_request_loses_auto_merge_unread(tmp_path):
     assert sorted(set(forge.review_body_calls)) == list(range(1, 13))
     assert forge.writes == [], forge.writes
     assert "not read" not in summary, summary
+
+
+def _read_phase(merge_train, monkeypatch, *, clock=None, refuse=(), held=(1, 2, 3)):
+    """One read phase over three armed pull requests: the calls in order, pulls and notes."""
+    events, notes = [], {}
+    rows = [
+        (pull(n, "BLOCKED", author={"login": "person"}, autoMergeRequest={"enabledAt": OLD}), "x")
+        for n in (1, 2, 3)
+    ]
+
+    def read(_env, listed, _bots, started):
+        assert started is not None
+        events.append(("read", listed["number"]))
+        return "review body: finding" if listed["number"] in held else None
+
+    def write(_env, query, variables):
+        number = next(p["number"] for p, _ in rows if p["id"] == variables["id"])
+        assert query in (merge_train.DISARM, merge_train.DEQUEUE)
+        events.append(("disarm" if query == merge_train.DISARM else "dequeue", number))
+        if number in refuse:
+            raise merge_train.RefusedError(f"refused {number}")
+
+    monkeypatch.setattr(merge_train, "read_review_hold", read)
+    monkeypatch.setattr(merge_train, "graphql", write)
+    if clock:
+        monkeypatch.setattr(merge_train, "over_budget", lambda _started: next(clock))
+    conf = {"dependency": ("renovate/",), "security": frozenset({"security"}), "hold": {"hold"}}
+    notes.update(dict.fromkeys((1, 2, 3), "x"))
+    return events, rows, notes, partial(merge_train.apply_holds, {}, conf, rows, notes)
+
+
+def test_a_review_hold_takes_auto_merge_off_before_the_next_read(tmp_path, monkeypatch):
+    """The forge could merge a held pull request while the train still reads others."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, notes, phase = _read_phase(merge_train, monkeypatch, held=(1, 3))
+    phase(live=True)
+    assert events == [("read", 1), ("disarm", 1), ("read", 2), ("read", 3), ("disarm", 3)]
+    assert notes == {2: "x", **dict.fromkeys((1, 3), "disarmed: review body: finding")}
+    assert [bool(p["autoMergeRequest"]) for p, _ in rows] == [False, True, False]
+
+
+def test_a_dry_run_reads_reviews_and_disarms_nothing(tmp_path, monkeypatch):
+    """The holds are in the report, and nothing is written."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, _, _, phase = _read_phase(merge_train, monkeypatch)
+    assert [reason for _, reason in phase(live=False)] == ["review body: finding"] * 3
+    assert events == [("read", 1), ("read", 2), ("read", 3)]
+
+
+def test_a_refused_disarm_does_not_keep_the_other_holds_from_the_forge(tmp_path, monkeypatch):
+    """Every held pull request is tried; the first refusal then ends the pass."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, notes, phase = _read_phase(merge_train, monkeypatch, refuse=(1, 2))
+    with pytest.raises(merge_train.RefusedError, match="refused 1"):
+        phase(live=True)
+    assert [number for kind, number in events if kind == "disarm"] == [1, 2, 3]
+    assert notes == {1: "x", 2: "x", 3: "disarmed: review body: finding"}
+    assert [bool(p["autoMergeRequest"]) for p, _ in rows] == [True, True, False]
+
+
+def test_reads_end_with_their_time_and_the_unread_stay_held_and_armed(tmp_path, monkeypatch):
+    """The time ends before the second read: no landing by the train, no lost auto-merge."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    clock = iter([False, True])
+    events, rows, notes, phase = _read_phase(merge_train, monkeypatch, clock=clock)
+    late = "review body: not read: the time to read reviews in this run was over"
+    assert [reason for _, reason in phase(live=True)] == ["review body: finding", late, late]
+    assert notes == {1: "disarmed: review body: finding", 2: late, 3: late}
+    assert events == [("read", 1), ("disarm", 1)]
+    assert [bool(p["autoMergeRequest"]) for p, _ in rows] == [False, True, True]
+
+
+@pytest.mark.parametrize(
+    ("sweep_started", "end"), [(None, 5300), (5000, 5300), (3801, 5300), (3799, 5299), (3000, 4500)]
+)
+def test_review_reads_of_one_repository_end_with_their_share_or_the_sweep(
+    tmp_path, monkeypatch, sweep_started, end
+):
+    """At 5000 the share ends at 5300, and the sweep 1500 after its start."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    now = [5000.0]
+    monkeypatch.setattr(merge_train.time, "monotonic", lambda: now[0])
+    started = merge_train.review_reads_started(sweep_started)
+    now[0] = float(end)
+    assert not merge_train.over_budget(started)
+    now[0] = end + 0.5
+    assert merge_train.over_budget(started)
+
+
+def test_a_refused_known_hold_does_not_stop_the_review_reads(tmp_path, monkeypatch):
+    """The labelled first is refused; the labelled second and the reviewed third still go out."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, notes, phase = _read_phase(merge_train, monkeypatch, refuse=(1,), held=(3,))
+    for listed, _ in rows[:2]:
+        listed["labels"] = {"totalCount": 1, "nodes": [{"name": "hold"}]}
+    with pytest.raises(merge_train.RefusedError, match="refused 1"):
+        phase(live=True)
+    assert events[:2] == [("disarm", 1), ("disarm", 2)]
+    assert ("read", 3) in events
+    assert events[-1] == ("disarm", 3)
+    assert notes[2] == "disarmed: labelled hold"
+    assert notes[3] == "disarmed: review body: finding"
+
+
+def test_a_refused_dequeue_does_not_stop_the_other_holds(tmp_path, monkeypatch):
+    """The entry stays in the queue and in the report; the pull requests after it are tried."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, notes, phase = _read_phase(merge_train, monkeypatch, refuse=(1,), held=(2,))
+    rows[0][0].update(isInMergeQueue=True, autoMergeRequest=None)
+    monkeypatch.setattr(
+        merge_train,
+        "required_status_hold",
+        lambda listed, _conf: "status is red" if listed["number"] == 1 else None,
+    )
+    with pytest.raises(merge_train.RefusedError, match="refused 1"):
+        phase(live=True)
+    assert events[0] == ("dequeue", 1)
+    assert ("disarm", 2) in events
+    assert notes[1] == "x"
+
+
+@pytest.mark.parametrize(("over", "tried"), [(False, [1, 2, 3]), (True, [1])])
+def test_known_holds_after_a_refusal_end_with_their_time(tmp_path, monkeypatch, over, tried):
+    """A forge that times out on each write must not use up the whole sweep."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, notes, _ = _read_phase(merge_train, monkeypatch, refuse=(1, 2, 3))
+    monkeypatch.setattr(merge_train, "over_budget", lambda _started: over)
+    held = [(listed, "review body: finding") for listed, _ in rows]
+    conf = {"dependency": ("renovate/",), "security": frozenset(), "hold": set()}
+    refused = merge_train.disarm_red_scanning({}, held, notes, conf)
+    assert [number for _, number in events] == tried
+    assert [str(err) for err in refused] == [f"refused {number}" for number in tried]
+
+
+def test_without_a_refusal_known_holds_have_no_time_limit(tmp_path, monkeypatch):
+    """The hold is known, so its write goes out even at the end of the sweep."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, notes, _ = _read_phase(merge_train, monkeypatch)
+    monkeypatch.setattr(merge_train, "over_budget", lambda _started: True)
+    held = [(listed, "review body: finding") for listed, _ in rows]
+    conf = {"dependency": ("renovate/",), "security": frozenset(), "hold": set()}
+    assert merge_train.disarm_red_scanning({}, held, notes, conf) == []
+    assert [number for _, number in events] == [1, 2, 3]
+
+
+def test_a_read_that_its_time_cut_keeps_auto_merge(tmp_path, monkeypatch):
+    """The pull request was not reached: it is held for this run, and nothing is written."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, notes, phase = _read_phase(merge_train, monkeypatch)
+
+    def cut(_env, listed, _bots, _started):
+        events.append(("read", listed["number"]))
+        raise merge_train.ReadTimeOverError("HTTP 502")
+
+    monkeypatch.setattr(merge_train, "read_review_hold", cut)
+    phase(live=True)
+    assert events == [("read", 1)]
+    assert set(notes.values()) == {
+        "review body: not read: the time to read reviews in this run was over"
+    }
+    assert all(listed["autoMergeRequest"] for listed, _ in rows)
+
+
+def test_a_slow_review_read_is_not_repeated_after_the_time(tmp_path, monkeypatch):
+    """The time also ends the repeats of one read."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    calls = []
+
+    def cut(*_args):
+        calls.append(1)
+        raise merge_train.RefusedError("HTTP 502")
+
+    monkeypatch.setattr(merge_train, "graphql", cut)
+    monkeypatch.setattr(merge_train.time, "sleep", lambda _seconds: None)
+    monkeypatch.setattr(merge_train, "transient", lambda _err: True)
+    monkeypatch.setattr(merge_train, "over_budget", lambda started: started == 7)
+    env = {"GITHUB_REPOSITORY": "acme/widgets"}
+    with pytest.raises(merge_train.ReadTimeOverError):
+        merge_train.read_review_hold(env, pull(1, "CLEAN"), frozenset(), 7)
+    assert len(calls) == 1
+
+
+def test_a_known_hold_leaves_auto_merge_before_any_review_is_read(tmp_path, monkeypatch):
+    """In a whole run: a label is on the page already, and a review hold does not wait."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events = []
+
+    class StopError(Exception):
+        """Ends the run at the first review read."""
+
+    def read(_env, listed, _bots, _started):
+        events.append(("read", listed["number"]))
+        if listed["number"] == 3:
+            raise StopError
+        return "review body: finding"
+
+    monkeypatch.setattr(merge_train, "read_review_hold", read)
+    monkeypatch.setattr(merge_train, "graphql", lambda _env, _q, v: events.append(v["id"]))
+    armed = {"enabledAt": OLD}
+    first = pull(1, "BLOCKED", author={"login": "person"}, autoMergeRequest=armed)
+    held = pull(2, "BLOCKED", author={"login": "person"}, autoMergeRequest=armed, labels=["hold"])
+    conf = {
+        "hold": {"hold"},
+        "dependency": ("renovate/",),
+        "security": frozenset({"security"}),
+        "switch": "on",
+    }
+    monkeypatch.setattr(merge_train, "verdict", lambda *_args: "merge state BLOCKED")
+    last = pull(3, "BLOCKED", author={"login": "person"}, autoMergeRequest=armed)
+    repo = {"pullRequests": {"nodes": [first, last, held]}}
+    with pytest.raises(StopError):
+        merge_train.run({"GITHUB_REPOSITORY": "acme/widgets"}, conf, repo, NOW)
+    assert events == [held["id"], ("read", 1), first["id"], ("read", 3)]
 
 
 def test_another_attempt_of_a_run_reads_other_pull_requests(tmp_path, monkeypatch):

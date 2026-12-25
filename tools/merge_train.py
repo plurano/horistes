@@ -330,10 +330,14 @@ FILES_REFUSED = "generated files refused: "
 SKIP_UNSIGNED_BOT = "skipped: bot pull request without Signed-off-by, its producer signs it"
 REGENERATION_REQUESTED_LABEL = "merge-train: regeneration requested"
 REVIEW_BODY = "review body: "
-# Pull requests whose review bodies one run reads in one repository (ADR-0070).
+# Pull requests whose review bodies one run reads in one repository (ADR-0070); more only
+# when auto-merge is on for more of them (ADR-0138).
 REVIEW_READS = 10
 # Of these, the reads in serving order; the others change with each run (ADR-0138).
 REVIEW_FIRST = 5
+# Time for the review reads of one repository, and for holds after a refused one; later
+# repositories need the sweep too (ADR-0138).
+REVIEW_READ_SECONDS = 300
 # advance arms at most one pull per sweep; a small allowance covers held candidates before it.
 ARMING_READS = 3
 # Distinct maintainer logins whose rights one pull request checks (ADR-0077).
@@ -467,6 +471,10 @@ class RefusedError(Exception):
 
 class UnreadError(RefusedError):
     """A transient forge read failure that persisted through the last attempt."""
+
+
+class ReadTimeOverError(RefusedError):
+    """A read that failed once and is not tried again, because its time is over."""
 
 
 class UnsignedBotError(RefusedError):
@@ -1034,7 +1042,7 @@ def read_graphql(env, query, variables, *, started=None):
                 raise UnreadError(str(err)) from err.__cause__
             time.sleep(READ_BACKOFF_SECONDS)
             if started is not None and over_budget(started):
-                raise RefusedError(f"{pull_page_budget_message(query)} after {err}") from err
+                raise ReadTimeOverError(f"{pull_page_budget_message(query)} after {err}") from err
 
 
 @contextlib.contextmanager
@@ -2594,22 +2602,40 @@ def re_arm_drifted(env, conf, served, held, notes):
     return None
 
 
+@contextlib.contextmanager
+def keep_refusal(refused):
+    """Keep the refusal of one write in refused, so that the holds after it are still tried."""
+    try:
+        yield
+    except RefusedError as err:
+        refused.append(err)
+
+
 def disarm_red_scanning(env, rows, notes, conf):
-    """Disarm or dequeue a held pull request (decision records 0068, 0070, 0076 and 0122)."""
+    """Disarm or dequeue a held pull request (decision records 0068, 0070, 0076 and 0122).
+
+    Returns the refusals. After one, the others are tried until the time of the holds is over.
+    """
+    refused, started = [], review_reads_started(conf.get("sweep_started"))
     for pull, reason in rows:
+        if refused and over_budget(started):
+            break
         if pull.get("isInMergeQueue"):
             status_hold = required_status_hold(pull, conf)
             if needs_publication(pull, conf) and reason.startswith("dependency release "):
                 status_hold = reason
             if status_hold:
-                graphql(env, DEQUEUE, {"id": pull["id"]})
-                notes[pull["number"]] = f"dequeued: {status_hold}"
+                with keep_refusal(refused):
+                    graphql(env, DEQUEUE, {"id": pull["id"]})
+                    notes[pull["number"]] = f"dequeued: {status_hold}"
         if not pull.get("autoMergeRequest"):
             continue
         cause = has_red_code_scanning(pull) or auto_merge_hold(pull, reason, conf)
         if cause:
-            disarm(env, pull)
-            notes[pull["number"]] = f"disarmed: {cause}"
+            with keep_refusal(refused):
+                disarm(env, pull)
+                notes[pull["number"]] = f"disarmed: {cause}"
+    return refused
 
 
 def _strip_html_comments(text):
@@ -2748,19 +2774,19 @@ def _unknown_section(body):
     )
 
 
-def _coderabbit_finding(body, posted):
-    """Whether a CodeRabbit review carries a finding, from its body without and with comments.
+def _coderabbit_finding(posted):
+    """Whether a CodeRabbit review carries a finding, from its body with its comments.
 
-    A comment in a closed code fence is an example, and so is a mark of a clean review.
-    Lines that hide each other make the section unknown.
+    What stands in a closed code fence is an example: a count, a caution mark, a comment or
+    a mark of a clean review. Lines that hide each other make the section unknown.
     """
     shown = "\n".join(_outside_fences(posted) or ())
-    for text in (body, shown):
+    clean = _strip_html_comments(shown)
+    for text in (shown, clean):
         if any(int(n) > 0 for n in _CODERABBIT_COUNTS.findall(text)) or "[!CAUTION]" in text:
             return True
     if _unknown_section(posted):
         return True
-    clean = _strip_html_comments(shown)
     return "Actionable comments posted:" not in clean and not _has_review_info(clean)
 
 
@@ -2786,7 +2812,7 @@ def _bot_body_has_finding(login, raw_body):
     if not body:
         return False
     if login == "coderabbitai":
-        return _coderabbit_finding(body, raw_body)
+        return _coderabbit_finding(raw_body)
     if login == "sourcery-ai":
         return _sourcery_finding(body)
     return True
@@ -2970,10 +2996,11 @@ def _unanswered_body_hold(pull, detail, right):
     return reason
 
 
-def pull_review_bodies(env, number):
+def pull_review_bodies(env, number, started=None):
     """The reviews, issue comments, and commits of one pull request for body-hold checks."""
     owner, name = env["GITHUB_REPOSITORY"].split("/", 1)
-    data = read_graphql(env, REVIEW_BODIES, {"owner": owner, "name": name, "number": number})
+    asked = {"owner": owner, "name": name, "number": number}
+    data = read_graphql(env, REVIEW_BODIES, asked, started=started)
     return (data.get("repository") or {}).get("pullRequest")
 
 
@@ -2992,10 +3019,15 @@ def collaborator_right(env, login):
     return answer.get("permission") in ("admin", "write")
 
 
-def read_review_hold(env, pull, review_bots=frozenset()):
-    """The review-body hold of one pull request, or None; a failed read holds it."""
+def read_review_hold(env, pull, review_bots=frozenset(), started=None):
+    """The review-body hold of one pull request, or None; a failed read holds it.
+
+    A read that the end of its time cut raises: the pull request was not reached.
+    """
     try:
-        detail = pull_review_bodies(env, pull["number"])
+        detail = pull_review_bodies(env, pull["number"], started)
+    except ReadTimeOverError:
+        raise
     except RefusedError as err:
         return f"{REVIEW_BODY}cannot read: {err}"[:200]
     if not detail:
@@ -3030,29 +3062,79 @@ def review_read_picks(env, eligible):
     return first + later
 
 
-def hold_review_bodies(env, conf, rows):
+def review_reads_started(sweep_started):
+    """A start from which over_budget ends the review reads of one repository.
+
+    They end after REVIEW_READ_SECONDS, or with the sweep when that is earlier.
+    """
+    share = time.monotonic() + REVIEW_READ_SECONDS - SWEEP_SECONDS
+    return share if sweep_started is None else min(share, sweep_started)
+
+
+def read_review_holds(env, conf, picks, notes, refused):
+    """The review-body hold, or None, of each pull request read before the time is up.
+
+    With notes, a hold takes auto-merge off before the next read; a refusal goes into refused.
+    """
+    holds = {}
+    bots = conf.get("review_bots", frozenset())
+    started = review_reads_started(conf.get("sweep_started"))
+    for pull in picks:
+        if over_budget(started):
+            break
+        number = pull["number"]
+        try:
+            hold = holds[number] = read_review_hold(env, pull, bots, started)
+        except ReadTimeOverError:
+            break
+        if hold and notes is not None and pull.get("autoMergeRequest"):
+            with keep_refusal(refused):
+                disarm(env, pull)
+                notes[number] = f"disarmed: {hold}"
+    return holds
+
+
+def hold_review_bodies(env, conf, rows, notes, refused):
     """Replace verdict reasons with the review-body holds of the pull requests read.
 
     review_read_picks chooses them. An eligible pull request that is not chosen has no
-    auto-merge on; it is held unread and read in a later run.
+    auto-merge on; it is held unread and read in a later run. One that the time did not
+    reach is held too, and keeps its auto-merge as in a repository the sweep did not reach.
     """
     eligible = [
         pull
         for pull, reason in serving_order(rows, conf)[:PULL_LIMIT]
         if review_body_eligible(pull, reason, conf)
     ]
-    holds = {
-        pull["number"]: read_review_hold(env, pull, conf.get("review_bots", frozenset()))
-        for pull in review_read_picks(env, eligible)
-    }
+    picks = review_read_picks(env, eligible)
+    holds = read_review_holds(env, conf, picks, notes, refused)
     conf["review_reads"] = len(holds)
-    unread = frozenset(pull["number"] for pull in eligible) - holds.keys()
-    over = f"{REVIEW_BODY}not read: more than {REVIEW_READS} pull requests to read in one run"
-    updated = []
-    for pull, reason in rows[:PULL_LIMIT]:
-        number = pull["number"]
-        updated.append((pull, over if number in unread else holds.get(number) or reason))
-    return updated
+    unread = dict.fromkeys(
+        (pull["number"] for pull in eligible),
+        f"{REVIEW_BODY}not read: more than {REVIEW_READS} pull requests to read in one run",
+    )
+    late = f"{REVIEW_BODY}not read: the time to read reviews in this run was over"
+    unread.update({pull["number"]: late for pull in picks})
+    return [
+        (pull, (holds if pull["number"] in holds else unread).get(pull["number"]) or reason)
+        for pull, reason in rows[:PULL_LIMIT]
+    ]
+
+
+def apply_holds(env, conf, verdicts, notes, *, live):
+    """Take auto-merge off what is held, what the list shows first; the rows with review holds.
+
+    It lands nothing, so it precedes the lease check. The first refused write is raised after
+    every hold was tried (ADR-0138). Without live nothing is written.
+    """
+    refused = disarm_red_scanning(env, verdicts, notes, conf) if live else []
+    rows = hold_review_bodies(env, conf, verdicts, notes if live else None, refused)
+    if refused:
+        raise refused[0]
+    for pull, reason in rows:
+        if not notes[pull["number"]].startswith(("disarmed: ", "dequeued: ")):
+            notes[pull["number"]] = reason
+    return rows
 
 
 def late_review_hold(env, conf, pull, notes, *, arming=False):
@@ -3354,13 +3436,12 @@ def run(env, conf, repo, now, notes=None):
         }
     replaced = superseded(pulls)
     verdicts = [(pull, verdict(pull, repo, conf, now, replaced)) for pull in pulls]
-    rows = hold_review_bodies(env, conf, verdicts)
-    notes.update({pull["number"]: reason for pull, reason in rows})
-    if conf["switch"] == "off":
+    notes.update({pull["number"]: reason for pull, reason in verdicts})
+    live = conf["switch"] != "off"
+    rows = apply_holds(env, conf, verdicts, notes, live=live)
+    if not live:
         dry_note_unsigned_dependencies(env, conf, repo, rows, notes)
         return rows, notes, "switched off: nothing landed or updated"
-    # Taking auto-merge off a red pull request lands nothing, so it precedes the lease check.
-    disarm_red_scanning(env, rows, notes, conf)
     lease = lander_lease(repo, now)
     served = serving_order(rows, conf)
     # A security update a review body holds is still the fix the others wait for (record 0062).
