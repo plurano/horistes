@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
-"""Which dependency updates have no release age left to wait for (decision record 0140 of
+"""Which dependency updates have no release age left to wait for (decision record 0141 of
 plurano/horistes, order engine-renovate-double-age-wait-20261224).
 
 The merge train and the landing helper ask here before they hold an update of Renovate for the
@@ -15,7 +15,8 @@ name, and Renovate would then write its status on that one.
 - status_gap and config_gap: the newest renovate/stability-days status of the exact head is a
   success, and Renovate's app wrote it. A job of the pull request can run code of the new
   package, so a status of any other account proves nothing. The success proves the wait of the
-  configuration alone, so that has to ask for the full age everywhere.
+  configuration alone, so that has to ask for the full age. The shared preset asks none for a
+  new digest of an image, so a change with one of an outside image is not proven.
 - commit_gap and content_gap: the head is the one commit of its pull request, signed by the
   forge for Renovate, and every line it changes moves an own project and nothing else.
 
@@ -92,6 +93,7 @@ ENGINE_PIN = "praetor-workflow-engine-pin"
 FORGE_COMMITTER = "web-flow"
 # The conditions of a package rule that this reader judges.
 RULE_MATCHES = frozenset({"matchDatasources", "matchPackageNames"})
+CONDITION = ("match", "exclude")
 GLOB = re.compile(r"[*?\[\]{}()!]")
 # What a rule without an age may hold beside its names. Renovate joins conditions by "and", so
 # these only narrow the rule. It turns old names such as matchPackagePatterns into further
@@ -103,23 +105,34 @@ RULE_KEY = re.compile(
     r"|enabled|group(?:Name|Slug)|labels|minimumReleaseAge|prBodyNotes|prPriority"
     r"|rangeStrategy|schedule|semanticCommit(?:Scope|Type)"
 )
+# The one kind of outside update the shared preset may give no age, by the conditions of its rule:
+# a new digest of a container image. A line tells it by the digest (IMAGE).
+IMAGE_DIGESTS = {"matchDatasources": ["docker"], "matchUpdateTypes": ["digest"]}
+DIGEST = re.compile(r"sha256:[0-9a-f]")
+# What stands before a digest: the key of a package's hash in a lock file of pip, uv or mise, or
+# an image. An image is read back to a character no name can hold, at most so far.
+PACKAGE_HASH = re.compile(r"(?:--hash=|\b(?:hash|checksum) = \")\Z")
+IMAGE = re.compile(r"[^\w./:-]([\w./:-]+?)(?::[\w.-]+)?@\Z", re.ASCII)
+IMAGE_LENGTH = 300
+# A comment without a character that some reader of YAML takes for the end of the line.
+COMMENT = r"[^\x00-\x08\x0a-\x1f\x7f-\x9f\u2028\u2029]*"
 # The closed list of lines that move an own project. Only "new" may differ between the old and
 # the new line, and what stands outside every group: the comment that names a commit's version.
 WORKFLOW = re.compile(r"\.github/workflows/[^/]+\.ya?ml")
 USES = re.compile(
     r"(?P<same>[ \t]*(?:-[ \t]+)?uses:[ \t]+(?P<name>[\w.-]+/[\w.-]+)(?:/[\w./-]+)?@)"
-    r"(?P<new>[0-9a-f]{40})(?:[ \t]+#.*)?",
+    rf"(?P<new>[0-9a-f]{{40}})(?:[ \t]+#{COMMENT})?",
     re.ASCII,
 )
 # The keys the manager of the engine pin matches (internal/adopt/renovate_pin.go of the engine).
 PIN = re.compile(
     r"(?P<same>[ \t]*PRAETOR_(?:COMMIT|REF)[ \t]*[:=][ \t]*[\"']?)"
-    r"(?P<new>[0-9a-f]{40})(?P<rest>[\"']?[ \t]*(?:#.*)?)"
+    rf"(?P<new>[0-9a-f]{{40}})(?P<rest>[\"']?[ \t]*(?:#{COMMENT})?)"
 )
 GO_MOD = re.compile(r"(?:.+/)?go\.mod")
 REQUIRE = re.compile(
     r"(?P<same>(?:[ \t]*|require[ \t]+)(?P<name>[\w.~/-]+))[ \t]+(?P<new>v[\w.+-]+)"
-    r"(?P<rest>[ \t]*(?://.*)?)",
+    rf"(?P<rest>[ \t]*(?://{COMMENT})?)",
     re.ASCII,
 )
 LINES = ((WORKFLOW, USES, GITHUB), (WORKFLOW, PIN, None), (GO_MOD, REQUIRE, frozenset({"go"})))
@@ -358,12 +371,55 @@ def exemption_gap(body, rules):
     return "the Renovate configuration sets no release age for every package"
 
 
-def config_gap(given, preset, rules, days):
+def outside_digest(line, rules):
+    """The image of the first outside digest in a line, "?" where none is named, or ""."""
+    for found in DIGEST.finditer(line):
+        start = max(0, found.start() - IMAGE_LENGTH)
+        before = line[start : found.start()] if start else f" {line[: found.start()]}"
+        image = IMAGE.search(before)
+        if image and not package_waits(image[1], rules, frozenset({"docker"})):
+            continue
+        if not PACKAGE_HASH.search(before):
+            return image[1] if image else "?"
+    return ""
+
+
+def ageless_gap(preset, files, rules):
+    """Why a success may cover an outside package that the shared preset gives no age, or "".
+
+    Renovate writes the success of a group once the parts with an age have waited. A rule of the
+    preset without an age names own projects (age_rule) or the digests of images. Any other one
+    frees packages that no line of the change tells.
+    """
+    digests = False
+    for name, given in objects(preset):
+        if given.get("minimumReleaseAge", "") is not None or name == "vulnerabilityAlerts":
+            continue
+        conditions = {key: listed(given[key]) for key in given if key.startswith(CONDITION)}
+        if name != "packageRules" or (age_rule(given) is None and conditions != IMAGE_DIGESTS):
+            return "the shared preset gives packages no age by a rule that is not judged here"
+        digests = digests or conditions == IMAGE_DIGESTS
+    if not digests:
+        return ""
+    if not 0 < len(files) < FILE_LIMIT:
+        return "the forge does not list every file the head changes"
+    for file in files:
+        lines = changed_lines(file)
+        if len(lines) != file["changes"]:
+            return f"the forge shows no whole change of {file['filename']}"
+        if image := next(filter(None, (outside_digest(line[1:], rules) for line in lines)), ""):
+            return f"{file['filename']} holds a digest of the image {image}, which has no age"
+    return ""
+
+
+def config_gap(given, preset, rules, days, files):
     """Why Renovate's success proves less than so many days here, or "".
 
-    given are the settings of the repository, preset and rules those of the shared preset.
+    given are the settings of the repository, preset and rules those of the shared preset, files
+    the forge's rows of the change.
     """
     said = release_gap(given, days) or exemption_gap(given, rules) or release_gap(preset, days)
+    said = said or ageless_gap(preset, files, rules)
     return f"{said}, so the status proves no age" if said else ""
 
 
@@ -382,7 +438,7 @@ def age_rule(rule):
     a wait it is taken to match, so it can only make an update wait.
     """
     waits = rule["minimumReleaseAge"] is not None
-    conditions = {key for key in rule if key.startswith(("match", "exclude"))}
+    conditions = {key for key in rule if key.startswith(CONDITION)}
     if "matchPackageNames" in conditions and conditions <= RULE_MATCHES:
         names = [name_pattern(name) for name in listed(rule["matchPackageNames"])]
         limited = "matchDatasources" in rule
@@ -418,9 +474,14 @@ def commit_gap(commits, head):
     return "its commit is not the head as the forge signed it for Renovate"
 
 
+def changed_lines(file):
+    """The changed lines of one file as far as the forge shows them, with their sign."""
+    return [line for line in (file.get("patch") or "").split("\n") if line[:1] in ("+", "-")]
+
+
 def whole_diff(file):
     """(old, new) changed lines of one file the forge lists with every change it has."""
-    lines = [line for line in (file.get("patch") or "").split("\n") if line[:1] in ("+", "-")]
+    lines = changed_lines(file)
     if file["status"] != "modified" or not lines or len(lines) != file["changes"]:
         raise OtherChangeError(f"the forge shows no whole change of {file['filename']}")
     return tuple([line[1:] for line in lines if line[0] == sign] for sign in "-+")
@@ -457,6 +518,11 @@ def own_moves(files, rules):
     return moves
 
 
+def pinned(move):
+    """The repository whose commit a line of a workflow names."""
+    return ENGINE if move.re is PIN else move["name"]
+
+
 def check_requires(path, text, moves):
     """Hold go.mod lines that stand in no require directive, or whose module has a replace."""
     required = "\n".join(REQUIRE_BLOCK.findall(text)).split("\n")
@@ -467,21 +533,22 @@ def check_requires(path, text, moves):
             raise OtherChangeError(f"{path} replaces {move['name']}")
 
 
-def content_gap(files, rules, read, engine_has):
+def content_gap(files, rules, read, holds):
     """Why the changed lines of a head move more than own projects, or "".
 
     files are the forge's rows of the change, rules those of the shared preset. read(path) is
-    a file of the head, and engine_has(commit) says whether the default branch of the engine
-    holds a commit. Both are asked only when every line has a form of the closed list.
+    a file of the head, and holds(repository, commit) says whether the default branch of a
+    repository has a commit. Both are asked only when every line has a form of the closed list.
     """
     if not 0 < len(files) < FILE_LIMIT:
         return "the forge does not list every file the head changes"
     try:
         moves = own_moves(files, rules)
-        found = [move for matches in moves.values() for move in matches]
-        for commit in sorted({move["new"] for move in found if move.re is PIN}):
-            if not engine_has(commit):
-                raise OtherChangeError(f"{commit[:12]} is not on the default branch of {ENGINE}")
+        found = [move for matches in moves.values() for move in matches if move.re is not REQUIRE]
+        for repository, commit in sorted({(pinned(move), move["new"]) for move in found}):
+            if not holds(repository, commit):
+                where = f"on the default branch of {repository}"
+                raise OtherChangeError(f"{commit[:12]} is not {where}")
         for path, matches in moves.items():
             if GO_MOD.fullmatch(path):
                 check_requires(path, read(path), matches)

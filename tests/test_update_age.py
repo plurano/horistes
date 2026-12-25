@@ -33,9 +33,11 @@ def test_the_preset_of_the_table_decides_like_the_shared_one():
     for key in ("extends", "minimumReleaseAge"):
         assert preset[key] == TABLE["preset"][key]
     good = update_age.settings('{"extends": ["github>plurano/horistes"]}')
-    assert update_age.config_gap(good, preset, RULES, 3) == ""
+    assert update_age.config_gap(good, preset, RULES, 3, OWN) == ""
     longer = "a release age of '3 days' where 4 days are asked for"
-    assert longer in update_age.config_gap(good, preset, RULES, 4)
+    assert longer in update_age.config_gap(good, preset, RULES, 4, OWN)
+    digest = next(row for row in TABLE["successes"] if row["success"] == "an outside digest alone")
+    assert update_age.config_gap(good, preset, RULES, 3, digest["files"]) == digest["gap"]
 
 
 def test_every_preset_of_the_list_was_judged():
@@ -75,7 +77,7 @@ def test_settings_take_from_a_success_what_the_table_says(row):
         assert str(refusal.value).startswith(row["unread"])
         return
     given = update_age.settings(row["text"])
-    assert update_age.config_gap(given, TABLE["preset"], RULES, TABLE["days"]) == row["gap"]
+    assert update_age.config_gap(given, TABLE["preset"], RULES, TABLE["days"], OWN) == row["gap"]
 
 
 @pytest.mark.parametrize("row", TABLE["changes"], ids=named("change"))
@@ -83,13 +85,62 @@ def test_only_a_change_of_known_lines_moves_an_own_project(row):
     def read(path):
         return row["texts"][path]
 
+    def holds(repository, commit):
+        if repository == update_age.ENGINE:
+            return commit in row["engine"]
+        return commit not in row.get("strays", [])
+
     for files in (row["files"], row["files"][::-1]):
-        gap = update_age.content_gap(files, RULES, read, row["engine"].__contains__)
-        assert gap == row["gap"]
+        assert update_age.content_gap(files, RULES, read, holds) == row["gap"]
+
+
+@pytest.mark.parametrize("row", TABLE["successes"], ids=named("success"))
+def test_a_success_says_nothing_of_a_package_without_an_age(row):
+    """The preset gives a new digest of an image none, so one passes with the group it stands in."""
+    kept = [
+        rule
+        for rule in TABLE["preset"]["packageRules"]
+        if not rule.keys() & set(row.get("rules_left_out", []))
+    ]
+    preset = {**TABLE["preset"], **row.get("more", {})}
+    preset["packageRules"] = kept + row.get("more_rules", [])
+    given = {"extends": [update_age.SHARED]}
+    assert update_age.config_gap(given, preset, RULES, TABLE["days"], row["files"]) == row["gap"]
+
+
+@pytest.mark.parametrize(
+    ("age", "days"),
+    [
+        ("4320 minutes", 3),
+        ("72 hours", 3),
+        ("3 days", 3),
+        ("1 week", 7),
+        ("1 month", 30),
+        ("1 year", 365),
+    ],
+)
+def test_every_unit_of_an_age_has_its_length(age, days):
+    assert not update_age.shorter(age, days)
+    assert update_age.shorter(age, days + 0.001)
+
+
+def test_a_long_line_of_digests_is_read_once():
+    line = f"+{'a' * 200_000} " + f"{'b' * 250}/x:1@sha256:{'c' * 64} " * 3_000
+    start = time.process_time()
+    assert update_age.outside_digest(line, RULES)
+    assert not update_age.outside_digest(f"+{'a/' * 200_000}", RULES)
+    own = f"ghcr.io/plurano/base:1@sha256:{'c' * 64} " * 3_000
+    assert not update_age.outside_digest(own, RULES)
+    assert time.process_time() - start < 2
 
 
 def test_the_table_has_both_answers_everywhere():
-    for part, key in (("statuses", "gap"), ("commits", "gap"), ("changes", "gap")):
+    for part, key in (
+        ("statuses", "gap"),
+        ("commits", "gap"),
+        ("changes", "gap"),
+        ("successes", "gap"),
+    ):
         assert {bool(row[key]) for row in TABLE[part]} == {True, False}
     kinds = {row.get("gap") == "" if "gap" in row else None for row in TABLE["settings"]}
     assert kinds == {True, False, None}
@@ -108,16 +159,18 @@ def test_nothing_is_asked_about_a_change_with_an_unknown_line(extra):
 @pytest.mark.parametrize(("count", "whole"), [(299, True), (300, False), (301, False)])
 def test_a_full_list_of_files_may_hide_more(count, whole):
     files = [{**OWN[0], "filename": f".github/workflows/{number}.yml"} for number in range(count)]
-    gap = update_age.content_gap(files, RULES, pytest.fail, pytest.fail)
-    assert (gap == "") is whole
-    assert whole or gap == "the forge does not list every file the head changes"
+    given = {"extends": [update_age.SHARED]}
+    content = update_age.content_gap(files, RULES, pytest.fail, lambda *_: True)
+    for gap in (content, update_age.config_gap(given, TABLE["preset"], RULES, 3, files)):
+        assert (gap == "") is whole
+        assert whole or gap.startswith("the forge does not list every file the head changes")
 
 
 def test_a_failed_read_is_no_answer():
     """The caller keeps the wait on anything raised here."""
     pin = next(row for row in TABLE["changes"] if row["change"] == "the engine pin PRAETOR_REF")
 
-    def fail(_):
+    def fail(*_):
         raise OSError("planted")
 
     with pytest.raises(OSError, match="planted"):
@@ -197,7 +250,7 @@ FREE = {"matchPackageNames": ["/^plurano\\//i"], "minimumReleaseAge": None}
 def test_the_last_rule_of_the_preset_that_matches_decides(rules, waits):
     """A rule with a condition this reader does not judge never exempts, but it can hold."""
     read = update_age.own_rules(json.dumps({"packageRules": rules}))
-    gap = update_age.content_gap(OWN, read, pytest.fail, pytest.fail)
+    gap = update_age.content_gap(OWN, read, pytest.fail, lambda *_: True)
     assert bool(gap) is waits
 
 
