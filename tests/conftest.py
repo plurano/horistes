@@ -42,7 +42,7 @@ def _line_call(line: str) -> pins.Call | None:
         return None
     if isinstance(node, yaml.SequenceNode) and len(node.value) == 1:
         node = node.value[0]
-    return pins._call(pins._pairs(node), False, [line])
+    return pins._call(ciwf.node_pairs(node), False, [line])
 
 
 def assert_action_pin(uses: str, action: str, line: str | None = None) -> None:
@@ -67,7 +67,7 @@ def uses_lines(path: Path, job_id: str) -> dict[int, str]:
     """Raw workflow line for each step index declaring `uses` in `job_id`."""
     raw = path.read_text(encoding="utf-8")
     lines = raw.splitlines()
-    top = pins._pairs(yaml.compose(raw, Loader=ciwf.StrictLoader))
+    top = ciwf.node_pairs(yaml.compose(raw, Loader=ciwf.StrictLoader))
     steps = pins._steps(pins._below(pins._below(top, "jobs"), job_id))
     return {
         idx: lines[step["uses"][1].start_mark.line]

@@ -107,11 +107,11 @@ SHELLCHECK_FLEET = re.compile(
 )
 
 CONFIG_ENTRY = re.compile(
-    r"^\s+- (?P<file>[^\s#]+)\s+# expires (?P<day>\d{4}-\d{2}-\d{2})"
+    r"^\s+- [^\s#]+\s+# expires (?P<day>\d{4}-\d{2}-\d{2})"
     r"\s+category\s+(?P<cat>[A-Z]):\s+(?P<why>[^\n]+)$"
 )
 ACTIONLINT_ENTRY = re.compile(
-    r"^\s+- '(?P<pattern>[^']+)'\s+# expires (?P<day>\d{4}-\d{2}-\d{2})"
+    r"^\s+- '[^']+'\s+# expires (?P<day>\d{4}-\d{2}-\d{2})"
     r"\s+category\s+(?P<cat>[A-Z]):\s+(?P<why>[^\n]+)$"
 )
 RUFF_ENTRY = re.compile(
@@ -150,6 +150,27 @@ def _is_covered(
     return all((r, file_path) in valid_exceptions for r in rules)
 
 
+def _stated(path: Path, top: str, pattern: re.Pattern[str]) -> dict[tuple[str, int], re.Match[str]]:
+    """The directive on the own line of each `ignore` entry, by key below top and position.
+
+    Two keys can ignore the same text, so the text alone does not say which directive counts.
+    """
+    try:
+        text = path.read_text(encoding="utf-8")
+        root = ciwf.node_pairs(yaml.compose(text, Loader=ciwf.StrictLoader))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as err:
+        raise ciwf.ReadError(f"{path}: {err}") from err
+    lines = text.splitlines()
+    stated = {}
+    for name, (_, setting) in ciwf.node_pairs(root.get(top, (None, None))[1]).items():
+        entries = ciwf.node_pairs(setting).get("ignore", (None, None))[1]
+        for at, entry in enumerate(entries.value if isinstance(entries, yaml.SequenceNode) else ()):
+            match = pattern.match(lines[entry.start_mark.line])
+            if match:
+                stated[name, at] = match
+    return stated
+
+
 def _findings(root: Path, today: datetime.date) -> tuple[list[str], int]:
     """What is wrong with the accepted linter findings, and how many entries were read."""
     path = root / CONFIG
@@ -162,20 +183,16 @@ def _findings(root: Path, today: datetime.date) -> tuple[list[str], int]:
         setting = setting or {}
         if setting.get("disable"):
             found.append(f"{CONFIG}: rule {rule} is switched off as a whole")
-        wanted += [(rule, str(entry)) for entry in setting.get("ignore") or []]
-    stated = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        match = CONFIG_ENTRY.match(line)
-        if match:
-            stated[match["file"]] = match
-    for rule, entry in wanted:
-        if entry not in stated:
+        wanted += [(rule, at, entry) for at, entry in enumerate(setting.get("ignore") or [])]
+    stated = _stated(path, "rules", CONFIG_ENTRY)
+    for rule, at, entry in wanted:
+        if (rule, at) not in stated:
             found.append(
                 f"{CONFIG}: {rule} for {entry} has no "
                 "`# expires YYYY-MM-DD category <A|B|C|D>: reason`"
             )
             continue
-        prob = _check_fleet_match(stated[entry], today)
+        prob = _check_fleet_match(stated[rule, at], today)
         if prob:
             found.append(f"{CONFIG}: {rule} for {entry} {prob}")
     return found, len(wanted)
@@ -187,11 +204,7 @@ def _actionlint(root: Path, today: datetime.date) -> tuple[list[str], int]:
     if not path.exists():
         return [], 0
     files = ciwf.load(path).get("paths") or {}
-    stated = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        match = ACTIONLINT_ENTRY.match(line)
-        if match:
-            stated[match["pattern"]] = match
+    stated = _stated(path, "paths", ACTIONLINT_ENTRY)
     found = []
     count = 0
     for name, setting in sorted(files.items()):
@@ -200,14 +213,14 @@ def _actionlint(root: Path, today: datetime.date) -> tuple[list[str], int]:
             found.append(f"{where} is no one file of the repository")
         setting = setting or {}
         found += [f"{where} sets `{key}`" for key in sorted(set(setting) - {"ignore"})]
-        for entry in setting.get("ignore") or []:
+        for at, entry in enumerate(setting.get("ignore") or []):
             count += 1
-            if entry not in stated:
+            if (name, at) not in stated:
                 found.append(
                     f"{where}: '{entry}' has no `# expires YYYY-MM-DD category <A|B|C|D>: reason`"
                 )
                 continue
-            prob = _check_fleet_match(stated[entry], today)
+            prob = _check_fleet_match(stated[name, at], today)
             if prob:
                 found.append(f"{where}: '{entry}' {prob}")
     return found, count
