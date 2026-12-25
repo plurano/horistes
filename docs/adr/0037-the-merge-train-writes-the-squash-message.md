@@ -5,7 +5,7 @@ SPDX-License-Identifier: EUPL-1.2
 
 # ADR-0037: The merge train writes the squash message
 
-- **Status**: Accepted
+- **Status**: Accepted; [ADR-0107](0107-public-organisation-repositories-land-through-the-merge-queue.md) sets the message settings for repositories with a merge queue
 - **Date**: 2026-10-16
 - **Authors**: Lusoris
 

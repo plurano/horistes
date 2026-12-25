@@ -50,7 +50,10 @@ hashes.
   It applies the same credit rules as the hook and gate to every commit the
   pull request adds ([ADR-0129](adr/0129-the-pull-request-range-judges-credit.md)).
 - The tests read the message of every commit between the base of the change
-  and `HEAD` (`tests/test_commit_messages.py`), on every run of the gate. A
+  and `HEAD` (`tests/test_commit_messages.py`), on every run of the gate except
+  a merge queue or push run, whose commits the `Sign-off` check has judged on the
+  pull request
+  ([ADR-0107](adr/0107-public-organisation-repositories-land-through-the-merge-queue.md)). A
   message fails without a `Signed-off-by` trailer, and when it credits
   a tool or a model: a trailer whose key is not `Signed-off-by` or `Migration`,
   a co-author line, or a line that opens with "generated with". The engine's
