@@ -36,8 +36,10 @@ required checks pass.
 
 ## Decision
 
-- The bot merges `minor` and `patch` updates. This covers own releases and
-  vulnerability fixes of these types.
+- An update that has to wait for its release age and has no known release date is
+  never merged by the bot, whatever its type. Its age stays pending for good.
+- The bot merges `minor` and `patch` updates that have a date or wait for no
+  age. This covers own releases and vulnerability fixes of these types.
 - The bot merges `digest`, `pin` and `pinDigest` updates of own releases only,
   because those wait for no age. For most others Renovate knows no release
   date. It then reports `renovate/stability-days` as pending for good, and one
@@ -86,8 +88,9 @@ required checks pass.
   merges without a person or the merge train.
 - **Negative**: in a repository without the merge train, a person merges the
   pin and digest updates of outside projects.
-- **Negative**: Renovate knows no release date for images outside Docker Hub, so
-  it proposes their version updates only on request
+- **Negative**: Renovate knows no release date for outside images outside Docker
+  Hub. It proposes their version updates only on request, and the bot does not
+  merge them after the request either
   ([ADR-0117](0117-undated-images-outside-docker-hub-keep-the-waiting-time.md)).
 - **Negative**: a merge waits for the next run of the bot instead of following
   the last check at once.
@@ -100,10 +103,11 @@ required checks pass.
 - **Neutral**: a repository without any check merges nothing, because Renovate
   reads a branch without checks as pending.
 
-`merge_problems` in [`tests/test_update_bot.py`](../../tests/test_update_bot.py)
-holds the merge decision for each type of update. It refuses each setting that
-would merge too early, a merge that could never happen, and a batch that mixes
-updates the bot merges with updates it does not.
+`merge_problems` in
+[`tests/test_update_bot.py`](../../tests/test_update_bot.py) holds the merge
+decision for each type of update. It refuses each setting that would merge too
+early, a merge of an undated pin or digest, and a batch that mixes updates the
+bot merges with updates it does not.
 
 ## Revisit trigger
 

@@ -761,10 +761,12 @@ def merge_problems(preset: dict) -> list[str]:
 
 
 def blocked_merges(preset: dict) -> list[str]:
-    """Merges the preset announces and Renovate never does.
+    """Pins and digests the preset lets the bot merge although their age never counts as met.
 
     An update with a release age and no date stays pending for good, and one update the bot may
-    not merge, or that stays pending, stops the merge of its whole batch.
+    not merge, or that stays pending, stops the merge of its whole batch. A version update without
+    a date (ADR-0117) is no such case: Renovate drops it from a batch with other updates, and a
+    person requests and merges it.
     """
     problems = []
     batches: dict[str, set[bool]] = {}

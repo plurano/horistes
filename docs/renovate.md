@@ -56,7 +56,7 @@ and reports to the forge's code scanning ([ADR-0043](adr/0043-codeql-reports-to-
 | waiting time after a release | three days; none for a fix of a known vulnerability, own releases ([except where pnpm or Yarn holds them](#own-npm-packages-with-pnpm-or-yarn)), the Praetor engine pin or container image digest updates; forks of outside projects keep three days |
 | lock file maintenance | Renovate passes the three-day cutoff to supported package managers. It clears the wait only when the manager enforces the cutoff. |
 | update batching | non-major updates share one batch per manager and are proposed at any time; pin and digest updates have a batch of their own per manager, and so do digests of outside container images; a repository rule that names its own group keeps its own branch; a rule with a templated group name such as `{{manager}} tooling` sets its own `groupSlug`. A major update and an own release stay their own proposals; a vulnerability fix stays its own proposal (`batch_problems`, `schedule_problems`, `consumer_group_problems`, `templated_group_slug_problems`, `test_planted_batch_f_vulnerability_group_is_refused`, and `test_a_vulnerability_fix_skips_the_waiting_time` in `tests/test_update_bot.py`; [ADR-0099](adr/0099-non-major-updates-wait-for-a-weekly-batch-per-manager.md), [ADR-0127](adr/0127-non-major-batches-carry-no-schedule.md)). |
-| merge by the bot | minor and patch updates, and pin and digest updates of own releases, once no check or status on the branch is pending or failed. Major updates, lock file refreshes, the Praetor engine pin, and all other pin and digest updates stay proposals; most of the latter carry no release date, so their waiting time never counts as over (`merge_problems` in `tests/test_update_bot.py`; [ADR-0140](adr/0140-the-bot-merges-non-major-updates-after-their-age.md)). |
+| merge by the bot | minor and patch updates, and pin and digest updates of own releases, once no check or status on the branch is pending or failed. Major updates, lock file refreshes, the Praetor engine pin, and all other pin and digest updates stay proposals; most of the latter carry no release date, so their waiting time never counts as over. The same holds for a version update without a known release date, such as an outside image on GHCR or Quay (`merge_problems` in `tests/test_update_bot.py`; [ADR-0140](adr/0140-the-bot-merges-non-major-updates-after-their-age.md)). |
 | after a Go module update | `go mod tidy` (`gomodTidy`) |
 | pull request body | Shared preset: `prHeader` adds a neutral description and checklist that names no command (`neutral_header_problems` in `tests/test_update_bot.py`; [ADR-0121](adr/0121-the-shared-update-header-names-no-command.md)). This repository sets its own `prHeader` in `renovate.json` so the header matches `.github/pull_request_template.md` (`pr_header_problems`). Every box stays unticked; every heading carries text beyond blanks and HTML comments. |
 | Praetor engine pin | `PRAETOR_REF` or `PRAETOR_COMMIT` in `.github/workflows/` follows the engine's `main` branch as its own proposal, which the bot does not merge ([below](#the-praetor-engine-pin)) |
@@ -77,7 +77,9 @@ package rule keeps fork image digests at three days
 Version updates of outside images on GHCR, Quay, ECR, or other registries
 other than Docker Hub carry no release timestamp in Renovate; they stay pending
 under the default `timestamp-required` behaviour until a person requests them
-on the Dependency Dashboard ([ADR-0117](adr/0117-undated-images-outside-docker-hub-keep-the-waiting-time.md)).
+on the Dependency Dashboard. The request opens the pull request, but its waiting
+time never counts as over, so the bot does not merge it
+([ADR-0117](adr/0117-undated-images-outside-docker-hub-keep-the-waiting-time.md)).
 Fork image digests still keep three days through the last package rule.
 The digest rule adds a `prBodyNotes` explanation to the proposal.
 
@@ -232,7 +234,8 @@ reads the same line. Keep managers for other formats, such as the
 
 Keep `platformAutomerge` at the preset's `false`. With `true` the forge merges
 as soon as the required checks pass, and the waiting time is not one of them:
-a dated digest update can then merge before its three days are over.
+an update that a person requests on the dashboard before its three days are over
+can then merge at that moment.
 
 To keep an update as a proposal, set `"automerge": false` in a package rule of
 your own. Renovate merges a batch only when every update in it may merge, so

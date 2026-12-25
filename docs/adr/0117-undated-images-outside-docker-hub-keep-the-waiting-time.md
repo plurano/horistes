@@ -5,7 +5,7 @@ SPDX-License-Identifier: EUPL-1.2
 
 # ADR-0117: Undated images outside Docker Hub keep the waiting time
 
-- **Status**: Accepted. Superseded in part by [ADR-0140](0140-the-bot-merges-non-major-updates-after-their-age.md) for merges by the bot.
+- **Status**: Accepted. Superseded in part by [ADR-0140](0140-the-bot-merges-non-major-updates-after-their-age.md): the bot merges updates with a known date. The undated ones described here stay unmerged by the bot.
 - **Date**: 2026-11-23
 - **Authors**: Lusoris
 
