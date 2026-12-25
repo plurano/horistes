@@ -2751,8 +2751,8 @@ def _unknown_section(body):
 def _coderabbit_finding(body, posted):
     """Whether a CodeRabbit review carries a finding, from its body without and with comments.
 
-    A comment in a closed code fence is an example. Lines that hide each other make the
-    section unknown.
+    A comment in a closed code fence is an example, and so is a mark of a clean review.
+    Lines that hide each other make the section unknown.
     """
     shown = "\n".join(_outside_fences(posted) or ())
     for text in (body, shown):
@@ -2760,7 +2760,8 @@ def _coderabbit_finding(body, posted):
             return True
     if _unknown_section(posted):
         return True
-    return "Actionable comments posted:" not in body and not _has_review_info(body)
+    clean = _strip_html_comments(shown)
+    return "Actionable comments posted:" not in clean and not _has_review_info(clean)
 
 
 def _sourcery_finding(body):
@@ -3011,29 +3012,29 @@ def review_body_eligible(pull, reason, conf):
 
 
 def review_read_picks(env, eligible):
-    """The pull requests whose review bodies this run reads, at most REVIEW_READS.
+    """The pull requests whose review bodies this run reads.
 
-    The first REVIEW_FIRST go in serving order. When more are eligible than one run
-    reads, others with auto-merge on go next: unread, they would lose it. They leave one
-    read to those without it. The run's own number and attempt pick among each kind, so
-    that neither held nor armed pull requests can keep a later one unread in every run.
+    The first REVIEW_FIRST go in serving order. When more are eligible than REVIEW_READS,
+    every other one with auto-merge on is read too: unread, it would lose it, and to turn
+    it off costs a request as well. The run's own number and attempt pick among the rest,
+    up to REVIEW_READS in all and at least one, so that no pull request can keep a later
+    one unread in every run.
     """
     first, later = eligible[:REVIEW_FIRST], eligible[REVIEW_FIRST:PULL_LIMIT]
-    left = REVIEW_READS - REVIEW_FIRST
     if len(eligible) > REVIEW_READS:
         run = f"{env['GITHUB_RUN_ID']} {env['GITHUB_RUN_ATTEMPT']}"
         later.sort(key=lambda pull: hashlib.sha256(f"{run} {pull['number']}".encode()).digest())
         armed = [pull for pull in later if pull.get("autoMergeRequest")]
         others = [pull for pull in later if not pull.get("autoMergeRequest")]
-        later = armed[: left - 1] + others + armed[left - 1 :]
-    return first + later[:left]
+        later = armed + others[: max(1, REVIEW_READS - REVIEW_FIRST - len(armed))]
+    return first + later
 
 
 def hold_review_bodies(env, conf, rows):
-    """Replace verdict reasons with review-body holds; read at most REVIEW_READS pull requests.
+    """Replace verdict reasons with the review-body holds of the pull requests read.
 
-    review_read_picks chooses them. An eligible pull request that is not chosen is held
-    unread and read in a later run.
+    review_read_picks chooses them. An eligible pull request that is not chosen has no
+    auto-merge on; it is held unread and read in a later run.
     """
     eligible = [
         pull

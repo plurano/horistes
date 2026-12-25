@@ -13577,6 +13577,24 @@ def test_coderabbit_section_without_thread_is_a_finding(tmp_path, monkeypatch, b
     assert judged is expected
 
 
+@pytest.mark.parametrize("fence", ["```", "~~~"])
+@pytest.mark.parametrize(
+    "mark",
+    [
+        "<summary>Review info</summary>",
+        '<summary class="a">Review info</summary>',
+        "**Actionable comments posted: 0**",
+    ],
+)
+def test_a_clean_mark_in_an_example_does_not_clear_a_review(tmp_path, monkeypatch, mark, fence):
+    """The same mark clears the body when it stands outside the fence."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    text = "A text without a known form.\n\n"
+    example = f"{text}{fence}\n{mark}\n{fence}\n"
+    assert merge_train._bot_body_has_finding("coderabbitai", example) is True
+    assert merge_train._bot_body_has_finding("coderabbitai", example + mark) is False
+
+
 @pytest.mark.parametrize(
     "title",
     [
@@ -14314,25 +14332,46 @@ def test_an_armed_pull_request_is_read_before_the_run_picks_the_others(tmp_path,
         assert len(reads) == 10
 
 
-@pytest.mark.parametrize(("count", "armed"), [(11, range(6, 11)), (30, range(6, 15))])
-def test_armed_pull_requests_leave_one_read_to_the_others(tmp_path, monkeypatch, count, armed):
-    """However many keep auto-merge on, one without it is read in each run, and each in some run."""
+@pytest.mark.parametrize(
+    ("count", "armed"),
+    [(11, range(6, 11)), (30, range(6, 10)), (30, range(6, 11)), (30, range(6, 15))],
+)
+def test_every_armed_pull_request_is_read_and_one_of_the_others(
+    tmp_path, monkeypatch, count, armed
+):
+    """Every armed one is read in each run, one without auto-merge too, and each in some run."""
     merge_train = load_train(tmp_path, monkeypatch)
     others, seen = set(range(1, count + 1)) - set(armed), set()
     for run in range(51000000000, 51000000200):
         _, reads = _read_by_run(merge_train, monkeypatch, count, run, armed=armed)
         assert reads[:5] == [1, 2, 3, 4, 5]
-        assert len(set(reads[5:]) & set(armed)) == 4
+        assert set(armed) <= set(reads[5:])
+        assert len(reads) == len(set(reads)) == 5 + len(armed) + 1
         assert len(set(reads[5:]) & others) == 1
         seen.update(reads)
     assert seen == set(range(1, count + 1))
 
 
-def test_only_armed_pull_requests_use_every_read(tmp_path, monkeypatch):
-    """With auto-merge on for all later ones, no read is left unused."""
+def test_only_armed_pull_requests_are_all_read(tmp_path, monkeypatch):
+    """With auto-merge on for all later ones, none is held unread."""
     merge_train = load_train(tmp_path, monkeypatch)
-    _, reads = _read_by_run(merge_train, monkeypatch, 12, 51000000000, armed=range(6, 13))
-    assert len(set(reads)) == 10
+    rows, reads = _read_by_run(merge_train, monkeypatch, 12, 51000000000, armed=range(6, 13))
+    assert sorted(reads) == list(range(1, 13))
+    assert not [reason for _, reason in rows if ": not read: " in reason]
+
+
+def test_no_clean_pull_request_loses_auto_merge_unread(tmp_path):
+    """Twelve armed ones wait for a check: each is read, and no request turns one off."""
+    armed = {"enabledAt": OLD}
+    waiting = [
+        pull(n, "BLOCKED", author={"login": "person"}, autoMergeRequest=armed) for n in range(1, 13)
+    ]
+    forge = Forge(repository(*waiting))
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert sorted(set(forge.review_body_calls)) == list(range(1, 13))
+    assert forge.writes == [], forge.writes
+    assert "not read" not in summary, summary
 
 
 def test_another_attempt_of_a_run_reads_other_pull_requests(tmp_path, monkeypatch):

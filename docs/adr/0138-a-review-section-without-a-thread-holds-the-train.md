@@ -45,7 +45,8 @@ an answer names the review. This includes `Architecture Findings`,
 `Minor comments`.
 
 Text inside a closed code fence does not count, because CodeRabbit repeats its
-findings there as a prompt. The one exception is a count or a caution mark
+findings there as a prompt. A mark of a clean review does not count there
+either, so an example cannot clear a body. The one exception is a count or a caution mark
 outside HTML comments, which counts in a fence as well, as it did before. A
 fence that never closes makes the body a finding.
 The rule reads the body with its HTML comments. All 2,094 comments in the 280
@@ -54,14 +55,15 @@ bodies have one line, and none has a heading, a `<summary>` or a fence.
 The checks of [ADR-0070](0070-the-train-holds-on-unanswered-review-bodies.md)
 stay in place, and so does its way to answer a review.
 
-One run still reads the reviews of at most `REVIEW_READS` (10) pull requests in
-a repository. More held pull requests would now use up these reads in every run,
-and a later one would never be read. So only the first `REVIEW_FIRST` (5) go in
-serving order, security updates and the oldest first. When more than ten wait,
-those with auto-merge on go next, because the train turns auto-merge off on a
-pull request it has not read. They leave one of the ten reads to those without
-it, so they cannot keep them unread for as long as they wait. The number and the
-attempt of the workflow run pick among each kind, a new draw each time.
+One run read the reviews of at most `REVIEW_READS` (10) pull requests in a
+repository. More held pull requests would now use up these reads in every run,
+and a later one would never be read. So when more than ten wait, only the first
+`REVIEW_FIRST` (5) go in serving order, security updates and the oldest first.
+Every other pull request with auto-merge on is read as well. The train turns
+auto-merge off on a pull request it has not read, and that costs a request too,
+which can fail and stop the run for the whole repository. The rest of the ten
+reads, and at least one, go to those without auto-merge. The number and the
+attempt of the workflow run pick among them, a new draw each time.
 
 ## Consequences
 
@@ -73,8 +75,8 @@ attempt of the workflow run pick among each kind, a new draw each time.
   order can stay unread for some runs. None of them has to wait for an older one
   to be answered. There is no fixed longest wait: a counter that moves with each
   run would skip the same ones again where runs are cancelled in a steady rhythm.
-- A pull request with auto-merge on can lose it unread only when at least
-  four others with auto-merge on wait in that run, besides the first five.
+- No pull request loses auto-merge because it was not read. A run with many of
+  them reads more than ten, up to the `PULL_LIMIT` pull requests it lists.
 - The rule reads Markdown headings that start with `#`, and closed `<summary>`
   elements, also with attributes or in capitals. What can hide a section holds
   the pull request: a comment of several lines, a `<summary>` tag without its
@@ -111,3 +113,7 @@ attempt of the workflow run pick among each kind, a new draw each time.
   the pull request stays open until the author's answer names the review.
 - `test_held_pull_requests_do_not_keep_a_later_one_unread` holds every pull
   request and checks that each one is read in some run, ten in each.
+- `test_no_clean_pull_request_loses_auto_merge_unread` checks that a run with
+  more than ten armed pull requests reads each and turns none off.
+- `test_a_clean_mark_in_an_example_does_not_clear_a_review` checks each mark
+  inside and outside a fence.
