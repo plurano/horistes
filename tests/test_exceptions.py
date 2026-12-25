@@ -827,7 +827,7 @@ def test_real_repository_passes_on_the_renewal_date():
 def test_release_and_engine_exceptions_cover_the_category_d_interval(tree):
     """Exercise the renewed policy independently of entries whose expiry falls in March."""
     manifest = yaml.safe_load((ROOT / OWN).read_text(encoding="utf-8"))
-    causes = {"plurano/horistes#116", "cordanaLLM/praetor#1878"}
+    causes = {"plurano/horistes#116", "tekmora/praetor#1878"}
     entries = [entry for entry in manifest["exceptions"] if entry["issue"] in causes]
     assert len(entries) == 12
     paths = {entry["path"]: "" for entry in entries if "path" in entry}
