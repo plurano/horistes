@@ -157,6 +157,29 @@ pnpm the list in
 and the check of locked packages in its
 [11.1.3 release notes](https://github.com/pnpm/pnpm/releases/tag/v11.1.3).
 
+#### Stop a merge by the bot
+
+Before a merge the bot looks at the checks of its pull request, not at the hold
+labels of the merge train. A label such as `do-not-merge` holds the train, but
+not the bot.
+
+- To stop one update, turn its pull request into a draft or give it the label
+  `stop-updating`. With that label the bot leaves the pull request alone, unless
+  you tick its rebase box or select that update on the Dependency Dashboard
+  ([stopUpdatingLabel](https://docs.renovatebot.com/configuration-options/#stopupdatinglabel)).
+- To make the bot wait for an approval or another status, require that status in
+  the branch rules of the repository. The `required_status` input of the merge
+  train binds only the train.
+- To leave all merges to the train or a person, set `automerge` to `false` in a
+  last package rule of your `renovate.json` (for a single package see
+  [Merges by the bot](#merges-by-the-bot)):
+
+```json
+{
+  "packageRules": [{ "matchPackageNames": ["*"], "automerge": false }]
+}
+```
+
 #### The Praetor engine pin
 
 A workflow that pins the Praetor engine by commit needs no manager of its own
@@ -169,7 +192,9 @@ env:
   PRAETOR_COMMIT: 0123456789abcdef0123456789abcdef01234567
 ```
 
-`PRAETOR_COMMIT` needs all 40 hex digits, `PRAETOR_REF` at least 7.
+`PRAETOR_COMMIT` needs all 40 hex digits, `PRAETOR_REF` 7 to 40. Letters in
+`PRAETOR_COMMIT` must be lowercase: the bot does not read one with uppercase
+letters.
 
 The bot does not merge this update. Run the engine's adoption with the new
 commit before you merge it: the pin alone does not renew the files the engine

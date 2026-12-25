@@ -26,9 +26,9 @@ stops writing its copy for repositories that extend this preset.
 ## Decision
 
 - [`default.json`](../../default.json) carries the manager
-  `praetor-workflow-engine-pin`. It reads a full `PRAETOR_COMMIT` or a
-  `PRAETOR_REF` of 7 to 40 hex digits in `.github/workflows/` and follows the
-  branch `main` of `tekmora/praetor`.
+  `praetor-workflow-engine-pin`. It reads a `PRAETOR_COMMIT` of 40
+  lowercase hex digits or a `PRAETOR_REF` of 7 to 40 hex digits in
+  `.github/workflows/` and follows the branch `main` of `tekmora/praetor`.
 - One rule turns off proposals for the other engine packages. The pin is
   looked up by its repository address, which that rule does not name.
 - One rule turns off proposals for `.devcontainer/devcontainer.json` and

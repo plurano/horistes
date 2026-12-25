@@ -94,6 +94,15 @@ required checks pass.
   ([ADR-0117](0117-undated-images-outside-docker-hub-keep-the-waiting-time.md)).
 - **Negative**: a merge waits for the next run of the bot instead of following
   the last check at once.
+- **Negative**: Renovate does not know the rules of the merge train. It merges
+  such an update although it has a hold label (`do-not-merge`, `hold`), a status
+  that only the train requires is absent
+  ([ADR-0076](0076-train-holds-on-a-required-status.md)), or the train has not
+  verified the release age of each changed file itself. A draft, the label
+  `stop-updating` or a rule of the forge stops the merge. The train makes other
+  updates drafts while it serves a security update
+  ([ADR-0062](0062-dependency-updates-wait-while-a-security-update-is-open.md));
+  until its run has done so, the bot can still merge one of them.
 - **Negative**: Renovate waits for optional checks too, so one that never
   finishes or always fails holds the merge.
 - **Negative**: a repository that sets `platformAutomerge: true` itself loses
