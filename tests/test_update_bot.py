@@ -34,6 +34,11 @@ from test_name import tracked
 CONFIG = json.loads((ROOT / "renovate.json").read_text(encoding="utf-8"))
 PRESET = json.loads((ROOT / "default.json").read_text(encoding="utf-8"))
 PRESET_MANAGERS = PRESET.get("customManagers", [])
+ENGINE_PIN = "praetor-workflow-engine-pin"
+# The managers of tool versions paired with an archive checksum (ADR-0131).
+TOOL_MANAGERS = [m for m in PRESET_MANAGERS if m["depNameTemplate"] != ENGINE_PIN]
+# The files every adopter's engine writes and the update bot reads (ADR-0142).
+ENGINE_FILES = [".devcontainer/devcontainer.json", ".devcontainer/Dockerfile.praetor"]
 PR_TEMPLATE = (ROOT / ".github/pull_request_template.md").read_text(encoding="utf-8")
 PR_HEADINGS = re.findall(r"^## .+$", PR_TEMPLATE, re.MULTILINE)
 PR_CHECKBOX = re.compile(r"^- \[ \] [^\n]+(?:\n[ \t]+[^\n]+)*", re.MULTILINE)
@@ -65,6 +70,8 @@ SHARED = {
     "vulnerabilityAlerts",
     "gomod",
     "automerge",
+    "platformAutomerge",
+    "internalChecksFilter",
     "gitIgnoredAuthors",
     "postUpdateOptions",
     "prHeader",
@@ -79,6 +86,8 @@ MANAGER = {
     "datasourceTemplate",
     "depNameTemplate",
     "extractVersionTemplate",
+    "currentValueTemplate",
+    "packageNameTemplate",
 }
 RULE = {
     "description",
@@ -95,6 +104,8 @@ RULE = {
     "groupSlug",
     "schedule",
     "updateNotScheduled",
+    # The bot merges what waited its age and passed the checks (ADR-0140).
+    "automerge",
 }
 # The fleet organisations whose own releases wait for no release age.
 ORGS = (
@@ -292,7 +303,9 @@ def outside_the_preset(preset: dict) -> list[str]:
     """The keys of a preset that belong to one repository."""
     out = sorted(set(preset) - SHARED)
     for number, rule in enumerate(preset.get("packageRules", [])):
-        out += [f"packageRules[{number}].{key}" for key in sorted(set(rule) - RULE)]
+        # A file name belongs to one repository, except for the files the engine writes in each.
+        shared = RULE | {"matchFileNames"} if rule.get("matchFileNames") == ENGINE_FILES else RULE
+        out += [f"packageRules[{number}].{key}" for key in sorted(set(rule) - shared)]
     managers = preset.get("customManagers", [])
     assert len(managers) <= MAX_RULES
     for number, manager in enumerate(managers):
@@ -381,12 +394,30 @@ BATCH_OWN = (
     ("npm", "npm", "@jellysin/pkg", "patch"),
     ("github-actions", "github-tags", "lusoris/llama-swap", "minor"),
 )
+
+
+def undated(kind: str) -> bool:
+    """Whether Renovate can send this update without a release date.
+
+    Read in Renovate 45.51.1: `workers/repository/process/lookup` dates no pin and no digest,
+    except a Go module digest that a newer version on the module proxy stands for.
+    """
+    return kind in ("digest", "pin", "pinDigest")
+
+
+def outside_group(manager: str, source: str, kind: str) -> str:
+    """Undated updates are not merged by the bot, so they leave the merged batch."""
+    if source == "docker" and kind == "digest":
+        return f"{manager} image digests"
+    return f"{manager} {'pins and digests' if undated(kind) else 'non-major'}"
+
+
 BATCH_CASES = (
     *(
         (
             f"outside:{manager}:{kind}",
             (manager, source, package, kind),
-            (f"{manager} non-major", None),
+            (outside_group(manager, source, kind), None),
         )
         for manager, source, package, kind in BATCH_OUTSIDE
     ),
@@ -487,11 +518,12 @@ def _batch_rule_matches(
     """Match the selectors used by the batching and own-release rules."""
     fields = (
         ("matchManagers", manager),
-        ("matchDatasources", datasource),
         ("matchUpdateTypes", update_type),
     )
-    return all(value in rule.get(key, [value]) for key, value in fields) and patterns_match(
-        rule.get("matchPackageNames", ["*"]), package
+    return (
+        all(value in rule.get(key, [value]) for key, value in fields)
+        and patterns_match(rule.get("matchDatasources", ["*"]), datasource)
+        and patterns_match(rule.get("matchPackageNames", ["*"]), package)
     )
 
 
@@ -605,16 +637,16 @@ def batch_branch(
 
 
 BATCH_BRANCH_POSITIVE = (
-    ("pin-npm", ("npm", "npm", "@types/node", "pin"), ("npm-non-major", True)),
+    ("pin-npm", ("npm", "npm", "@types/node", "pin"), ("npm-pins-and-digests", True)),
     (
         "pin-github-actions",
         ("github-actions", "github-tags", "actions/checkout", "pin"),
-        ("github-actions-non-major", True),
+        ("github-actions-pins-and-digests", True),
     ),
     (
         "pindigest-github-actions",
         ("github-actions", "github-tags", "actions/checkout", "pinDigest"),
-        ("github-actions-non-major", True),
+        ("github-actions-pins-and-digests", True),
     ),
     (
         "patch-pip-compile",
@@ -627,7 +659,7 @@ BATCH_BRANCH_OUTSIDE_FLAG = tuple(
     (
         f"outside-flag:{manager}:{kind}",
         (manager, source, package, kind),
-        (f"{manager}-non-major", True),
+        (outside_group(manager, source, kind).replace(" ", "-"), True),
     )
     for manager, source, package, kind in BATCH_OUTSIDE
 )
@@ -655,6 +687,99 @@ def batch_branch_problems(preset: dict) -> list[str]:
         for name, dependency, expected in BATCH_BRANCH_CASES
         if batch_branch(preset, *dependency) != expected
     ]
+
+
+AGED = "3 days"
+# name, dependency, merged by the bot, waiting time
+MERGE_CASES = (
+    ("minor", ("npm", "npm", "left-pad", "minor"), True, AGED),
+    ("patch", ("npm", "npm", "left-pad", "patch"), True, AGED),
+    ("action", ("github-actions", "github-tags", "actions/checkout", "minor"), True, AGED),
+    ("go-digest", ("gomod", "go", "github.com/pkg/errors", "digest"), False, AGED),
+    # Without a release date the age never counts as met, so the bot could never merge these.
+    ("pin", ("npm", "npm", "left-pad", "pin"), False, AGED),
+    ("digest", ("github-actions", "github-tags", "actions/checkout", "digest"), False, AGED),
+    ("pinDigest", ("github-actions", "github-tags", "actions/checkout", "pinDigest"), False, AGED),
+    ("image-pin", ("dockerfile", "docker", "docker.io/library/ubuntu", "pinDigest"), False, AGED),
+    ("git-ref", ("custom.regex", "git-refs", "https://github.com/a/b", "digest"), False, AGED),
+    ("image-minor", ("dockerfile", "docker", "docker.io/library/ubuntu", "minor"), True, AGED),
+    ("fork-image", ("dockerfile", "docker", "ghcr.io/lusoris/llama-swap", "digest"), False, AGED),
+    ("fork-digest", ("github-actions", "github-tags", "lusoris/llama-swap", "digest"), False, AGED),
+    ("fork-minor", ("github-actions", "github-tags", "lusoris/llama-swap", "minor"), True, AGED),
+    ("fork-go", ("gomod", "go", "github.com/lusoris/llama-swap", "digest"), False, AGED),
+    ("own-pin", ("npm", "npm", "@jellysin/pkg", "pin"), True, None),
+    ("own-digest", ("github-actions", "github-tags", "plurano/horistes", "digest"), True, None),
+    ("own-go", ("gomod", "go", "github.com/plurano/x", "digest"), True, None),
+    ("own-image-pin", ("dockerfile", "docker", "ghcr.io/vmafx/img", "pinDigest"), True, None),
+    # The same name on Docker Hub is not an own image.
+    ("hub-image-pin", ("dockerfile", "docker", "plurano/x", "pinDigest"), False, AGED),
+    ("own-image", ("dockerfile", "docker", "ghcr.io/vmafx/img", "digest"), True, None),
+    # Green checks do not show that the repository was adopted again with the new engine.
+    (
+        "engine-pin",
+        ("custom.regex", "git-refs", "https://github.com/tekmora/praetor", "digest"),
+        False,
+        None,
+    ),
+    ("major", ("npm", "npm", "left-pad", "major"), False, AGED),
+    ("own-major", ("github-actions", "github-tags", "plurano/horistes", "major"), False, None),
+    ("replacement", ("npm", "npm", "left-pad", "replacement"), False, AGED),
+    ("rollback", ("npm", "npm", "left-pad", "rollback"), False, AGED),
+    ("lock-refresh", ("npm", "npm", "left-pad", "lockFileMaintenance"), False, AGED),
+    # No age protects this one, so the bot must not merge it.
+    ("outside-image", ("dockerfile", "docker", "docker.io/library/ubuntu", "digest"), False, None),
+)
+
+
+def merged_by_the_bot(preset: dict, *dependency: str) -> bool:
+    """The `automerge` value the last matching package rule leaves for one update."""
+    merged = preset.get("automerge", False)
+    for rule in preset.get("packageRules", [])[:MAX_RULES]:
+        if "automerge" in rule and _batch_rule_matches(rule, *dependency):
+            merged = rule["automerge"]
+    return merged
+
+
+def merge_problems(preset: dict) -> list[str]:
+    """Settings that let the bot merge too early, and probes merged other than the table says.
+
+    The forge merges an armed pull request on its required checks alone, and
+    `renovate/stability-days` is none of them. Only the bot's own merge reads that status.
+    """
+    problems = []
+    if preset.get("platformAutomerge") is not False:
+        problems.append("platformAutomerge")
+    if preset.get("internalChecksFilter") != "strict":
+        problems.append("internalChecksFilter")
+    for name, dependency, merged, age in MERGE_CASES:
+        _, datasource, package, kind = dependency
+        if merged_by_the_bot(preset, *dependency) is not merged:
+            problems.append(f"{name} automerge")
+        if release_age(preset, datasource, package, kind) != age:
+            problems.append(f"{name} age")
+    return problems + blocked_merges(preset)
+
+
+def blocked_merges(preset: dict) -> list[str]:
+    """Pins and digests the preset lets the bot merge although their age never counts as met.
+
+    An update with a release age and no date stays pending for good, and one update the bot may
+    not merge, or that stays pending, stops the merge of its whole batch. A version update without
+    a date (ADR-0117) is no such case: Renovate drops it from a batch with other updates, and a
+    person requests and merges it.
+    """
+    problems = []
+    batches: dict[str, set[bool]] = {}
+    for name, dependency, _, _ in MERGE_CASES:
+        _, datasource, package, kind = dependency
+        merged = merged_by_the_bot(preset, *dependency)
+        waits = undated(kind) and release_age(preset, datasource, package, kind)
+        if merged and waits:
+            problems.append(f"{name} never dated")
+        group, _ = batch(preset, *dependency)
+        if group is not None:
+            batches.setdefault(group, set()).add(merged and not waits)
+    return problems + [f"{group} mixed" for group, kinds in batches.items() if len(kinds) > 1]
 
 
 def layered(preset: dict, repository_rules: list[dict]) -> dict:
@@ -727,7 +852,7 @@ CONSUMER_GROUP_CASES = (
         "other-package-pin-keeps-batch",
         _OWN_GROUP_RULE,
         ("npm", "npm", "@types/node", "pin"),
-        "npm-non-major",
+        "npm-pins-and-digests",
     ),
 )
 
@@ -789,6 +914,7 @@ def disabled_package_rules(
     update_type: str,
     package: str,
     dep_type: str,
+    path: str = "go.mod",
 ) -> list[dict]:
     """Rules with `enabled: false` whose every match condition holds for this dependency."""
     rules = preset.get("packageRules", [])
@@ -804,6 +930,8 @@ def disabled_package_rules(
             if "matchUpdateTypes" in rule and update_type not in rule["matchUpdateTypes"]:
                 continue
             if "matchDepTypes" in rule and dep_type not in rule["matchDepTypes"]:
+                continue
+            if "matchFileNames" in rule and path not in rule["matchFileNames"]:
                 continue
             if "matchPackageNames" in rule and not patterns_match(
                 rule["matchPackageNames"], package
@@ -955,10 +1083,131 @@ def test_lock_maintenance_syncs_the_age_without_exempting_any_manager():
     assert "lockFileMaintenance" not in PRESET
 
 
-def test_waiting_time_is_three_days_and_nothing_merges_itself():
+def test_the_bot_merges_non_major_updates_after_their_waiting_time():
     assert PRESET["minimumReleaseAge"] == "3 days"
-    assert PRESET["automerge"] is False
-    assert all("automerge" not in rule for rule in rules())
+    assert merge_problems(PRESET) == []
+
+
+def _drop_batch_merge(preset: dict) -> None:
+    del preset["packageRules"][1]["automerge"]
+
+
+def _merge_majors(preset: dict) -> None:
+    preset["packageRules"][1]["matchUpdateTypes"].append("major")
+
+
+def _merge_unaged_images(preset: dict) -> None:
+    preset["packageRules"][-2]["automerge"] = True
+
+
+def _merge_engine_pins(preset: dict) -> None:
+    preset["packageRules"][-5]["automerge"] = True
+
+
+def _rule(preset: dict, start: str) -> dict:
+    """The one package rule whose description starts with the given words."""
+    (found,) = [r for r in preset["packageRules"] if r["description"].startswith(start)]
+    return found
+
+
+UNDATED = ("go-digest", "pin", "digest", "pinDigest", "image-pin", "git-ref", "hub-image-pin")
+UNDATED_FORKS = ("fork-image", "fork-digest", "fork-go")
+
+
+def _merge_undated(preset: dict) -> None:
+    """The defect of the first version: these stay pending for good and block their batch."""
+    _rule(preset, "Digest and pin updates mostly")["automerge"] = True
+
+
+def _merge_undated_forks(preset: dict) -> None:
+    del _rule(preset, "Forks of outside projects keep the release age, so")["automerge"]
+
+
+def _batch_undated(preset: dict) -> None:
+    rule = _rule(preset, "Digest and pin updates mostly")
+    del rule["groupName"], rule["groupSlug"]
+
+
+def _hold_own_digests(preset: dict) -> None:
+    del _rule(preset, "Digest and pin updates of own releases")["automerge"]
+    del _rule(preset, "Digest and pin updates of own container images")["automerge"]
+
+
+def _hold_own_images(preset: dict) -> None:
+    del preset["packageRules"][-2]["matchPackageNames"]
+
+
+@pytest.mark.parametrize(
+    ("plant", "problems"),
+    [
+        (lambda p: p.update(platformAutomerge=True), ["platformAutomerge"]),
+        # Renovate arms the forge's auto-merge by default.
+        (lambda p: p.pop("platformAutomerge"), ["platformAutomerge"]),
+        (lambda p: p.update(internalChecksFilter="none"), ["internalChecksFilter"]),
+        (lambda p: p.pop("internalChecksFilter"), ["internalChecksFilter"]),
+        (
+            lambda p: p.update(automerge=True),
+            [
+                f"{n} automerge"
+                for n in ("major", "own-major", "replacement", "rollback", "lock-refresh")
+            ],
+        ),
+        (
+            _drop_batch_merge,
+            [
+                f"{name} automerge"
+                for name, dependency, merged, _ in MERGE_CASES
+                if merged and not undated(dependency[3])
+            ],
+        ),
+        (_merge_majors, ["major automerge", "own-major automerge"]),
+        (_merge_unaged_images, ["outside-image automerge"]),
+        (_merge_engine_pins, ["engine-pin automerge"]),
+        (_hold_own_images, ["own-image automerge"]),
+        (
+            _merge_undated,
+            [*(f"{n} automerge" for n in UNDATED), *(f"{n} never dated" for n in UNDATED)],
+        ),
+        (
+            _merge_undated_forks,
+            [f"{n}{end}" for end in (" automerge", " never dated") for n in UNDATED_FORKS],
+        ),
+        (
+            _batch_undated,
+            ["npm non-major mixed", "github-actions non-major mixed", "dockerfile non-major mixed"],
+        ),
+        (
+            _hold_own_digests,
+            [
+                "own-pin automerge",
+                "own-digest automerge",
+                "own-go automerge",
+                "own-image-pin automerge",
+                "own-image automerge",
+            ],
+        ),
+    ],
+    ids=[
+        "armed-on-the-forge",
+        "armed-by-default",
+        "no-filter",
+        "default-filter",
+        "merge-everything",
+        "merge-nothing",
+        "merge-majors",
+        "merge-unaged-images",
+        "merge-engine-pins",
+        "hold-own-images",
+        "merge-undated",
+        "merge-undated-forks",
+        "batch-undated",
+        "hold-own-digests",
+    ],
+)
+def test_planted_merge_setting_is_refused(plant, problems):
+    preset = copy.deepcopy(PRESET)
+    plant(preset)
+    assert merge_problems(preset) == problems
 
 
 def test_a_vulnerability_fix_skips_the_waiting_time():
@@ -1385,7 +1634,7 @@ def test_planted_key_of_one_repository_is_refused_in_the_preset(key, value):
     assert outside_the_preset(preset) == [key]
 
 
-@pytest.mark.parametrize("key", ["matchFileNames", "matchDepNames", "automerge"])
+@pytest.mark.parametrize("key", ["matchFileNames", "matchDepNames", "platformAutomerge"])
 def test_planted_rule_for_one_repository_is_refused_in_the_preset(key):
     preset = copy.deepcopy(PRESET)
     preset["packageRules"][0][key] = ["x"]
@@ -1698,10 +1947,10 @@ TOOL_PINS = {
 
 def test_preset_tool_managers_read_only_workflows_and_version_files():
     """Each tool has one release manager and strips either spelling of the tag."""
-    assert len(PRESET_MANAGERS) == len(TOOL_PINS)
+    assert len(TOOL_MANAGERS) == len(TOOL_PINS)
     expected = {dep for dep, _ in TOOL_PINS.values()}
-    assert {m["depNameTemplate"] for m in PRESET_MANAGERS} == expected
-    for manager in PRESET_MANAGERS:
+    assert {m["depNameTemplate"] for m in TOOL_MANAGERS} == expected
+    for manager in TOOL_MANAGERS:
         assert manager["customType"] == "regex"
         assert manager["datasourceTemplate"] == "github-releases"
         assert manager["description"].strip()
@@ -1841,10 +2090,80 @@ def test_preset_leaves_this_repository_to_its_own_managers(monkeypatch):
         source = ROOT / path
         if source.is_relative_to(PLANTED_PINS):
             continue
-        assert not manager_matches(PRESET_MANAGERS, path, source.read_text(encoding="utf-8")), path
+        assert not manager_matches(TOOL_MANAGERS, path, source.read_text(encoding="utf-8")), path
     text = (ROOT / GATE).read_text(encoding="utf-8")
     planted = text.replace('GITLEAKS_VERSION: "v', 'GITLEAKS_VERSION: "')
     assert manager_matches(PRESET_MANAGERS, GATE, planted)
+
+
+def engine_pins(path: str, text: str) -> list[dict]:
+    """What the shared engine manager reads in one file."""
+    managers = [m for m in PRESET_MANAGERS if m["depNameTemplate"] == ENGINE_PIN]
+    assert len(managers) == 1
+    return [match.groupdict() for _, match in manager_matches(managers, path, text)]
+
+
+def test_engine_manager_reads_the_pin_of_this_repository():
+    """The digest in the workflow follows main of the engine repository."""
+    pins = engine_pins(GATE, (ROOT / GATE).read_text(encoding="utf-8"))
+    assert len(pins) == 1
+    assert re.fullmatch(r"[0-9a-f]{40}", pins[0]["currentDigest"])
+    (manager,) = (m for m in PRESET_MANAGERS if m["depNameTemplate"] == ENGINE_PIN)
+    assert manager["currentValueTemplate"] == "main"
+    assert manager["datasourceTemplate"] == "git-refs"
+    assert manager["packageNameTemplate"] == "https://github.com/tekmora/praetor"
+
+
+@pytest.mark.parametrize(
+    ("line", "found"),
+    [
+        ("  PRAETOR_COMMIT: {sha}", 1),
+        ('  PRAETOR_REF: "{sha}" # engine', 1),
+        ("PRAETOR_REF='{sha}'\r", 1),
+        ("  PRAETOR_REF: " + "a" * 7, 1),
+        ("  PRAETOR_REF: " + "a" * 6, 0),
+        ("  PRAETOR_REF: {sha}a", 0),
+        ("  PRAETOR_COMMIT: " + "a" * 39, 0),
+        ("  PRAETOR_REF: main", 0),
+        ("  PRAETOR_REF: ${{{{ inputs.praetor-ref }}}}", 0),
+        ("  OTHER_REF: {sha}", 0),
+        ("  # PRAETOR_REF: {sha}", 0),
+    ],
+)
+def test_engine_manager_reads_only_a_pinned_commit(line, found):
+    text = "env:\n" + line.format(sha="b" * 40) + "\n"
+    assert len(engine_pins(GATE, text)) == found
+    assert engine_pins("tools/engine.env", text) == []
+
+
+def test_the_engine_pin_moves_while_other_engine_packages_stay():
+    """The adoption pull request moves the engine packages; only the workflow pin is proposed."""
+    pin = ("custom.regex", "git-refs", "digest", "https://github.com/tekmora/praetor", None)
+    assert disabled_package_rules(PRESET, *pin) == []
+    for package in (
+        "github.com/cordanaLLM/praetor",
+        "github.com/cordanaLLM/praetor/cmd/standardsctl",
+        "github.com/tekmora/praetor",
+        "github.com/tekmora/praetor/cmd/standardsctl",
+        "tekmora/praetor",
+        "cordanaLLM/praetor",
+    ):
+        found = disabled_package_rules(PRESET, "gomod", "go", "minor", package, "require")
+        assert [rule["description"].split(":")[0] for rule in found] == ["praetor-managed engine"]
+    assert disabled_package_rules(PRESET, "gomod", "go", "minor", "tekmora/other", "require") == []
+
+
+def test_shared_file_rule_names_only_the_files_the_engine_writes_everywhere():
+    found = [rule for rule in PRESET["packageRules"] if "matchFileNames" in rule]
+    assert [(rule["matchFileNames"], rule["enabled"]) for rule in found] == [(ENGINE_FILES, False)]
+    image = ("dockerfile", "docker", "digest", "docker.io/library/debian", "stage")
+    assert disabled_package_rules(PRESET, *image, ENGINE_FILES[1]) == found
+    assert disabled_package_rules(PRESET, *image, "Dockerfile") == []
+    planted = copy.deepcopy(PRESET)
+    (rule,) = (rule for rule in planted["packageRules"] if "matchFileNames" in rule)
+    rule["matchFileNames"].append(".github/workflows/reuse.yml")
+    number = planted["packageRules"].index(rule)
+    assert outside_the_preset(planted) == [f"packageRules[{number}].matchFileNames"]
 
 
 def test_first_custom_manager_is_the_licence_manager():
@@ -2225,7 +2544,6 @@ def test_planted_batch_rule_without_group_slug_is_refused():
     assert consumer_group_problems(planted) == [
         "templated-group-without-slug-npm",
         "templated-group-without-slug-gomod",
-        "other-package-pin-keeps-batch",
     ]
     assert templated_group_slug_problems(planted) == ["packageRules[1]"]
 
@@ -2233,8 +2551,8 @@ def test_planted_batch_rule_without_group_slug_is_refused():
 def test_pin_managers_have_distinct_batch_branch_topics():
     npm_topic = batch_branch(PRESET, "npm", "npm", "@types/node", "pin")
     gh_topic = batch_branch(PRESET, "github-actions", "github-tags", "actions/checkout", "pin")
-    assert npm_topic[0] == "npm-non-major"
-    assert gh_topic[0] == "github-actions-non-major"
+    assert npm_topic[0] == "npm-pins-and-digests"
+    assert gh_topic[0] == "github-actions-pins-and-digests"
     assert npm_topic[0] != gh_topic[0]
 
 
@@ -2265,6 +2583,7 @@ def test_batch_branch_own_release_schedule_empty(dependency):
                 "pin-npm",
                 "pin-github-actions",
                 "pindigest-github-actions",
+                "outside-flag:github-actions:digest",
                 "outside-flag:npm:pin",
                 "outside-flag:github-actions:pinDigest",
             ],
@@ -2285,7 +2604,7 @@ def test_planted_batch_branch_defect_is_refused(case, problems):
     planted = copy.deepcopy(PRESET)
     match case:
         case "no-group-slug":
-            planted["packageRules"][1].pop("groupSlug")
+            planted["packageRules"][2].pop("groupSlug")
         case "update-not-scheduled-false":
             planted["packageRules"][1]["updateNotScheduled"] = False
         case _:
@@ -2331,11 +2650,15 @@ def test_batch_positive_negative_and_boundary_cases(name, dependency, expected):
     assert batch(PRESET, *dependency) == expected, name
 
 
+MERGED_BATCH = [row for row in BATCH_CASES[:7] if row[2][0].endswith(" non-major")]
+UNDATED_BATCH = [row for row in BATCH_CASES[:7] if row[2][0].endswith(" pins and digests")]
+
+
 def test_two_managers_have_different_batch_groups():
     """Each manager resolves to its own non-major batch group with no schedule."""
-    first = batch(PRESET, *BATCH_OUTSIDE[0])
+    first = batch(PRESET, *BATCH_OUTSIDE[2])
     second = batch(PRESET, *BATCH_OUTSIDE[1])
-    assert first == ("github-actions non-major", None)
+    assert first == ("gomod non-major", None)
     assert second == ("pip-compile non-major", None)
     assert first[0] != second[0]
 
@@ -2344,11 +2667,11 @@ def test_two_managers_have_different_batch_groups():
     ("case", "problems"),
     [
         ("a-monday-window", [row[0] for row in BATCH_CASES[:7]]),
-        ("b-one-group", [row[0] for row in BATCH_CASES[:7]]),
+        ("b-one-group", [row[0] for row in MERGED_BATCH]),
         ("c-majors-grouped", [row[0] for row in BATCH_CASES[7:13]]),
         ("d-own-group-inherited", [BATCH_CASES[13][0], BATCH_CASES[18][0]]),
-        ("e-batch-after-own", [row[0] for row in BATCH_CASES[13:19]]),
-        ("g-no-batch", [row[0] for row in BATCH_CASES[:7]]),
+        ("e-batch-after-own", [row[0] for row in (*UNDATED_BATCH, *BATCH_CASES[13:19])]),
+        ("g-no-batch", [row[0] for row in MERGED_BATCH]),
     ],
     ids=lambda value: value if isinstance(value, str) else None,
 )
@@ -2364,9 +2687,11 @@ def test_planted_batch_defect_is_refused(case, problems):
         case "c-majors-grouped":
             rules[1]["matchUpdateTypes"].append("major")
         case "d-own-group-inherited":
-            rules[2].pop("groupName")
+            _rule(planted, "Own GitHub releases").pop("groupName")
         case "e-batch-after-own":
-            rules.insert(6, rules.pop(1))
+            batch_rule = rules.pop(1)
+            # Behind the last own-release rule, which is the npm one.
+            rules.insert(len(rules) - 3, batch_rule)
         case "g-no-batch":
             rules.pop(1)
         case _:
@@ -2440,7 +2765,7 @@ def test_engine_pin_skips_the_waiting_time(owner, suffix):
     """The Praetor engine git-refs pin skips the three-day release age for both owners."""
     package = f"https://github.com/{owner}/praetor{suffix}"
     assert release_age(PRESET, "git-refs", package, "digest") is None
-    assert PRESET["packageRules"][-4]["matchDatasources"] == ["git-refs"]
+    assert PRESET["packageRules"][-5]["matchDatasources"] == ["git-refs"]
 
 
 @pytest.mark.parametrize(
@@ -2484,7 +2809,7 @@ def test_planted_broad_git_refs_rule_is_refused():
     """An owner wildcard on the git-refs rule is caught by own_pattern_problems."""
     planted = copy.deepcopy(PRESET)
     pattern = r"/^https:\/\/github\.com\/[^/]+\/praetor(\.git)?$/i"
-    planted["packageRules"][-4]["matchPackageNames"] = [pattern]
+    planted["packageRules"][-5]["matchPackageNames"] = [pattern]
     problems = own_pattern_problems(planted)
     assert "git-refs:https://github.com/notcordanallm/praetor" in problems
 
@@ -2509,7 +2834,32 @@ def test_outside_releases_keep_the_waiting_time(datasource, package):
 def test_docker_digest_rule_has_a_pr_body_explanation():
     assert digest_rule_problems(PRESET) == []
     assert PRESET["packageRules"][-2]["matchUpdateTypes"] == ["digest"]
-    assert PRESET["packageRules"][-3]["matchDatasources"] == ["npm"]
+    assert PRESET["packageRules"][-4]["matchDatasources"] == ["npm"]
+
+
+@pytest.mark.parametrize(
+    ("image", "looked_up"),
+    [
+        ("registry.example.com/library/tool", False),
+        ("example.org/tool", False),
+        ("ghcr.invalid/owner/tool", False),
+        ("registry.example.invalid/library/tool", False),
+        ("localhost:5000/tool", False),
+        ("Registry.Example.COM:5000/tool", False),
+        ("ghcr.io/example/tool", True),
+        # Without a dot or a port the first part is a Docker Hub account.
+        ("example/tool", True),
+        ("test/tool", True),
+        ("docker.io/example/tool", True),
+        ("registry.myexample.com/tool", True),
+        ("registry.example.community/tool", True),
+        ("registry.invalid.io/tool", True),
+        ("test-registry.io/tool", True),
+    ],
+)
+def test_a_reserved_registry_name_is_not_looked_up(image, looked_up):
+    off = disabled_package_rules(PRESET, "helm-values", "docker", "minor", image, "image")
+    assert (off == []) is looked_up
 
 
 @pytest.mark.parametrize(
@@ -2559,6 +2909,9 @@ def test_planted_docker_digest_rule_without_update_types_is_refused():
 def test_planted_docker_digest_rule_after_forks_is_refused():
     preset = copy.deepcopy(PRESET)
     preset["packageRules"].append(preset["packageRules"].pop(-2))
+    # The rule excludes our namespaces, and with them our forks; without that the order decides.
+    assert held_forks(preset) == []
+    del preset["packageRules"][-1]["matchPackageNames"]
     assert release_age(preset, "docker", "ghcr.io/lusoris/llama-swap", "digest") is None
     problems = held_forks(preset)
     assert "docker:ghcr.io/lusoris/llama-swap@digest" in problems
@@ -2668,8 +3021,10 @@ def test_planted_fork_rule_before_own_rules_leaves_fork_unheld():
 
 def test_planted_unanchored_own_rule_is_refused():
     planted = copy.deepcopy(PRESET)
-    patterns = planted["packageRules"][2]["matchPackageNames"]
-    planted["packageRules"][2]["matchPackageNames"] = [p.replace("/^", "/") for p in patterns]
+    patterns = _rule(planted, "Own GitHub releases")["matchPackageNames"]
+    _rule(planted, "Own GitHub releases")["matchPackageNames"] = [
+        p.replace("/^", "/") for p in patterns
+    ]
     problems = own_pattern_problems(planted)
     assert "github-tags:evilplurano/x" in problems
     assert release_age(planted, "github-tags", "evilplurano/x") is None

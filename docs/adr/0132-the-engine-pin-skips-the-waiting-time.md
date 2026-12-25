@@ -5,7 +5,7 @@ SPDX-License-Identifier: EUPL-1.2
 
 # ADR-0132: The engine pin skips the waiting time
 
-- **Status**: Accepted
+- **Status**: Accepted. Superseded in part by [ADR-0140](0140-the-bot-merges-non-major-updates-after-their-age.md) for merges by the bot.
 - **Date**: 2026-12-22
 - **Authors**: Lusoris
 
