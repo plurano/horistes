@@ -818,7 +818,8 @@ def real_check(day: str) -> subprocess.CompletedProcess:
 
 
 def test_real_repository_passes_on_the_renewal_date():
-    done = real_check("2026-12-04")
+    """The day of the newest renewal: an entry may end at most 120 days after it."""
+    done = real_check("2026-12-24")
     assert done.returncode == 0, done.stderr
     assert "accepted finding(s)" in done.stdout
 
