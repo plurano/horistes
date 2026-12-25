@@ -2711,8 +2711,8 @@ def _summary_labels(summary):
 def _group_title(summary):
     """The lower-case text of a <summary> without tags, leading signs, count and (Beta).
 
-    A tag that _TAG cannot read and every other ASCII sign stay in the title, so no known
-    title matches.
+    A tag that _TAG cannot read and an ASCII sign before the text stay in the title, so no
+    known title matches.
     """
     text = " ".join(_TAG.sub(" ", summary).replace("&nbsp;", " ").split())
     title = text[_LEADING_SIGNS.match(text).end() :].lower().removesuffix(" (beta)")

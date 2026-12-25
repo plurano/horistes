@@ -21,7 +21,8 @@ thread are in sections and groups that the rule did not know. A replay of 280
 CodeRabbit review bodies of this repository, read on 2026-12-25, shows 50 that
 the earlier rule calls clean and the decision below holds. 35 of the 50 have an
 `Architecture Findings` section, and pull request 312 landed with such a finding
-unanswered. 6 others have a group titled `Minor comments`.
+unanswered. 5 others have a group titled `Minor comments`, and one has a group
+labelled `Additional comments`.
 
 ## Decision
 
@@ -80,7 +81,8 @@ the others of the ten from the rest, a new draw each time.
   sign can open a comment, code or a link that hides the end of the `<summary>`.
 - Lines of three backticks or tildes count as a fence everywhere, also in raw
   HTML, where Markdown would show the text between them. A fence that opens
-  behind a list or quote mark is not seen.
+  behind a list or quote mark is not seen, and neither is a code block that is
+  only indented.
 - The rule does not see a section that is named only in bold, in a quote or in
   an HTML heading.
 - Failed pre-merge checks do not hold a pull request through the review body.
