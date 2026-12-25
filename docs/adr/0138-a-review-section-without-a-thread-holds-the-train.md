@@ -21,7 +21,7 @@ thread are in sections and groups that the rule did not know. A replay of 280
 CodeRabbit review bodies of this repository, read on 2026-12-25, shows 50 that
 the earlier rule calls clean and the decision below holds. 35 of the 50 have an
 `Architecture Findings` section, and pull request 312 landed with such a finding
-unanswered. 5 others have a group titled `Minor comments`, and one has a group
+unanswered. The other 15 have for example a group titled `Minor comments` or
 labelled `Additional comments`.
 
 ## Decision
