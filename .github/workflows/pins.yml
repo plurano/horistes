@@ -4,9 +4,10 @@
 # Action pins: runs `make check-pins` on the workflows of this repository
 # (decision records 0016, 0017 and 0047). The check asks the forge and the
 # repository of every action, so it is no part of the verification gate. It
-# runs on every pull request and for a merge queue, where it is a required
-# check, once a week, and by hand. The weekly run is the one that sees a
-# release name that was moved to another commit after the pin was written.
+# runs on every pull request and for a merge queue (decision record 0107),
+# where it is a required check, once a week, and by hand. The weekly run is
+# the one that sees a release name that was moved to another commit after the
+# pin was written.
 name: Action pins
 
 on:

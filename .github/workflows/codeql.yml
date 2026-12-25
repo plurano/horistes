@@ -6,7 +6,7 @@
 # record 0043). Neither language is built, so the analysis asks no host
 # beyond the forge. The job is no part of the verification gate; it runs on
 # every pull request, on main, once a week and by hand (decision record 0063),
-# and for a merge queue, because its check is required.
+# and for a merge queue, because its check is required (decision record 0107).
 name: Code scanning
 
 on:
