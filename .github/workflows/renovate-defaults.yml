@@ -11,6 +11,7 @@ on:
       - tools/forge.py
       - tools/preset_forks.py
       - tools/renovate_defaults.py
+      - tools/results.py
       - .github/workflows/renovate-defaults.yml
       - tests/fixtures/update-bot/renovate-defaults.json
       - tests/test_preset_forks.py

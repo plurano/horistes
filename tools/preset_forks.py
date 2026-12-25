@@ -7,7 +7,8 @@ preset_forks.py check <default.json>
 The shared preset gives releases of the own organisations no waiting time. A fork of an
 outside project is not an own release, so a rule names each of them and keeps the wait
 (ADR-0054). A new fork is missing there until somebody adds it; this check names it.
-Only public repositories are read, and a fork of an own repository needs no entry.
+Only public repositories are read. The root project of a fork decides: an own fork of an
+outside fork needs an entry, a fork that goes back to an own project needs none.
 """
 
 from __future__ import annotations
@@ -53,17 +54,23 @@ def fork_patterns(preset: dict) -> list[re.Pattern]:
     for text in names(preset, FORKS):
         if not (text.startswith("/") and text.endswith("/i")):
             raise ValueError(f"the rule '{FORKS}...' holds no expression with the flag i")
-        patterns.append(re.compile(text[1:-2], re.IGNORECASE))
+        try:
+            patterns.append(re.compile(text[1:-2], re.IGNORECASE))
+        except re.error as error:
+            raise ValueError(f"the rule '{FORKS}...' holds a broken expression: {error}") from error
     return patterns
 
 
-def outside_parent(name: str, owners: list[str]) -> str:
-    """The project a fork comes from, or "" when that is an own one."""
+def outside_source(name: str, owners: list[str]) -> str:
+    """The project at the root of a fork, or "" when that is an own one.
+
+    The parent alone does not say it: it can be an own fork of an outside project.
+    """
     answer = forge.api(f"repos/{name}")
-    parent = answer.get("parent") if isinstance(answer, dict) else None
-    full = parent.get("full_name") if isinstance(parent, dict) else None
+    source = answer.get("source") if isinstance(answer, dict) else None
+    full = source.get("full_name") if isinstance(source, dict) else None
     if not isinstance(full, str) or "/" not in full:
-        raise ValueError(f"the forge names no parent of the fork {name}")
+        raise ValueError(f"the forge names no source of the fork {name}")
     return "" if full.split("/")[0].lower() in owners else full
 
 
@@ -79,10 +86,10 @@ def check(preset: dict) -> int:
             name = str(row.get("full_name"))
             if all(p.search(form.format(name)) for p in patterns for form in FORMS):
                 continue
-            parent = outside_parent(name, owners)
-            if parent:
+            source = outside_source(name, owners)
+            if source:
                 missing += 1
-                sys.stderr.write(f"{name}: fork of {parent}, missing in a fork rule\n")
+                sys.stderr.write(f"{name}: fork of {source}, missing in a fork rule\n")
     sys.stdout.write(f"{seen} public forks read, {missing} missing\n")
     return int(missing > 0)
 

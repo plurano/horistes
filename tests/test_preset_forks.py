@@ -22,9 +22,9 @@ def fork(name, **changes):
 
 @pytest.fixture
 def run(tmp_path, monkeypatch, capsys):
-    """Run the command on a preset, with the given rows and parents as the forge."""
+    """Run the command on a preset, with the given rows and root projects as the forge."""
 
-    def call(rows=(), parents=None, preset=PRESET):
+    def call(rows=(), sources=None, preset=PRESET):
         asked = []
 
         def paged(path, key):
@@ -35,8 +35,9 @@ def run(tmp_path, monkeypatch, capsys):
 
         def api(path):
             asked.append(path)
-            full = (parents or {}).get(path.removeprefix("repos/"))
-            return {"parent": {"full_name": full}} if full else {}
+            full = (sources or {}).get(path.removeprefix("repos/"))
+            parent = {"parent": {"full_name": "tekmora/between"}}
+            return {**parent, "source": {"full_name": full}} if full else parent
 
         monkeypatch.setattr(forge, "paged", paged)
         monkeypatch.setattr(forge, "api", api)
@@ -73,8 +74,8 @@ def test_listed_forks_pass_without_a_second_read(run):
 
 def test_a_new_fork_of_an_outside_project_is_named(run):
     rows = [fork("tekmora/new-fork"), fork("lusoris/llama-swap-ui")]
-    parents = {"tekmora/new-fork": "outside/new", "lusoris/llama-swap-ui": "outside/ui"}
-    code, out, err, _ = run(rows, parents)
+    sources = {"tekmora/new-fork": "outside/new", "lusoris/llama-swap-ui": "outside/ui"}
+    code, out, err, _ = run(rows, sources)
     assert code == 1
     assert "tekmora/new-fork: fork of outside/new" in err
     assert "lusoris/llama-swap-ui: fork of outside/ui" in err
@@ -113,7 +114,7 @@ def test_a_rule_that_misses_one_form_of_the_name_fails(run, known):
         fork("tekmora/hidden", private=True),
         {"full_name": "tekmora/unknown", "fork": True},
     ],
-    ids=["own-parent", "no-fork", "private", "unknown-visibility"],
+    ids=["own-source", "no-fork", "private", "unknown-visibility"],
 )
 def test_other_repositories_need_no_entry(run, row):
     code, out, err, _ = run([row], {"tekmora/own-copy": "Plurano/own-copy"})
@@ -121,18 +122,24 @@ def test_other_repositories_need_no_entry(run, row):
     assert "hidden" not in out
 
 
-def test_a_fork_without_a_known_parent_is_not_judged(run):
+def test_a_fork_without_a_known_source_is_not_judged(run):
     code, _, err, _ = run([fork("tekmora/new-fork")])
     assert code == 2
-    assert "no parent of the fork tekmora/new-fork" in err
+    assert "no source of the fork tekmora/new-fork" in err
 
 
 @pytest.mark.parametrize("start", [preset_forks.OWN, preset_forks.FORKS])
-@pytest.mark.parametrize("names", [None, [], ["a", "b"], ["lusoris/**"]])
+@pytest.mark.parametrize("names", [None, [], ["/^(a)\\//i", "/^(b)\\//i"], ["lusoris/**"]])
 def test_an_unreadable_rule_is_refused(run, start, names):
     code, out, err, _ = run(preset=without(PRESET, start, matchPackageNames=names))
     assert (code, out) == (2, "")
     assert "the rule" in err or "no rule" in err
+
+
+def test_a_broken_expression_is_refused(run):
+    code, out, err, _ = run(preset=without(PRESET, preset_forks.FORKS, matchPackageNames=["/(/i"]))
+    assert (code, out) == (2, "")
+    assert "holds a broken expression" in err
 
 
 def test_a_failed_read_is_refused(run, monkeypatch):
@@ -140,7 +147,7 @@ def test_a_failed_read_is_refused(run, monkeypatch):
         raise forge.ForgeError(f"GET {path}: 500")
 
     with monkeypatch.context() as patch:
-        patch.setattr(preset_forks, "outside_parent", lambda *_: fail("repos/x/y"))
+        patch.setattr(preset_forks, "outside_source", lambda *_: fail("repos/x/y"))
         code, out, err, _ = run([fork("tekmora/new-fork")])
     assert (code, out) == (2, "")
     assert "GET repos/x/y: 500" in err
