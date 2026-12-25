@@ -14,7 +14,7 @@ facets:
   - api:public-contract
   - agent:sandboxed
 # The engine has no flavor for a repository of workflow files, nor a library
-# flavor (cordanaLLM/praetor#67). Until it does, the Python check tooling under
+# flavor (tekmora/praetor#67). Until it does, the Python check tooling under
 # tools/ is audited as python-ml, the only Python flavor; nothing here is a
 # machine-learning pipeline.
 flavors:

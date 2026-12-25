@@ -263,6 +263,9 @@
         "github.com/cordanaLLM/praetor/cmd/standardsctl",
         "cordanaLLM/praetor",
         "cordanaLLM/praetor/**",
+        "github.com/tekmora/praetor",
+        "github.com/tekmora/praetor/**",
+        "github.com/tekmora/praetor/cmd/standardsctl",
         "tekmora/praetor",
         "tekmora/praetor/**"
       ],

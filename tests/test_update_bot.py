@@ -2143,6 +2143,8 @@ def test_the_engine_pin_moves_while_other_engine_packages_stay():
     for package in (
         "github.com/cordanaLLM/praetor",
         "github.com/cordanaLLM/praetor/cmd/standardsctl",
+        "github.com/tekmora/praetor",
+        "github.com/tekmora/praetor/cmd/standardsctl",
         "tekmora/praetor",
         "cordanaLLM/praetor",
     ):
