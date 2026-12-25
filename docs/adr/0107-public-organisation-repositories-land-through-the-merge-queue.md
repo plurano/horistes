@@ -89,6 +89,13 @@ landing, with the message it writes
   although the sign-off lines stand above it.
 - The train can no longer keep `Co-authored-by` off the default branch where a
   queue lands.
+- No test reads the final squash message on the default branch, also not one
+  written by hand on the forge.
+- A lander's lease
+  ([ADR-0065](0065-the-train-yields-to-a-lander-lease.md)) stops the train from
+  queueing more ordinary pull requests. It does not take out an entry that is
+  already in the queue, and that entry can still land. So a lander waits until
+  the queue is empty before it relies on the landing order.
 - Setting the key back does not remove the queue. Its rule set is deleted on
   GitHub by hand.
 

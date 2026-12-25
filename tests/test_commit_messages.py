@@ -116,6 +116,12 @@ def test_only_runs_on_landed_commits_pass_over_the_range(environ, passed_over):
     assert forge_wrote_the_range(environ) is passed_over
 
 
+def test_the_range_test_is_skipped_by_that_rule_alone():
+    """No other mark may switch the range test off, and the rule itself has to be wired in."""
+    [mark] = test_commits_of_this_change_credit_no_tool.pytestmark
+    assert (mark.name, mark.args) == ("skipif", (forge_wrote_the_range(os.environ),))
+
+
 CO_AUTHOR = "Co-authored-by: renovate[bot] <29139614+renovate[bot]@users.noreply.github.com>"
 
 
