@@ -219,13 +219,14 @@
       "enabled": false
     },
     {
-      "description": "The Praetor engine pin waits for no release age and stays its own proposal at any time.",
+      "description": "The Praetor engine pin waits for no release age, stays its own proposal at any time and is not merged by the bot: green checks do not show that the repository was adopted again with that engine.",
       "matchDatasources": [
         "git-refs"
       ],
       "matchPackageNames": [
         "/^https:\\/\\/github\\.com\\/(cordanallm|tekmora)\\/praetor(\\.git)?$/i"
       ],
+      "automerge": false,
       "minimumReleaseAge": null,
       "groupName": null,
       "schedule": []

@@ -52,6 +52,9 @@ required checks pass.
   image pushed minutes earlier would merge. They get their own batch, because
   one update that may not merge stops the merge of its whole batch. The merge
   train lands them three days after the pull request opened.
+- The Praetor engine pin is not merged by the bot, because its green checks do
+  not show that the repository was adopted again with that engine
+  ([ADR-0142](0142-the-preset-reads-the-engine-pin.md)).
 - Image names under a registry name reserved for examples
   ([RFC 2606](https://www.rfc-editor.org/rfc/rfc2606)) are not looked up. No
   such registry exists, and each lookup left a warning on the dashboard.

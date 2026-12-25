@@ -690,10 +690,11 @@ MERGE_CASES = (
     ("fork-image", ("dockerfile", "docker", "ghcr.io/lusoris/llama-swap", "digest"), True, AGED),
     ("own-digest", ("github-actions", "github-tags", "plurano/horistes", "digest"), True, None),
     ("own-image", ("dockerfile", "docker", "ghcr.io/vmafx/img", "digest"), True, None),
+    # Green checks do not show that the repository was adopted again with the new engine.
     (
-        "engine",
+        "engine-pin",
         ("custom.regex", "git-refs", "https://github.com/tekmora/praetor", "digest"),
-        True,
+        False,
         None,
     ),
     ("major", ("npm", "npm", "left-pad", "major"), False, AGED),
@@ -1053,6 +1054,10 @@ def _merge_unaged_images(preset: dict) -> None:
     del preset["packageRules"][-2]["automerge"]
 
 
+def _merge_engine_pins(preset: dict) -> None:
+    del preset["packageRules"][-5]["automerge"]
+
+
 def _hold_own_images(preset: dict) -> None:
     del preset["packageRules"][-2]["matchPackageNames"]
 
@@ -1075,6 +1080,7 @@ def _hold_own_images(preset: dict) -> None:
         (_drop_batch_merge, [f"{case[0]} automerge" for case in MERGE_CASES if case[2]]),
         (_merge_majors, ["major automerge", "own-major automerge"]),
         (_merge_unaged_images, ["outside-image automerge"]),
+        (_merge_engine_pins, ["engine-pin automerge"]),
         (_hold_own_images, ["fork-image automerge", "own-image automerge"]),
     ],
     ids=[
@@ -1086,6 +1092,7 @@ def _hold_own_images(preset: dict) -> None:
         "merge-nothing",
         "merge-majors",
         "merge-unaged-images",
+        "merge-engine-pins",
         "hold-own-images",
     ],
 )

@@ -35,10 +35,13 @@ stops writing its copy for repositories that extend this preset.
   `.devcontainer/Dockerfile.praetor`, the two files the engine writes
   everywhere. Files it writes only in some repositories stay in the rule of
   that repository.
-- [ADR-0132](0132-the-engine-pin-skips-the-waiting-time.md) and
-  [ADR-0140](0140-the-bot-merges-non-major-updates-after-their-age.md) apply to
-  the pin: it waits for no release age, stays its own proposal and merges by
-  itself once every check is green.
+- [ADR-0132](0132-the-engine-pin-skips-the-waiting-time.md) applies to the
+  pin: it waits for no release age and stays its own proposal.
+- The bot does not merge the pin, unlike other digest updates
+  ([ADR-0140](0140-the-bot-merges-non-major-updates-after-their-age.md)). The
+  pin alone does not renew the files the engine writes, and in some
+  repositories no check runs the pinned engine. The checks then stay green
+  while the hooks run another engine.
 - The rule key `matchFileNames` is new in the preset.
   [ADR-0131](0131-the-preset-reads-tool-pins-with-digests.md) had left out new
   rule keys because some consumers refuse a key they do not know. The
@@ -61,6 +64,9 @@ stops writing its copy for repositories that extend this preset.
   twice. Both copies use the same name, so they lead to one branch and one
   changed line. An old copy that asks for `HEAD` keeps its lookup warning on
   the dashboard until it is removed.
+- **Negative**: the merge train does not know this rule. Where it serves a
+  repository, it still lands a green pin update three days after the pull
+  request opened, unless a hold label keeps it.
 - **Negative**: a repository that reads the same line with a manager of its own
   under another name gets two proposals. It removes its own manager.
 - **Negative**: a repository that maintains its own
