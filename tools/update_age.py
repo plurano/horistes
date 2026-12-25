@@ -93,7 +93,6 @@ ENGINE_PIN = "praetor-workflow-engine-pin"
 FORGE_COMMITTER = "web-flow"
 # The conditions of a package rule that this reader judges.
 RULE_MATCHES = frozenset({"matchDatasources", "matchPackageNames"})
-CONDITION = ("match", "exclude")
 GLOB = re.compile(r"[*?\[\]{}()!]")
 # What a rule without an age may hold beside its names. Renovate joins conditions by "and", so
 # these only narrow the rule. It turns old names such as matchPackagePatterns into further
@@ -106,7 +105,8 @@ RULE_KEY = re.compile(
     r"|rangeStrategy|schedule|semanticCommit(?:Scope|Type)"
 )
 # The one kind of outside update the shared preset may give no age, by the conditions of its rule:
-# a new digest of a container image. A line tells it by the digest (IMAGE).
+# a new digest of a container image. Renovate joins conditions by "and", so further ones only make
+# it narrower, and each line with such a digest is told by itself (IMAGE).
 IMAGE_DIGESTS = {"matchDatasources": ["docker"], "matchUpdateTypes": ["digest"]}
 DIGEST = re.compile(r"sha256:[0-9a-f]")
 # What stands before a digest: the key of a package's hash in a lock file of pip, uv or mise, or
@@ -395,10 +395,10 @@ def ageless_gap(preset, files, rules):
     for name, given in objects(preset):
         if given.get("minimumReleaseAge", "") is not None or name == "vulnerabilityAlerts":
             continue
-        conditions = {key: listed(given[key]) for key in given if key.startswith(CONDITION)}
-        if name != "packageRules" or (age_rule(given) is None and conditions != IMAGE_DIGESTS):
+        images = all(listed(given.get(key)) == kind for key, kind in IMAGE_DIGESTS.items())
+        if name != "packageRules" or not (images or age_rule(given)):
             return "the shared preset gives packages no age by a rule that is not judged here"
-        digests = digests or conditions == IMAGE_DIGESTS
+        digests = digests or images
     if not digests:
         return ""
     if not 0 < len(files) < FILE_LIMIT:
@@ -438,7 +438,7 @@ def age_rule(rule):
     a wait it is taken to match, so it can only make an update wait.
     """
     waits = rule["minimumReleaseAge"] is not None
-    conditions = {key for key in rule if key.startswith(CONDITION)}
+    conditions = {key for key in rule if key.startswith(("match", "exclude"))}
     if "matchPackageNames" in conditions and conditions <= RULE_MATCHES:
         names = [name_pattern(name) for name in listed(rule["matchPackageNames"])]
         limited = "matchDatasources" in rule
