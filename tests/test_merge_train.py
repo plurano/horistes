@@ -2238,6 +2238,7 @@ TRAIN_DEFAULTS = {
     "TRAIN_SESSION_HOLD_HOURS": "4",
     "TRAIN_READY_BATCH": "1",
     "GITHUB_RUN_ID": "51000000001",
+    "GITHUB_RUN_ATTEMPT": "1",
 }
 
 
@@ -13372,6 +13373,11 @@ EMOJI_LAYOUT = "**Actionable comments posted: 2**\n" + "".join(
         ("<summary\nopen>Outside diff</summary >\n", True),
         ('<summary title="a>b">Commits</summary>\n', True),
         ("<summary><img alt='Nitpick'></summary>\n", True),
+        ('<summary title="a<b">Outside diff</summary>\n', True),
+        ("<summary title='</summary>'>Outside diff</summary>\n", True),
+        ('<summary><img src="x.svg?alt=media" alt="Nitpick"></summary>\n', True),
+        ('<summary><img src="x.svg?alt=media" alt="Major"></summary>\n', False),
+        ("<summary><img src=x.svg?alt=media alt=Major></summary>\n", False),
         ("<summary><img ALT = Nitpick></summary>\n", True),
         ('<Summary class="group">Commits</Summary>\n', False),
         ("<summary><img alt='Major'></summary>\n", False),
@@ -13418,6 +13424,11 @@ EMOJI_LAYOUT = "**Actionable comments posted: 2**\n" + "".join(
         "summary-tag-over-two-lines",
         "summary-attribute-holds-a-bracket",
         "label-in-single-quotes",
+        "summary-attribute-holds-an-opening-bracket",
+        "summary-attribute-holds-a-closing-tag",
+        "label-after-an-address-with-alt",
+        "known-label-after-an-address-with-alt",
+        "known-label-without-quotes-after-an-address-with-alt",
         "label-without-quotes",
         "known-title-with-an-attribute",
         "known-label-in-single-quotes",
@@ -13445,7 +13456,7 @@ EMOJI_LAYOUT = "**Actionable comments posted: 2**\n" + "".join(
     ],
 )
 def test_coderabbit_section_without_thread_is_a_finding(tmp_path, monkeypatch, body, expected):
-    """A section or group outside the known thread announcements is a finding, footer or not."""
+    """An unknown section or group is a finding, although the body ends with Review info."""
     merge_train = load_train(tmp_path, monkeypatch)
     judged = merge_train._bot_body_has_finding("coderabbitai", body + CODERABBIT_FOOTER)
     assert judged is expected
@@ -14021,6 +14032,10 @@ def test_review_info_scan_matches_its_expression(tmp_path, monkeypatch):
         ("_sourcery_finding", "1" * 65536),
         ("_unknown_section", "<summary>" * 7281),
         ("_unknown_section", '<summary>alt="' * 4681),
+        ("_unknown_section", "<summary>" + "a" * 65500 + "</summary>"),
+        ("_unknown_section", "<summary>" + "a " * 32750 + "</summary>"),
+        ("_unknown_section", "<summary>" + "a='b\"" * 10900 + "</summary>"),
+        ("_unknown_section", "<summary " * 7281),
         ("_unknown_section", "#" * 65536),
         ("_unknown_section", "```x\n" * 13107),
         ("_unknown_section", "`" * 65535 + "x"),
@@ -14034,6 +14049,10 @@ def test_review_info_scan_matches_its_expression(tmp_path, monkeypatch):
         "met-digits",
         "section-summary-openers",
         "section-alt-openers",
+        "section-long-name",
+        "section-names-without-a-value",
+        "section-mixed-quotes",
+        "section-unread-summary-openers",
         "section-heading-marks",
         "section-fence-openers",
         "section-fence-run",
@@ -14110,7 +14129,7 @@ def test_review_body_reads_stop_at_the_bound_security_update_first(tmp_path):
     assert expected in summary, summary
 
 
-def _read_by_run(merge_train, monkeypatch, count, run):
+def _read_by_run(merge_train, monkeypatch, count, run, attempt=1, armed=()):
     """The rows of one run over `count` clean pull requests of people, and the numbers it read."""
     reads = []
 
@@ -14120,8 +14139,12 @@ def _read_by_run(merge_train, monkeypatch, count, run):
 
     monkeypatch.setattr(merge_train, "read_review_hold", held)
     rows = [(pull(n, "CLEAN", author={"login": "person"}), "land") for n in range(1, count + 1)]
+    for listed, _ in rows:
+        if listed["number"] in armed:
+            listed["autoMergeRequest"] = {"enabledAt": OLD}
     conf = {"dependency": ("renovate/",), "security": frozenset({"security"})}
-    rows = merge_train.hold_review_bodies({"GITHUB_RUN_ID": str(run)}, conf, rows)
+    env = {"GITHUB_RUN_ID": str(run), "GITHUB_RUN_ATTEMPT": str(attempt)}
+    rows = merge_train.hold_review_bodies(env, conf, rows)
     assert conf["review_reads"] == len(reads)
     return rows, reads
 
@@ -14148,6 +14171,25 @@ def test_held_pull_requests_do_not_keep_a_later_one_unread(tmp_path, monkeypatch
         assert unread == set(range(1, count + 1)) - set(reads)
         seen.update(reads)
     assert seen == set(range(1, count + 1))
+
+
+def test_an_armed_pull_request_is_read_before_the_run_picks_the_others(tmp_path, monkeypatch):
+    """Unread, it would lose the auto-merge a person turned on, without any finding."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    for run in range(51000000000, 51000000020):
+        _, reads = _read_by_run(merge_train, monkeypatch, 30, run, armed=(9, 30))
+        assert reads[:5] == [1, 2, 3, 4, 5]
+        assert set(reads[5:7]) == {9, 30}
+        assert len(reads) == 10
+
+
+def test_another_attempt_of_a_run_reads_other_pull_requests(tmp_path, monkeypatch):
+    """A person who repeats a run to get a pull request read does not get the same choice."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    seen = set()
+    for attempt in range(1, 41):
+        seen.update(_read_by_run(merge_train, monkeypatch, 20, 51000000001, attempt)[1])
+    assert seen == set(range(1, 21))
 
 
 def _maintainer_answer(login="maintainer", typename="User", review_id=1701, association=None):

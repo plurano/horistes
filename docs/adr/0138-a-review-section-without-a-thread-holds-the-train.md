@@ -53,8 +53,9 @@ One run still reads the reviews of at most `REVIEW_READS` (10) pull requests in
 a repository. More held pull requests would now use up these reads in every run,
 and a later one would never be read. So only the first `REVIEW_FIRST` (5) go in
 serving order, security updates and the oldest first. When more than ten wait,
-the number of the workflow run picks the other five from the rest, a new choice
-in each run.
+those with auto-merge on go next, because the train turns auto-merge off on a
+pull request it has not read. The number and the attempt of the workflow run pick
+the others of the ten from the rest, a new choice each time.
 
 ## Consequences
 
@@ -62,11 +63,15 @@ in each run.
   holds the 46 and every body that the old rule held.
 - A section or group that CodeRabbit adds later holds pull requests until
   someone adds it to the list. That costs an answer, not a missed finding.
-- With more than ten waiting pull requests, the sixth oldest and later ones can
-  stay unread for some runs. None of them has to wait for an older one to be
-  answered.
+- With more than ten waiting pull requests, the sixth and later ones in serving
+  order can stay unread for some runs. None of them has to wait for an older one
+  to be answered. There is no fixed longest wait: a counter that moves with each
+  run would skip the same ones again where runs are cancelled in a steady rhythm.
+- A pull request with auto-merge on can lose it unread only when at least
+  five others with auto-merge on wait in that run, besides the first five.
 - The rule reads Markdown headings that start with `#`, and closed `<summary>`
-  elements, also with attributes or in capitals.
+  elements, also with attributes or in capitals. A `<summary>` tag it cannot
+  read, such as one with `<` in an attribute, holds the pull request.
   It does not see a section that is named only in bold, in a quote or in an HTML
   heading.
 - Failed pre-merge checks do not hold a pull request through the review body.

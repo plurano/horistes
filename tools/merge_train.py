@@ -429,8 +429,12 @@ _CODERABBIT_GROUPS = frozenset(
         "suggested fix",
     }
 )
-_IMAGE_LABEL = re.compile(r"""alt\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+))""", re.I | re.A)
+# One attribute with its value. The search goes on after the value, so text in it is no attribute.
+_ATTRIBUTE = re.compile(
+    r"""(?<![^\s"'<>/=])([^\s"'<>/=]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+))""", re.A
+)
 _SUMMARY_TAG = re.compile(r"<(/?)summary(?:\s[^<>]*)?>", re.I | re.A)
+_SUMMARY_START = re.compile(r"</?summary(?=[\s/>])", re.I | re.A)
 _TAG = re.compile(r"<[^<>]*>")
 # The information sign U+2139 counts as a letter in Unicode.
 _LEADING_SIGNS = re.compile("[\\W_\u2139]*")
@@ -2693,17 +2697,22 @@ def _unknown_section(body):
     """Whether a CodeRabbit body has a section or group the train does not know.
 
     Such a section can hold findings without a review thread, so it holds the pull
-    request. So does a code fence that never closes, since it hides what follows.
+    request. So does a code fence that never closes, since it hides what follows, and
+    a <summary> tag the train cannot read, such as one with "<" in an attribute.
     """
     lines = _outside_fences(body)
     if lines is None:
         return True
+    text = "\n".join(lines)
+    if len(_SUMMARY_START.findall(text)) != len(_SUMMARY_TAG.findall(text)):
+        return True
     headings = {_heading(line) for line in lines} - {None}
-    summaries = _summaries("\n".join(lines))
+    summaries = _summaries(text)
     labels = {
-        (label[1] or label[2] or label[3] or "").strip().lower()
-        for text in summaries
-        for label in _IMAGE_LABEL.finditer(text)
+        (found[2] or found[3] or found[4] or "").strip().lower()
+        for summary in summaries
+        for found in _ATTRIBUTE.finditer(summary)
+        if found[1].lower() == "alt"
     }
     groups = {_group_title(text) for text in summaries}
     return not (
@@ -2972,13 +2981,19 @@ def review_read_picks(env, eligible):
     """The pull requests whose review bodies this run reads, at most REVIEW_READS.
 
     The first REVIEW_FIRST go in serving order. When more are eligible than one run
-    reads, the run's own number picks the others, so that held pull requests cannot
-    keep a later one unread in every run.
+    reads, the others with auto-merge on go next: unread, they would lose it. The run's
+    own number and attempt pick the rest, so that held pull requests cannot keep a later
+    one unread in every run.
     """
     first, later = eligible[:REVIEW_FIRST], eligible[REVIEW_FIRST:PULL_LIMIT]
     if len(eligible) > REVIEW_READS:
-        run = env["GITHUB_RUN_ID"]
-        later.sort(key=lambda pull: hashlib.sha256(f"{run} {pull['number']}".encode()).digest())
+        run = f"{env['GITHUB_RUN_ID']} {env['GITHUB_RUN_ATTEMPT']}"
+        later.sort(
+            key=lambda pull: (
+                not pull.get("autoMergeRequest"),
+                hashlib.sha256(f"{run} {pull['number']}".encode()).digest(),
+            )
+        )
     return first + later[: REVIEW_READS - REVIEW_FIRST]
 
 
