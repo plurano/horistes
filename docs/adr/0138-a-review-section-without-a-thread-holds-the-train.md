@@ -17,11 +17,11 @@ reads the counts of the older body layout, and takes a body with a
 `Review info` block as clean.
 
 In the newer layout every body ends with that block. Findings without a review
-thread are in sections and groups that the rule did not know. On 2026-12-24
-this repository had 145 CodeRabbit review bodies. The rule called 46 of them
-clean although they had a finding without a thread. In 33 of the 46 it was in an
+thread are in sections and groups that the rule did not know. A replay of 280
+CodeRabbit review bodies of this repository, read on 2026-12-25, shows 50 that
+the earlier rule calls clean and the decision below holds. 35 of the 50 have an
 `Architecture Findings` section, and pull request 312 landed with such a finding
-unanswered. In 6 it was in a group titled `Minor comments`.
+unanswered. 6 others have a group titled `Minor comments`.
 
 ## Decision
 
@@ -55,12 +55,12 @@ and a later one would never be read. So only the first `REVIEW_FIRST` (5) go in
 serving order, security updates and the oldest first. When more than ten wait,
 those with auto-merge on go next, because the train turns auto-merge off on a
 pull request it has not read. The number and the attempt of the workflow run pick
-the others of the ten from the rest, a new choice each time.
+the others of the ten from the rest, a new draw each time.
 
 ## Consequences
 
-- More pull requests wait for an answer. Of the 145 bodies above, the new rule
-  holds the 46 and every body that the old rule held.
+- More pull requests wait for an answer. Of the 280 bodies above, the new rule
+  holds 114: the 50, and the 64 that the old rule held.
 - A section or group that CodeRabbit adds later holds pull requests until
   someone adds it to the list. That costs an answer, not a missed finding.
 - With more than ten waiting pull requests, the sixth and later ones in serving
@@ -71,7 +71,8 @@ the others of the ten from the rest, a new choice each time.
   five others with auto-merge on wait in that run, besides the first five.
 - The rule reads Markdown headings that start with `#`, and closed `<summary>`
   elements, also with attributes or in capitals. A `<summary>` tag it cannot
-  read, such as one with `<` in an attribute, holds the pull request.
+  read holds the pull request: one with `<` or `>` in an attribute, or one
+  without its partner.
   It does not see a section that is named only in bold, in a quote or in an HTML
   heading.
 - Failed pre-merge checks do not hold a pull request through the review body.

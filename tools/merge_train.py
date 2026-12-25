@@ -424,6 +424,7 @@ _CODERABBIT_GROUPS = frozenset(
         "prompt to fix all issues",
         "prompt to fix issue",
         "prompt to fix issues",
+        "prompt to fix review comments",
         "review info",
         "run configuration",
         "suggested fix",
@@ -433,7 +434,8 @@ _CODERABBIT_GROUPS = frozenset(
 _ATTRIBUTE = re.compile(
     r"""(?<![^\s"'<>/=])([^\s"'<>/=]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+))""", re.A
 )
-_SUMMARY_TAG = re.compile(r"<(/?)summary(?:\s[^<>]*)?>", re.I | re.A)
+# A bracket in an attribute's value or an odd quote makes the tag unreadable, never shorter.
+_SUMMARY_TAG = re.compile(r"""<(/?)summary(?:\s(?:[^<>"']|"[^<>"]*"|'[^<>']*')*)?>""", re.I | re.A)
 _SUMMARY_START = re.compile(r"</?summary(?=[\s/>])", re.I | re.A)
 _TAG = re.compile(r"<[^<>]*>")
 # The information sign U+2139 counts as a letter in Unicode.
@@ -2698,13 +2700,16 @@ def _unknown_section(body):
 
     Such a section can hold findings without a review thread, so it holds the pull
     request. So does a code fence that never closes, since it hides what follows, and
-    a <summary> tag the train cannot read, such as one with "<" in an attribute.
+    a <summary> tag the train cannot read, such as one with "<" or ">" in an attribute,
+    or one without its partner.
     """
     lines = _outside_fences(body)
     if lines is None:
         return True
     text = "\n".join(lines)
-    if len(_SUMMARY_START.findall(text)) != len(_SUMMARY_TAG.findall(text)):
+    tags = _SUMMARY_TAG.findall(text)
+    pairs = len(tags) // 2
+    if len(_SUMMARY_START.findall(text)) != len(tags) or tags != ["", "/"] * pairs:
         return True
     headings = {_heading(line) for line in lines} - {None}
     summaries = _summaries(text)
