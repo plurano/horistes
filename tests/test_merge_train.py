@@ -13577,7 +13577,10 @@ def test_coderabbit_section_without_thread_is_a_finding(tmp_path, monkeypatch, b
     assert judged is expected
 
 
-@pytest.mark.parametrize("fence", ["```", "~~~"])
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [("```\n", "\n```"), ("~~~\n", "\n~~~"), ("<!-- ", " -->")],
+)
 @pytest.mark.parametrize(
     "mark",
     [
@@ -13586,11 +13589,13 @@ def test_coderabbit_section_without_thread_is_a_finding(tmp_path, monkeypatch, b
         "**Actionable comments posted: 0**",
     ],
 )
-def test_a_clean_mark_in_an_example_does_not_clear_a_review(tmp_path, monkeypatch, mark, fence):
-    """The same mark clears the body when it stands outside the fence."""
+def test_a_clean_mark_in_an_example_does_not_clear_a_review(
+    tmp_path, monkeypatch, mark, start, end
+):
+    """The same mark clears the body when it stands outside the fence or the comment."""
     merge_train = load_train(tmp_path, monkeypatch)
     text = "A text without a known form.\n\n"
-    example = f"{text}{fence}\n{mark}\n{fence}\n"
+    example = f"{text}{start}{mark}{end}\n"
     assert merge_train._bot_body_has_finding("coderabbitai", example) is True
     assert merge_train._bot_body_has_finding("coderabbitai", example + mark) is False
 

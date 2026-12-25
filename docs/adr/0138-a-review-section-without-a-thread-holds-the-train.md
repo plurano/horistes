@@ -116,4 +116,4 @@ attempt of the workflow run pick among them, a new draw each time.
 - `test_no_clean_pull_request_loses_auto_merge_unread` checks that a run with
   more than ten armed pull requests reads each and turns none off.
 - `test_a_clean_mark_in_an_example_does_not_clear_a_review` checks each mark
-  inside and outside a fence.
+  inside and outside a fence and a comment.
