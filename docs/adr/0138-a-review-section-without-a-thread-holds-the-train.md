@@ -45,6 +45,8 @@ an answer names the review. This includes `Architecture Findings`,
 
 Text inside a closed code fence does not count, because CodeRabbit repeats its
 findings there as a prompt. A fence that never closes makes the body a finding.
+The rule reads the body with its HTML comments. All 2,094 comments in the 280
+bodies have one line, and none has a heading, a `<summary>` or a fence.
 
 The checks of [ADR-0070](0070-the-train-holds-on-unanswered-review-bodies.md)
 stay in place, and so does its way to answer a review.
@@ -70,11 +72,14 @@ the others of the ten from the rest, a new draw each time.
 - A pull request with auto-merge on can lose it unread only when at least
   five others with auto-merge on wait in that run, besides the first five.
 - The rule reads Markdown headings that start with `#`, and closed `<summary>`
-  elements, also with attributes or in capitals. What it cannot read holds the
-  pull request: a `<summary>` tag without its partner, and a tag in or of a
+  elements, also with attributes or in capitals. What can hide a section holds
+  the pull request: a comment of several lines, a `<summary>` tag without its
+  partner, a comment or a code fence in a `<summary>`, and a tag in or of a
   `<summary>` with `<` or `>` in an attribute.
-  It does not see a section that is named only in bold, in a quote or in an HTML
-  heading.
+- Lines of three backticks or tildes count as a fence everywhere, also in raw
+  HTML, where Markdown would show the text between them.
+- The rule does not see a section that is named only in bold, in a quote or in
+  an HTML heading.
 - Failed pre-merge checks do not hold a pull request through the review body.
 
 ## Alternatives

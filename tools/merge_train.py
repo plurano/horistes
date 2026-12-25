@@ -2667,7 +2667,11 @@ def _fence_mark(line):
 
 
 def _outside_fences(body):
-    """The lines outside fenced code, or None when a fence never closes."""
+    """The lines outside fenced code, one line for each fence, or None for hidden lines.
+
+    A fence that never closes hides what follows. A comment that goes on in the next line
+    can hide the start or the end of a fence.
+    """
     out, opened = [], None
     for line in body.split("\n"):
         mark = _fence_mark(line)
@@ -2676,6 +2680,9 @@ def _outside_fences(body):
                 opened = None
         elif mark and not (mark[0] == "`" and "`" in mark[2]):
             opened = mark
+            out.append("fenced code")
+        elif line.rfind("<!--") > line.rfind("-->"):
+            return None
         else:
             out.append(line)
     return None if opened else out
@@ -2714,9 +2721,11 @@ def _unknown_section(body):
     """Whether a CodeRabbit body has a section or group the train does not know.
 
     Such a section can hold findings without a review thread, so it holds the pull
-    request. So does a code fence that never closes, since it hides what follows, and
-    a <summary> tag without its partner, and a tag in or of a <summary> that the train
-    cannot read, such as one with "<" or ">" in an attribute.
+    request. The body still has its HTML comments, since a comment mark in an attribute
+    hides nothing from a reader. What can hide a section holds the pull request too: a
+    code fence that never closes, a comment of several lines, a <summary> tag without its
+    partner, and in a <summary> a comment, a code fence or a tag the train cannot read,
+    such as one with "<" or ">" in an attribute.
     """
     lines = _outside_fences(body)
     if lines is None:
@@ -2737,10 +2746,12 @@ def _unknown_section(body):
     )
 
 
-def _coderabbit_finding(body):
-    """Whether a non-empty comment-stripped CodeRabbit review body carries a finding."""
-    counts = [int(n) for n in _CODERABBIT_COUNTS.findall(body)]
-    if any(n > 0 for n in counts) or "[!CAUTION]" in body or _unknown_section(body):
+def _coderabbit_finding(body, posted):
+    """Whether a CodeRabbit review carries a finding, from its body without and with comments."""
+    for text in (body, posted):
+        if any(int(n) > 0 for n in _CODERABBIT_COUNTS.findall(text)) or "[!CAUTION]" in text:
+            return True
+    if _unknown_section(posted):
         return True
     return "Actionable comments posted:" not in body and not _has_review_info(body)
 
@@ -2767,7 +2778,7 @@ def _bot_body_has_finding(login, raw_body):
     if not body:
         return False
     if login == "coderabbitai":
-        return _coderabbit_finding(body)
+        return _coderabbit_finding(body, raw_body)
     if login == "sourcery-ai":
         return _sourcery_finding(body)
     return True
