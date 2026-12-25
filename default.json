@@ -212,7 +212,7 @@
         "pinDigest"
       ],
       "matchPackageNames": [
-        "/^(github\\.com\\/|ghcr\\.io\\/)?(lusoris\\/(llama-swap|controller-tools|hindsight|vulkan-validationlayers|helm-charts|paperclip|model_server|paperclip-aperture)|vmafx\\/netflix-vmaf-contributions)(\\/|$)/i"
+        "/^(github\\.com\\/|ghcr\\.io\\/)?(lusoris\\/(llama-swap|controller-tools|hindsight|vulkan-validationlayers|helm-charts|paperclip|model_server|paperclip-aperture|ogen|vibesec-skill|pytapo|argo-cd|configarr|code-review-skill|pact-go)|(vmafx|vidiko)\\/netflix-vmaf-contributions|vidiko\\/(zimg|ffmpeg))(\\/|$)/i"
       ],
       "automerge": false
     },
@@ -335,7 +335,7 @@
     {
       "description": "Forks of outside projects keep the three-day release age.",
       "matchPackageNames": [
-        "/^(github\\.com\\/|ghcr\\.io\\/)?(lusoris\\/(llama-swap|controller-tools|hindsight|vulkan-validationlayers|helm-charts|paperclip|model_server|paperclip-aperture)|vmafx\\/netflix-vmaf-contributions)(\\/|$)/i"
+        "/^(github\\.com\\/|ghcr\\.io\\/)?(lusoris\\/(llama-swap|controller-tools|hindsight|vulkan-validationlayers|helm-charts|paperclip|model_server|paperclip-aperture|ogen|vibesec-skill|pytapo|argo-cd|configarr|code-review-skill|pact-go)|(vmafx|vidiko)\\/netflix-vmaf-contributions|vidiko\\/(zimg|ffmpeg))(\\/|$)/i"
       ],
       "minimumReleaseAge": "3 days"
     }

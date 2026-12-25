@@ -65,7 +65,8 @@ and reports to the forge's code scanning ([ADR-0043](adr/0043-codeql-reports-to-
 | images under a registry name reserved for examples, such as `registry.example.com` | not looked up |
 
 Own releases skip the waiting time; forks of outside projects keep three days
-([ADR-0054](adr/0054-own-releases-skip-the-waiting-time.md)). The Praetor
+([ADR-0054](adr/0054-own-releases-skip-the-waiting-time.md)). A weekly check,
+`tools/preset_forks.py`, names each public fork that the preset lacks. The Praetor
 engine pin on the `git-refs` datasource skips the waiting time as well, because
 `git-refs` supplies no release timestamp
 ([ADR-0132](adr/0132-the-engine-pin-skips-the-waiting-time.md)). Other
@@ -168,8 +169,8 @@ not the bot.
   you tick its rebase box or select that update on the Dependency Dashboard
   ([stopUpdatingLabel](https://docs.renovatebot.com/configuration-options/#stopupdatinglabel)).
 - To make the bot wait for an approval or another status, require that status in
-  the branch rules of the repository. The `required_status` input of the merge
-  train binds only the train.
+  the branch rules of the repository, and do not let the app of the bot bypass
+  them. The `required_status` input of the merge train binds only the train.
 - To leave all merges to the train or a person, set `automerge` to `false` in a
   last package rule of your `renovate.json` (for a single package see
   [Merges by the bot](#merges-by-the-bot)):

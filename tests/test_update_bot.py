@@ -130,7 +130,17 @@ FORKS = (
     "lusoris/paperclip",
     "lusoris/model_server",
     "lusoris/paperclip-aperture",
+    "lusoris/ogen",
+    "lusoris/VibeSec-Skill",
+    "lusoris/pytapo",
+    "lusoris/argo-cd",
+    "lusoris/configarr",
+    "lusoris/code-review-skill",
+    "lusoris/pact-go",
     "VMAFx/netflix-vmaf-contributions",
+    "vidiko/netflix-vmaf-contributions",
+    "vidiko/zimg",
+    "vidiko/FFmpeg",
 )
 # A fix of a known vulnerability waits for no release age (ADR-0050) and carries
 # the label the merge train serves first (ADR-0060); the block holds nothing else.
@@ -944,7 +954,7 @@ def disabled_package_rules(
 def held_forks(preset: dict) -> list[str]:
     """Forks of outside projects that are not held for three days."""
     problems = []
-    for fork in FORKS[:20]:
+    for fork in FORKS:
         for datasource, package, update_type in (
             ("github-tags", fork, None),
             ("go", f"github.com/{fork}", None),
