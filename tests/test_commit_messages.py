@@ -92,7 +92,7 @@ def forge_wrote_the_range(environ: Mapping[str, str]) -> bool:
 
 
 @pytest.mark.skipif(
-    forge_wrote_the_range(os.environ),
+    "forge_wrote_the_range(os.environ)",
     reason="the Sign-off check judged these commits on the pull request (ADR-0107)",
 )
 def test_commits_of_this_change_credit_no_tool():
@@ -117,9 +117,9 @@ def test_only_runs_on_landed_commits_pass_over_the_range(environ, passed_over):
 
 
 def test_the_range_test_is_skipped_by_that_rule_alone():
-    """No other mark may switch the range test off, and the rule itself has to be wired in."""
+    """The condition is text, so a constant in its place is seen on every kind of run."""
     [mark] = test_commits_of_this_change_credit_no_tool.pytestmark
-    assert (mark.name, mark.args) == ("skipif", (forge_wrote_the_range(os.environ),))
+    assert (mark.name, mark.args) == ("skipif", ("forge_wrote_the_range(os.environ)",))
 
 
 CO_AUTHOR = "Co-authored-by: renovate[bot] <29139614+renovate[bot]@users.noreply.github.com>"

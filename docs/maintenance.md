@@ -63,8 +63,8 @@ hashes.
   squash helper runs that hook on the squash message before it sends it
   ([ADR-0072](adr/0072-the-commit-msg-hook-judges-each-message.md),
   [ADR-0074](adr/0074-the-commit-message-judge-runs-on-the-host-python.md)). No
-  test reads a squash message the forge writes, for a queue landing or for one
-  made there by hand.
+  test reads a squash message when it lands, neither one the forge writes for
+  the queue nor one written there by hand.
 - No tracked file holds the address this repository had under its working name
   (`tests/test_name.py`): the forge does not redirect a call to it. Two
   accepted records keep it and are named in the test
