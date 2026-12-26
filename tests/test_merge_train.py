@@ -354,6 +354,35 @@ def build_commit_authors(commit_node, logins):
     return {"totalCount": len(users), "nodes": [{"commit": {"author": {"user": u}}} for u in users]}
 
 
+def sent_by_the_forge(detail: dict) -> dict:
+    """Add the values that the forge always sends to those that a test leaves out."""
+    detail = {"headRefOid": "", "author": None, "headChecks": None, **detail}
+    detail = json.loads(json.dumps(detail))
+    for kind in ("reviews", "comments", "commits"):
+        nodes = detail[kind].get("nodes") if isinstance(detail[kind], dict) else None
+        for index, node in enumerate(nodes if isinstance(nodes, list) else []):
+            if not isinstance(node, dict):
+                continue
+            if kind == "commits":
+                node["commit"].setdefault("committedDate", None)
+                continue
+            made = "submittedAt" if kind == "reviews" else "createdAt"
+            if kind == "reviews":
+                for name, value in (
+                    ("commit", None),
+                    ("databaseId", 900000 + index),
+                    ("state", "COMMENTED"),
+                ):
+                    node.setdefault(name, value)
+            for name in ("author", "url", "authorAssociation", made):
+                node.setdefault(name, None)
+            node.setdefault("updatedAt", node[made])
+            node.setdefault("body", "")
+            if isinstance(node["author"], dict):
+                node["author"].setdefault("__typename", "User")
+    return detail
+
+
 def pull(number: int, state: str, **fields) -> dict:
     """One open pull request as the query reads it."""
     commits = fields.pop("commits", None)
@@ -460,6 +489,23 @@ def repository(
         "releaseManifest": {"oid": "d" * 40} if manifest else None,
         "pullRequests": {"pageInfo": {"hasNextPage": False}, "nodes": list(pulls)},
     }
+
+
+def confirms(mod, record=lambda *_args: None):
+    """A stand-in for `graphql` that records a write and gives the answer of a forge that did it."""
+
+    def write(*args):
+        record(*args)
+        return {
+            mod.DEQUEUE: {"dequeuePullRequest": {"mergeQueueEntry": {"id": "MQE_1"}}},
+            mod.DISARM: {
+                "disablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": None}}
+            },
+            mod.DRAFT: {"convertPullRequestToDraft": {"pullRequest": {"isDraft": True}}},
+            mod.READY: {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": False}}},
+        }[args[1]]
+
+    return write
 
 
 # The train documents and their generated variants are checked against these tables below.
@@ -917,8 +963,9 @@ class Forge:
             "reviews": detail.get("reviews", empty),
             "comments": detail.get("comments", empty),
             "commits": detail.get("commits", empty),
+            "headChecks": detail.get("headChecks"),
         }
-        return {"data": {"repository": {"pullRequest": pr}}}
+        return {"data": {"repository": {"pullRequest": sent_by_the_forge(pr)}}}
 
     def pull_commits(self, full: str, variables: dict) -> dict:
         owner, name = full.split("/")
@@ -2237,6 +2284,8 @@ TRAIN_DEFAULTS = {
     "TRAIN_SESSION_AUTHORS": "",
     "TRAIN_SESSION_HOLD_HOURS": "4",
     "TRAIN_READY_BATCH": "1",
+    "GITHUB_RUN_ID": "51000000001",
+    "GITHUB_RUN_ATTEMPT": "1",
 }
 
 
@@ -3649,7 +3698,7 @@ def test_pull_met_on_two_pages_keeps_both_rows(tmp_path, monkeypatch, count, sta
     pages[0]["pullRequests"]["pageInfo"] = {"hasNextPage": True, "endCursor": "A"}
     rows = [node for page in pages for node in page["pullRequests"]["nodes"]]
     answers = iter(pages)
-    monkeypatch.setattr(mod, "graphql", lambda *_: {"repository": next(answers)})
+    monkeypatch.setattr(mod, "graphql", lambda *_, **_kw: {"repository": next(answers)})
     reader = mod.PullPageReader(mod.time.monotonic())
     fetched = mod.fetch({"GITHUB_REPOSITORY": "fleet/app"}, {}, reader)
     assert repr(fetched["pullRequests"]["nodes"]) == repr(rows)
@@ -3754,7 +3803,7 @@ def test_last_pull_page_ignores_cursor(tmp_path, monkeypatch, cursor):
     mod = load_train(tmp_path, monkeypatch)
     repo = repository(pull(1, "CLEAN"))
     repo["pullRequests"]["pageInfo"]["endCursor"] = cursor
-    monkeypatch.setattr(mod, "graphql", lambda *_: {"repository": repo})
+    monkeypatch.setattr(mod, "graphql", lambda *_, **_kw: {"repository": repo})
     reader = mod.PullPageReader(mod.time.monotonic())
     fetched = mod.fetch({"GITHUB_REPOSITORY": "fleet/app"}, {}, reader)
     assert [node["number"] for node in fetched["pullRequests"]["nodes"]] == [1]
@@ -3764,7 +3813,7 @@ def test_unknown_merge_state_name_is_served(tmp_path, monkeypatch):
     """A state name the forge may add later passes the page check."""
     mod = load_train(tmp_path, monkeypatch)
     repo = repository(pull(1, "NEW_STATE"))
-    monkeypatch.setattr(mod, "graphql", lambda *_: {"repository": repo})
+    monkeypatch.setattr(mod, "graphql", lambda *_, **_kw: {"repository": repo})
     reader = mod.PullPageReader(mod.time.monotonic())
     fetched = mod.fetch({"GITHUB_REPOSITORY": "fleet/app"}, {}, reader)
     assert [node["number"] for node in fetched["pullRequests"]["nodes"]] == [1]
@@ -4122,10 +4171,10 @@ tick = 0.0
 request = graphql
 READ_BACKOFF_SECONDS = 2
 
-def timed_graphql(env, query, variables):
+def timed_graphql(env, query, variables, **limits):
     global tick
     try:
-        return request(env, query, variables)
+        return request(env, query, variables, **limits)
     finally:
         if variables.get("first") == PULL_PAGE // 2:
             tick = SWEEP_SECONDS - 1
@@ -4161,8 +4210,10 @@ graphql = timed_graphql
         assert refusal.endswith(f"HTTP 504 {FLATTENED_READ_ERROR}")
     else:
         assert done.returncode == 0, done.stdout + done.stderr
+        # The page is read once more. The time for reviews is over too, so nothing lands unread.
         assert calls == [*before_retry, (6, "cursor-25")]
-        assert forge.writes == [landed(26)]
+        assert "review body: not read: the time to read reviews in this run was over" in summary
+        assert forge.writes == []
 
 
 @pytest.mark.parametrize("keep_split", [True, False], ids=["split-note", "note-removed"])
@@ -4515,7 +4566,9 @@ def test_release_age_keeps_a_dependency_head_under_direct_train_control(tmp_path
     reason = "merge state BLOCKED"
     assert rules.in_flight(update, reason)
     mutations = []
-    monkeypatch.setattr(train_mod, "graphql", lambda *args: mutations.append(args))
+    monkeypatch.setattr(
+        train_mod, "graphql", confirms(train_mod, lambda *args: mutations.append(args))
+    )
     train_mod.disarm_red_scanning({}, [(update, reason)], {}, conf)
     assert mutations == [({}, train_mod.DISARM, {"id": update["id"]})]
     assert not rules.in_flight(update, reason)
@@ -4563,7 +4616,9 @@ def test_disarmed_pull_reads_as_unarmed_in_the_same_sweep(
     held = pull(1, "CLEAN", labels=labels, headRefName=branch, autoMergeRequest={"enabledAt": OLD})
     conf = {"hold": set(), "dependency": ("renovate/",), "security": set(), **conf_extra}
     mutations, notes = [], {}
-    monkeypatch.setattr(train_mod, "graphql", lambda *args: mutations.append(args))
+    monkeypatch.setattr(
+        train_mod, "graphql", confirms(train_mod, lambda *args: mutations.append(args))
+    )
     train_mod.disarm_red_scanning({}, [(held, "land")], notes, conf)
     assert mutations == [({}, train_mod.DISARM, {"id": held["id"]})]
     assert notes[1].startswith("disarmed: ")
@@ -7342,16 +7397,25 @@ def test_newer_foreign_artifact_does_not_hide_allowed_producer(tmp_path, foreign
 
 
 def producer_sweep(tmp_path, monkeypatch, forge, seconds):
-    """Spend 150 seconds on the first list, then a fixed cost per run, including failures."""
+    """Spend 150 seconds on the first list, then a fixed cost per run, including failures.
+
+    The time passes between two requests. A clock that moves while the forge answers would
+    end that read by chance.
+    """
     mod = load_train(tmp_path, monkeypatch)
-    listed = fault_request_key(ARTIFACTS_ROUTE)
+    listed, spent, call = fault_request_key(ARTIFACTS_ROUTE), [0], mod.call
 
-    def elapsed():
+    def timed_call(*args, **options):
         """Only the run requests should count against the producer allowance."""
-        return (150 if listed in forge.request_ledger else 0) + len(forge.run_reads) * seconds
+        try:
+            return call(*args, **options)
+        finally:
+            start = 150 if listed in forge.request_ledger else 0
+            spent[0] = start + len(forge.run_reads) * seconds
 
-    clock = types.SimpleNamespace(monotonic=elapsed, time=time.time, sleep=lambda _: None)
+    clock = types.SimpleNamespace(monotonic=lambda: spent[0], time=time.time, sleep=lambda _: None)
     monkeypatch.setattr(mod, "time", clock)
+    monkeypatch.setattr(mod, "call", timed_call)
     with train_environment(tmp_path, forge, {}) as env:
         assert mod.main(env) == 0
     return (tmp_path / "summary.md").read_text(encoding="utf-8")
@@ -8032,6 +8096,240 @@ def test_call_spent_deadline_before_first_attempt_refuses(tmp_path, monkeypatch,
         mod.call("http://127.0.0.1/run", "tok", "GET", deadline=clock.now + offset)
     assert type(caught.value) is mod.RefusedError
     assert timeouts == clock.sleeps == []
+
+
+def _dripped(part: str) -> tuple[bytes, bytes]:
+    """The bytes a slow forge sends at once, and those it sends one at a time."""
+    body = b'{"permission": "write"}'
+    status, sized = b"HTTP/1.1 200 OK\r\n", b"Content-Length: %d\r\n\r\n" % len(body)
+    pad = b"X-Pad: " + b"p" * 60 + b"\r\n"
+    chunked = status + b"Transfer-Encoding: chunked\r\n\r\n"
+    framed = b";pad=%s\r\n%s\r\n0\r\n\r\n" % (b"p" * 60, body)
+    return {
+        "status-line": (b"", b"HTTP/1.1 200 " + b"O" * 60 + b"\r\n" + sized + body),
+        "headers": (status, pad + sized + body),
+        "chunk-size": (chunked, b"%x" % len(body) + framed),
+        "body": (status + sized, body),
+        "refused-body": (b"HTTP/1.1 403 Forbidden\r\nContent-Length: 60\r\n\r\n", b"n" * 60),
+        "refused-headers": (b"HTTP/1.1 403 Forbidden\r\n", pad + b"Content-Length: 0\r\n\r\n"),
+        "missing-headers": (b"HTTP/1.1 404 Not Found\r\n", pad + b"Content-Length: 0\r\n\r\n"),
+        "gateway-headers": (b"HTTP/1.1 502 Bad Gateway\r\n", pad + b"Content-Length: 0\r\n\r\n"),
+        "refused-status": (b"HTTP/1.1 403 ", b"F" * 60 + b"\r\nContent-Length: 0\r\n\r\n"),
+        "unknown-version": (b"HTTP/2.0 403 Forbidden\r\n", b""),
+    }[part]
+
+
+@contextlib.contextmanager
+def _dripping_forge(part: str, pause: float, redirect: bool = False):
+    """A real server on this host that sends one part of its answer byte by byte.
+
+    With redirect, the first request is sent on at once and the second one is slow.
+    Gives the address and the list of requested paths.
+    """
+    at_once, slowly = _dripped(part)
+    asked: list[str] = []
+    stop = threading.Event()
+
+    class SlowHandler(BaseHTTPRequestHandler):
+        """Write the raw answer, so that the test decides on every byte."""
+
+        def do_GET(self):
+            """Send the redirect or the slow answer."""
+            length = int(self.headers.get("Content-Length", 0))
+            self.rfile.read(length)
+            asked.append(self.path)
+            self.close_connection = True
+            if redirect and len(asked) == 1:
+                moved = b"HTTP/1.1 302 Found\r\nLocation: /moved\r\nContent-Length: 0\r\n\r\n"
+                self.wfile.write(moved)
+                return
+            with contextlib.suppress(OSError):
+                self.wfile.write(at_once)
+                for byte in slowly:
+                    if stop.wait(pause):
+                        return
+                    self.wfile.write(bytes([byte]))
+
+        def do_POST(self):
+            """Answer the review query in the same way."""
+            self.do_GET()
+
+        def log_message(self, *_):
+            """Keep the test output free of access lines."""
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", asked
+    finally:
+        stop.set()
+        server.shutdown()
+        thread.join(10)
+        server.server_close()
+
+
+DRIPPED_PARTS = ("status-line", "headers", "chunk-size", "body", "refused-body")
+
+
+@pytest.mark.parametrize("follow", [True, False], ids=["follow", "stay"])
+@pytest.mark.parametrize("part", DRIPPED_PARTS)
+def test_no_part_of_a_slow_answer_outlasts_the_deadline(tmp_path, monkeypatch, part, follow):
+    """Each wait is short, on a real connection; only the clock can end the read."""
+    mod = load_train(tmp_path, monkeypatch)
+    with _dripping_forge(part, pause=0.25) as (address, asked):
+        started = time.monotonic()
+        with pytest.raises(mod.RefusedError, match="read deadline reached|timed out"):
+            mod.call(f"{address}/run", "tok", "GET", redirect=follow, deadline=started + 1.5)
+        assert time.monotonic() - started < 4
+    assert asked == ["/run"]
+
+
+@pytest.mark.parametrize("part", DRIPPED_PARTS[:-1])
+@pytest.mark.parametrize("allowance", [None, 30], ids=["no-deadline", "in-time"])
+def test_a_slow_answer_inside_the_deadline_is_used(tmp_path, monkeypatch, part, allowance):
+    """The same answers are read to their end when the time allows it."""
+    mod = load_train(tmp_path, monkeypatch)
+    with _dripping_forge(part, pause=0.001) as (address, _):
+        deadline = None if allowance is None else time.monotonic() + allowance
+        answer = mod.call(f"{address}/run", "tok", "GET", deadline=deadline)
+    assert answer == {"permission": "write"}
+
+
+def test_a_redirect_gets_no_new_time(tmp_path, monkeypatch):
+    """The answer behind a redirect ends at the deadline of the first request."""
+    mod = load_train(tmp_path, monkeypatch)
+    with _dripping_forge("headers", pause=0.25, redirect=True) as (address, asked):
+        started = time.monotonic()
+        with pytest.raises(mod.RefusedError, match="read deadline reached|timed out"):
+            mod.call(f"{address}/run", "tok", "GET", deadline=started + 1.5)
+        assert time.monotonic() - started < 4
+    assert asked == ["/run", "/moved"]
+
+
+@pytest.mark.parametrize("part", ["headers", "chunk-size"])
+def test_a_slow_review_read_counts_as_time_over(tmp_path, monkeypatch, part):
+    """The review query of the sweep ends too, and the pull request counts as not reached."""
+    mod = load_train(tmp_path, monkeypatch)
+    with _dripping_forge(part, pause=0.25) as (address, asked):
+        env = {
+            "GITHUB_REPOSITORY": "acme/widgets",
+            "GITHUB_API_URL": address,
+            "GITHUB_GRAPHQL_URL": f"{address}/graphql",
+            "TRAIN_TOKEN": "tok",
+        }
+        begun = time.monotonic()
+        with pytest.raises(mod.ReadTimeOverError):
+            mod.read_review_hold(
+                env, pull(1, "CLEAN"), frozenset(), begun + 1.5 - mod.SWEEP_SECONDS
+            )
+        assert time.monotonic() - begun < 4
+    assert asked == ["/graphql"]
+
+
+def _dripped_review_hold(mod, address, seconds):
+    """The review hold of one pull request, read from this forge within so many seconds."""
+    env = {
+        "GITHUB_REPOSITORY": "acme/widgets",
+        "GITHUB_API_URL": address,
+        "GITHUB_GRAPHQL_URL": f"{address}/graphql",
+        "TRAIN_TOKEN": "tok",
+    }
+    started = time.monotonic() + seconds - mod.SWEEP_SECONDS
+    return mod.read_review_hold(env, pull(1, "CLEAN"), frozenset(), started)
+
+
+@pytest.mark.parametrize(
+    ("part", "status"),
+    [("refused-headers", 403), ("missing-headers", 404), ("refused-body", 403)],
+)
+def test_a_refusal_counts_from_its_status_line(tmp_path, monkeypatch, part, status):
+    """The time ends in the headers or in the text; the forge has refused before that."""
+    mod = load_train(tmp_path, monkeypatch)
+    with _dripping_forge(part, pause=0.25) as (address, asked):
+        begun = time.monotonic()
+        hold = _dripped_review_hold(mod, address, 1.5)
+        assert time.monotonic() - begun < 4
+    assert hold.startswith("review body: cannot read: ")
+    assert f"HTTP {status}" in hold
+    assert asked == ["/graphql"]
+
+
+@pytest.mark.parametrize("part", ["gateway-headers", "refused-status"])
+def test_a_status_that_is_cut_or_passing_is_not_reached(tmp_path, monkeypatch, part):
+    """A gateway error is repeated, and half a status line says nothing yet."""
+    mod = load_train(tmp_path, monkeypatch)
+    with _dripping_forge(part, pause=0.25) as (address, _), pytest.raises(mod.ReadTimeOverError):
+        _dripped_review_hold(mod, address, 1.5)
+
+
+def test_a_status_line_of_an_unknown_version_is_no_status(tmp_path, monkeypatch):
+    """Callers look for the text of a status, so a malformed line must not give one."""
+    mod = load_train(tmp_path, monkeypatch)
+    forge = _dripping_forge("unknown-version", pause=0.25)
+    with forge as (address, _), pytest.raises(mod.RefusedError) as caught:
+        mod.call(f"{address}/run", "tok", "GET", deadline=time.monotonic() + 10)
+    assert "HTTP 403" not in str(caught.value)
+
+
+def test_a_refusal_with_late_headers_answers_the_read_of_a_right(tmp_path, monkeypatch):
+    """HTTP 404 means that the login has no right, also when the headers never end."""
+    mod = load_train(tmp_path, monkeypatch)
+    with _dripping_forge("missing-headers", pause=0.25) as (address, _):
+        env = {
+            "GITHUB_REPOSITORY": "acme/widgets",
+            "GITHUB_API_URL": address,
+            "TRAIN_TOKEN": "tok",
+        }
+        assert mod.collaborator_right(env, "someone", time.monotonic() + 1.5) is False
+
+
+def test_each_wait_ends_with_the_time_that_is_left(tmp_path, monkeypatch):
+    """The reader sets the socket wait again before every read, and stops at the deadline."""
+    mod = load_train(tmp_path, monkeypatch)
+    clock, waits = _FakeClock(start=50.0), []
+    monkeypatch.setattr(mod, "time", clock)
+    sock = types.SimpleNamespace(settimeout=waits.append)
+    reader = mod.TimedReader(sock, io.BytesIO(b"abc"), clock.now + mod.TIMEOUT + 10)
+    for passed in (0, 20, 15):
+        clock.now += passed
+        assert reader.readinto(bytearray(1)) == 1
+    clock.now += 5
+    with pytest.raises(TimeoutError, match="read deadline reached"):
+        reader.readinto(bytearray(1))
+    assert waits == [mod.TIMEOUT, 20.0, 5.0]
+
+
+def test_a_connection_gets_only_the_time_that_is_left(tmp_path, monkeypatch):
+    """The connection of a redirect does not start with the full wait again."""
+    mod = load_train(tmp_path, monkeypatch)
+    clock = _FakeClock(start=50.0)
+    monkeypatch.setattr(mod, "time", clock)
+    kind = http.client.HTTPConnection
+    assert mod.timed_connection(kind, clock.now + 2, "forge.invalid", timeout=30).timeout == 2
+    with pytest.raises(TimeoutError, match="read deadline reached"):
+        mod.timed_connection(kind, clock.now, "forge.invalid", timeout=30)
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_both_schemes_read_with_the_deadline(tmp_path, monkeypatch, scheme):
+    """A request with a deadline uses the timed response for http and for https."""
+    mod = load_train(tmp_path, monkeypatch)
+    kinds = {"http": http.client.HTTPConnection, "https": http.client.HTTPSConnection}
+    made = []
+
+    def do_open(self, connect, request, **options):
+        """Build the connection as the library does, and send nothing."""
+        made.append(connect(request.host, timeout=request.timeout, **options))
+        raise urllib.error.URLError("not sent")
+
+    monkeypatch.setattr(urllib.request.AbstractHTTPHandler, "do_open", do_open)
+    with pytest.raises(mod.RefusedError, match="not sent"):
+        mod.call(f"{scheme}://forge.invalid/run", "tok", "GET", deadline=time.monotonic() + 60)
+    assert [type(connection) for connection in made] == [kinds[scheme]]
+    assert made[0].response_class.func is mod.TimedResponse
+    assert 0 < made[0].timeout <= mod.TIMEOUT
 
 
 class _TrickledAnswer:
@@ -10285,6 +10583,87 @@ def test_dependency_update_is_held_as_a_draft_while_a_security_update_is_open(tm
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == [("label", 1, HOLD), ("draft", "PR_1")], forge.writes
     assert "held as a draft: security update #2 is open" in summary, summary
+
+
+def test_a_dry_run_drafts_no_held_update(tmp_path):
+    """The hold is in the report; without the switch the train labels and drafts nothing."""
+    forge = Forge(repository(*held_pair(), rules=LINEAR))
+    done, _ = train(tmp_path, forge, switch="off")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [], forge.writes
+
+
+DENIED = (200, b'{"data": null, "errors": [{"type": "FORBIDDEN", "message": "no"}]}')
+
+
+def held_updates() -> tuple[dict, dict, dict]:
+    """An armed update with a hold label, another update and an open security fix."""
+    armed = pull(
+        1,
+        "CLEAN",
+        headRefName="renovate/go-snaps",
+        labels=("hold",),
+        autoMergeRequest={"enabledAt": OLD},
+    )
+    other = pull(2, "CLEAN", headRefName="renovate/go-cmp")
+    fix = pull(3, "CLEAN", headRefName="renovate/x-net", title="fix(deps): x/net [security]")
+    return armed, other, fix
+
+
+def test_a_refused_disarm_still_drafts_the_other_updates(tmp_path):
+    """The bot could merge the other update ahead of the fix; nothing lands after a refusal."""
+    forge = Forge(repository(*held_updates(), rules=LINEAR))
+    forge.rest_faults["Disarm"] = [DENIED]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    held = [("label", 1, HOLD), ("draft", "PR_1"), ("label", 2, HOLD), ("draft", "PR_2")]
+    assert forge.writes == held, forge.writes
+    assert "graphql Disarm" in summary, summary
+
+
+def test_a_refused_disarm_releases_no_held_update(tmp_path):
+    """Without an open fix the hold would end; after a refusal it stays for this run."""
+    armed = held_updates()[0]
+    held = pull(2, "CLEAN", headRefName="renovate/go-cmp", isDraft=True, labels=(HOLD,))
+    forge = Forge(repository(armed, held, rules=LINEAR))
+    forge.rest_faults["Disarm"] = [DENIED]
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.writes == [], forge.writes
+
+
+def test_a_refused_draft_does_not_stop_the_other_drafts(tmp_path):
+    """The first draft is refused, the second goes out, and the fix waits for the next run."""
+    _, other, fix = held_updates()
+    first = pull(1, "CLEAN", headRefName="renovate/go-snaps")
+    forge = Forge(repository(first, other, fix, rules=LINEAR))
+    forge.rest_faults["Draft"] = [DENIED]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.writes == [("label", 1, HOLD), ("label", 2, HOLD), ("draft", "PR_2")]
+    assert "graphql Draft" in summary, summary
+
+
+@pytest.mark.parametrize(("over", "tried"), [(False, [1, 2, 3]), (True, [1])])
+def test_drafts_after_a_refusal_end_with_their_time(tmp_path, monkeypatch, over, tried):
+    """A forge that times out on each draft must not use up the whole sweep."""
+    mod = load_train(tmp_path, monkeypatch)
+    asked = []
+
+    def refuse(_env, query, variables):
+        assert query == mod.DRAFT
+        asked.append(variables["id"])
+        raise mod.RefusedError(f"refused {variables['id']}")
+
+    monkeypatch.setattr(mod, "graphql", refuse)
+    monkeypatch.setattr(mod, "over_budget", lambda _started: over)
+    rows = [(pull(n, "CLEAN", labels=(HOLD,)), "land") for n in (1, 2, 3)]
+    additions = [(listed, HOLD, "held") for listed, _ in rows]
+    env = {"GITHUB_API_URL": "http://127.0.0.1", "GITHUB_REPOSITORY": "acme/widgets"}
+    refused = []
+    mod.apply_hold_additions(env, mod.dependency_holds(rows, additions, []), {}, refused)
+    assert [str(err) for err in refused] == [f"refused PR_{number}" for number in tried]
+    assert asked == [f"PR_{number}" for number in tried]
 
 
 def test_planted_hold_that_holds_nothing_lands_the_update_ahead_of_the_fix(tmp_path):
@@ -13311,6 +13690,351 @@ def test_bot_body_has_finding_table(tmp_path, monkeypatch, login, body, expected
     assert merge_train._bot_body_has_finding(login, body) == expected
 
 
+CODERABBIT_FOOTER = "\n<details>\n<summary>Review info</summary>\n\nPlan: Pro\n</details>\n"
+
+
+def _coderabbit_group(label: str) -> str:
+    """A findings group of the newer CodeRabbit layout: the label is the alt text of an image."""
+    return (
+        "<details>\n<summary>&nbsp;&nbsp;<sub><picture>"
+        '<source srcset="https://example.invalid/dark.svg" />'
+        f'<img width="48" height="16" alt="{label}" src="https://example.invalid/light.svg" />'
+        "</picture></sub> · 2</summary>\n\ntext\n</details>\n"
+    )
+
+
+def _coderabbit_titled_group(title: str) -> str:
+    """A group of the CodeRabbit layout that names it in the text and leaves the label empty."""
+    return (
+        '<details>\n<summary><picture><img src="https://example.invalid/x.svg" alt=""></picture>'
+        f" {title}</summary><blockquote>\n\ntext\n</blockquote></details>\n"
+    )
+
+
+ARCHITECTURE_SECTION = "## Review comments\n\n#### Architecture Findings\n\ntext\n"
+INLINE_SECTION = "## Review comments\n\n#### Inline Comments\n\n"
+# The groups of a CodeRabbit review of 2026-05-22 that only announced threads.
+EMOJI_LAYOUT = "**Actionable comments posted: 2**\n" + "".join(
+    f"<details>\n<summary>{title}</summary>\n</details>\n"
+    for title in (
+        "🤖 Prompt for all review comments with AI agents",
+        "🪄 Autofix (Beta)",
+        "\u2139\ufe0f Review info",
+        "⚙️ Run configuration",
+        "📥 Commits",
+        "📒 Files selected for processing (2)",
+    )
+)
+
+
+def test_only_signs_outside_ascii_and_blanks_stand_before_a_review_title(tmp_path, monkeypatch):
+    """No ASCII sign, letter or digit is skipped, whatever pattern reads the start of a title."""
+    signs = load_train(tmp_path, monkeypatch)._LEADING_SIGNS
+    skipped = {chr(code) for code in range(0x20000) if signs.fullmatch(chr(code))}
+    assert {sign for sign in skipped if sign.isascii()} == {" "}
+    assert {sign for sign in skipped if sign.isalnum()} == {"\u2139"}
+    assert {"\u26a0", "\ufe0f", "\u200d", "\U0001f9f9", "\u00a0"} <= skipped
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (ARCHITECTURE_SECTION, True),
+        (ARCHITECTURE_SECTION.replace("\n", "\r\n"), True),
+        ("### Outside the diff (2)\n", True),
+        (INLINE_SECTION + _coderabbit_group("Outside diff"), True),
+        (INLINE_SECTION + _coderabbit_group("Nitpick"), True),
+        (INLINE_SECTION + _coderabbit_group("Additional comments"), True),
+        (INLINE_SECTION + _coderabbit_group("Nitpick").replace("<sub>", "\n<sub>"), True),
+        ("#### Performance Findings\n", True),
+        (INLINE_SECTION + _coderabbit_group("Blocker"), True),
+        (_coderabbit_titled_group("Minor comments: 1"), True),
+        (_coderabbit_titled_group("Minor comments (2)"), True),
+        (_coderabbit_titled_group("tools/forge.py: 1"), True),
+        ("```text\nprompt\n" + ARCHITECTURE_SECTION, True),
+        ("```inline```\n" + ARCHITECTURE_SECTION + "```\n", True),
+        ("    ```\n" + ARCHITECTURE_SECTION + "    ```\n", True),
+        ("<SUMMARY>Outside diff</SUMMARY>\n", True),
+        ('<summary class="group">Outside diff</summary>\n', True),
+        ("<summary\nopen>Outside diff</summary >\n", True),
+        ('<summary title="a>b">Commits</summary>\n', True),
+        ("<summary><img alt='Nitpick'></summary>\n", True),
+        ('<summary title="a<b">Commits</summary>\n', True),
+        (
+            '<summary><img alt="></summary>">Outside diff<img alt="<summary>"></summary>\n',
+            True,
+        ),
+        (
+            "<summary><i title='></summary>'>Outside diff</i><i title='<summary>'></i></summary>\n",
+            True,
+        ),
+        ('<summary><img title="a>b" alt="Major">Commits</summary>\n', True),
+        ("<summary><img title='a>b' alt=\"Major\">Commits</summary>\n", True),
+        ('<summary>⚠="<img alt="Nitpick">" Commits</summary>\n', True),
+        ("<summary>< Outside diff ></summary>\n", True),
+        ('<summary><img alt="<!--">Outside diff<img alt="-->"></summary>\n', True),
+        ('<summary title="<!--">Outside diff<i title="-->"></i></summary>\n', True),
+        ("<summary><!-->Outside diff<!----></summary>\n", True),
+        ('<p title="<!--"><summary>Outside diff</summary><p title="-->">\n', True),
+        ('<img alt="<!--">Nitpick comments (2)<img alt="-->">\n', True),
+        ('<img alt="<!--"> [!CAUTION] <img alt="-->">\n', True),
+        ("<summary><!-- </summary> -->Outside diff<!-- <summary> --></summary>\n", True),
+        ("<summary><!-- </summary> -->Nitpick\ncomments (2)<!-- <summary> --></summary>\n", True),
+        ('<summary><!-- </summary> --><img alt="Nitpick"><!-- <summary> --></summary>\n', True),
+        ("<summary><?</summary>?>Outside diff<?<summary>?></summary>\n", True),
+        ("x <summary>`</summary>`Outside diff`<summary>`</summary>\n", True),
+        ("x <summary>\\</summary>Outside diff\\<summary></summary>\n", True),
+        ('x <summary>[](- "</summary>")Outside diff[](- "<summary>")</summary>\n', True),
+        ("<summary><!-- -->Commits</summary>\n", True),
+        ("<!-- a --> <!--\n```\n-->\n" + ARCHITECTURE_SECTION + "<!--\n```\n-->\n", True),
+        ("text\r#### Architecture Findings\n", True),
+        ("```\nx\n```\u00a0\n```\n" + ARCHITECTURE_SECTION + "```\n", True),
+        ("<!-- a\n```\n-->\n" + ARCHITECTURE_SECTION + "<!--\n```\n-->\n", True),
+        ("<summary>\n```\n<b>Outside diff</b>\n```\nCommits</summary>\n", True),
+        ("<!-- a --> <!-- b -->\n<summary>Commits</summary>\n", False),
+        ("```html\n<!-- a\n-->\n```\n", False),
+        ("```html\n<!-- Nitpick comments: 1 -->\n```\n", False),
+        ("```text\nNitpick comments: 1\n```\n", False),
+        ("```text\n[!CAUTION]\n```\n", False),
+        ("Nitpick comments: 1\n```text\nx\n```\n", True),
+        ("Nitpick comments<!-- x --> (2)\n", True),
+        ("> [!CAU<!-- x -->TION]\n", True),
+        ("```text\nx\n```\n> [!CAUTION]\n", True),
+        ("```html\n<!-- [!CAUTION] -->\n```\n", False),
+        ("```html\nx\n```\n<img alt='<!--'>Nitpick comments (2)<img alt='-->'>\n", True),
+        (
+            '<summary><img a=b"c alt="></summary>">Outside diff<img alt="<summary>"></summary>\n',
+            True,
+        ),
+        ('<summary a=b"c alt="></summary>">Outside diff<img alt="<summary>"></summary>\n', True),
+        (
+            (
+                '<summary a=b"c alt=">Commits</summary>">Outside diff'
+                "<img alt='<summary>Commits<br title=\"'\"></summary>\n"
+            ),
+            True,
+        ),
+        ("<summary title='</summary>'>Outside diff</summary>\n", True),
+        ('<summary title="></summary>">Outside diff</summary>\n', True),
+        ("<summary title='x></summary>'><img alt=\"Nitpick\"> Outside diff</summary>\n", True),
+        ('<summary title="a">b">Commits</summary>\n', True),
+        (
+            '<summary title="></summary>">Outside diff<i title="<summary>"></i></summary>\n',
+            True,
+        ),
+        ('<summary title="<">Commits</summary title="<">\n', True),
+        ("<summary><summary></summary>Outside diff</summary>\n", True),
+        ("<summary>Commits</summary>\n<summary>Outside diff\n", True),
+        ('<summary title="it\'s">Commits</summary>\n', False),
+        ("<summary title='a \"b\"'>Commits</summary>\n", False),
+        ('<summary><img title=\'a "b"\' alt="Major"/><br>Commits</summary>\n', False),
+        (_coderabbit_titled_group("Prompt to fix review comments"), False),
+        ('<summary><img src="x.svg?alt=media" alt="Nitpick"></summary>\n', True),
+        ('<summary><img src="x.svg?alt=media" alt="Major"></summary>\n', False),
+        ("<summary><img src=x.svg alt=Major></summary>\n", False),
+        ("<summary><img ALT = Nitpick></summary>\n", True),
+        ('<Summary class="group">Commits</Summary>\n', False),
+        ("<summary><img alt='Major'></summary>\n", False),
+        ("<summary-list>Outside diff</summary-list>\n", False),
+        (INLINE_SECTION + _coderabbit_group("Major") + _coderabbit_group("Minor"), False),
+        ((INLINE_SECTION + _coderabbit_group("Trivial")).replace("\n", "\r\n"), False),
+        ("## Actionable comments ##\n" + _coderabbit_group("Critical"), False),
+        (_coderabbit_group("Failed"), False),
+        (f"```text\n{ARCHITECTURE_SECTION}```\n", False),
+        (f"~~~\n{ARCHITECTURE_SECTION}~~~\n", False),
+        (f"~~~\n```\n{ARCHITECTURE_SECTION}~~~\n", False),
+        (f"```\n```suggestion\n{ARCHITECTURE_SECTION}```\n", False),
+        ("```text\n" + _coderabbit_group("Nitpick") + "```\n", False),
+        (_coderabbit_group(""), False),
+        (_coderabbit_titled_group("Files selected for processing: 3"), False),
+        (_coderabbit_titled_group("📥 COMMITS (12)"), False),
+        (_coderabbit_titled_group("&nbsp;·&nbsp;Prompt to fix all issues"), False),
+        (f"````text\n```\n{ARCHITECTURE_SECTION}````\n", False),
+        (EMOJI_LAYOUT, False),
+        (EMOJI_LAYOUT + ARCHITECTURE_SECTION, True),
+        (_coderabbit_titled_group("\u2139\ufe0f Outside diff"), True),
+        (f"``\n{ARCHITECTURE_SECTION}``\n", True),
+        ("#Performance has no blank after the number sign\n", False),
+        ('<img src="https://example.invalid/x.svg" alt="Diagram">\n', False),
+    ],
+    ids=[
+        "architecture",
+        "architecture-crlf",
+        "outside-the-diff",
+        "group-outside-diff",
+        "group-nitpick",
+        "group-additional-comments",
+        "group-summary-over-two-lines",
+        "unknown-heading",
+        "unknown-group",
+        "titled-minor-comments",
+        "titled-minor-comments-in-brackets",
+        "titled-file",
+        "unclosed-fence",
+        "inline-code-is-no-fence",
+        "indented-code-is-no-fence",
+        "summary-in-capitals",
+        "summary-with-an-attribute",
+        "summary-tag-over-two-lines",
+        "summary-attribute-holds-a-bracket",
+        "label-in-single-quotes",
+        "summary-attribute-holds-an-opening-bracket",
+        "title-between-tags-in-image-labels",
+        "title-between-tags-in-single-quotes",
+        "image-attribute-holds-a-bracket",
+        "image-attribute-in-single-quotes-holds-a-bracket",
+        "label-after-a-quote-in-the-text",
+        "title-between-bare-brackets",
+        "title-between-comment-marks-in-image-labels",
+        "title-between-comment-marks-in-attributes",
+        "title-after-an-empty-comment",
+        "summary-between-comment-marks-in-attributes",
+        "count-between-comment-marks-in-attributes",
+        "caution-between-comment-marks-in-attributes",
+        "title-around-comments-with-tags",
+        "title-over-two-lines-around-comments",
+        "label-around-comments-with-tags",
+        "title-around-instructions-with-tags",
+        "title-around-code-with-tags",
+        "title-around-escaped-tags",
+        "title-around-link-titles-with-tags",
+        "empty-comment-before-a-title",
+        "comment-opens-after-a-closed-one",
+        "heading-after-a-carriage-return",
+        "fence-line-with-another-blank",
+        "section-between-fences-in-comments",
+        "summary-holds-a-fence",
+        "comments-of-one-line",
+        "comment-of-two-lines-in-a-fence",
+        "count-in-a-comment-in-a-fence",
+        "count-in-a-fence",
+        "caution-in-a-fence",
+        "count-before-a-fence",
+        "count-split-by-a-comment",
+        "caution-split-by-a-comment",
+        "caution-after-a-fence",
+        "caution-in-a-comment-in-a-fence",
+        "count-between-comment-marks-after-a-fence",
+        "image-quote-in-a-bare-value",
+        "summary-quote-in-a-bare-value",
+        "summary-quote-in-a-bare-value-beside-known-titles",
+        "summary-attribute-holds-a-closing-tag",
+        "summary-attribute-ends-the-tag-and-closes-it",
+        "summary-attribute-ends-the-tag-before-a-label",
+        "summary-tag-with-an-odd-quote",
+        "summary-tags-in-attributes-pair-up",
+        "summary-with-both-tags-unreadable",
+        "summary-inside-a-summary",
+        "summary-that-never-closes",
+        "summary-attribute-holds-an-apostrophe",
+        "summary-attribute-in-single-quotes",
+        "image-attribute-in-single-quotes",
+        "known-title-prompt-to-fix-review-comments",
+        "label-after-an-address-with-alt",
+        "known-label-after-an-address-with-alt",
+        "known-label-without-quotes",
+        "label-without-quotes",
+        "known-title-with-an-attribute",
+        "known-label-in-single-quotes",
+        "other-element-with-the-same-start",
+        "inline-major-minor",
+        "inline-crlf",
+        "actionable-critical",
+        "failed-pre-merge-checks",
+        "backtick-fence",
+        "tilde-fence",
+        "tilde-fence-holds-backticks",
+        "fence-holds-a-fence-with-a-language",
+        "group-in-a-fence",
+        "image-without-a-label",
+        "titled-files",
+        "titled-commits-with-sign-and-count",
+        "titled-prompt-after-spaces",
+        "longer-fence-holds-a-shorter",
+        "emoji-layout",
+        "emoji-layout-with-architecture",
+        "titled-outside-diff-after-information-sign",
+        "two-backticks-are-no-fence",
+        "number-sign-without-a-blank",
+        "image-outside-a-summary",
+    ],
+)
+def test_coderabbit_section_without_thread_is_a_finding(tmp_path, monkeypatch, body, expected):
+    """An unknown section or group is a finding, although the body ends with Review info."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    judged = merge_train._bot_body_has_finding("coderabbitai", body + CODERABBIT_FOOTER)
+    assert judged is expected
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (None, False),
+        ("", False),
+        (" \n\n", False),
+        ("<!-- coderabbit-ai-generated:v1 -->", False),
+        ("<!-- one -->\n\n<!-- two -->\n", False),
+        ("<!-- Actionable comments posted: 0 -->", False),
+        ("<!--\n```\nexample\n```\n-->", True),
+        ("<!--\na note\n-->", True),
+        ("<!-- never closed", True),
+        ("<!-- Nitpick comments: 2 -->", True),
+        ("<!-- > [!CAUTION] -->", True),
+        ("<!-- <summary>Architecture Findings</summary> -->", True),
+    ],
+)
+def test_a_coderabbit_body_of_comments_is_read_like_any_other(
+    tmp_path, monkeypatch, body, expected
+):
+    """A body that shows nothing is clean only when its comments hide nothing either."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    assert merge_train._bot_body_has_finding("coderabbitai", body) is expected
+
+
+@pytest.mark.parametrize(
+    ("start", "end"),
+    [("```\n", "\n```"), ("~~~\n", "\n~~~"), ("<!-- ", " -->")],
+)
+@pytest.mark.parametrize(
+    "mark",
+    [
+        "<summary>Review info</summary>",
+        '<summary class="a">Review info</summary>',
+        "**Actionable comments posted: 0**",
+    ],
+)
+def test_a_clean_mark_in_an_example_does_not_clear_a_review(
+    tmp_path, monkeypatch, mark, start, end
+):
+    """The same mark clears the body when it stands outside the fence or the comment."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    text = "A text without a known form.\n\n"
+    example = f"{text}{start}{mark}{end}\n"
+    assert merge_train._bot_body_has_finding("coderabbitai", example) is True
+    assert merge_train._bot_body_has_finding("coderabbitai", example + mark) is False
+
+
+@pytest.mark.parametrize(
+    "title",
+    [
+        "Architecture context",
+        "Files ignored due to path filters (1)",
+        "Files skipped from review as they are similar to previous changes (2)",
+        "Files with no reviewable changes (3)",
+        "Pre-merge checks",
+        "Prompt for AI Agents",
+        "Prompt to fix issue",
+        "Prompt to fix issues",
+        "Suggested fix",
+    ],
+)
+def test_coderabbit_group_without_findings_is_clean(tmp_path, monkeypatch, title):
+    """A group that only announces threads, files or prompts does not hold the pull request."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    body = _coderabbit_titled_group(title) + CODERABBIT_FOOTER
+    assert merge_train._bot_body_has_finding("coderabbitai", body) is False
+
+
 def test_planted_sourcery_approval_pending_held_until_answered(tmp_path):
     """Sourcery Approval pending body holds until an author comment names the review id."""
     body = (
@@ -13350,6 +14074,28 @@ def test_planted_sourcery_approval_pending_held_until_answered(tmp_path):
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge_answered.writes == [landed(1)]
     assert "### fleet/app: landed #1" in summary
+
+
+def test_planted_coderabbit_architecture_body_held_until_answered(tmp_path):
+    """An Architecture Findings section holds until an author comment names the review id."""
+    body = ARCHITECTURE_SECTION + CODERABBIT_FOOTER
+    answer = {"body": "Fixed, see pullrequestreview-602.", "author": {"login": "person"}}
+    p = pull(1, "CLEAN", author={"login": "person"})
+    outcomes = {}
+    for name, comments in (("held", []), ("landed", [answer])):
+        forge = Forge(repository(p))
+        reviews = [_bot_review(602, "coderabbitai", body)]
+        forge.review_details[1] = _detail(reviews=reviews, comments=comments)
+        (tmp_path / name).mkdir()
+        done, summary = train(tmp_path / name, forge)
+        assert done.returncode == 0, done.stdout + done.stderr
+        outcomes[name] = (forge.writes, summary)
+    assert outcomes["held"][0] == []
+    assert (
+        "review body: coderabbitai review 602 has findings "
+        "without a reply naming pullrequestreview-602"
+    ) in outcomes["held"][1]
+    assert outcomes["landed"][0] == [landed(1)]
 
 
 def test_dismissed_bot_review_and_person_review_body_land(tmp_path):
@@ -13836,8 +14582,52 @@ def test_review_info_scan_matches_its_expression(tmp_path, monkeypatch):
         ("_strip_html_comments", "<!--" * 16384),
         ("_has_review_info", "<summary>" * 7281),
         ("_sourcery_finding", "1" * 65536),
+        ("_unknown_section", "<summary>" * 7281),
+        ("_unknown_section", '<summary>alt="' * 4681),
+        ("_unknown_section", "<summary>" + "a" * 65500 + "</summary>"),
+        ("_unknown_section", "<summary>" + "a " * 32750 + "</summary>"),
+        ("_unknown_section", "<summary>" + "a='b\"" * 10900 + "</summary>"),
+        ("_unknown_section", "<summary " * 7281),
+        ("_unknown_section", "<summary " + "a='b' " * 10920),
+        ("_unknown_section", "<summary" + " a" * 32764),
+        ("_unknown_section", "<summary a" + " " * 65526),
+        ("_unknown_section", "<summary " + "a='" * 21842),
+        ("_unknown_section", "<!--" * 16384 + "-->"),
+        ("_unknown_section", "#" * 65536),
+        ("_unknown_section", "```x\n" * 13107),
+        ("_unknown_section", "`" * 65535 + "x"),
+        ("_group_title", "<" * 65536),
+        ("_group_title", "<a b='c'" * 8192),
+        ("_group_title", "<a " + "b='c' " * 10922),
+        ("_group_title", "<" + "a" * 65535),
+        ("_group_title", "·" * 65535 + "x"),
+        ("_group_title", "x" + "1" * 65535),
     ],
-    ids=["comment-openers", "summary-openers", "met-digits"],
+    ids=[
+        "comment-openers",
+        "summary-openers",
+        "met-digits",
+        "section-summary-openers",
+        "section-alt-openers",
+        "section-long-name",
+        "section-names-without-a-value",
+        "section-mixed-quotes",
+        "section-unread-summary-openers",
+        "section-quoted-values-in-an-open-tag",
+        "section-names-in-an-open-tag",
+        "section-blanks-in-an-open-tag",
+        "section-odd-quotes-in-an-open-tag",
+        "section-comment-openers",
+        "section-heading-marks",
+        "section-fence-openers",
+        "section-fence-run",
+        "title-tag-openers",
+        "title-open-tags-with-a-value",
+        "title-open-tag-with-values",
+        "title-open-tag-with-a-long-name",
+        "title-signs",
+        "title-digits",
+    ],
 )
 def test_bot_body_scans_stay_linear(tmp_path, monkeypatch, scan, body):
     """Up to 64 KiB of unclosed openers or digits: the replaced expressions took 2 to 16 s."""
@@ -13884,18 +14674,1409 @@ def test_unreadable_review_bodies_hold_that_pull_request_alone(tmp_path, unreada
 
 
 def test_review_body_reads_stop_at_the_bound_security_update_first(tmp_path):
-    """Ten reads a run, security update first; the pull request past the bound is held unread."""
+    """Ten reads a run, security update first; the pull request past the bound is held unread.
+
+    The run number of TRAIN_DEFAULTS picks five of the six pull requests after the first five.
+    """
     people = [pull(n, "CLEAN", author={"login": "person"}) for n in range(1, 11)]
     fix = pull(11, "CLEAN", headRefName="renovate/x-net", title="fix(deps): x/net [security]")
     forge = Forge(repository(*people, fix))
     done, summary = train(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
-    assert forge.review_body_calls == [11, *range(1, 10), 11], forge.review_body_calls
+    calls = forge.review_body_calls
+    assert calls[:5] == [11, 1, 2, 3, 4], calls
+    assert len(calls) == 11, calls
+    assert calls[-1] == 11, calls
     assert forge.writes == [landed(11)], forge.writes
+    unread = set(range(1, 12)) - set(calls)
+    assert len(unread) == 1, calls
     expected = (
-        "| #10 | CLEAN | review body: not read: more than 10 pull requests to read in one run |"
+        f"| #{unread.pop()} | CLEAN | "
+        "review body: not read: more than 10 pull requests to read in one run |"
     )
     assert expected in summary, summary
+
+
+def _read_by_run(merge_train, monkeypatch, count, run, attempt=1, armed=(), queued=()):
+    """The rows of one run over `count` clean pull requests of people, and the numbers it read."""
+    reads = []
+
+    def held(_env, pull, _bots, _started):
+        reads.append(pull["number"])
+        return "review body: stand-in hold"
+
+    monkeypatch.setattr(merge_train, "read_review_hold", held)
+    rows = [(pull(n, "CLEAN", author={"login": "person"}), "land") for n in range(1, count + 1)]
+    for listed, _ in rows:
+        if listed["number"] in armed:
+            listed["autoMergeRequest"] = {"enabledAt": OLD}
+        listed["isInMergeQueue"] = listed["number"] in queued
+    conf = {"dependency": ("renovate/",), "security": frozenset({"security"})}
+    env = {"GITHUB_RUN_ID": str(run), "GITHUB_RUN_ATTEMPT": str(attempt)}
+    rows = merge_train.hold_review_bodies(env, conf, rows, None, [])
+    assert conf["review_reads"] == len(reads)
+    return rows, reads
+
+
+@pytest.mark.parametrize("count", [0, 1, 5, 6, 10])
+def test_review_reads_up_to_the_bound_go_in_serving_order(tmp_path, monkeypatch, count):
+    """While one run can read every pull request, it does, oldest first."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    rows, reads = _read_by_run(merge_train, monkeypatch, count, 7)
+    assert reads == list(range(1, count + 1))
+    assert [reason for _, reason in rows] == ["review body: stand-in hold"] * count
+
+
+@pytest.mark.parametrize("count", [11, 12, 30, 100])
+def test_held_pull_requests_do_not_keep_a_later_one_unread(tmp_path, monkeypatch, count):
+    """With every pull request held, each one is read in some run; a run reads ten."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    seen = set()
+    for run in range(51000000000, 51000000400, 2):
+        rows, reads = _read_by_run(merge_train, monkeypatch, count, run)
+        assert reads[:5] == [1, 2, 3, 4, 5]
+        assert len(reads) == len(set(reads)) == 10
+        unread = {pull["number"] for pull, reason in rows if ": not read: " in reason}
+        assert unread == set(range(1, count + 1)) - set(reads)
+        seen.update(reads)
+    assert seen == set(range(1, count + 1))
+
+
+def test_an_armed_pull_request_is_read_before_the_run_picks_the_others(tmp_path, monkeypatch):
+    """Only one drawn pull request goes first: the forge could merge an armed one unread."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    for run in range(51000000000, 51000000020):
+        _, reads = _read_by_run(merge_train, monkeypatch, 30, run, armed=(9, 30))
+        assert reads[:5] == [1, 2, 3, 4, 5]
+        assert set(reads[6:8]) == {9, 30}
+        assert len(reads) == 10
+
+
+@pytest.mark.parametrize("armed", [range(6, 25), range(12, 31)], ids=["older", "younger"])
+def test_armed_pull_requests_do_not_keep_the_others_unread(tmp_path, monkeypatch, armed):
+    """When the time ends after six reads in every run, each other one is still read in some run."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    seen = set()
+    for run in range(51000000000, 51000000200):
+        seen.update(_read_by_run(merge_train, monkeypatch, 30, run, armed=armed)[1][:6])
+    assert seen == set(range(1, 31)) - set(armed)
+
+
+@pytest.mark.parametrize(
+    ("count", "armed"),
+    [(11, range(6, 11)), (30, range(6, 10)), (30, range(6, 11)), (30, range(6, 15))],
+)
+def test_every_armed_pull_request_is_read_and_one_of_the_others(
+    tmp_path, monkeypatch, count, armed
+):
+    """Every armed one is read in each run, one without auto-merge too, and each in some run."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    others, seen = set(range(1, count + 1)) - set(armed), set()
+    for run in range(51000000000, 51000000200):
+        _, reads = _read_by_run(merge_train, monkeypatch, count, run, armed=armed)
+        assert reads[:5] == [1, 2, 3, 4, 5]
+        assert set(armed) <= set(reads[5:])
+        assert len(reads) == len(set(reads)) == 5 + len(armed) + 1
+        assert len(set(reads[5:]) & others) == 1
+        seen.update(reads)
+    assert seen == set(range(1, count + 1))
+
+
+def test_every_queued_pull_request_is_read_like_an_armed_one(tmp_path, monkeypatch):
+    """The forge merges a queued one without the train, so none of them waits for a draw."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    for run in range(51000000000, 51000000020):
+        _, reads = _read_by_run(merge_train, monkeypatch, 30, run, armed=(12,), queued=(9, 30))
+        assert reads[:5] == [1, 2, 3, 4, 5]
+        assert set(reads[6:9]) == {9, 12, 30}
+        assert len(reads) == 10
+
+
+def test_only_armed_pull_requests_are_all_read(tmp_path, monkeypatch):
+    """With auto-merge on for all later ones, none is held unread."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    rows, reads = _read_by_run(merge_train, monkeypatch, 12, 51000000000, armed=range(6, 13))
+    assert sorted(reads) == list(range(1, 13))
+    assert not [reason for _, reason in rows if ": not read: " in reason]
+
+
+def test_no_clean_pull_request_loses_auto_merge_unread(tmp_path):
+    """Twelve armed ones wait for a check: each is read, and no request turns one off."""
+    armed = {"enabledAt": OLD}
+    waiting = [
+        pull(n, "BLOCKED", author={"login": "person"}, autoMergeRequest=armed) for n in range(1, 13)
+    ]
+    forge = Forge(repository(*waiting))
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert sorted(set(forge.review_body_calls)) == list(range(1, 13))
+    assert forge.writes == [], forge.writes
+    assert "not read" not in summary, summary
+
+
+def _read_phase(merge_train, monkeypatch, *, clock=None, refuse=(), held=(1, 2, 3)):
+    """One read phase over three armed pull requests: the calls in order, pulls and notes."""
+    events, notes = [], {}
+    rows = [
+        (pull(n, "BLOCKED", author={"login": "person"}, autoMergeRequest={"enabledAt": OLD}), "x")
+        for n in (1, 2, 3)
+    ]
+
+    def read(_env, listed, _bots, started):
+        assert started is not None
+        events.append(("read", listed["number"]))
+        return "review body: finding" if listed["number"] in held else None
+
+    def write(_env, query, variables):
+        number = next(p["number"] for p, _ in rows if p["id"] == variables["id"])
+        assert query in (merge_train.DISARM, merge_train.DEQUEUE)
+        events.append(("disarm" if query == merge_train.DISARM else "dequeue", number))
+        if number in refuse:
+            raise merge_train.RefusedError(f"refused {number}")
+
+    monkeypatch.setattr(merge_train, "read_review_hold", read)
+    monkeypatch.setattr(merge_train, "graphql", confirms(merge_train, write))
+    if clock:
+        monkeypatch.setattr(merge_train, "over_budget", lambda _started: next(clock))
+    conf = {"dependency": ("renovate/",), "security": frozenset({"security"}), "hold": {"hold"}}
+    notes.update(dict.fromkeys((1, 2, 3), "x"))
+    plan = merge_train.dependency_holds(rows, [], [])
+    return (
+        events,
+        rows,
+        notes,
+        partial(merge_train.apply_holds, CANCEL_ENV, conf, rows, notes, plan),
+    )
+
+
+def test_a_review_hold_takes_auto_merge_off_before_the_next_read(tmp_path, monkeypatch):
+    """The forge could merge a held pull request while the train still reads others."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, notes, phase = _read_phase(merge_train, monkeypatch, held=(1, 3))
+    phase(live=True)
+    assert events == [("read", 1), ("disarm", 1), ("read", 2), ("read", 3), ("disarm", 3)]
+    assert notes == {2: "x", **dict.fromkeys((1, 3), "disarmed: review body: finding")}
+    assert [bool(p["autoMergeRequest"]) for p, _ in rows] == [False, True, False]
+
+
+def _queue_all(rows):
+    """The three pull requests wait in the queue; the forge shows no auto-merge for them."""
+    for listed, _ in rows:
+        listed.update(isInMergeQueue=True, autoMergeRequest=None)
+
+
+def test_a_review_hold_takes_a_queued_one_out_before_the_next_read(tmp_path, monkeypatch):
+    """The queue could land a held pull request; one without a finding keeps its place."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, notes, phase = _read_phase(merge_train, monkeypatch, held=(1, 3))
+    _queue_all(rows)
+    phase(live=True)
+    assert events == [("read", 1), ("dequeue", 1), ("read", 2), ("read", 3), ("dequeue", 3)]
+    assert notes == {2: "x", **dict.fromkeys((1, 3), "dequeued: review body: finding")}
+    assert [listed["isInMergeQueue"] for listed, _ in rows] == [False, True, False]
+
+
+def test_a_review_hold_on_a_queued_and_armed_one_ends_both(tmp_path, monkeypatch):
+    """Either state alone is enough for the forge to merge it."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, _, phase = _read_phase(merge_train, monkeypatch, held=(1,))
+    rows[0][0]["isInMergeQueue"] = True
+    phase(live=True)
+    assert events == [("read", 1), ("dequeue", 1), ("disarm", 1), ("read", 2), ("read", 3)]
+    assert not rows[0][0]["isInMergeQueue"] and not rows[0][0]["autoMergeRequest"]
+
+
+def test_a_dry_run_leaves_a_held_entry_in_the_queue(tmp_path, monkeypatch):
+    """The hold is in the report, and nothing is written."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, _, phase = _read_phase(merge_train, monkeypatch)
+    _queue_all(rows)
+    assert [reason for _, reason in phase(live=False)[0]] == ["review body: finding"] * 3
+    assert events == [("read", 1), ("read", 2), ("read", 3)]
+
+
+def test_a_refused_dequeue_of_a_review_hold_does_not_stop_the_others(tmp_path, monkeypatch):
+    """The refused entry is reported as held, not as taken out, and the next one is tried."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, notes, phase = _read_phase(merge_train, monkeypatch, refuse=(1,), held=(1, 2))
+    _queue_all(rows)
+    assert [str(err) for err in phase(live=True)[1]] == ["refused 1"]
+    assert events == [("read", 1), ("dequeue", 1), ("read", 2), ("dequeue", 2), ("read", 3)]
+    assert notes == {1: "review body: finding", 2: "dequeued: review body: finding", 3: "x"}
+
+
+def two_page_forge(older, newer, *others):
+    """A forge whose list shows one pull request on two pages, first as older, then as newer."""
+    forge = Forge(repository(newer, *others, rules=LINEAR))
+    forge.active_reads["fleet/app"] = forge.reads["fleet/app"][0]
+    pages = [repository(older, rules=LINEAR), repository(newer, *others, rules=LINEAR)]
+    pages[0]["pullRequests"]["pageInfo"] = {"hasNextPage": True, "endCursor": "A"}
+    forge.rest_faults["PullPage"] = [
+        (200, json.dumps({"data": {"repository": page}}).encode()) for page in pages
+    ]
+    return forge
+
+
+def a_review_finding():
+    """The review details of a pull request with one unanswered finding in a review body."""
+    return _detail(reviews=[_bot_review(1701, "coderabbitai", "Nitpick comments: 1")])
+
+
+@pytest.mark.parametrize(
+    ("older", "newer", "writes"),
+    [
+        pytest.param({}, {"autoMergeRequest": {"enabledAt": OLD}}, ["disarm"], id="armed-later"),
+        pytest.param({"autoMergeRequest": {"enabledAt": OLD}}, {}, [], id="disarmed-meanwhile"),
+        pytest.param(*[{"autoMergeRequest": {"enabledAt": OLD}}] * 2, ["disarm"], id="armed-twice"),
+        pytest.param({}, {"isInMergeQueue": True}, ["dequeue"], id="queued-later"),
+        pytest.param(*[{"isInMergeQueue": True}] * 2, ["dequeue"], id="queued-twice"),
+    ],
+)
+def test_the_row_read_last_decides_what_a_review_hold_writes(tmp_path, older, newer, writes):
+    """An older row hides that the pull request is armed now, or takes auto-merge off twice."""
+    person = {"login": "person", "__typename": "User"}
+    forge = two_page_forge(*(pull(1, "BLOCKED", author=person, **row) for row in (older, newer)))
+    forge.review_details[1] = a_review_finding()
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [(write, "PR_1") for write in writes], forge.writes
+    assert summary.count("| #1 |") == 1, summary
+    # Neither armed nor queued now, a blocked pull request needs no read.
+    assert ("coderabbitai review 1701 has findings" in summary) is bool(writes), summary
+
+
+def test_an_update_that_left_draft_between_two_pages_is_drafted_again(tmp_path):
+    """The older row says draft; the forge could merge the ready one ahead of the fix."""
+    update, fix = held_pair()
+    forge = two_page_forge({**update, "isDraft": True, "autoMergeRequest": None}, update, fix)
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [("label", 1, HOLD), ("draft", "PR_1")], forge.writes
+    assert summary.count("| #1 |") == 1, summary
+
+
+@pytest.mark.parametrize("named", ["older", "newer", None])
+def test_a_supersession_in_either_row_ends_the_session_hold(tmp_path, named):
+    """One row counts for the state, but a replaced session holds no update (record 0126)."""
+    update, session = session_pair()
+    rows = [session | {"body": "Superseded by #9." * (named == row)} for row in ("older", "newer")]
+    forge = two_page_forge(*rows, update)
+    done, _ = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (("label", 1, SESSION) in forge.writes) is (named is None), forge.writes
+    assert (landed(1) in forge.writes) is (named is not None), forge.writes
+
+
+@pytest.mark.parametrize("named", ["older", "newer", None])
+def test_a_supersession_in_either_row_keeps_the_replaced_one_open(tmp_path, named):
+    """The pull request it replaces must not land, whichever row says so (record 0126)."""
+    person = {"login": "person", "__typename": "User"}
+    rows = [
+        pull(2, "BLOCKED", author=person, body="Supersedes #1." * (named == row))
+        for row in ("older", "newer")
+    ]
+    forge = two_page_forge(*rows, pull(1, "CLEAN", author=person))
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == ([] if named else [landed(1)]), forge.writes
+
+
+def test_the_row_read_last_stands_at_the_place_of_the_first(tmp_path, monkeypatch):
+    """The landing order follows the list, so a second row must not send it to the end."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    first, second, again = pull(1, "BLOCKED"), pull(2, "CLEAN"), pull(1, "CLEAN")
+    assert merge_train.latest_rows([first, second, again]) == [again, second]
+    assert merge_train.latest_rows([]) == []
+
+
+@pytest.mark.parametrize("fix_open", [True, False], ids=["fix-open", "no-fix-open"])
+def test_a_refused_review_hold_still_cancels_the_runs_of_held_drafts(tmp_path, fix_open):
+    """The cancel step ends no hold and lands nothing, so a refusal does not skip it."""
+    _, held, fix = held_updates()
+    held |= {"isDraft": True, "labels": {"nodes": [{"name": HOLD}]}}
+    person = {"login": "person", "__typename": "User"}
+    armed = pull(1, "BLOCKED", author=person, autoMergeRequest={"enabledAt": OLD})
+    clean = pull(4, "CLEAN", author=person)
+    forge = Forge(repository(armed, held, *([fix] if fix_open else []), clean, rules=LINEAR))
+    forge.review_details[1] = a_review_finding()
+    forge.rest_faults["Disarm"] = [DENIED]
+    head = {"head_sha": held["headRefOid"], "head_branch": held["headRefName"]}
+    # A waiting run leaves the ready batch free, so only the refusal keeps the draft held.
+    forge.runs = [{"id": 201, **head, "status": "waiting"}]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.writes == [("cancel", 201)], forge.writes
+    assert "graphql Disarm" in summary, summary
+
+
+STILL_A_DRAFT = json.dumps(
+    {"data": {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": True}}}}
+).encode()
+
+
+@pytest.mark.parametrize(
+    ("fault", "text"),
+    [
+        pytest.param(DENIED, "graphql Ready", id="refused"),
+        pytest.param((200, STILL_A_DRAFT), "did not report it ready for review", id="still-draft"),
+        pytest.param((200, b"<html>"), "graphql Ready: the answer is not valid JSON", id="html"),
+    ],
+)
+def test_a_refused_release_still_cancels_the_runs_of_held_drafts(tmp_path, fault, text):
+    """The first refused release ends the releases, not the cancel step; the run then fails."""
+    held = [
+        pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        for n in (1, 2, 3)
+    ]
+    person = {"login": "person", "__typename": "User"}
+    forge = Forge(repository(*held, pull(4, "CLEAN", author=person), rules=LINEAR))
+    # A waiting run leaves the ready batch free, so only the refusal keeps the drafts held.
+    forge.runs = [
+        {"id": 200 + row["number"], "head_sha": row["headRefOid"]}
+        | {"head_branch": row["headRefName"], "status": "waiting"}
+        for row in held
+    ]
+    done_ready = {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": False}}}
+    forge.rest_faults["Ready"] = [(200, json.dumps({"data": done_ready}).encode()), fault]
+    done, summary = train(tmp_path, forge, session_authors="lusoris", ready_batch="3")
+    assert done.returncode == 1, done.stdout + done.stderr
+    # 1 was released before the refusal; 2 and 3 keep their label and stay drafts.
+    assert forge.writes == [("unlabel", 1, SESSION), ("cancel", 202), ("cancel", 203)], forge.writes
+    assert text in summary, summary
+
+
+@pytest.mark.parametrize("name", ["disarm", "draft", "mark_ready", "dequeue"])
+def test_an_unreadable_answer_to_a_write_is_a_refusal(tmp_path, monkeypatch, name):
+    """Such an answer refuses one repository; it must not end the sweep of all of them."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(merge_train, "graphql", lambda *_args: json.loads("<html>"))
+    listed = pull(1, "CLEAN", autoMergeRequest={"enabledAt": OLD}, isInMergeQueue=True)
+    before = json.dumps(listed)
+    with pytest.raises(merge_train.RefusedError, match="the answer is not valid JSON"):
+        getattr(merge_train, name)({}, listed)
+    assert json.dumps(listed) == before
+
+
+def test_a_refusal_in_the_cancel_step_does_not_hide_the_first(tmp_path, monkeypatch):
+    """The report names the write that left a held pull request armed."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    first = merge_train.RefusedError("the disarm was refused")
+
+    def cancel(*_args):
+        raise merge_train.RefusedError("the run list was refused")
+
+    monkeypatch.setattr(merge_train, "apply_holds", lambda *_args, **_kw: ([], [first]))
+    monkeypatch.setattr(merge_train, "cancel_planned_draft_runs", cancel)
+    monkeypatch.setattr(merge_train, "verdict", lambda *_args: "merge state BLOCKED")
+    monkeypatch.setattr(merge_train, "plan_dependency_holds", lambda *_args: None)
+    conf = {"switch": "on", "security": frozenset()}
+    with pytest.raises(merge_train.RefusedError, match="the disarm was refused"):
+        merge_train.run(CANCEL_ENV, conf, repository(pull(1, "CLEAN")), NOW)
+
+
+def test_an_update_drafted_in_this_run_is_not_read(tmp_path, monkeypatch):
+    """The forge merges no draft; one whose draft was refused is still read."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, _, phase = _read_phase(merge_train, monkeypatch, held=())
+    plan = phase.args[-1]
+    plan.additions.extend((rows[n][0], HOLD, "held as a draft") for n in (0, 1))
+
+    def write(_env, _query, variables):
+        events.append(("draft", variables["id"]))
+        if variables["id"] == "PR_2":
+            raise merge_train.RefusedError("refused 2")
+        return {"convertPullRequestToDraft": {"pullRequest": {"isDraft": True}}}
+
+    monkeypatch.setattr(merge_train, "graphql", write)
+    monkeypatch.setattr(merge_train, "call", lambda *_args: None)
+    env = {**CANCEL_ENV, "TRAIN_TOKEN": "t"}
+    _, refused = merge_train.apply_holds(env, *phase.args[1:], live=True)
+    assert [str(err) for err in refused] == ["refused 2"]
+    assert events == [("draft", "PR_1"), ("draft", "PR_2"), ("read", 2), ("read", 3)]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param({"pullRequest": {"isDraft": False}}, id="still-ready"),
+        pytest.param({"pullRequest": {"isDraft": None}}, id="no-state"),
+        pytest.param({"pullRequest": {}}, id="state-missing"),
+        pytest.param({"pullRequest": None}, id="no-pull-request"),
+        pytest.param(None, id="no-answer"),
+        pytest.param("data", id="no-data"),
+    ],
+)
+def test_a_draft_the_forge_does_not_confirm_is_read_and_refused(tmp_path, answer):
+    """The forge accepted the write, but the update can still merge ahead of the fix."""
+    person = {"login": "person", "__typename": "User"}
+    update, fix = held_pair()
+    update |= {"author": person, "mergeStateStatus": "BLOCKED"}
+    update["autoMergeRequest"] = {"enabledAt": OLD}
+    forge = Forge(repository(update, fix, pull(4, "CLEAN", author=person), rules=LINEAR))
+    forge.review_details[1] = a_review_finding()
+    data = None if answer == "data" else {"convertPullRequestToDraft": answer}
+    forge.rest_faults["Draft"] = [(200, json.dumps({"data": data}).encode())]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    # The refused draft is not in the writes; auto-merge ends and nothing lands.
+    assert forge.writes == [("label", 1, HOLD), ("disarm", "PR_1")], forge.writes
+    assert "#1: the forge did not report it a draft" in summary, summary
+    assert "held as a draft" not in summary, summary
+
+
+GONE = object()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        pytest.param({"disarm": {"enabledAt": OLD}, "dequeue": None, "mark_ready": True}, id="no"),
+        pytest.param({"disarm": GONE, "dequeue": GONE, "mark_ready": GONE}, id="state-missing"),
+        pytest.param({"disarm": "", "dequeue": 7, "mark_ready": None}, id="other-value"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("name", "path", "text"),
+    [
+        (
+            "disarm",
+            ("disablePullRequestAutoMerge", "pullRequest", "autoMergeRequest"),
+            "auto-merge off",
+        ),
+        ("dequeue", ("dequeuePullRequest", "mergeQueueEntry", "id"), "its queue entry removed"),
+        (
+            "mark_ready",
+            ("markPullRequestReadyForReview", "pullRequest", "isDraft"),
+            "it ready for review",
+        ),
+    ],
+)
+def test_a_write_the_forge_does_not_confirm_is_refused(
+    tmp_path, monkeypatch, name, path, text, bad
+):
+    """No answer that leaves the state open lets the train go on as if the write had worked."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    whole = {} if bad[name] is GONE else {path[2]: bad[name]}
+    answers = [{path[0]: {path[1]: whole}}, {path[0]: {path[1]: None}}, {path[0]: None}, {}, None]
+    for answer in answers:
+        monkeypatch.setattr(merge_train, "graphql", lambda *_, answer=answer: answer)
+        listed = pull(1, "CLEAN", autoMergeRequest={"enabledAt": OLD}, isInMergeQueue=True)
+        before = json.dumps(listed)
+        with pytest.raises(
+            merge_train.RefusedError, match=f"^#1: the forge did not report {text}$"
+        ):
+            getattr(merge_train, name)({}, listed)
+        assert json.dumps(listed) == before, answer
+
+
+def test_a_write_the_forge_confirms_changes_the_listed_state(tmp_path, monkeypatch):
+    """The other direction: the answers of a forge that did the write are accepted."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(merge_train, "graphql", confirms(merge_train))
+    listed = pull(1, "CLEAN", autoMergeRequest={"enabledAt": OLD}, isInMergeQueue=True)
+    for write in (merge_train.disarm, merge_train.dequeue, merge_train.mark_ready):
+        write({}, listed)
+    assert (listed["autoMergeRequest"], listed["isInMergeQueue"]) == (None, False)
+
+
+def test_a_disarm_the_forge_does_not_confirm_fails_the_run_and_lands_nothing(tmp_path):
+    """The hold is not in place, so the run goes red and nothing lands in it."""
+    person = {"login": "person", "__typename": "User"}
+    armed = pull(1, "BLOCKED", author=person, autoMergeRequest={"enabledAt": OLD})
+    forge = Forge(repository(armed, pull(4, "CLEAN", author=person), rules=LINEAR))
+    forge.review_details[1] = a_review_finding()
+    still = {"pullRequest": {"autoMergeRequest": {"enabledAt": OLD}}}
+    answer = json.dumps({"data": {"disablePullRequestAutoMerge": still}}).encode()
+    forge.rest_faults["Disarm"] = [(200, answer)]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.writes == [], forge.writes
+    assert "#1: the forge did not report auto-merge off" in summary, summary
+
+
+def test_an_update_the_list_calls_a_draft_is_still_read(tmp_path, monkeypatch):
+    """The list said draft, so this run only labels it; that shows nothing about it now."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, _, phase = _read_phase(merge_train, monkeypatch, held=())
+    rows[0][0]["isDraft"] = True
+    plan = merge_train.dependency_holds(rows, [(rows[0][0], HOLD, "held as a draft")], [])
+    monkeypatch.setattr(merge_train, "call", lambda *_args: events.append("label"))
+    env = {**CANCEL_ENV, "TRAIN_TOKEN": "t"}
+    _, refused = merge_train.apply_holds(env, *phase.args[1:-1], plan, live=True)
+    assert (refused, list(plan.changes)) == ([], [1])
+    assert events == ["label", ("read", 1), ("read", 2), ("read", 3)]
+
+
+def test_a_dry_run_reads_reviews_and_disarms_nothing(tmp_path, monkeypatch):
+    """The holds are in the report, and nothing is written."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, _, _, phase = _read_phase(merge_train, monkeypatch)
+    assert [reason for _, reason in phase(live=False)[0]] == ["review body: finding"] * 3
+    assert events == [("read", 1), ("read", 2), ("read", 3)]
+
+
+def test_a_refused_disarm_does_not_keep_the_other_holds_from_the_forge(tmp_path, monkeypatch):
+    """Every held pull request is tried, and the refusals come back in order."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, notes, phase = _read_phase(merge_train, monkeypatch, refuse=(1, 2))
+    assert [str(err) for err in phase(live=True)[1]] == ["refused 1", "refused 2"]
+    assert [number for kind, number in events if kind == "disarm"] == [1, 2, 3]
+    found = "review body: finding"
+    assert notes == {1: found, 2: found, 3: f"disarmed: {found}"}
+    assert [bool(p["autoMergeRequest"]) for p, _ in rows] == [True, True, False]
+
+
+def test_reads_end_with_their_time_and_the_unread_stay_held_and_armed(tmp_path, monkeypatch):
+    """The time ends before the second read: no landing by the train, no lost auto-merge."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    clock = iter([False, True])
+    events, rows, notes, phase = _read_phase(merge_train, monkeypatch, clock=clock)
+    late = "review body: not read: the time to read reviews in this run was over"
+    assert [reason for _, reason in phase(live=True)[0]] == ["review body: finding", late, late]
+    assert notes == {1: "disarmed: review body: finding", 2: late, 3: late}
+    assert events == [("read", 1), ("disarm", 1)]
+    assert [bool(p["autoMergeRequest"]) for p, _ in rows] == [False, True, True]
+
+
+@pytest.mark.parametrize(
+    ("sweep_started", "end"), [(None, 5300), (5000, 5300), (3801, 5300), (3799, 5299), (3000, 4500)]
+)
+def test_review_reads_of_one_repository_end_with_their_share_or_the_sweep(
+    tmp_path, monkeypatch, sweep_started, end
+):
+    """At 5000 the share ends at 5300, and the sweep 1500 after its start."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    now = [5000.0]
+    monkeypatch.setattr(merge_train.time, "monotonic", lambda: now[0])
+    started = merge_train.review_reads_started(sweep_started)
+    now[0] = float(end)
+    assert not merge_train.over_budget(started)
+    now[0] = end + 0.5
+    assert merge_train.over_budget(started)
+
+
+@pytest.mark.parametrize(
+    ("sweep_started", "end"),
+    [(None, 5300), (5000, 5300), (4100, 5300), (4098, 5299), (3800, 5150), (3502, 5001)],
+)
+def test_a_reserve_ends_the_review_reads_before_the_sweep(
+    tmp_path, monkeypatch, sweep_started, end
+):
+    """The reserve comes off the end of the sweep; it is at most half of the time left."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    now = [5000.0]
+    monkeypatch.setattr(merge_train.time, "monotonic", lambda: now[0])
+    reserve = merge_train.CANCEL_RESERVE_SECONDS
+    started = merge_train.review_reads_started(sweep_started, reserve)
+    now[0] = float(end)
+    assert not merge_train.over_budget(started)
+    now[0] = end + 0.5
+    assert merge_train.over_budget(started)
+
+
+@pytest.mark.parametrize("sweep_started", [3500, 3000])
+def test_no_review_read_starts_after_the_sweep(tmp_path, monkeypatch, sweep_started):
+    """With no time left the reserve is nothing, and it never moves the end back."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(merge_train.time, "monotonic", lambda: 5000.5)
+    reserve = merge_train.CANCEL_RESERVE_SECONDS
+    assert merge_train.review_reads_started(sweep_started, reserve) == sweep_started
+    assert merge_train.over_budget(sweep_started)
+
+
+RESERVE_CASES = {
+    "held-draft": ({}, False, True, True),
+    "past-the-list": ({"labels": []}, True, True, True),
+    "no-draft": ({"isDraft": False}, False, True, False),
+    "draft-without-a-hold": ({"labels": []}, False, True, False),
+    "fork": ({"isCrossRepository": True}, False, True, False),
+    "person-branch": ({"headRefName": "feat/x"}, False, True, False),
+    "held-draft-without-the-right": ({}, False, False, False),
+    "past-the-list-without-the-right": ({"labels": []}, True, False, False),
+}
+
+
+def _slow_review_reads(merge_train, monkeypatch):
+    """Review reads of 60 s from second 5000 on that find nothing; the numbers read."""
+    now, reads = [5000.0], []
+
+    def read(_env, listed, *_):
+        reads.append(listed["number"])
+        now[0] += 60
+
+    monkeypatch.setattr(merge_train.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(merge_train, "read_review_hold", read)
+    return reads
+
+
+@pytest.mark.parametrize(
+    ("changes", "unread", "right", "kept"), RESERVE_CASES.values(), ids=RESERVE_CASES
+)
+def test_review_reads_leave_time_for_the_cancels_only_when_some_can_come(
+    tmp_path, monkeypatch, changes, unread, right, kept
+):
+    """100 s before the end: the first read takes 60 s; a held draft keeps the rest free."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    reads = _slow_review_reads(merge_train, monkeypatch)
+    fields = {
+        "isDraft": True,
+        "isCrossRepository": False,
+        "headRefName": "renovate/x",
+        "labels": [merge_train.SECURITY_HOLD_LABEL],
+        **changes,
+    }
+    rows = [
+        (pull(1, "CLEAN", author=APP_AUTHOR), "land"),
+        (pull(2, "BLOCKED", author=APP_AUTHOR, **fields), "draft"),
+        (pull(3, "CLEAN", author=APP_AUTHOR), "land"),
+    ]
+    plan = merge_train.dependency_holds(rows, [], [], unread)
+    left = merge_train.CANCEL_RESERVE_SECONDS - 200
+    conf = {
+        "dependency": ("renovate/",),
+        "security": frozenset(),
+        "sweep_started": 5000.0 + left - merge_train.SWEEP_SECONDS,
+        "actions_write": right,
+    }
+    held = merge_train.hold_review_bodies(CANCEL_ENV, conf, rows, {}, [], plan)
+    late = "review body: not read: the time to read reviews in this run was over"
+    assert reads == ([1] if kept else [1, 3])
+    assert held[0][1] == "land"
+    assert held[2][1] == (late if kept else "land")
+
+
+@pytest.mark.parametrize("right", [True, False])
+def test_a_draft_made_in_this_run_keeps_time_for_its_cancels(tmp_path, monkeypatch, right):
+    """Through apply_holds: the update becomes a draft, then the reads leave time for it."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    reads, drafted = _slow_review_reads(merge_train, monkeypatch), []
+    monkeypatch.setattr(merge_train, "call", lambda *_args: {})
+    monkeypatch.setattr(merge_train, "draft", lambda _env, listed: drafted.append(listed["number"]))
+    fields = {"isDraft": False, "isCrossRepository": False, "headRefName": "renovate/x"}
+    rows = [
+        (pull(1, "CLEAN", author=APP_AUTHOR), "land"),
+        (pull(2, "BLOCKED", author=APP_AUTHOR, **fields), "merge state BLOCKED"),
+        (pull(3, "CLEAN", author=APP_AUTHOR), "land"),
+    ]
+    additions = [(rows[1][0], merge_train.SECURITY_HOLD_LABEL, "held as a draft")]
+    plan = merge_train.dependency_holds(rows, additions, [])
+    conf = {
+        "dependency": ("renovate/",),
+        "security": frozenset(),
+        "sweep_started": 5100.0 - merge_train.SWEEP_SECONDS,
+        "actions_write": right,
+    }
+    notes = {1: "land", 2: "merge state BLOCKED", 3: "land"}
+    held, refused = merge_train.apply_holds(CANCEL_ENV, conf, rows, notes, plan, live=True)
+    assert (drafted, refused) == ([2], [])
+    assert reads == ([1] if right else [1, 3])
+    assert held[0][1] == "land"
+    assert (held[2][1] == "land") is not right
+
+
+@pytest.mark.parametrize("left", [299, 100, 2])
+def test_a_held_draft_does_not_keep_its_security_fix_unread(tmp_path, monkeypatch, left):
+    """In the last minutes of the sweep the fix that the draft waits for is still read."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    reads = _slow_review_reads(merge_train, monkeypatch)
+    names = {"isCrossRepository": False, "baseRefName": "main"}
+    draft = {"isDraft": True, "labels": [merge_train.SECURITY_HOLD_LABEL]}
+    rows = [
+        (pull(5, "BLOCKED", author=APP_AUTHOR, headRefName="renovate/x", **names, **draft), "x"),
+        (pull(9, "CLEAN", author=APP_AUTHOR, labels=["security"], **names), "land"),
+    ]
+    plan = merge_train.dependency_holds(rows, [], [])
+    conf = {
+        "dependency": ("renovate/",),
+        "security": frozenset({"security"}),
+        "sweep_started": 5000.0 + left - merge_train.SWEEP_SECONDS,
+        "actions_write": True,
+    }
+    assert merge_train.cancels_can_come(plan, conf)
+    held = merge_train.hold_review_bodies(CANCEL_ENV, conf, rows, {}, [], plan)
+    assert reads == [9]
+    assert held[1][1] == "land"
+
+
+def test_a_refused_known_hold_does_not_stop_the_review_reads(tmp_path, monkeypatch):
+    """The labelled first is refused; the labelled second and the reviewed third still go out."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, notes, phase = _read_phase(merge_train, monkeypatch, refuse=(1,), held=(3,))
+    for listed, _ in rows[:2]:
+        listed["labels"] = {"totalCount": 1, "nodes": [{"name": "hold"}]}
+    assert [str(err) for err in phase(live=True)[1]] == ["refused 1"]
+    assert events[:2] == [("disarm", 1), ("disarm", 2)]
+    assert ("read", 3) in events
+    assert events[-1] == ("disarm", 3)
+    assert notes[2] == "disarmed: labelled hold"
+    assert notes[3] == "disarmed: review body: finding"
+
+
+def test_a_dry_run_writes_no_known_hold(tmp_path, monkeypatch):
+    """What a label holds is reported; its auto-merge stays as it is."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, notes, phase = _read_phase(merge_train, monkeypatch, held=(3,))
+    rows[0][0]["labels"] = {"totalCount": 1, "nodes": [{"name": "hold"}]}
+    phase(live=False)
+    assert {kind for kind, _ in events} == {"read"}
+    assert not any(note.startswith(("disarmed: ", "dequeued: ")) for note in notes.values())
+
+
+def test_a_refused_dequeue_does_not_stop_the_other_holds(tmp_path, monkeypatch):
+    """The entry stays in the queue and in the report; the pull requests after it are tried."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, notes, phase = _read_phase(merge_train, monkeypatch, refuse=(1,), held=(2,))
+    rows[0][0].update(isInMergeQueue=True, autoMergeRequest=None)
+    monkeypatch.setattr(
+        merge_train,
+        "required_status_hold",
+        lambda listed, _conf: "status is red" if listed["number"] == 1 else None,
+    )
+    assert [str(err) for err in phase(live=True)[1]] == ["refused 1"]
+    assert events[0] == ("dequeue", 1)
+    assert ("disarm", 2) in events
+    assert notes[1] == "x"
+
+
+@pytest.mark.parametrize(("over", "tried"), [(False, [1, 2, 3]), (True, [1])])
+def test_known_holds_after_a_refusal_end_with_their_time(tmp_path, monkeypatch, over, tried):
+    """A forge that times out on each write must not use up the whole sweep."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, notes, _ = _read_phase(merge_train, monkeypatch, refuse=(1, 2, 3))
+    monkeypatch.setattr(merge_train, "over_budget", lambda _started: over)
+    held = [(listed, "review body: finding") for listed, _ in rows]
+    conf = {"dependency": ("renovate/",), "security": frozenset(), "hold": set()}
+    refused = merge_train.disarm_red_scanning({}, held, notes, conf)
+    assert [number for _, number in events] == tried
+    assert [str(err) for err in refused] == [f"refused {number}" for number in tried]
+
+
+def test_without_a_refusal_known_holds_have_no_time_limit(tmp_path, monkeypatch):
+    """The hold is known, so its write goes out even at the end of the sweep."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, notes, _ = _read_phase(merge_train, monkeypatch)
+    monkeypatch.setattr(merge_train, "over_budget", lambda _started: True)
+    held = [(listed, "review body: finding") for listed, _ in rows]
+    conf = {"dependency": ("renovate/",), "security": frozenset(), "hold": set()}
+    assert merge_train.disarm_red_scanning({}, held, notes, conf) == []
+    assert [number for _, number in events] == [1, 2, 3]
+
+
+def test_a_read_that_its_time_cut_keeps_auto_merge(tmp_path, monkeypatch):
+    """The pull request was not reached: it is held for this run, and nothing is written."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, notes, phase = _read_phase(merge_train, monkeypatch)
+
+    def cut(_env, listed, _bots, _started):
+        events.append(("read", listed["number"]))
+        raise merge_train.ReadTimeOverError("HTTP 502")
+
+    monkeypatch.setattr(merge_train, "read_review_hold", cut)
+    phase(live=True)
+    assert events == [("read", 1)]
+    assert set(notes.values()) == {
+        "review body: not read: the time to read reviews in this run was over"
+    }
+    assert all(listed["autoMergeRequest"] for listed, _ in rows)
+
+
+class _WholeAnswer(io.BytesIO):
+    """An answer that arrives in one piece."""
+
+    headers = {}
+
+
+def _slow_reviews(merge_train, monkeypatch, *, slow="", refuse=None, takes=0):
+    """A forge with one finding answered by a maintainer; one answer takes a second per byte.
+
+    slow is the end of the address that answers slowly; takes is the seconds of a refusal.
+    refuse is an HTTP status, an exception, or the bytes of a complete answer.
+    Returns the clock, the requests in order and the environment.
+    """
+    clock, opened = _FakeClock(start=5000.0), []
+    detail = _detail(
+        reviews=[_bot_review(1701, "coderabbitai", "Nitpick comments: 1")],
+        comments=[_maintainer_answer()],
+    )
+
+    class Opener:
+        """An opener that serves the review query and the rights of one login."""
+
+        def open(self, request, timeout=None):
+            """Record the kind of read, then answer or fail."""
+            opened.append(request.full_url.rsplit("/", 1)[1])
+            if refuse is not None:
+                clock.now += takes
+                if isinstance(refuse, bytes):
+                    return _WholeAnswer(refuse)
+                if isinstance(refuse, Exception):
+                    raise refuse
+                raise merge_train.urllib.error.HTTPError(
+                    request.full_url, refuse, "refused", {}, io.BytesIO(b"no")
+                )
+            answer = {"permission": "write"}
+            if opened[-1] == "graphql":
+                answer = {"data": {"repository": {"pullRequest": sent_by_the_forge(detail)}}}
+            pace = clock if opened[-1] == slow else _FakeClock()
+            return _TrickledAnswer(pace, json.dumps(answer).encode())
+
+    monkeypatch.setattr(merge_train, "time", clock)
+    monkeypatch.setattr(merge_train.urllib.request, "build_opener", lambda *_: Opener())
+    env = {
+        "GITHUB_REPOSITORY": "acme/widgets",
+        "GITHUB_API_URL": "http://127.0.0.1",
+        "GITHUB_GRAPHQL_URL": "http://127.0.0.1/graphql",
+        "TRAIN_TOKEN": "tok",
+    }
+    return clock, opened, env
+
+
+APP_AUTHOR = {"login": "vmafx-release-bot", "__typename": "Bot"}
+
+
+@pytest.mark.parametrize(
+    ("slow", "reads"),
+    [("graphql", ["graphql"]), ("permission", ["graphql", "permission"])],
+)
+def test_a_slow_answer_ends_with_the_time_of_the_review_reads(tmp_path, monkeypatch, slow, reads):
+    """The time also cuts an answer that keeps arriving, for the reviews and for the rights."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    clock, opened, env = _slow_reviews(merge_train, monkeypatch, slow=slow)
+    started = clock.now + 10 - merge_train.SWEEP_SECONDS
+    listed = pull(1, "CLEAN", author=APP_AUTHOR)
+    with pytest.raises(merge_train.ReadTimeOverError, match="read deadline reached"):
+        merge_train.read_review_hold(env, listed, frozenset(), started)
+    assert opened == reads
+    assert clock.now == 5010.0
+    assert clock.sleeps == []
+
+
+@pytest.mark.parametrize("slow", ["graphql", "permission"])
+def test_a_slow_answer_without_a_limit_is_read_to_its_end(tmp_path, monkeypatch, slow):
+    """The read just before a landing has no time of its own."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    clock, opened, env = _slow_reviews(merge_train, monkeypatch, slow=slow)
+    monkeypatch.setattr(merge_train, "SWEEP_SECONDS", 3)
+    assert merge_train.read_review_hold(env, pull(1, "CLEAN", author=APP_AUTHOR)) is None
+    assert opened == ["graphql", "permission"]
+    assert clock.now > 5010.0
+
+
+@pytest.mark.parametrize("slow", ["graphql", "permission"])
+def test_a_slow_answer_leaves_auto_merge_on_and_ends_the_reads(tmp_path, monkeypatch, slow):
+    """The pull request counts as not reached: no write, and no read of the next one."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    clock, opened, env = _slow_reviews(merge_train, monkeypatch, slow=slow)
+    monkeypatch.setattr(merge_train, "disarm", lambda *_: pytest.fail("a write"))
+    armed = {"enabledAt": OLD}
+    picks = [pull(n, "CLEAN", author=APP_AUTHOR, autoMergeRequest=armed) for n in (1, 2)]
+    conf = {"sweep_started": clock.now + 10 - merge_train.SWEEP_SECONDS}
+    notes, refused = {}, []
+    assert merge_train.read_review_holds(env, conf, picks, notes, refused) == {}
+    assert (notes, refused) == ({}, [])
+    assert opened.count("graphql") == 1
+    assert clock.now == 5010.0
+
+
+@pytest.mark.parametrize(
+    ("left", "attempts", "over"), [(5.0, 1, True), (5.5, 2, True), (100.0, 3, False)]
+)
+def test_a_failed_review_read_is_repeated_only_in_time(tmp_path, monkeypatch, left, attempts, over):
+    """No wait of five seconds starts that would end at or after the deadline."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    clock, opened, env = _slow_reviews(merge_train, monkeypatch, refuse=502)
+    started = clock.now + left - merge_train.SWEEP_SECONDS
+    listed = pull(1, "CLEAN", author=APP_AUTHOR)
+    if over:
+        with pytest.raises(merge_train.ReadTimeOverError, match="HTTP 502"):
+            merge_train.read_review_hold(env, listed, frozenset(), started)
+    else:
+        hold = merge_train.read_review_hold(env, listed, frozenset(), started)
+        assert hold.startswith("review body: cannot read: ")
+    assert opened == ["graphql"] * attempts
+    assert clock.sleeps == [merge_train.READ_BACKOFF_SECONDS] * (attempts - 1)
+
+
+@pytest.mark.parametrize("left", [100, 4], ids=["early", "seconds-before-the-end"])
+def test_a_refused_review_read_is_a_hold_up_to_the_end(tmp_path, monkeypatch, left):
+    """HTTP 403 is an answer that no repeat changes, so the time did not cut it."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    clock, opened, env = _slow_reviews(merge_train, monkeypatch, refuse=403)
+    started = clock.now + left - merge_train.SWEEP_SECONDS
+    listed = pull(1, "CLEAN", author=APP_AUTHOR)
+    hold = merge_train.read_review_hold(env, listed, frozenset(), started)
+    assert hold.startswith("review body: cannot read: ")
+    assert "HTTP 403" in hold
+    assert opened == ["graphql"]
+
+
+@pytest.mark.parametrize("left", [100, 4], ids=["early", "seconds-before-the-end"])
+def test_a_refused_read_of_rights_keeps_its_reason_up_to_the_end(tmp_path, monkeypatch, left):
+    """The refusal of the forge reaches the report instead of a note about the time."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    clock, opened, env = _slow_reviews(merge_train, monkeypatch, refuse=403)
+    with pytest.raises(merge_train.RefusedError, match="HTTP 403") as caught:
+        merge_train.collaborator_right(env, "maintainer", clock.now + left)
+    assert not isinstance(caught.value, merge_train.ReadTimeOverError)
+    assert opened == ["permission"]
+
+
+@pytest.mark.parametrize(("code", "over"), [(403, False), (404, False), (502, True), (503, True)])
+def test_a_refusal_with_a_late_text_is_still_a_hold(tmp_path, monkeypatch, code, over):
+    """The status says it all for HTTP 403; a gateway error counts as cut, like before."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    clock, opened, env = _slow_reviews(merge_train, monkeypatch, refuse=code, takes=3)
+    picks = [
+        pull(number, "CLEAN", author=APP_AUTHOR, autoMergeRequest={"enabledAt": OLD})
+        for number in (1, 2)
+    ]
+    writes, notes = [], {}
+    monkeypatch.setattr(merge_train, "disarm", lambda _env, listed: writes.append(listed["number"]))
+    conf = {"sweep_started": clock.now + 2 - merge_train.SWEEP_SECONDS}
+    holds = merge_train.read_review_holds(env, conf, picks, notes, [])
+    assert opened == ["graphql"]
+    assert writes == list(holds) == list(notes) == ([] if over else [1])
+    assert all(f"HTTP {code}" in hold for hold in holds.values())
+
+
+COMPLETE_REFUSALS = {
+    "error": b'{"data": null, "errors": [{"type": "FORBIDDEN", "message": "no"}]}',
+    "error-beside-data": b'{"data": {"repository": null}, "errors": [{"message": "no"}]}',
+    "malformed-errors": b'{"data": {}, "errors": "no"}',
+    "no-data": b"{}",
+    "no-object": b"[]",
+    "null-data": b'{"data": null}',
+    "no-json": b"<html>",
+    "no-text": b"\xff",
+    "repository-is-a-list": b'{"data": {"repository": ["no"]}}',
+    "repository-is-false": b'{"data": {"repository": false}}',
+    "pull-request-is-a-text": b'{"data": {"repository": {"pullRequest": "no"}}}',
+    "pull-request-is-an-empty-list": b'{"data": {"repository": {"pullRequest": []}}}',
+}
+
+
+@pytest.mark.parametrize("left", [100, 2], ids=["in-time", "after-the-deadline"])
+@pytest.mark.parametrize("answer", COMPLETE_REFUSALS.values(), ids=COMPLETE_REFUSALS)
+def test_a_complete_refusal_in_an_answer_is_a_hold_at_any_time(tmp_path, monkeypatch, answer, left):
+    """The answer was read to its end, so the clock changes nothing about it."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    clock, opened, env = _slow_reviews(merge_train, monkeypatch, refuse=answer, takes=3)
+    armed = pull(1, "CLEAN", author=APP_AUTHOR, autoMergeRequest={"enabledAt": OLD})
+    writes, notes = [], {}
+    monkeypatch.setattr(merge_train, "disarm", lambda _env, listed: writes.append(listed["number"]))
+    conf = {"sweep_started": clock.now + left - merge_train.SWEEP_SECONDS}
+    holds = merge_train.read_review_holds(env, conf, [armed], notes, [])
+    assert opened == ["graphql"]
+    assert writes == list(holds) == list(notes) == [1]
+    assert holds[1].startswith("review body: cannot read: graphql ")
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [b'{"data": {"repository": null}}', b'{"data": {"repository": {"pullRequest": null}}}'],
+)
+def test_an_answer_without_the_pull_request_says_so(tmp_path, monkeypatch, answer):
+    """A null is the forge's word for a pull request it does not show."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    _, _, env = _slow_reviews(merge_train, monkeypatch, refuse=answer)
+    hold = merge_train.read_review_hold(env, pull(1, "CLEAN", author=APP_AUTHOR))
+    assert hold == "review body: cannot read: the forge returned no pull request"
+
+
+RUN_PATH = "headChecks.nodes.commit.sourcery.nodes.checkRuns.nodes."
+APP_PATH = "headChecks.nodes.commit.sourcery.nodes.app"
+REVIEW_FIELDS = [
+    ("headRefOid", [None, False, 7]),
+    ("author", [False, 7]),
+    ("reviews.nodes.author", [False, 7, "no", ["no"]]),
+    ("reviews.nodes.author.login", [None, False, 7]),
+    ("reviews.nodes.author.__typename", [None, 7]),
+    ("reviews.nodes.body", [None, False, 7, ["x"]]),
+    ("reviews.nodes.state", [None, 7]),
+    ("reviews.nodes.databaseId", [None, "(", False, 1.5]),
+    ("reviews.nodes.submittedAt", [False, 7]),
+    ("reviews.nodes.commit", [False, "no"]),
+    ("reviews.nodes.commit.oid", [None, 7]),
+    ("comments.nodes.author", [False, ["no"]]),
+    ("comments.nodes.author.login", [None, 7]),
+    ("comments.nodes.author.__typename", [None, 7]),
+    ("comments.nodes.body", [None, False, 7]),
+    ("comments.nodes.createdAt", [False, 7]),
+    ("commits.nodes.commit", [False, "no"]),
+    ("commits.nodes.commit.message", [None, False, 7]),
+    ("headChecks", [False, []]),
+    ("headChecks.nodes", [False, 7, {}]),
+    ("headChecks.nodes.commit", [False, "no"]),
+    ("headChecks.nodes.commit.sourcery", [False]),
+    (APP_PATH, [None, False, "sourcery-ai"]),
+    (f"{APP_PATH}.slug", [None, 7]),
+    (f"{APP_PATH}.databaseId", [None, "48477"]),
+    (f"{RUN_PATH}name", [None, 7]),
+    (f"{RUN_PATH}status", [None, 7]),
+    (f"{RUN_PATH}conclusion", [False]),
+    (f"{RUN_PATH}summary", [7]),
+]
+
+
+def _shaped_detail(field="", value=None):
+    """A complete answer without a finding; the value changes in the last node of each list."""
+    author = {"login": "coderabbitai", "__typename": "Bot"}
+    note = {"updatedAt": OLD, "url": "https://example.org", "authorAssociation": "NONE"}
+    clean = _bot_review(1701, "coderabbitai", "**Actionable comments posted: 0**")
+    review = {**note, **clean, "commit": {"oid": "a" * 40}, "submittedAt": OLD}
+    comment = {**note, "body": "Fine.", "author": author, "createdAt": OLD}
+    detail = _detail(reviews=[review] * 2, comments=[comment] * 2, commits=["x", "y"])
+    for node in detail["commits"]["nodes"]:
+        node["commit"]["committedDate"] = OLD
+    run = {"name": "Sourcery review", "status": "COMPLETED", "conclusion": "SUCCESS"}
+    runs = [{**run, "summary": ""}] * 2
+    suites = {}
+    for alias, (slug, number) in {
+        "coderabbit": ("coderabbitai", 347564),
+        "sourcery": ("sourcery-ai", 48477),
+    }.items():
+        suite = {
+            "app": {"slug": slug, "databaseId": number},
+            "checkRuns": {"totalCount": 2, "nodes": runs},
+        }
+        suites[alias] = {"totalCount": 2, "nodes": [suite] * 2}
+    head = {"commit": {"oid": "a" * 40, **suites}}
+    detail["headChecks"] = {"totalCount": 9, "nodes": [head]}
+    detail |= {"headRefOid": f"{1:040x}", "author": {"login": "dev"}}
+    detail = json.loads(json.dumps(detail))
+    if field:
+        *path, last = field.split(".")
+        target = detail
+        for name in path:
+            target = target[name][-1] if name == "nodes" else target[name]
+        assert last in target, field
+        target[last] = value
+    return detail
+
+
+def _read_shaped(merge_train, monkeypatch, detail):
+    """The hold that the train reads from one complete answer."""
+    answer = json.dumps({"data": {"repository": {"pullRequest": detail}}}).encode()
+    _, _, env = _slow_reviews(merge_train, monkeypatch, refuse=answer)
+    return merge_train.read_review_hold(env, pull(1, "CLEAN", author=APP_AUTHOR))
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [(field, value) for field, values in REVIEW_FIELDS for value in values],
+)
+def test_a_value_of_another_kind_inside_the_answer_is_a_hold(tmp_path, monkeypatch, field, value):
+    """The run goes on, and the report names the value that could not be read."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    assert _read_shaped(merge_train, monkeypatch, _shaped_detail()) is None
+    hold = _read_shaped(merge_train, monkeypatch, _shaped_detail(field, value))
+    assert hold == f"{merge_train.UNEXPECTED_SHAPE}{field}"
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        "author",
+        "reviews.nodes.author",
+        "reviews.nodes.commit",
+        "reviews.nodes.submittedAt",
+        "comments.nodes.author",
+        "commits.nodes.commit",
+        "headChecks",
+        "headChecks.nodes.commit.sourcery",
+        f"{RUN_PATH}conclusion",
+        f"{RUN_PATH}summary",
+    ],
+)
+def test_a_null_the_forge_may_send_is_no_hold(tmp_path, monkeypatch, field):
+    """A deleted account has no author; its review or comment is still readable."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    assert _read_shaped(merge_train, monkeypatch, _shaped_detail(field, None)) is None
+
+
+def test_a_value_the_answer_leaves_out_is_a_hold(tmp_path, monkeypatch):
+    """A left-out edit time would count as no edit, and an old limit notice as over."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    for field in ("author", "reviews.nodes.updatedAt", "comments.nodes.updatedAt", "headChecks"):
+        detail = _shaped_detail()
+        *path, last = field.split(".")
+        node = detail[path[0]]["nodes"][-1] if path else detail
+        del node[last]
+        assert merge_train.unexpected_value(detail) == field
+        assert _read_shaped(merge_train, monkeypatch, detail) == (
+            f"{merge_train.UNEXPECTED_SHAPE}{field}"
+        )
+
+
+def test_every_value_the_query_asks_for_is_checked(tmp_path, monkeypatch):
+    """The paths come from the query, so a field added to it is checked as well."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    level, paths, names = [("", merge_train.asked_fields(merge_train.REVIEW_BODIES))], [], set()
+    for _ in range(merge_train.REVIEW_QUERY_DEPTH + 2):
+        found = [
+            (f"{path}{name}", below) for path, fields in level for name, below in fields.items()
+        ]
+        paths += [path for path, below in found if below is None]
+        level = [(f"{path}.", below) for path, below in found if below]
+    assert not level
+    start = "repository.pullRequest."
+    assert all(path.startswith(start) for path in paths)
+    assert f"{start}{RUN_PATH}name" in paths
+    for path in paths:
+        field = path.removeprefix(start)
+        names.add(field.rpartition(".")[2])
+        if field in {f"{kind}.totalCount" for kind in ("reviews", "comments", "commits")}:
+            continue  # test_review_connections_must_be_readable and its neighbours check these.
+        wrong = merge_train.unexpected_value(_shaped_detail(field, ["no"]))
+        assert wrong == field
+    assert names == set(merge_train.REVIEW_FIELD_KINDS)
+
+
+def test_a_missing_id_is_not_answered_by_the_word_none(tmp_path, monkeypatch):
+    """A review without an id cannot be named, so no text can answer it."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    detail = _shaped_detail("reviews.nodes.databaseId", None)
+    detail["reviews"]["nodes"][-1]["body"] = "Nitpick comments: 1"
+    detail["commits"]["nodes"][-1]["commit"]["message"] = "Please review none of these files"
+    hold = _read_shaped(merge_train, monkeypatch, detail)
+    assert hold == f"{merge_train.UNEXPECTED_SHAPE}reviews.nodes.databaseId"
+
+
+@pytest.mark.parametrize(
+    "error", [AttributeError, KeyError, TypeError, ValueError, re.error], ids=lambda e: e.__name__
+)
+def test_a_reader_that_fails_on_the_answer_is_a_hold(tmp_path, monkeypatch, error):
+    """What the check of the kinds misses holds the pull request and does not end the run."""
+    merge_train = load_train(tmp_path, monkeypatch)
+
+    def fails(*_args, **_kwargs):
+        raise error("planted")
+
+    monkeypatch.setattr(merge_train, "review_body_hold", fails)
+    hold = _read_shaped(merge_train, monkeypatch, _shaped_detail())
+    assert hold.startswith(merge_train.UNEXPECTED_SHAPE), hold
+
+
+def test_a_review_id_is_no_pattern(tmp_path, monkeypatch):
+    """The id is compared as text."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    assert not merge_train._is_review_answered("1.3", ["pullrequestreview-123"])
+    assert merge_train._is_review_answered(123, ["pullrequestreview-123"])
+
+
+@pytest.mark.parametrize("error", [ValueError, RecursionError, None])
+def test_a_garbled_answer_to_a_write_is_a_refusal(tmp_path, monkeypatch, error):
+    """The holds after it are still tried, and the run ends with a refusal."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    refused = []
+    with merge_train.keep_refusal(refused):
+        raise error("planted") if error else merge_train.RefusedError("planted")
+    assert len(refused) == 1
+    assert isinstance(refused[0], merge_train.RefusedError)
+
+
+@pytest.mark.parametrize("left", [100, 2], ids=["in-time", "after-the-deadline"])
+@pytest.mark.parametrize("answer", [b"[]", b"<html>", b"\xff"], ids=["list", "no-json", "no-text"])
+def test_an_unusable_answer_about_a_right_is_refused_at_any_time(
+    tmp_path, monkeypatch, answer, left
+):
+    """It says nothing about the right, and it was read to its end."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    clock, opened, env = _slow_reviews(merge_train, monkeypatch, refuse=answer, takes=3)
+    with pytest.raises(merge_train.RefusedError, match="the answer is not") as caught:
+        merge_train.collaborator_right(env, "maintainer", clock.now + left)
+    assert not isinstance(caught.value, merge_train.ReadTimeOverError)
+    assert opened == ["permission"]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [502, ConnectionResetError("reset"), TimeoutError("timed out"), b"cut"],
+    ids=["gateway", "dropped", "timed-out", "cut-body"],
+)
+@pytest.mark.parametrize("read", ["reviews", "right"])
+def test_a_passing_failure_after_the_deadline_is_not_reached(tmp_path, monkeypatch, failure, read):
+    """A repeat could still succeed, but no time is left for it."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    if failure == b"cut":
+        monkeypatch.setattr(_WholeAnswer, "headers", {"Content-Length": "10"})
+    clock, opened, env = _slow_reviews(merge_train, monkeypatch, refuse=failure, takes=3)
+    deadline = clock.now + 2
+    with pytest.raises(merge_train.ReadTimeOverError):
+        if read == "reviews":
+            merge_train.pull_review_bodies(env, 1, deadline)
+        else:
+            merge_train.collaborator_right(env, "maintainer", deadline)
+    assert len(opened) == 1
+
+
+def _two_findings(merge_train, answers, rights):
+    """The hold of reviews 1701 and 1702 when the time ends at the first login not in rights."""
+    detail = _detail(
+        reviews=[_bot_review(n, "coderabbitai", "Nitpick comments: 1") for n in (1701, 1702)],
+        comments=[_maintainer_answer(login, review_id=number) for login, number in answers],
+    )
+    asked = []
+
+    def right(login):
+        asked.append(login)
+        if login not in rights:
+            raise merge_train.ReadTimeOverError("read deadline reached")
+        return rights[login]
+
+    listed = pull(1, "CLEAN", author=APP_AUTHOR)
+    return asked, partial(merge_train.review_body_hold, listed, detail, right)
+
+
+@pytest.mark.parametrize(
+    ("answers", "rights", "asked", "held"),
+    [
+        ([("one", 1702)], {}, ["one"], 1701),
+        ([("one", 1701)], {}, ["one"], 1702),
+        ([("one", 1701), ("two", 1701)], {"one": True}, ["one"], 1702),
+        ([("one", 1701), ("two", 1702)], {"one": False}, ["one", "two"], 1701),
+        ([(f"login{n}", 1701) for n in range(5)] + [("last", 1702)], {}, ["login0"], 1702),
+    ],
+    ids=["first-open", "second-open", "first-answered", "no-right", "answer-past-the-limit"],
+)
+def test_a_finding_without_an_open_answer_holds_when_the_time_ends(
+    tmp_path, monkeypatch, answers, rights, asked, held
+):
+    """No lookup of rights could still clear it, so the pull request was reached."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    logins, hold = _two_findings(merge_train, answers, rights)
+    assert hold() == (
+        f"review body: coderabbitai review {held} has findings "
+        f"without a reply naming pullrequestreview-{held}"
+    )
+    assert logins == asked
+
+
+@pytest.mark.parametrize(
+    ("answers", "rights"),
+    [
+        ([("one", 1701), ("one", 1702)], {}),
+        ([("one", 1701), ("two", 1702)], {}),
+        ([("one", 1701), ("two", 1702)], {"one": True}),
+    ],
+    ids=["one-login", "two-logins", "one-of-two-answered"],
+)
+def test_findings_that_a_lookup_could_clear_count_as_not_reached(
+    tmp_path, monkeypatch, answers, rights
+):
+    """Each open finding has an answer whose right is unread, so nothing is known yet."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    _, hold = _two_findings(merge_train, answers, rights)
+    with pytest.raises(merge_train.ReadTimeOverError):
+        hold()
+
+
+def test_a_spent_time_starts_no_read_of_rights(tmp_path, monkeypatch):
+    """At the deadline no request goes out; the answer stays unread, not refused."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    clock, opened, env = _slow_reviews(merge_train, monkeypatch)
+    with pytest.raises(merge_train.ReadTimeOverError, match="read deadline spent"):
+        merge_train.collaborator_right(env, "maintainer", clock.now)
+    assert opened == []
+
+
+@pytest.mark.parametrize("takes", [0, 2], ids=["in-time", "after-the-deadline"])
+def test_a_missing_collaborator_is_an_answer_even_at_the_end(tmp_path, monkeypatch, takes):
+    """HTTP 404 is complete: the login has no right, however little time is left."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    clock, opened, env = _slow_reviews(merge_train, monkeypatch, refuse=404, takes=takes)
+    assert merge_train.collaborator_right(env, "maintainer", clock.now + 1) is False
+    assert opened == ["permission"]
+
+
+def test_a_read_without_time_to_repeat_ends_the_reads(tmp_path, monkeypatch):
+    """The seconds that are left after a passing fault start no read of the next one."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    clock, opened, env = _slow_reviews(merge_train, monkeypatch, refuse=502)
+    conf = {"sweep_started": clock.now + 4 - merge_train.SWEEP_SECONDS}
+    picks = [pull(number, "CLEAN", author=APP_AUTHOR) for number in (1, 2)]
+    assert merge_train.read_review_holds(env, conf, picks, {}, []) == {}
+    assert opened == ["graphql"]
+    assert clock.now == 5000.0
+
+
+def test_a_known_hold_leaves_auto_merge_before_any_review_is_read(tmp_path, monkeypatch):
+    """In a whole run: a label is on the page already, and a review hold does not wait."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events = []
+
+    class StopError(Exception):
+        """Ends the run at the first review read."""
+
+    def read(_env, listed, _bots, _started):
+        events.append(("read", listed["number"]))
+        if listed["number"] == 3:
+            raise StopError
+        return "review body: finding"
+
+    monkeypatch.setattr(merge_train, "read_review_hold", read)
+    monkeypatch.setattr(
+        merge_train, "graphql", confirms(merge_train, lambda _env, _q, v: events.append(v["id"]))
+    )
+    armed = {"enabledAt": OLD}
+    first = pull(1, "BLOCKED", author={"login": "person"}, autoMergeRequest=armed)
+    held = pull(2, "BLOCKED", author={"login": "person"}, autoMergeRequest=armed, labels=["hold"])
+    conf = {
+        "hold": {"hold"},
+        "dependency": ("renovate/",),
+        "security": frozenset({"security"}),
+        "switch": "on",
+    }
+    monkeypatch.setattr(merge_train, "verdict", lambda *_args: "merge state BLOCKED")
+    last = pull(3, "BLOCKED", author={"login": "person"}, autoMergeRequest=armed)
+    repo = {"defaultBranchRef": None, "pullRequests": {"nodes": [first, last, held]}}
+    with pytest.raises(StopError):
+        merge_train.run(CANCEL_ENV, conf, repo, NOW)
+    assert events == [held["id"], ("read", 1), first["id"], ("read", 3)]
+
+
+def test_updates_are_drafts_before_any_review_is_read(tmp_path, monkeypatch):
+    """The reads can take minutes; what the list shows and the drafts go out before them."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events = []
+
+    class StopError(Exception):
+        """Ends the run at the first review read."""
+
+    def read(_env, listed, _bots, _started):
+        events.append(("read", listed["number"]))
+        raise StopError
+
+    monkeypatch.setattr(merge_train, "read_review_hold", read)
+    monkeypatch.setattr(
+        merge_train, "graphql", confirms(merge_train, lambda _env, _q, v: events.append(v["id"]))
+    )
+    monkeypatch.setattr(merge_train, "call", lambda url, *_args: events.append(url.split("/")[-2]))
+    reasons = {1: "x", 2: "land", 3: "merge state BLOCKED"}
+    monkeypatch.setattr(merge_train, "verdict", lambda listed, *_args: reasons[listed["number"]])
+    update, fix = held_pair()
+    held = pull(3, "BLOCKED", autoMergeRequest={"enabledAt": OLD}, labels=["hold"])
+    conf = {
+        "hold": {"hold"},
+        "dependency": ("renovate/",),
+        "security": frozenset({"security"}),
+        "switch": "on",
+        "session_authors": frozenset(),
+        "session_hold": merge_train.timedelta(hours=12),
+    }
+    repo = repository(update, fix, held)
+    with pytest.raises(StopError):
+        merge_train.run({**CANCEL_ENV, "TRAIN_TOKEN": "t"}, conf, repo, NOW)
+    assert events == ["PR_3", "1", "PR_1", ("read", 2)]
+
+
+def test_another_attempt_of_a_run_reads_other_pull_requests(tmp_path, monkeypatch):
+    """A person who repeats a run to get a pull request read does not get the same choice."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    seen = set()
+    for attempt in range(1, 41):
+        seen.update(_read_by_run(merge_train, monkeypatch, 20, 51000000001, attempt)[1])
+    assert seen == set(range(1, 21))
 
 
 def _maintainer_answer(login="maintainer", typename="User", review_id=1701, association=None):
@@ -15780,10 +17961,15 @@ TRANSPORT_URL = {
     "release_off_get": (0, "url"),
 }
 TRANSPORT_NAMES = {*TRANSPORT_URL, "request_once"}
+HANDLER_CLASSES = {
+    "urllib.request.HTTPRedirectHandler": "NoRedirect",
+    "urllib.request.HTTPHandler": "TimedHTTP",
+    "urllib.request.HTTPSHandler": "TimedHTTPS",
+}
 OPENER_SETUP = ast.dump(
     ast.parse(
-        "forge_opener = urllib.request.build_opener() if redirect "
-        "else urllib.request.build_opener(NoRedirect)"
+        "forge_opener = urllib.request.build_opener(*timed) if redirect "
+        "else urllib.request.build_opener(NoRedirect, *timed)"
     ).body[0]
 )
 TRANSPORT_FORWARDS = {
@@ -15808,7 +17994,7 @@ URL_FRAGMENTS = {
 
 # These values occupy one dynamic route field. A request URL itself still needs a plain binding.
 URL_RUNTIME_FIELDS = {
-    "apply_dependency_holds": {"number"},
+    "apply_hold_additions": {"number"},
     "close_issues": {"issue"},
     "filter_changed_files": {"path"},
 }
@@ -15994,12 +18180,12 @@ def transport_reference(node, parent):
 
 
 def allowed_opener_use(name, ref, node, parents, tree):
-    """Allow only the production request adapter's opener construction and handler class."""
+    """Allow only the production request adapter's opener construction and handler classes."""
     parent = parents.get(node)
-    if ref == "urllib.request.HTTPRedirectHandler":
+    if ref in HANDLER_CLASSES:
         return (
             isinstance(parent, ast.ClassDef)
-            and parent.name == "NoRedirect"
+            and parent.name == HANDLER_CLASSES[ref]
             and parent in tree.body
             and node in parent.bases
         )
@@ -16407,7 +18593,7 @@ FAULT_SCENARIOS = {
         functools.partial(pull_fault_forge, "BEHIND"),
     ),
     **dict.fromkeys(
-        ("Draft", f"{ADD_LABEL_ROUTE} [apply_dependency_holds]"), dependency_hold_fault_forge
+        ("Draft", f"{ADD_LABEL_ROUTE} [apply_hold_additions]"), dependency_hold_fault_forge
     ),
     **dict.fromkeys(("Ready", f"{REMOVE_LABEL_ROUTE} [remove_release_label]"), HELD_DRAFT_SCENARIO),
     **dict.fromkeys(
@@ -19470,7 +21656,8 @@ def test_release_waits_when_the_sweep_budget_is_spent(tmp_path, monkeypatch, spe
     mod = load_train(tmp_path, monkeypatch)
     calls = []
     monkeypatch.setattr(mod, "call", fake_cancel_call(calls))
-    monkeypatch.setattr(mod, "graphql", lambda *args: calls.append(("READY", args[2]["id"])))
+    ready = confirms(mod, lambda *args: calls.append(("READY", args[2]["id"])))
+    monkeypatch.setattr(mod, "graphql", ready)
     monkeypatch.setattr(mod, "over_budget", lambda started: spent)
     drafts = {5}
     changes = {}
@@ -19609,7 +21796,8 @@ def test_release_waits_when_the_budget_runs_out_after_the_queue_read(tmp_path, m
     calls = []
     checks = iter([False, False, True])
     monkeypatch.setattr(mod, "call", fake_cancel_call(calls))
-    monkeypatch.setattr(mod, "graphql", lambda *args: calls.append(("READY", args[2]["id"])))
+    ready = confirms(mod, lambda *args: calls.append(("READY", args[2]["id"])))
+    monkeypatch.setattr(mod, "graphql", ready)
     monkeypatch.setattr(mod, "over_budget", lambda started: next(checks))
     drafts = {5, 6}
     changes = {}
@@ -20214,7 +22402,7 @@ def test_jobs_are_read_release_by_release(tmp_path, monkeypatch):
     runs = [stale_run(n) for n in (601, 602, 603)]
     order = []
     monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": runs})
-    monkeypatch.setattr(mod, "graphql", lambda *args: order.append(args[2]["id"]))
+    monkeypatch.setattr(mod, "graphql", confirms(mod, lambda *args: order.append(args[2]["id"])))
     monkeypatch.setattr(mod, "call", lambda *_: None)
 
     def page(_env, run_id, _deadline):
@@ -20241,7 +22429,7 @@ def test_budget_spent_on_jobs_reads_keeps_the_release_with_a_free_slot(tmp_path,
     monkeypatch.setattr(mod, "budget_spent", lambda _started: next(spent, True))
     monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": runs})
     monkeypatch.setattr(mod, "read_job_page", lambda *_: pytest.fail("jobs read past the budget"))
-    monkeypatch.setattr(mod, "graphql", lambda *_: None)
+    monkeypatch.setattr(mod, "graphql", confirms(mod))
     monkeypatch.setattr(mod, "call", lambda *_: None)
     changes, drafts = release_drafts(mod, (5, 6), {"ready_batch": 4, "sweep_started": 0.0})
     assert changes == {5: ["released"], 6: [mod.RELEASE_BUDGET_NOTE]}
@@ -20544,7 +22732,8 @@ def test_slow_dispatch_reads_leave_time_for_the_run_cancels(tmp_path, monkeypatc
     conf = {**CANCEL_CONF, "sweep_started": 0.0, "ready_batch": 1, "dependency": ("b",)}
     notes = {}
     removals = [(held, SESSION, "released")]
-    mod.apply_dependency_holds(CANCEL_ENV, [(held, "")], [], removals, notes, conf)
+    plan = mod.dependency_holds([(held, "")], [], removals)
+    mod.apply_dependency_holds(CANCEL_ENV, plan, notes, conf)
     assert ("POST", "cancel") in calls, notes
     assert "not verified: read deadline spent" in notes[5]
 
@@ -20572,7 +22761,7 @@ def test_partial_release_refusal_names_the_completed_ready(tmp_path, monkeypatch
     """A refused label deletion reports the READY that the release already completed."""
     mod = load_train(tmp_path, monkeypatch)
     monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": []})
-    monkeypatch.setattr(mod, "graphql", lambda *_: None)
+    monkeypatch.setattr(mod, "graphql", confirms(mod))
 
     def refuse(*_args):
         raise mod.RefusedError("HTTP 403")
