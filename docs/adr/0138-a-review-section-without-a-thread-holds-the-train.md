@@ -73,14 +73,15 @@ update a draft still runs after the reads.
 These reads end for one repository after `REVIEW_READ_SECONDS` (300), or with the
 sweep when that is earlier. The same end applies to an answer that is still
 arriving, and to the lookups of rights. Every wait for a part of an answer, from
-the status line and the headers to the last piece of the body, is at most as long as
-the time that is left. Only the start of a request can take longer: the name lookup
-has no limit here, and a host with several addresses gets the time that is left for
-each of them. A pull request whose read was cut, or failed with too
-little time left for a repeat, counts as not reached. An answer that refuses the
-read, such as HTTP 403, is a hold up to the end. What was not reached is held for
-this run and keeps its auto-merge, as in a repository that the sweep did not reach.
-The one read just before a landing is separate and has no such limit.
+the status line and the headers to the last piece of the body, is at most as long
+as the time that is left. Only the start of a request, before the answer, can take
+longer. The name lookup has no limit here, and connecting to each address of the
+host, the TLS handshake and sending the request each get the time that was left at
+the start. A pull request whose read was cut, or failed with too little time left
+for a repeat, counts as not reached. An answer that refuses the read, such as HTTP
+403, is a hold up to the end. What was not reached is held for this run and keeps
+its auto-merge, as in a repository that the sweep did not reach. The one read just
+before a landing is separate and has no such limit.
 
 ## Consequences
 

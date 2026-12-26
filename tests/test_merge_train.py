@@ -7346,16 +7346,25 @@ def test_newer_foreign_artifact_does_not_hide_allowed_producer(tmp_path, foreign
 
 
 def producer_sweep(tmp_path, monkeypatch, forge, seconds):
-    """Spend 150 seconds on the first list, then a fixed cost per run, including failures."""
+    """Spend 150 seconds on the first list, then a fixed cost per run, including failures.
+
+    The time passes between two requests. A clock that moves while the forge answers would
+    end that read by chance.
+    """
     mod = load_train(tmp_path, monkeypatch)
-    listed = fault_request_key(ARTIFACTS_ROUTE)
+    listed, spent, call = fault_request_key(ARTIFACTS_ROUTE), [0], mod.call
 
-    def elapsed():
+    def timed_call(*args, **options):
         """Only the run requests should count against the producer allowance."""
-        return (150 if listed in forge.request_ledger else 0) + len(forge.run_reads) * seconds
+        try:
+            return call(*args, **options)
+        finally:
+            start = 150 if listed in forge.request_ledger else 0
+            spent[0] = start + len(forge.run_reads) * seconds
 
-    clock = types.SimpleNamespace(monotonic=elapsed, time=time.time, sleep=lambda _: None)
+    clock = types.SimpleNamespace(monotonic=lambda: spent[0], time=time.time, sleep=lambda _: None)
     monkeypatch.setattr(mod, "time", clock)
+    monkeypatch.setattr(mod, "call", timed_call)
     with train_environment(tmp_path, forge, {}) as env:
         assert mod.main(env) == 0
     return (tmp_path / "summary.md").read_text(encoding="utf-8")
@@ -8113,10 +8122,10 @@ DRIPPED_PARTS = ("status-line", "headers", "chunk-size", "body", "refused-body")
 def test_no_part_of_a_slow_answer_outlasts_the_deadline(tmp_path, monkeypatch, part, follow):
     """Each wait is short, on a real connection; only the clock can end the read."""
     mod = load_train(tmp_path, monkeypatch)
-    with _dripping_forge(part, pause=0.1) as (address, asked):
+    with _dripping_forge(part, pause=0.25) as (address, asked):
         started = time.monotonic()
         with pytest.raises(mod.RefusedError, match="read deadline reached|timed out"):
-            mod.call(f"{address}/run", "tok", "GET", redirect=follow, deadline=started + 0.5)
+            mod.call(f"{address}/run", "tok", "GET", redirect=follow, deadline=started + 1.5)
         assert time.monotonic() - started < 4
     assert asked == ["/run"]
 
@@ -8135,10 +8144,10 @@ def test_a_slow_answer_inside_the_deadline_is_used(tmp_path, monkeypatch, part, 
 def test_a_redirect_gets_no_new_time(tmp_path, monkeypatch):
     """The answer behind a redirect ends at the deadline of the first request."""
     mod = load_train(tmp_path, monkeypatch)
-    with _dripping_forge("headers", pause=0.1, redirect=True) as (address, asked):
+    with _dripping_forge("headers", pause=0.25, redirect=True) as (address, asked):
         started = time.monotonic()
         with pytest.raises(mod.RefusedError, match="read deadline reached|timed out"):
-            mod.call(f"{address}/run", "tok", "GET", deadline=started + 0.5)
+            mod.call(f"{address}/run", "tok", "GET", deadline=started + 1.5)
         assert time.monotonic() - started < 4
     assert asked == ["/run", "/moved"]
 
@@ -8147,7 +8156,7 @@ def test_a_redirect_gets_no_new_time(tmp_path, monkeypatch):
 def test_a_slow_review_read_counts_as_time_over(tmp_path, monkeypatch, part):
     """The review query of the sweep ends too, and the pull request counts as not reached."""
     mod = load_train(tmp_path, monkeypatch)
-    with _dripping_forge(part, pause=0.1) as (address, asked):
+    with _dripping_forge(part, pause=0.25) as (address, asked):
         env = {
             "GITHUB_REPOSITORY": "acme/widgets",
             "GITHUB_API_URL": address,
@@ -8157,7 +8166,7 @@ def test_a_slow_review_read_counts_as_time_over(tmp_path, monkeypatch, part):
         begun = time.monotonic()
         with pytest.raises(mod.ReadTimeOverError):
             mod.read_review_hold(
-                env, pull(1, "CLEAN"), frozenset(), begun + 0.5 - mod.SWEEP_SECONDS
+                env, pull(1, "CLEAN"), frozenset(), begun + 1.5 - mod.SWEEP_SECONDS
             )
         assert time.monotonic() - begun < 4
     assert asked == ["/graphql"]
