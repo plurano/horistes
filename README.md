@@ -52,7 +52,8 @@ secret scanning, dependency scans, releases and the merge train.
 ## Actions
 
 [Composite action examples](docs/actions.md) cover verified downloads,
-Gitleaks, Rust mutation testing, Docker mirrors and release automation.
+Gitleaks, Rust mutation testing, Docker mirrors, lock cutoffs and release
+automation.
 
 <details>
 <summary>Action inputs, outputs and external hosts</summary>
@@ -65,6 +66,7 @@ Gitleaks, Rust mutation testing, Docker mirrors and release automation.
 | `actions/docker-hub-mirror/action.yml` | merges a pull-through mirror into `/etc/docker/daemon.json` and restarts Docker so `docker.io` pulls go through the mirror, preserving existing daemon settings | `mirror` (default empty: the script's default `https://mirror.gcr.io`) | none | host of `mirror` and the runner's Docker daemon (`sudo`, Linux only; skips on other runners or without `docker`) |
 | `actions/release-pr-ci/action.yml` | approves waiting CI runs on release PR heads ([ADR-0128](docs/adr/0128-shared-release-pr-ci-and-regenerate-actions.md)) | `repository` (current repository), `token` (job token), `expected` (`false`), `expected-branches` (empty), `tries` (`18`), `wait` (`10` seconds), `list-backoff` (`2` seconds) | none | none |
 | `actions/regenerate/action.yml` | runs consumer generators and packages declared changes for the merge train ([ADR-0128](docs/adr/0128-shared-release-pr-ci-and-regenerate-actions.md)) | `config` (`.github/regenerate.json`), `out` (`${{ runner.temp }}/regenerated`), `upload` (`true`), `retention-days` (`7`) | `regenerated` (`true` or `false`), `manifest` (path or empty) | artifact storage and hosts used by consumer commands |
+| `actions/lock-cutoff/action.yml` | checks that the lock files named by `pip-compile.managerFilePatterns` record a `uv pip compile --exclude-newer=P<days>D` cutoff of 3 days or more when the repository extends `lock-cutoff.json` ([ADR-0146](docs/adr/0146-the-lock-refresh-waiver-is-a-preset-of-its-own.md)) | none | none | none |
 
 </details>
 
@@ -88,6 +90,12 @@ for release ages, exceptions and package groups.
 
 Use the [settings sync instructions](docs/renovate.md#the-preset-for-a-repository-under-settings-sync)
 when a central service manages the repository settings.
+
+### The preset for a lock file with its own cutoff
+
+Use the [lock cutoff instructions](docs/renovate.md#the-preset-for-a-lock-file-with-its-own-cutoff)
+and the [lock cutoff action](docs/actions.md#lock-cutoff) when `uv pip compile`
+enforces the three-day release age in the lock command.
 
 ## Maintenance
 

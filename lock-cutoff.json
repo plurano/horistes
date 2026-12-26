@@ -1,0 +1,18 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": [
+    "Only for a repository whose uv lock command has a cutoff of 3 days or more, held by the action lock-cutoff."
+  ],
+  "packageRules": [
+    {
+      "description": "The lock refresh has no release date to wait for; its own uv command leaves out releases younger than 3 days.",
+      "matchManagers": [
+        "pip-compile"
+      ],
+      "matchUpdateTypes": [
+        "lockFileMaintenance"
+      ],
+      "minimumReleaseAge": null
+    }
+  ]
+}
