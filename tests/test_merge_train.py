@@ -14780,10 +14780,17 @@ def test_a_read_that_its_time_cut_keeps_auto_merge(tmp_path, monkeypatch):
     assert all(listed["autoMergeRequest"] for listed, _ in rows)
 
 
+class _WholeAnswer(io.BytesIO):
+    """An answer that arrives in one piece."""
+
+    headers = {}
+
+
 def _slow_reviews(merge_train, monkeypatch, *, slow="", refuse=None, takes=0):
     """A forge with one finding answered by a maintainer; one answer takes a second per byte.
 
     slow is the end of the address that answers slowly; takes is the seconds of a refusal.
+    refuse is an HTTP status, an exception, or the bytes of a complete answer.
     Returns the clock, the requests in order and the environment.
     """
     clock, opened = _FakeClock(start=5000.0), []
@@ -14800,6 +14807,10 @@ def _slow_reviews(merge_train, monkeypatch, *, slow="", refuse=None, takes=0):
             opened.append(request.full_url.rsplit("/", 1)[1])
             if refuse is not None:
                 clock.now += takes
+                if isinstance(refuse, bytes):
+                    return _WholeAnswer(refuse)
+                if isinstance(refuse, Exception):
+                    raise refuse
                 raise merge_train.urllib.error.HTTPError(
                     request.full_url, refuse, "refused", {}, io.BytesIO(b"no")
                 )
@@ -14926,6 +14937,69 @@ def test_a_refusal_with_a_late_text_is_still_a_hold(tmp_path, monkeypatch, code,
     assert opened == ["graphql"]
     assert writes == list(holds) == list(notes) == ([] if over else [1])
     assert all(f"HTTP {code}" in hold for hold in holds.values())
+
+
+COMPLETE_REFUSALS = {
+    "error": b'{"data": null, "errors": [{"type": "FORBIDDEN", "message": "no"}]}',
+    "error-beside-data": b'{"data": {"repository": null}, "errors": [{"message": "no"}]}',
+    "malformed-errors": b'{"data": {}, "errors": "no"}',
+    "no-data": b"{}",
+    "no-object": b"[]",
+    "null-data": b'{"data": null}',
+    "no-json": b"<html>",
+    "no-text": b"\xff",
+}
+
+
+@pytest.mark.parametrize("left", [100, 2], ids=["in-time", "after-the-deadline"])
+@pytest.mark.parametrize("answer", COMPLETE_REFUSALS.values(), ids=COMPLETE_REFUSALS)
+def test_a_complete_refusal_in_an_answer_is_a_hold_at_any_time(tmp_path, monkeypatch, answer, left):
+    """The answer was read to its end, so the clock changes nothing about it."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    clock, opened, env = _slow_reviews(merge_train, monkeypatch, refuse=answer, takes=3)
+    armed = pull(1, "CLEAN", author=APP_AUTHOR, autoMergeRequest={"enabledAt": OLD})
+    writes, notes = [], {}
+    monkeypatch.setattr(merge_train, "disarm", lambda _env, listed: writes.append(listed["number"]))
+    conf = {"sweep_started": clock.now + left - merge_train.SWEEP_SECONDS}
+    holds = merge_train.read_review_holds(env, conf, [armed], notes, [])
+    assert opened == ["graphql"]
+    assert writes == list(holds) == list(notes) == [1]
+    assert holds[1].startswith("review body: cannot read: graphql ")
+
+
+@pytest.mark.parametrize("left", [100, 2], ids=["in-time", "after-the-deadline"])
+@pytest.mark.parametrize("answer", [b"[]", b"<html>", b"\xff"], ids=["list", "no-json", "no-text"])
+def test_an_unusable_answer_about_a_right_is_refused_at_any_time(
+    tmp_path, monkeypatch, answer, left
+):
+    """It says nothing about the right, and it was read to its end."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    clock, opened, env = _slow_reviews(merge_train, monkeypatch, refuse=answer, takes=3)
+    with pytest.raises(merge_train.RefusedError, match="the answer is not") as caught:
+        merge_train.collaborator_right(env, "maintainer", clock.now + left)
+    assert not isinstance(caught.value, merge_train.ReadTimeOverError)
+    assert opened == ["permission"]
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [502, ConnectionResetError("reset"), TimeoutError("timed out"), b"cut"],
+    ids=["gateway", "dropped", "timed-out", "cut-body"],
+)
+@pytest.mark.parametrize("read", ["reviews", "right"])
+def test_a_passing_failure_after_the_deadline_is_not_reached(tmp_path, monkeypatch, failure, read):
+    """A repeat could still succeed, but no time is left for it."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    if failure == b"cut":
+        monkeypatch.setattr(_WholeAnswer, "headers", {"Content-Length": "10"})
+    clock, opened, env = _slow_reviews(merge_train, monkeypatch, refuse=failure, takes=3)
+    deadline = clock.now + 2
+    with pytest.raises(merge_train.ReadTimeOverError):
+        if read == "reviews":
+            merge_train.pull_review_bodies(env, 1, deadline)
+        else:
+            merge_train.collaborator_right(env, "maintainer", deadline)
+    assert len(opened) == 1
 
 
 def _two_findings(merge_train, answers, rights):

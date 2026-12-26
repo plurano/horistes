@@ -960,7 +960,9 @@ def call(url, token=None, method="POST", body=None, raw=False, redirect=True, *,
     connection, at most READ_ATTEMPTS times. Any other method runs once (record 0080)."""
     timeout = attempt_timeout(deadline)
     if timeout is None:
-        raise RefusedError(f"{method} {url}: read deadline spent")
+        # The cause makes it a passing failure, which is what read_in_time asks for.
+        spent = TimeoutError("read deadline spent")
+        raise RefusedError(f"{method} {url}: {spent}") from spent
     retries = READ_ATTEMPTS - 1 if method == "GET" else 0
     for _ in range(retries):
         try:
@@ -1103,18 +1105,18 @@ def add_refusal_context(err, context):
 
 @contextlib.contextmanager
 def read_in_time(deadline):
-    """Raise ReadTimeOverError when the deadline cut the read or leaves no time to repeat it.
+    """Raise ReadTimeOverError when a passing failure leaves no time to repeat the read.
 
-    A refusal that no repeat changes, such as HTTP 403, stays what it is, also when the
-    deadline cut its text: the status was read.
+    transient names the passing failures; a read that the deadline cut is one of them. Every
+    other refusal, such as HTTP 403 or an error in a complete GraphQL answer, stays what it
+    is at any time.
     """
     try:
         yield
     except RefusedError as err:
-        now = time.monotonic()
-        wait = READ_BACKOFF_SECONDS if transient(err) else 0
-        final = isinstance(err.__cause__, urllib.error.HTTPError) and not transient(err)
-        if deadline is None or final or now + wait < deadline:
+        if deadline is None or not transient(err):
+            raise
+        if time.monotonic() + READ_BACKOFF_SECONDS < deadline:
             raise
         raise ReadTimeOverError(str(err)) from err
 
@@ -3114,7 +3116,11 @@ def pull_review_bodies(env, number, deadline=None):
     """The reviews, issue comments, and commits of one pull request for body-hold checks."""
     owner, name = env["GITHUB_REPOSITORY"].split("/", 1)
     asked = {"owner": owner, "name": name, "number": number}
-    data = read_graphql(env, REVIEW_BODIES, asked, deadline=deadline)
+    query = f"graphql {graphql_name(REVIEW_BODIES)}"
+    with refuse_garbled(query):
+        data = read_graphql(env, REVIEW_BODIES, asked, deadline=deadline)
+    if not isinstance(data, dict):
+        raise RefusedError(f"{query}: data must be an object")
     return (data.get("repository") or {}).get("pullRequest")
 
 
@@ -3125,12 +3131,14 @@ def collaborator_right(env, login, deadline=None):
         f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/collaborators/{user}/permission"
     )
     try:
-        with read_in_time(deadline):
+        with read_in_time(deadline), refuse_garbled(f"GET {url}"):
             answer = call(url, env["TRAIN_TOKEN"], "GET", deadline=deadline)
     except RefusedError as err:
         if "HTTP 404" in str(err):
             return False
         raise
+    if not isinstance(answer, dict):
+        raise RefusedError(f"GET {url}: the answer is not a JSON object")
     return answer.get("permission") in ("admin", "write")
 
 

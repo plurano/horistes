@@ -84,12 +84,15 @@ as the time that is left. Only the start of a request, before the answer, can ta
 longer. The name lookup has no limit here, and connecting to each address of the
 host, the TLS handshake and sending the request each get the time that was left at
 the start. A pull request whose read was cut, or failed with too little time left
-for a repeat, counts as not reached. An answer that refuses the read, such as HTTP
-403, is a hold, also when the time ends inside its text. When the time ends in the
-lookup of a right, a finding that no open lookup could clear still holds the pull
-request. What was not reached is held for this run and keeps its auto-merge, as in
-a repository that the sweep did not reach. The one read just before a landing is
-separate and has no such limit.
+for a repeat, counts as not reached. Only the failures that the train repeats
+count here: a gateway error, a dropped connection, a timeout and a cut body. Every
+other refusal is a hold at any time, such as HTTP 403, an error in a complete
+GraphQL answer, or a complete answer that is not usable JSON. For an HTTP error
+the status is enough, also when the time ends inside its text. When the time ends
+in the lookup of a right, a finding that no open lookup could clear still holds
+the pull request. What was not reached is held for this run and keeps its
+auto-merge, as in a repository that the sweep did not reach. The one read just
+before a landing is separate and has no such limit.
 
 ## Consequences
 
