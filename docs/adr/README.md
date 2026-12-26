@@ -132,3 +132,4 @@ record that supersedes it.
 | [0139](0139-the-lock-refresh-waits-by-its-own-command.md) | 2026-12-24 | The lock refresh waits by its own command | Accepted |
 | [0140](0140-the-bot-merges-non-major-updates-after-their-age.md) | 2026-12-24 | The bot merges non-major updates after their age | Accepted |
 | [0142](0142-the-preset-reads-the-engine-pin.md) | 2026-12-24 | The preset reads the engine pin | Accepted |
+| [0145](0145-one-generator-corrects-tool-digests.md) | 2026-12-26 | One generator corrects tool digests | Accepted |
