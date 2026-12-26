@@ -123,7 +123,12 @@ sweep when that is earlier. The cancels of waiting runs on held drafts come afte
 them. When the repository has held drafts of the train, or open pull requests that
 the list did not show, and the installation has the right to cancel runs, the reads
 therefore end at the latest `CANCEL_RESERVE_SECONDS` (300) before the sweep does.
-In every other case nothing waits for that time, and the reads can use it. The
+When less than twice that time is left, the reads get half of it and the cancels
+the other half. A fixed reserve would start no read at all in the last five
+minutes. A repository that is only reached that late would then never read the
+security fix that its held drafts wait for.
+
+When no cancels can come, nothing waits for that time, and the reads can use it. The
 writes of known holds keep no reserve: a hold on a landing matters more than a
 waiting run. The end of the reads also applies to an answer that is still
 arriving, and to the lookups of rights. Every wait for a part of an answer, from
@@ -165,10 +170,10 @@ reach. The one read just before a landing is separate and has no such limit.
   repositories use up their share, the sweep can end before the last ones, and
   their holds wait for a later run. The summary names each repository that was not
   reached.
-- A repository that has held drafts and that every run reaches only in the last 300
-  seconds of the sweep lands no pull request that needs a review read, until the
-  drafts are released or a run reaches it earlier. The summary says that the time
-  to read reviews was over.
+- A repository that has held drafts and that a run reaches only in the last minutes
+  of the sweep reads reviews for at most half of the time that is left. A pull
+  request that the reads did not reach, or whose read was cut off, is held until a
+  later run. The summary says that the time to read reviews was over.
 - The reads of queued runs in
   [ADR-0137](0137-queued-runs-without-jobs-leave-the-release-count.md) use the same
   request, so they now end at their deadline too. The description there of a slow
@@ -250,7 +255,8 @@ reach. The one read just before a landing is separate and has no such limit.
   the time limit. `test_a_reserve_ends_the_review_reads_before_the_sweep`,
   `test_review_reads_leave_time_for_the_cancels_only_when_some_can_come` and
   `test_a_draft_made_in_this_run_keeps_time_for_its_cancels` check the time that
-  is kept for the cancels.
+  is kept for the cancels. `test_a_held_draft_does_not_keep_its_security_fix_unread`
+  checks that the reads have time in the last minutes too.
 - `test_a_refused_disarm_does_not_keep_the_other_holds_from_the_forge` and
   `test_a_refused_known_hold_does_not_stop_the_review_reads` check that the holds
   after a refusal are still tried, and

@@ -111,8 +111,9 @@ READ_BACKOFF_SECONDS = 5
 RETRY_CODES = (502, 503, 504)
 SWEEP_SECONDS = 1500
 # In this last part of the budget no optional read of a stale run starts, to leave time for the run
-# cancels on held drafts that come after. The review reads leave it free only when such cancels can
-# come (record 0138). A slow read that is already running can still use some.
+# cancels on held drafts that come after. When such cancels can come, the review reads leave this
+# time free too, but never more than half of what is left (record 0138). A slow read that is already
+# running can still use some.
 CANCEL_RESERVE_SECONDS = 300
 # Events whose old queued runs may leave the release count once they are proven to have no jobs.
 # Measured on push and dynamic (code scanning) runs too: the forge can keep one queued for weeks.
@@ -3408,9 +3409,14 @@ def review_reads_started(sweep_started, reserve=0):
     """A start from which SWEEP_SECONDS end the review reads of one repository.
 
     They end after REVIEW_READ_SECONDS, or reserve seconds before the sweep when that is earlier.
+    The reserve is at most half of the time left, so the reads have time in a late run too.
     """
-    share = time.monotonic() + REVIEW_READ_SECONDS - SWEEP_SECONDS
-    return share if sweep_started is None else min(share, sweep_started - reserve)
+    now = time.monotonic()
+    share = now + REVIEW_READ_SECONDS - SWEEP_SECONDS
+    if sweep_started is None:
+        return share
+    left = max(0, sweep_started + SWEEP_SECONDS - now)
+    return min(share, sweep_started - min(reserve, left / 2))
 
 
 def read_review_holds(env, conf, picks, notes, refused, reserve=0):
@@ -3418,7 +3424,7 @@ def read_review_holds(env, conf, picks, notes, refused, reserve=0):
 
     With notes, a hold takes the pull request out of the queue and turns auto-merge off
     before the next read; a refusal goes into refused. The reads leave the last reserve
-    seconds of the sweep free.
+    seconds of the sweep free, or half of the time left when that is less.
     """
     holds = {}
     bots = conf.get("review_bots", frozenset())
@@ -3449,7 +3455,8 @@ def hold_review_bodies(env, conf, rows, notes, refused, plan=None):
 
     review_read_picks chooses them; the forge just made each one in plan.drafted a draft, so
     it needs no read. When run cancels can come after the reads, these leave
-    CANCEL_RESERVE_SECONDS of the sweep for them; else they can use the whole sweep.
+    CANCEL_RESERVE_SECONDS of the sweep for them, or half of the time left when that is less;
+    else they can use the whole sweep.
     An eligible pull request that is not chosen is neither queued nor has auto-merge on; it
     is held unread and read in a later run. One that the time did not reach is held too, and
     stays queued or armed as in a repository the sweep did not reach.
