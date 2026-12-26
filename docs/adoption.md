@@ -12,8 +12,10 @@ SPDX-License-Identifier: EUPL-1.2
 A consumer's caller is rendered from `templates/callers/<name>.yml.tmpl`:
 
 ```sh
-.venv/bin/python tools/render.py render --template templates/callers/licence.yml.tmpl --context context.toml \
-  > licence-check.yml
+make tools
+.venv/bin/python tools/render.py render \
+  --template templates/callers/licence.yml.tmpl \
+  --context context.toml > licence-check.yml
 ```
 
 Run this from a Horistes checkout after preparing the context below. Copy
