@@ -1032,11 +1032,16 @@ def add_refusal_context(err, context):
 
 @contextlib.contextmanager
 def read_in_time(deadline):
-    """Raise ReadTimeOverError for a refusal after which no attempt fits before the deadline."""
+    """Raise ReadTimeOverError when the deadline cut the read or leaves no time to repeat it.
+
+    A complete refusal before the deadline, such as HTTP 403, stays what it is.
+    """
     try:
         yield
     except RefusedError as err:
-        if deadline is None or time.monotonic() + READ_BACKOFF_SECONDS < deadline:
+        now = time.monotonic()
+        wait = READ_BACKOFF_SECONDS if transient(err) else 0
+        if deadline is None or now + wait < deadline:
             raise
         raise ReadTimeOverError(str(err)) from err
 

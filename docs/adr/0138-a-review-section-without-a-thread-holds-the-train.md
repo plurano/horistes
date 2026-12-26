@@ -74,10 +74,11 @@ These reads end for one repository after `REVIEW_READ_SECONDS` (300), or with th
 sweep when that is earlier. The same end applies to an answer that is still
 arriving, and to the lookups of rights. The clock is checked between the pieces of
 an answer, and a single wait for the forge is never longer than the time that was
-left when its request began. A pull request whose read was cut counts as not
-reached. What was not reached is held for this run and keeps its auto-merge, as in
-a repository that the sweep did not reach. The one read just before a landing is
-separate and has no such limit.
+left when its request began. A pull request whose read was cut, or failed with too
+little time left for a repeat, counts as not reached. An answer that refuses the
+read, such as HTTP 403, is a hold up to the end. What was not reached is held for
+this run and keeps its auto-merge, as in a repository that the sweep did not reach.
+The one read just before a landing is separate and has no such limit.
 
 ## Consequences
 
@@ -94,10 +95,11 @@ separate and has no such limit.
   the time lasts. A forge that answers slowly can delay the hold of one that was
   not reached until a later run. Its required checks and thread rules still apply.
 - When the forge refuses to turn auto-merge off or to take an entry out of the
-  queue, the train still reads the reviews and tries the other holds, within the
-  same time. Then the pass over that repository ends and is reported
-  as refused, as after every refused write: a train that cannot take back a
-  permission to merge should not move the default branch.
+  queue, the train still tries the other holds the list shows and then reads the
+  reviews. Each of the two parts has the time above for itself. Then the pass over
+  that repository ends and is reported as refused, as after every refused write: a
+  train that cannot take back a permission to merge should not move the default
+  branch.
 - The rule reads Markdown headings that start with `#`, and closed `<summary>`
   elements, also with attributes or in capitals. What can hide a section holds
   the pull request: a comment of several lines, a `<summary>` tag without its

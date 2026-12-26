@@ -14668,6 +14668,30 @@ def test_a_failed_review_read_is_repeated_only_in_time(tmp_path, monkeypatch, le
     assert clock.sleeps == [merge_train.READ_BACKOFF_SECONDS] * (attempts - 1)
 
 
+@pytest.mark.parametrize("left", [100, 4], ids=["early", "seconds-before-the-end"])
+def test_a_refused_review_read_is_a_hold_up_to_the_end(tmp_path, monkeypatch, left):
+    """HTTP 403 is an answer that no repeat changes, so the time did not cut it."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    clock, opened, env = _slow_reviews(merge_train, monkeypatch, refuse=403)
+    started = clock.now + left - merge_train.SWEEP_SECONDS
+    listed = pull(1, "CLEAN", author=APP_AUTHOR)
+    hold = merge_train.read_review_hold(env, listed, frozenset(), started)
+    assert hold.startswith("review body: cannot read: ")
+    assert "HTTP 403" in hold
+    assert opened == ["graphql"]
+
+
+@pytest.mark.parametrize("left", [100, 4], ids=["early", "seconds-before-the-end"])
+def test_a_refused_read_of_rights_keeps_its_reason_up_to_the_end(tmp_path, monkeypatch, left):
+    """The refusal of the forge reaches the report instead of a note about the time."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    clock, opened, env = _slow_reviews(merge_train, monkeypatch, refuse=403)
+    with pytest.raises(merge_train.RefusedError, match="HTTP 403") as caught:
+        merge_train.collaborator_right(env, "maintainer", clock.now + left)
+    assert not isinstance(caught.value, merge_train.ReadTimeOverError)
+    assert opened == ["permission"]
+
+
 def test_a_spent_time_starts_no_read_of_rights(tmp_path, monkeypatch):
     """At the deadline no request goes out; the answer stays unread, not refused."""
     merge_train = load_train(tmp_path, monkeypatch)
