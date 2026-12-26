@@ -1092,7 +1092,9 @@ def test_reuse_lint_template_empty_note_3d(tmp_path):
     dest = tmp_path / "repo"
     dest.mkdir()
     shutil.copy(ROOT / "REUSE.toml", dest / "REUSE.toml")
-    shutil.copytree(ROOT / "LICENSES", dest / "LICENSES")
+    # Only the licence of the copied files: lint refuses a licence text nothing here uses.
+    (dest / "LICENSES").mkdir()
+    shutil.copy(ROOT / "LICENSES" / "EUPL-1.2.txt", dest / "LICENSES" / "EUPL-1.2.txt")
     shutil.copytree(ROOT / "templates", dest / "templates")
     (dest / "tests").mkdir()
     shutil.copy(ROOT / "tests" / "test_render.py", dest / "tests" / "test_render.py")

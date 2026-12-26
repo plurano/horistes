@@ -7,6 +7,20 @@ SPDX-License-Identifier: EUPL-1.2
 
 [Horistes](../README.md) · [Workflows](../README.md#workflows) · [Actions](../README.md#actions) · [Updates](../README.md#updates)
 
+## Overview
+
+Inputs, outputs and hosts of each action are in the
+[action table of the README](../README.md#actions).
+
+| Action | What it does |
+| :--- | :--- |
+| `verified-download` | downloads a release file over HTTPS and checks its digest ([ADR-0058](adr/0058-shared-installer-actions.md)) |
+| `install-gitleaks` | installs the pinned Gitleaks binary on Linux x86_64 ([ADR-0058](adr/0058-shared-installer-actions.md)) |
+| `rust-mutation` | runs the installed `cargo-mutants` on changed Rust lines |
+| `docker-hub-mirror` | adds a pull-through mirror for Docker Hub to the Docker daemon of the runner |
+| `release-pr-ci` | approves waiting runs on release pull requests ([details](#release-pull-requests)) |
+| `regenerate` | runs generators and hands their changes to the merge train ([details](#regenerating-files)) |
+
 ## Release pull requests
 
 Pin each action to a full commit. Until the first release, pin a commit of

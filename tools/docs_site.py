@@ -1,0 +1,120 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+"""MkDocs hooks: forge URLs for destinations outside docs/, and no forge request at page load."""
+
+from __future__ import annotations
+
+import posixpath
+from pathlib import Path
+from typing import override
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
+from xml.etree.ElementTree import Element
+
+from markdown import Markdown
+from markdown.extensions import Extension
+from markdown.treeprocessors import Treeprocessor
+from markdown.util import AMP_SUBSTITUTE
+from mkdocs.config.defaults import MkDocsConfig
+from mkdocs.structure.pages import Page
+
+REPOSITORY = "https://github.com/plurano/horistes"
+# The theme script asks the forge API for star counts wherever it finds this mark.
+SOURCE_FACTS_MARK = ' data-md-component="source"'
+# Steps of equal priority run in the order they were registered: Markdown first restores
+# escaped characters, then this step runs, then MkDocs checks the links.
+PRIORITY = 0
+DESTINATIONS = {"a": "href", "img": "src"}
+
+
+def _in_docs_target(target: str, url_path: str, source: Path, docs: Path, resolved: Path) -> str:
+    """Keep clean intra-docs links untouched; normalize paths that bounced above docs/."""
+    src_rel = source.relative_to(docs).as_posix()
+    src_dir = posixpath.dirname(src_rel)
+    joined = posixpath.join(src_dir, unquote(url_path))
+    if not posixpath.normpath(joined).startswith(".."):
+        return target
+    rel = posixpath.relpath(resolved.relative_to(docs).as_posix(), src_dir or ".")
+    if rel == ".":
+        path = "./" if url_path.endswith("/") else "."
+    else:
+        path = quote(rel)
+        if url_path.endswith("/") and not path.endswith("/"):
+            path += "/"
+    parsed = urlsplit(target)
+    return urlunsplit(("", "", path, parsed.query, parsed.fragment))
+
+
+def _destination(target: str, source: Path, root: Path, docs: Path) -> str:
+    """Resolve relative targets against their source, then choose docs or forge URLs."""
+    url = urlsplit(target)
+    if url.scheme or url.netloc or not url.path or url.path.startswith("/"):
+        return target
+    resolved = (source.parent / unquote(url.path)).resolve()
+    if resolved.is_relative_to(docs):
+        return _in_docs_target(target, url.path, source, docs, resolved)
+    if not resolved.is_relative_to(root):
+        raise ValueError(f"{source}: link escapes the repository: {target}")
+    kind = "tree" if resolved.is_dir() else "blob"
+    path = "/".join(resolved.relative_to(root).parts)
+    suffix = urlunsplit(("", "", "", url.query, url.fragment))
+    return f"{REPOSITORY}/{kind}/main/{quote(path)}{suffix}"
+
+
+class _SourceLinkRewriter(Treeprocessor):
+    """Replace the destination of each parsed link and image that leaves docs/."""
+
+    def __init__(self, md: Markdown, source: Path, root: Path, docs: Path) -> None:
+        """Keep the page the destinations are relative to."""
+        super().__init__(md)
+        self.source = source
+        self.root = root
+        self.docs = docs
+
+    def run(self, root: Element) -> None:
+        """Change real links only: code, comments and raw HTML are text to the parser."""
+        for element in root.iter():
+            attribute = DESTINATIONS.get(str(element.tag), "")
+            target = element.get(attribute, "") if attribute else ""
+            # Markdown writes an e-mail autolink with this mark in place of "&".
+            if target and AMP_SUBSTITUTE not in target:
+                changed = _destination(target, self.source, self.root, self.docs)
+                element.set(attribute, changed)
+
+
+class SourceLinks(Extension):
+    """Markdown extension that carries the page now being built to the rewriter."""
+
+    def __init__(self, source: Path, root: Path, docs: Path) -> None:
+        """Keep the page and the two folders its links are resolved against."""
+        super().__init__()
+        self.source = source
+        self.root = root
+        self.docs = docs
+
+    @override
+    def extendMarkdown(self, md: Markdown) -> None:
+        """Run the rewriter before the link check of MkDocs."""
+        rewriter = _SourceLinkRewriter(md, self.source, self.root, self.docs)
+        md.treeprocessors.register(rewriter, "source-links", PRIORITY)
+
+
+def on_page_markdown(markdown: str, *, page: Page, config: MkDocsConfig, **_kwargs: object) -> str:
+    """Point the link rewriter at this page; the Markdown text itself stays as it is."""
+    root = Path(config.config_file_path).resolve().parent
+    docs = Path(config.docs_dir).resolve()
+    source = (docs / page.file.src_uri).resolve()
+    if not source.is_relative_to(docs):
+        raise ValueError(f"page source escapes docs_dir: {page.file.src_uri}")
+    others = [item for item in config.markdown_extensions if not isinstance(item, SourceLinks)]
+    config.markdown_extensions = [*others, SourceLinks(source, root, docs)]
+    return markdown
+
+
+def on_post_page(output: str, **_kwargs: object) -> str:
+    """Keep the repository link but take out the mark that starts a request to the forge API."""
+    return output.replace(SOURCE_FACTS_MARK, "")
+
+
+def on_post_template(output_content: str, **_kwargs: object) -> str:
+    """Do the same for pages built from a theme template, such as 404.html."""
+    return output_content.replace(SOURCE_FACTS_MARK, "")

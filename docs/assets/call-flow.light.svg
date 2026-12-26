@@ -1,0 +1,56 @@
+<!--
+SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+SPDX-License-Identifier: EUPL-1.2
+-->
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 880 230" width="880" height="230" role="img" aria-labelledby="title desc">
+  <title id="title">How a Horistes workflow call works</title>
+  <desc id="desc">Your repository runs a caller workflow pinned to a Horistes commit, which invokes the Horistes workflow and reports the check result on your pull request; Renovate proposes the next pinned commit.</desc>
+  <defs>
+    <marker id="arrow-flow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#1d4ed8"/>
+    </marker>
+    <marker id="arrow-pin" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#7c3aed"/>
+    </marker>
+  </defs>
+
+  <rect x="1" y="1" width="878" height="228" rx="12" fill="#f5f7fb" stroke="#cbd5e1" stroke-width="1.5"/>
+
+  <!-- 1. Your repository -->
+  <rect x="20" y="24" width="175" height="88" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="36" y="54" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="14.5" font-weight="650" fill="#0f172a">Your repository</text>
+  <text x="36" y="76" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" fill="#475569">Pull request or push</text>
+  <text x="36" y="96" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.5" fill="#5b6678">.github/workflows/</text>
+
+  <line x1="195" y1="68" x2="231" y2="68" stroke="#1d4ed8" stroke-width="2" marker-end="url(#arrow-flow)"/>
+
+  <!-- 2. Caller with pinned commit -->
+  <rect x="235" y="24" width="195" height="88" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="251" y="54" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="14.5" font-weight="650" fill="#0f172a">Caller workflow</text>
+  <text x="251" y="76" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" fill="#475569">Calls by pinned commit</text>
+  <text x="251" y="96" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.5" fill="#1d4ed8">@&lt;pinned commit&gt;</text>
+
+  <line x1="430" y1="68" x2="466" y2="68" stroke="#1d4ed8" stroke-width="2" marker-end="url(#arrow-flow)"/>
+
+  <!-- 3. Horistes workflow -->
+  <rect x="470" y="24" width="180" height="88" rx="10" fill="#ffffff" stroke="#1d4ed8" stroke-width="2"/>
+  <text x="486" y="54" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="14.5" font-weight="650" fill="#0f172a">Horistes workflow</text>
+  <text x="486" y="76" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" fill="#475569">One maintained copy</text>
+  <text x="486" y="96" font-family="JetBrains Mono, ui-monospace, monospace" font-size="11.5" fill="#1d4ed8">plurano/horistes</text>
+
+  <line x1="650" y1="68" x2="686" y2="68" stroke="#1d4ed8" stroke-width="2" marker-end="url(#arrow-flow)"/>
+
+  <!-- 4. Check result -->
+  <rect x="690" y="24" width="170" height="88" rx="10" fill="#ffffff" stroke="#15803d" stroke-width="1.5"/>
+  <text x="706" y="54" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="14.5" font-weight="650" fill="#0f172a">Check result</text>
+  <text x="706" y="76" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" fill="#475569">Status reported on</text>
+  <text x="706" y="95" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" fill="#475569">your pull request</text>
+
+  <!-- 5. Renovate proposes the next pin -->
+  <line x1="332" y1="148" x2="332" y2="116" stroke="#7c3aed" stroke-width="2" stroke-dasharray="5 4" marker-end="url(#arrow-pin)"/>
+  <text x="344" y="135" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12" font-weight="600" fill="#7c3aed">proposes next pin</text>
+
+  <rect x="215" y="148" width="450" height="58" rx="10" fill="#ffffff" stroke="#7c3aed" stroke-width="1.5"/>
+  <text x="233" y="173" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="13.5" font-weight="650" fill="#0f172a">Renovate preset</text>
+  <text x="233" y="193" font-family="Inter, system-ui, -apple-system, sans-serif" font-size="12.5" fill="#475569">Opens a pull request to update the caller to the next pinned commit</text>
+</svg>
