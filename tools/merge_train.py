@@ -512,6 +512,7 @@ class RefusedError(Exception):
     """A forge call that failed or was refused."""
 
     unsigned_bots = ()
+    section = ()
 
 
 class UnreadError(RefusedError):
@@ -1638,25 +1639,30 @@ def update(env, pull):
     return True
 
 
+UPDATED_NOTE = "updated from the default branch"
+
+
 def prepare_update(env, conf, pull, notes, arming):
-    """Arm or disarm before updating; an unsigned bot leaves the next row eligible."""
+    """Arm or disarm before updating; the note for after the update, None when not eligible.
+
+    An unsigned bot leaves the next row eligible. notes gets only what the forge confirmed,
+    because the update can still be refused.
+    """
     if arming:
         try:
             arm(env, conf, pull)
         except UnsignedBotError as err:
             notes[pull["number"]] = err.note
-            return False
-        notes[pull["number"]] = "armed, updated from the default branch"
-    elif needs_publication(pull, conf):
-        notes[pull["number"]] = (
-            "updated from the default branch, release evidence will be checked again"
-        )
-    elif (conf.get("required_status") or conf.get("review_bots")) and pull["autoMergeRequest"]:
+            return None
+        notes[pull["number"]] = "armed"
+        return f"armed, {UPDATED_NOTE}"
+    if needs_publication(pull, conf):
+        return f"{UPDATED_NOTE}, release evidence will be checked again"
+    if (conf.get("required_status") or conf.get("review_bots")) and pull["autoMergeRequest"]:
         disarm(env, pull)
-        notes[pull["number"]] = "disarmed, updated from the default branch"
-    else:
-        notes[pull["number"]] = "updated from the default branch"
-    return True
+        notes[pull["number"]] = "disarmed"
+        return f"disarmed, {UPDATED_NOTE}"
+    return UPDATED_NOTE
 
 
 def advance(env, conf, repo, rows, notes, check_retry=None):
@@ -1685,9 +1691,11 @@ def advance(env, conf, repo, rows, notes, check_retry=None):
             continue
         if arming and late_review_hold(env, conf, pull, notes, arming=True):
             continue
-        if not prepare_update(env, conf, pull, notes, arming):
+        updated = prepare_update(env, conf, pull, notes, arming)
+        if updated is None:
             continue
         if update(env, pull):
+            notes[pull["number"]] = updated
             return
         notes[pull["number"]] = "conflicts with the default branch"
 
@@ -2071,17 +2079,23 @@ def _draft_release_wait(env, queue, notes, started, readied, batch):
     return queue, wait, notes[reported:]
 
 
+def note_step(changes, number, start, *steps):
+    """Replace what one hold noted since start with its newest steps the forge confirmed."""
+    changes.setdefault(number, [])[start:] = steps
+
+
 def apply_hold_removals(env, removals, remaining, drafts, changes, conf):
     """Release holds within the repository's ready_batch budget.
 
-    The evidence on stale runs also goes to conf["dispatch_notes"]: a refusal anywhere later in the
-    repository drops its section, and one() then names the evidence in that refusal.
+    The evidence on stale runs also goes to conf["dispatch_notes"]: a refusal can come before the
+    evidence is in the notes of the pull request, and one() then names it in that refusal.
     """
     conf = conf or {}
     batch, started = conf.get("ready_batch", 1), conf.get("sweep_started")
     queue, notes, readied = None, conf.get("dispatch_notes", []), 0
     for pull, label, note in removals[: PULL_LIMIT * 2]:
-        number, evidence = pull["number"], []
+        number, evidence, uncounted = pull["number"], [], []
+        start = len(changes.get(number, ()))
         would_ready = number in drafts and not (remaining[number] - {label}) & HOLD_LABELS
         if would_ready:
             if not own_hold(pull, conf):
@@ -2094,11 +2108,11 @@ def apply_hold_removals(env, removals, remaining, drafts, changes, conf):
             mark_ready(env, pull)
             drafts.remove(number)
             readied += 1
-            if queue.note:
-                changes.setdefault(number, []).append(queue.note)
+            uncounted = [queue.note] if queue.note else []
+            note_step(changes, number, start, "marked ready")
         remaining[number].discard(label)
         remove_release_label(env, number, label, would_ready)
-        changes.setdefault(number, []).extend([note, *evidence])
+        note_step(changes, number, start, *uncounted, note, *evidence)
 
 
 def head_runs(env, sha, started):
@@ -2329,17 +2343,30 @@ def apply_hold_additions(env, plan, conf, refused):
         if refused and over_budget(started):
             break
         number = pull["number"]
+        start = len(plan.changes.get(number, ()))
         with keep_refusal(refused):
             # A labelled update a person readied, or whose draft write failed, is drafted again.
             if label not in plan.remaining[number]:
                 url = f"{api}/issues/{number}/labels"
                 call(url, env["TRAIN_TOKEN"], "POST", {"labels": [label]})
                 plan.remaining[number].add(label)
+                note_step(plan.changes, number, start, f"labelled {label}")
             if number not in plan.drafts:
                 draft(env, pull)
                 plan.drafts.add(number)
                 plan.drafted.add(number)
-            plan.changes.setdefault(number, []).append(note)
+            note_step(plan.changes, number, start, note)
+
+
+def note_hold_changes(plan, notes):
+    """Put the labels and drafts the forge confirmed into the notes of the report.
+
+    They replace the verdict, but a disarm or dequeue that the forge confirmed stays.
+    """
+    for number, messages in plan.changes.items():
+        before = notes.get(number, "")
+        kept = [before] if before.startswith(("disarmed: ", "dequeued: ")) else []
+        notes[number] = "; ".join([*kept, *messages])
 
 
 def note_kept_holds(plan, notes, conf):
@@ -2371,7 +2398,7 @@ def apply_dependency_holds(env, plan, notes, conf):
     refused = []
     with keep_refusal(refused):
         apply_hold_removals(env, plan.removals, remaining, drafts, changes, conf)
-    notes.update({number: "; ".join(messages) for number, messages in changes.items()})
+    note_hold_changes(plan, notes)
     note_kept_holds(plan, notes, conf)
     with keep_refusal(refused):
         cancel_planned_draft_runs(env, plan, notes, conf)
@@ -2883,6 +2910,7 @@ def re_arm_after_review(env, conf, pull, notes):
             return f"disarmed #{pull['number']}"
         return None
     disarm(env, pull)
+    notes[pull["number"]] = "disarmed: title changed after arming"
     try:
         arm(env, conf, pull)
     except UnsignedBotError as err:
@@ -3921,6 +3949,7 @@ def run(env, conf, repo, now, notes=None):
     rows, refused = apply_holds(env, conf, verdicts, notes, plan, live=live)
     if refused:
         # The other holds were tried while time was left; nothing is released or landed now.
+        note_hold_changes(plan, notes)
         with keep_refusal(refused):
             cancel_planned_draft_runs(env, plan, notes, conf)
         raise refused[0]
@@ -4304,6 +4333,35 @@ def warn_cannot_cancel(installation, notes):
     annotate("warning", "Merge train cannot cancel", f"{account} has not accepted actions: write")
 
 
+def refused_report(name, repo, notes):
+    """The report of a repository whose run a refusal ended, with what was noted until then."""
+    # The verdict "land" is a plan; beside a refusal it would read as a landing.
+    notes = {n: "clean, no landing confirmed" if v == "land" else v for n, v in notes.items()}
+    pulls = latest_rows(repo["pullRequests"]["nodes"])
+    rows = [(pull, notes[pull["number"]]) for pull in pulls if pull["number"] in notes]
+    return report(name, repo, rows, notes, "refused before the end, the notes stop there")
+
+
+MOVED_NOTES = (
+    "armed",
+    "re-armed",
+    "updated",
+    "queued",
+    "dequeued",
+    "refreshed",
+    "held",
+    "released",
+)
+
+
+def moved_something(notes):
+    """Whether a note says that this run changed a pull request."""
+    return any(
+        note.startswith(MOVED_NOTES) or note == "generated files committed"
+        for note in notes.values()
+    )
+
+
 def one(env, conf, installation, target, now, started):
     """The train in one repository, with a token for that repository alone."""
     rights = repository_rights(conf, installation)
@@ -4329,27 +4387,13 @@ def one(env, conf, installation, target, now, started):
         add_refusal_context(err, ", ".join(conf["dispatch_notes"]))
         add_refusal_context(err, reader.split_note())
         err.unsigned_bots = unsigned_bot_entries(target, notes)
+        # Without notes the run read nothing, and there is no row to report.
+        err.section = refused_report(target["full_name"], repo, notes) if notes else []
         raise
     finally:
         # Before revoke, so a later refusal in this repository cannot skip the warning.
         warn_cannot_cancel(installation, notes)
         revoke(env, token)
-    moved = any(
-        note.startswith(
-            (
-                "armed",
-                "re-armed",
-                "updated",
-                "queued",
-                "dequeued",
-                "refreshed",
-                "held",
-                "released",
-            )
-        )
-        or note == "generated files committed"
-        for note in notes.values()
-    )
     section = report(target["full_name"], repo, rows, notes, outcome) if rows else []
     if split_note := reader.split_note():
         section_notes.insert(0, split_note)
@@ -4360,7 +4404,7 @@ def one(env, conf, installation, target, now, started):
     return (
         outcome,
         section,
-        moved,
+        moved_something(notes),
         bool(repo["releaseConfig"] and repo["releaseManifest"]),
         unsigned_bots,
     )
@@ -4468,6 +4512,7 @@ def sweep(env, conf, started):
                 tally["refused"] += 1
                 refusals.append(f"{target['full_name']}: {refusal_line(err)}")
                 unsigned_bots.extend(err.unsigned_bots)
+                sections.extend([*err.section, ""] if err.section else [])
                 continue
             tally["landed"] += outcome.startswith("landed")
             tally["updated"] += moved

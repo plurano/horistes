@@ -15084,6 +15084,8 @@ def test_a_refused_review_hold_still_cancels_the_runs_of_held_drafts(tmp_path, f
     assert done.returncode == 1, done.stdout + done.stderr
     assert forge.writes == [("cancel", 201)], forge.writes
     assert "graphql Disarm" in summary, summary
+    assert ": refused before the end, the notes stop there" in summary, summary
+    assert re.search(rf"\| #{held['number']} \| CLEAN \| .*cancelled 1 queued", summary), summary
 
 
 STILL_A_DRAFT = json.dumps(
@@ -15122,6 +15124,115 @@ def test_a_refused_release_still_cancels_the_runs_of_held_drafts(tmp_path, fault
     # 1 was released before the refusal; 2 and 3 keep their label and stay drafts.
     assert forge.writes == [("unlabel", 1, SESSION), ("cancel", 202), ("cancel", 203)], forge.writes
     assert text in summary, summary
+    # The report still says what the forge confirmed before the refusal, and what came after it.
+    assert re.search(r"\| #1 \| BLOCKED \| released", summary), summary
+    assert re.search(r"\| #2 \| BLOCKED \| .*cancel", summary), summary
+
+
+def test_a_hold_set_before_a_refusal_stays_in_the_report(tmp_path):
+    """The first update became a draft; the refusal of another write does not hide that."""
+    _, update, fix = held_updates()
+    person = {"login": "person", "__typename": "User"}
+    armed = pull(1, "BLOCKED", author=person, autoMergeRequest={"enabledAt": OLD})
+    forge = Forge(repository(armed, update, fix, rules=LINEAR))
+    forge.review_details[1] = a_review_finding()
+    forge.rest_faults["Disarm"] = [DENIED]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert ("label", update["number"], HOLD) in forge.writes, forge.writes
+    assert re.search(rf"\| #{update['number']} \| \w+ \| .*held", summary), summary
+
+
+def test_a_repository_that_was_not_listed_has_no_report_of_a_refusal(tmp_path, monkeypatch):
+    """Nothing was noted, so the refusal stands alone."""
+    merge_train = load_train(tmp_path, monkeypatch)
+
+    def refuse(*_args):
+        raise merge_train.RefusedError("the list was refused")
+
+    monkeypatch.setattr(merge_train, "mint", lambda *_args: "t")
+    monkeypatch.setattr(merge_train, "revoke", lambda *_args: None)
+    monkeypatch.setattr(merge_train, "fetch", refuse)
+    target = {"name": "r", "full_name": "o/r", "id": 1}
+    conf = {"switch": "off", "required_status": ""}
+    with pytest.raises(merge_train.RefusedError, match="the list was refused") as caught:
+        merge_train.one({}, conf, {}, target, NOW, 0.0)
+    assert caught.value.section == []
+
+
+@pytest.mark.parametrize(
+    ("armed", "required", "note"),
+    [(False, "", "armed"), (True, "lanes/booked", "disarmed"), (True, "", "behind")],
+)
+def test_a_refused_update_is_not_reported_as_done(tmp_path, armed, required, note):
+    """The table names the write the forge confirmed, never the update it refused."""
+    fields = {"author": {"login": "person"}, "status": ctx("lanes/booked", "SUCCESS")}
+    behind = pull(1, "BEHIND", autoMergeRequest={"enabledAt": OLD} if armed else None, **fields)
+    forge = Forge(repository(behind, rules=()))
+    forge.rest_faults["PUT /repos/{owner}/{repo}/pulls/{id}/update-branch"] = [403]
+    done, summary = train(tmp_path, forge, required_status=required)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert f"| #1 | BEHIND | {note} |" in summary, summary
+    assert "updated from" not in summary, summary
+
+
+def test_a_refused_label_or_draft_leaves_the_confirmed_half_in_the_table(tmp_path):
+    """A hold and a release are two writes each; the table names the one that was made."""
+    _, update, fix = held_updates()
+    forge = Forge(repository(update, fix, rules=LINEAR))
+    forge.rest_faults["Draft"] = [DENIED]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    row = re.search(rf"\| #{update['number']} \| \w+ \| (.*) \|", summary)
+    assert row and row[1] == f"labelled {HOLD}", summary
+
+
+def test_a_refused_label_removal_does_not_read_as_a_release(tmp_path):
+    """The draft is ready, but its label is still on, so the table must not say released."""
+    held = train_held(
+        pull(1, "BLOCKED", headRefName="renovate/go-snaps", isDraft=True, labels=(HOLD,))
+    )
+    forge = Forge(repository(held, rules=LINEAR))
+    forge.rest_faults[REMOVE_LABEL_ROUTE] = [403]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "| #1 | BLOCKED | marked ready" in summary, summary
+    assert "released" not in summary, summary
+
+
+def test_a_refused_re_arm_reads_as_disarmed(tmp_path):
+    """Auto-merge is off after the first write, so the table must not show the old state."""
+    retitled = pull(
+        1,
+        "BLOCKED",
+        title="chore(deps): update tool to v2",
+        autoMergeRequest=armed_squash("chore(deps): update tool to v1 (#1)"),
+    )
+    forge = Forge(repository(retitled))
+    forge.rest_faults["Arm"] = [DENIED]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.writes == [disarmed(1)], forge.writes
+    assert "| #1 | BLOCKED | disarmed: title changed after arming |" in summary, summary
+
+
+def test_a_hold_note_keeps_a_confirmed_disarm(tmp_path, monkeypatch):
+    """The hold replaces the verdict, but not the note of an earlier write."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    changes = {n: [f"labelled {HOLD}"] for n in (1, 2, 3)}
+    notes = {1: "disarmed: red", 2: "dequeued: red", 3: "land"}
+    merge_train.note_hold_changes(types.SimpleNamespace(changes=changes), notes)
+    held = f"labelled {HOLD}"
+    assert notes == {1: f"disarmed: red; {held}", 2: f"dequeued: red; {held}", 3: held}
+
+
+def test_a_refused_landing_does_not_read_as_a_landing(tmp_path):
+    """The verdict is a plan, so the table of a refused run says that nothing was confirmed."""
+    forge = Forge(repository(pull(1, "CLEAN"), rules=LINEAR))
+    forge.rest_faults["Merge"] = [DENIED]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "| #1 | CLEAN | clean, no landing confirmed |" in summary, summary
 
 
 @pytest.mark.parametrize("name", ["disarm", "draft", "mark_ready", "dequeue"])
@@ -15147,7 +15258,8 @@ def test_a_refusal_in_the_cancel_step_does_not_hide_the_first(tmp_path, monkeypa
     monkeypatch.setattr(merge_train, "apply_holds", lambda *_args, **_kw: ([], [first]))
     monkeypatch.setattr(merge_train, "cancel_planned_draft_runs", cancel)
     monkeypatch.setattr(merge_train, "verdict", lambda *_args: "merge state BLOCKED")
-    monkeypatch.setattr(merge_train, "plan_dependency_holds", lambda *_args: None)
+    plan = merge_train.dependency_holds([], [], [])
+    monkeypatch.setattr(merge_train, "plan_dependency_holds", lambda *_args: plan)
     conf = {"switch": "on", "security": frozenset()}
     with pytest.raises(merge_train.RefusedError, match="the disarm was refused"):
         merge_train.run(CANCEL_ENV, conf, repository(pull(1, "CLEAN")), NOW)
@@ -15376,12 +15488,14 @@ RESERVE_CASES = {
 
 
 def _slow_review_reads(merge_train, monkeypatch):
-    """Review reads of 60 s from second 5000 on that find nothing; the numbers read."""
+    """Review reads of 60 s from second 5000 on; the numbers read, also those the time cut."""
     now, reads = [5000.0], []
 
-    def read(_env, listed, *_):
+    def read(_env, listed, _bots, started):
         reads.append(listed["number"])
         now[0] += 60
+        if merge_train.over_budget(started):
+            raise merge_train.ReadTimeOverError("the time was over")
 
     monkeypatch.setattr(merge_train.time, "monotonic", lambda: now[0])
     monkeypatch.setattr(merge_train, "read_review_hold", read)
@@ -15394,7 +15508,7 @@ def _slow_review_reads(merge_train, monkeypatch):
 def test_review_reads_leave_time_for_the_cancels_only_when_some_can_come(
     tmp_path, monkeypatch, changes, unread, right, kept
 ):
-    """100 s before the end: the first read takes 60 s; a held draft keeps the rest free."""
+    """100 s before the end, a read of 60 s fits; the half a held draft leaves is too short."""
     merge_train = load_train(tmp_path, monkeypatch)
     reads = _slow_review_reads(merge_train, monkeypatch)
     fields = {
@@ -15419,9 +15533,9 @@ def test_review_reads_leave_time_for_the_cancels_only_when_some_can_come(
     }
     held = merge_train.hold_review_bodies(CANCEL_ENV, conf, rows, {}, [], plan)
     late = "review body: not read: the time to read reviews in this run was over"
+    # Without a reserve the first read ends in time, and the sweep's end cuts the second.
     assert reads == ([1] if kept else [1, 3])
-    assert held[0][1] == "land"
-    assert held[2][1] == (late if kept else "land")
+    assert [held[0][1], held[2][1]] == [late if kept else "land", late]
 
 
 @pytest.mark.parametrize("right", [True, False])
@@ -15448,14 +15562,14 @@ def test_a_draft_made_in_this_run_keeps_time_for_its_cancels(tmp_path, monkeypat
     notes = {1: "land", 2: "merge state BLOCKED", 3: "land"}
     held, refused = merge_train.apply_holds(CANCEL_ENV, conf, rows, notes, plan, live=True)
     assert (drafted, refused) == ([2], [])
+    late = "review body: not read: the time to read reviews in this run was over"
     assert reads == ([1] if right else [1, 3])
-    assert held[0][1] == "land"
-    assert (held[2][1] == "land") is not right
+    assert [held[0][1], held[2][1]] == [late if right else "land", late]
 
 
-@pytest.mark.parametrize("left", [299, 100, 2])
-def test_a_held_draft_does_not_keep_its_security_fix_unread(tmp_path, monkeypatch, left):
-    """In the last minutes of the sweep the fix that the draft waits for is still read."""
+@pytest.mark.parametrize(("left", "read"), [(299, True), (120, True), (100, False), (2, False)])
+def test_a_held_draft_does_not_keep_its_security_fix_unread(tmp_path, monkeypatch, left, read):
+    """The read of the fix starts in the last minutes too; it counts when half the time fits it."""
     merge_train = load_train(tmp_path, monkeypatch)
     reads = _slow_review_reads(merge_train, monkeypatch)
     names = {"isCrossRepository": False, "baseRefName": "main"}
@@ -15474,7 +15588,8 @@ def test_a_held_draft_does_not_keep_its_security_fix_unread(tmp_path, monkeypatc
     assert merge_train.cancels_can_come(plan, conf)
     held = merge_train.hold_review_bodies(CANCEL_ENV, conf, rows, {}, [], plan)
     assert reads == [9]
-    assert held[1][1] == "land"
+    late = "review body: not read: the time to read reviews in this run was over"
+    assert held[1][1] == ("land" if read else late)
 
 
 def test_a_refused_known_hold_does_not_stop_the_review_reads(tmp_path, monkeypatch):
