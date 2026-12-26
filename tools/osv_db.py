@@ -47,7 +47,7 @@ CHUNK_BYTES = 65536
 PACKAGE_RANGES = ("SEMVER", "ECOSYSTEM", 2, 3)
 
 
-# OSV-Scanner v2.8.0 links ossf/osv-schema/bindings/go at 55b2125a1ad8.
+# OSV-Scanner v2.8.1 links ossf/osv-schema/bindings/go at 55b2125a1ad8.
 # vulnerability.pb.go uses explicit snake_case JSON names. A one-item tuple
 # denotes a repeated field, a set an enum, and dict a free protobuf Struct.
 OSV_SEVERITY = {
@@ -412,7 +412,7 @@ def fetch(base: str, cache: Path, *, opener: Callable | None = None) -> None:
 def prepare_record(record: dict, spellings: dict[str, set[str]]) -> None:
     """Expose package ranges and add only equal pin spellings to explicit versions."""
     ranges = record.get("ranges", [])
-    # Scalibr 5246807f6ff8 vulnerability.go:77-90 ends a range only at fixed or
+    # Scalibr 49ec7913b240 vulnerability.go:77-90 ends a range only at fixed or
     # last_affected, so a version at or above a limit would still be reported. Any
     # limit key fails closed, an empty one too: it still enters the event sort.
     package_ranges = [item for item in ranges if item.get("type") in PACKAGE_RANGES]
@@ -435,7 +435,7 @@ def prepare_record(record: dict, spellings: dict[str, set[str]]) -> None:
 def prepare_advisory(advisory: dict, names: dict[str, dict[str, set[str]]]) -> bool:
     """Prepare every pinned PyPI record and select its whole advisory.
 
-    Scalibr 5246807f6ff8 zip.go:245-247 drops a record that protojson cannot read, without
+    Scalibr 49ec7913b240 zip.go:245-247 drops a record that protojson cannot read, without
     a message, so a selected advisory must pass the whole pinned schema first.
     """
     found = pypi_names(advisory)
@@ -454,7 +454,7 @@ def prepare_advisory(advisory: dict, names: dict[str, dict[str, set[str]]]) -> b
         package = record.get("package", {})
         name = package_key(package.get("name", ""))
         if package.get("ecosystem") == "PyPI" and name in names:
-            # Scalibr 5246807f6ff8 vulnerability.go:165-187 normalizes both PyPI names
+            # Scalibr 49ec7913b240 vulnerability.go:165-191 normalizes both PyPI names
             # before it compares them. The record gets the name it was selected by.
             package["name"] = name
             try:
@@ -475,7 +475,7 @@ def prepare_database(
     target = root / DATABASE
     target.parent.mkdir(parents=True)
     count = 0
-    # An empty ZIP is a valid offline database in v2.8.0. Still check the inventory.
+    # An empty ZIP is a valid offline database in v2.8.1. Still check the inventory.
     with zipfile.ZipFile(target, "w", compression=zipfile.ZIP_DEFLATED) as archive:
         for advisory in advisories:
             if prepare_advisory(advisory, names):
