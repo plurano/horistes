@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+---
+name: Lock cutoff
+description: >-
+  Check that the pip-compile lock files Renovate is pointed at have a three-day
+  release cutoff when the repository extends lock-cutoff.json.
+
+runs:
+  using: composite
+  steps:
+    - name: Check lock cutoff
+      shell: bash
+      run: python3 -I -B "$GITHUB_ACTION_PATH/lock_cutoff.py" "$GITHUB_WORKSPACE"

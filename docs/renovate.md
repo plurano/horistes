@@ -83,11 +83,14 @@ time never counts as over, so the bot does not merge it
 Fork image digests still keep three days through the last package rule.
 The digest rule adds a `prBodyNotes` explanation to the proposal.
 
-The weekly refresh of this repository's own lock file skips Renovate's waiting
-time, because its `uv` command already leaves out releases younger than three
-days. A test fails when the command loses that cutoff or shortens it
-([ADR-0139](adr/0139-the-lock-refresh-waits-by-its-own-command.md)). The rule is
-in `renovate.json`, not in the shared preset.
+The weekly refresh of a `pip-compile` lock file skips Renovate's waiting time
+through `lock-cutoff.json`, not `default.json`, for a repository whose
+`uv pip compile` command leaves out releases younger than three days and whose
+required gate runs [`actions/lock-cutoff`](actions.md#lock-cutoff)
+([ADR-0139](adr/0139-the-lock-refresh-waits-by-its-own-command.md),
+[ADR-0146](adr/0146-the-lock-refresh-waiver-is-a-preset-of-its-own.md);
+[below](#the-preset-for-a-lock-file-with-its-own-cutoff)). This repository
+extends `lock-cutoff.json` and runs the same check in `tests/test_update_bot.py`.
 
 #### Vulnerability fixes
 
@@ -331,6 +334,38 @@ Such a repository names both presets:
 - A repository that owns its toolchain file does not extend this preset: it
   would receive no toolchain proposal, and nothing reports that.
 
+### The preset for a lock file with its own cutoff
+
+`lock-cutoff.json` is for a repository whose `uv pip compile` lock command
+leaves out releases younger than three days (`--exclude-newer=P3D` or longer)
+and whose required gate runs [`actions/lock-cutoff`](actions.md#lock-cutoff)
+([ADR-0146](adr/0146-the-lock-refresh-waiver-is-a-preset-of-its-own.md)).
+A `pip-compile` lock refresh (`lockFileMaintenance`) has no single release
+date, so `default.json` keeps it pending forever. This preset sets
+`minimumReleaseAge` to `null` for `lockFileMaintenance` of `pip-compile` and
+does nothing else.
+
+```json
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": [
+    "github>plurano/horistes",
+    "github>plurano/horistes:lock-cutoff"
+  ]
+}
+```
+
+- Run [`actions/lock-cutoff`](actions.md#lock-cutoff) after checkout in the
+  repository's required gate. It checks the lock files named by
+  `pip-compile.managerFilePatterns`, tracked `uv.toml` and `pyproject.toml`,
+  and `env` in the Renovate configuration. It accepts a small set of
+  [pattern forms](actions.md#lock-cutoff) and refuses every other one.
+- The action accepts only the exact top-level entry
+  `github>plurano/horistes:lock-cutoff` and refuses any other `lock-cutoff`
+  reference and any `{{` template in an `extends` list at any depth.
+- If a lock file has no cutoff yet, add `--exclude-newer=P3D` to its
+  `uv pip compile` command and compile again before extending this preset.
+
 #### Validating a changed preset
 
 Check a changed preset before it is merged, with the validator that ships in
@@ -346,10 +381,10 @@ d=$(mktemp -d) && chmod 755 "$d" &&
   jq 'if .gomod.vulnerabilityAlerts == {"rangeStrategy": "auto"}
       then del(.gomod.vulnerabilityAlerts) else . end' \
     default.json >"$d/default.json" &&
-  cp settings-sync.json renovate.json "$d/" &&
+  cp lock-cutoff.json settings-sync.json renovate.json "$d/" &&
   docker run --rm --network=none -v "$d:/data:ro" -w /data \
     --entrypoint renovate-config-validator renovate/renovate:<release> \
-    --strict --no-global default.json settings-sync.json renovate.json
+    --strict --no-global default.json lock-cutoff.json settings-sync.json renovate.json
 ```
 
 `--no-global` makes it read the files as repository configuration. Each step

@@ -11,8 +11,11 @@ same in every repository, including managers for bare tool versions paired
 with archive checksums. `renovate.json` adds this repository's own managers
 for tagged releases. `settings-sync.json` is a second preset, for a
 repository whose toolchain file is held equal to a source elsewhere: it
-switches the managers of such files off and holds nothing else. No test asks a
-forge or starts the bot; a planted case shows what each check refuses.
+switches the managers of such files off and holds nothing else.
+`lock-cutoff.json` waives the release age on `pip-compile` lock refreshes for
+a repository whose `uv pip compile` command sets `--exclude-newer=P3D` or
+more, held by `actions/lock-cutoff`. No test asks a forge or starts the bot;
+a planted case shows what each check refuses.
 """
 
 from __future__ import annotations
@@ -22,17 +25,31 @@ import copy
 import json
 import re
 import shlex
-import tomllib
+import sys
 from pathlib import Path
 
 import osv_locks
 import pytest
 from conftest import ROOT, TRAIN_BOT
 from renovate_defaults import MAX_FACTS
+from test_lock_cutoff import LOCK_REFRESH_RULE, preset_problems
 from test_name import tracked
+
+sys.path.insert(0, str(ROOT / "actions/lock-cutoff"))
+import lock_cutoff
+from lock_cutoff import (
+    HeaderError,
+    LockCutoffError,
+    cutoff_problems,
+    header_command,
+    refreshed_locks,
+    tables,
+    uv_cutoffs,
+)
 
 CONFIG = json.loads((ROOT / "renovate.json").read_text(encoding="utf-8"))
 PRESET = json.loads((ROOT / "default.json").read_text(encoding="utf-8"))
+LOCK_CUTOFF = json.loads((ROOT / "lock-cutoff.json").read_text(encoding="utf-8"))
 PRESET_MANAGERS = PRESET.get("customManagers", [])
 ENGINE_PIN = "praetor-workflow-engine-pin"
 # The managers of tool versions paired with an archive checksum (ADR-0131).
@@ -57,6 +74,7 @@ SYNCED = json.loads((ROOT / "settings-sync.json").read_text(encoding="utf-8"))
 PLANTED_SYNCED = "tests/fixtures/update-bot/planted-settings-sync.json"
 # Without a file name Renovate reads `default.json` of the named repository.
 REFERENCE = "github>plurano/horistes"
+LOCK_CUTOFF_REFERENCE = f"{REFERENCE}:lock-cutoff"
 DIGEST_NOTE_PHRASES = ("digest", "no release age", "re-pushed tag", "fork")
 
 # Allow-lists keep repository-specific settings out of the shared preset.
@@ -211,19 +229,6 @@ VALUED = {
     "--extra",
     "--extra-index-url",
 }
-LOCK_AGE_DAYS = 3
-LOCK_REFRESH_RULE = {
-    "matchManagers": ["pip-compile"],
-    "matchUpdateTypes": ["lockFileMaintenance"],
-    "minimumReleaseAge": None,
-}
-HEADER = re.compile(r"^(?:#.*?\r?\n)+# {4}(?P<command>\S*)(?P<arguments> .*?)?\r?\n")
-
-
-def header_command(text: str) -> list[str]:
-    found = HEADER.match(text)
-    assert found, "no command in the header"
-    return [found["command"], *shlex.split(found["arguments"] or "")]
 
 
 def refused(argv: list[str]) -> list[str]:
@@ -239,50 +244,6 @@ def refused(argv: list[str]) -> list[str]:
             continue
         out.append(arg)
     return out
-
-
-def cutoff_problems(argv: list[str]) -> list[str]:
-    """Why a lock command could take a release younger than three days.
-
-    Only whole days (`P3D`) count: uv reads other forms too, but one form is enough here.
-    """
-    cutoffs = [arg for arg in argv if arg.split("=", 1)[0] == "--exclude-newer"]
-    out = [arg for arg in argv if arg.split("=", 1)[0] == "--exclude-newer-package"]
-    if len(cutoffs) != 1:
-        return [*out, f"{len(cutoffs)} cutoffs"]
-    found = re.fullmatch(r"--exclude-newer=P([0-9]{1,3})D", cutoffs[0])
-    if not found or int(found[1]) < LOCK_AGE_DAYS:
-        out.append(cutoffs[0])
-    return out
-
-
-def refreshed_locks(names: list[str], config: dict) -> list[str]:
-    """The files among `names` that the lock refresh of the bot rewrites."""
-    entries = config["pip-compile"]["managerFilePatterns"]
-    globs = [entry for entry in entries if not re.fullmatch(r"/.+/", entry)]
-    assert globs == [], "only /regular expressions/ are read here"
-    patterns = file_patterns(config["pip-compile"])
-    return [name for name in names if any(pattern.search(name) for pattern in patterns)]
-
-
-def tables(data: dict) -> list[dict]:
-    """`data` and every table inside it, at any depth."""
-    out, parts = [], [data]
-    for part in parts:  # grows while it runs; a parsed file is finite, so the list is as well
-        if isinstance(part, dict):
-            out.append(part)
-            parts += part.values()
-        elif isinstance(part, list):
-            parts += part
-    return out
-
-
-def uv_cutoffs(name: str, text: str) -> list[str]:
-    """The release cutoffs a uv configuration file sets beside the lock command."""
-    data = tomllib.loads(text)
-    if Path(name).name == "pyproject.toml":
-        data = data.get("tool", {}).get("uv", {})
-    return [key for table in tables(data) for key in table if key.startswith("exclude-newer")]
 
 
 def age_changes(config: dict) -> list[dict]:
@@ -1081,6 +1042,9 @@ def test_lock_maintenance_syncs_the_age_without_exempting_any_manager():
     assert PRESET["minimumReleaseAgePackageManagerSync"] is True
     assert PRESET["minimumReleaseAge"] == "3 days"
     assert "lockFileMaintenance" not in PRESET
+    assert not any(
+        "lockFileMaintenance" in rule.get("matchUpdateTypes", []) for rule in PRESET["packageRules"]
+    )
 
 
 def test_the_bot_merges_non_major_updates_after_their_waiting_time():
@@ -1377,9 +1341,10 @@ def test_planted_untidy_go_update_is_refused(preset):
     assert untidy_go_update(preset) == ["postUpdateOptions"]
 
 
-def test_this_repository_extends_the_preset_and_nothing_else():
-    assert CONFIG["extends"] == [REFERENCE]
+def test_this_repository_extends_the_preset_and_lock_cutoff():
+    assert CONFIG["extends"] == [REFERENCE, LOCK_CUTOFF_REFERENCE]
     assert (ROOT / "default.json").is_file()
+    assert (ROOT / "lock-cutoff.json").is_file()
 
 
 def empty_sections(header: str) -> list[str]:
@@ -1727,9 +1692,11 @@ def test_header_keeps_the_waiting_time_and_the_hashes():
     assert "--generate-hashes" in argv
 
 
-def test_only_the_lock_refresh_skips_the_waiting_time_here():
-    assert age_changes(CONFIG) == [LOCK_REFRESH_RULE]
+def test_only_the_lock_cutoff_preset_skips_the_waiting_time_here():
+    assert age_changes(CONFIG) == []
     assert nested_presets(CONFIG) == []
+    assert age_changes(LOCK_CUTOFF) == [LOCK_REFRESH_RULE]
+    assert preset_problems(LOCK_CUTOFF) == []
 
 
 @pytest.mark.parametrize(
@@ -1780,17 +1747,18 @@ def test_every_lock_the_bot_refreshes_waits_three_days_by_its_own_command():
     for name in locks:
         text = (ROOT / name).read_text(encoding="utf-8")
         assert (name, cutoff_problems(header_command(text))) == (name, [])
+    assert lock_cutoff.check_repository(ROOT) == ([f"{TOOLS}: --exclude-newer=P3D"], [])
 
 
 def test_planted_lock_in_another_folder_is_found():
-    config = {"pip-compile": {"managerFilePatterns": [r"/(^|/)x\.txt$/", r"/lock$/"]}}
+    config = {"pip-compile": {"managerFilePatterns": [r"/(^|/)x\.txt$/", r"/(^|/)lock$/"]}}
     names = ["apps/x.txt", "apps/lock", TOOLS]
     assert refreshed_locks(names, config) == ["apps/x.txt", "apps/lock"]
 
 
 def test_planted_glob_for_the_locks_is_refused():
     config = {"pip-compile": {"managerFilePatterns": ["apps/*.txt"]}}
-    with pytest.raises(AssertionError, match="only /regular expressions/"):
+    with pytest.raises(LockCutoffError, match="unsupported file pattern"):
         refreshed_locks([TOOLS], config)
 
 
@@ -1878,7 +1846,7 @@ def test_planted_header_option_is_refused(option):
 
 
 def test_planted_file_without_header_has_no_command():
-    with pytest.raises(AssertionError, match="no command in the header"):
+    with pytest.raises(HeaderError, match="no command in the header"):
         header_command("attrs==26.1.0 \\\n    --hash=sha256:00\n")
 
 
