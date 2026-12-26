@@ -15386,19 +15386,23 @@ def test_a_second_release_keeps_the_note_of_the_first(tmp_path, monkeypatch):
     assert changes == {1: ["released: first", "released: second"]}
 
 
-def test_a_refresh_label_that_stays_on_is_named_in_the_refusal(tmp_path, monkeypatch):
-    """The label was added, so a refused removal leaves it on the pull request."""
+@pytest.mark.parametrize("garbled", [False, True], ids=["refused", "not-json"])
+def test_a_refresh_label_that_stays_on_is_named_in_the_refusal(tmp_path, monkeypatch, garbled):
+    """The label was added, so a removal that is not confirmed is named with it."""
     merge_train = load_train(tmp_path, monkeypatch)
     methods = []
 
     def write(_url, _token, method, _body=None):
         methods.append(method)
+        if method == "DELETE" and garbled:
+            json.loads("<html>")
         if method == "DELETE":
             raise merge_train.RefusedError("HTTP 403: no")
 
     monkeypatch.setattr(merge_train, "call", write)
     env = {**CANCEL_ENV, "TRAIN_TOKEN": "t"}
-    with pytest.raises(merge_train.RefusedError, match=f"^PR 1 labelled {REFRESH}: HTTP 403: no$"):
+    reason = "DELETE .*the answer is not valid JSON: " if garbled else "HTTP 403: no$"
+    with pytest.raises(merge_train.RefusedError, match=f"^PR 1 labelled {REFRESH}: {reason}"):
         merge_train.toggle_refresh(env, pull(1, "CLEAN"))
     assert methods == ["POST", "DELETE"]
 
@@ -18935,6 +18939,21 @@ def buried_hold(count, *, labelled=TRAIN_ACTOR, drafted=TRAIN_ACTOR):
     forge = Forge(repository(held))
     forge.older_events[1] = events
     return forge
+
+
+def test_a_page_with_the_whole_history_asks_for_no_older_event(tmp_path):
+    """Only a full page can hide an older event; a short one costs no second read."""
+    rules = load_rules(tmp_path)
+    for count, wanted in ((47, []), (60, [HOLD, None])):
+        forge = buried_hold(count)
+        held = forge.reads["fleet/app"][0]["pullRequests"]["nodes"][0]
+        held["managed"]["nodes"] = [
+            event
+            for event in held["managed"]["nodes"]
+            if event["__typename"] == "LabeledEvent" and event["label"] != {"name": HOLD}
+        ]
+        assert len(held["managed"]["nodes"]) == min(count, 50)
+        assert rules.older_events_wanted(held, OWN_CONF) == wanted, count
 
 
 RECREATE_LABEL_CASE = f"{ADD_LABEL_ROUTE} [_ask_update_bot_recreate]"
@@ -22478,9 +22497,24 @@ def test_refused_pull_re_read_is_not_an_actions_refusal(tmp_path, monkeypatch):
     assert notes == {5: "cancelled 1 queued runs on the held draft"}
 
 
-@pytest.mark.parametrize("fault", ["re-read", "cancel"])
-def test_cancels_before_a_refusal_stay_in_the_report(tmp_path, fault):
-    """The run ends with the refusal, and the table still names the runs it cancelled."""
+CANCEL_ROUTE = "POST /repos/{owner}/{repo}/actions/runs/{id}/cancel"
+RE_READ_ROUTE = "GET /repos/{owner}/{repo}/pulls/{id}"
+RUN_READ_ROUTE = "GET /repos/{owner}/{repo}/actions/runs/{id}"
+QUEUED_RUN = (200, json.dumps({"id": 1, "status": "queued", "run_attempt": 1}).encode())
+CANCEL_ENDS = [
+    pytest.param(RE_READ_ROUTE, [403], "HTTP 403", id="re-read-refused"),
+    pytest.param(RE_READ_ROUTE, [(200, b"<html>")], "not valid JSON", id="re-read-html"),
+    pytest.param(RE_READ_ROUTE, [(200, b"[]")], "is not a pull request", id="re-read-list"),
+    pytest.param(RUN_READ_ROUTE, [(200, b"<html>")], "not valid JSON", id="run-html"),
+    pytest.param(RUN_READ_ROUTE, [(200, b"[]")], "is not a run", id="run-list"),
+    pytest.param(CANCEL_ROUTE, [500, 500, 500], "HTTP 500", id="cancel-refused"),
+    pytest.param(CANCEL_ROUTE, [(202, b"<html>")], "not valid JSON", id="cancel-html"),
+]
+
+
+@pytest.mark.parametrize(("route", "end", "reason"), CANCEL_ENDS)
+def test_cancels_before_a_refusal_stay_in_the_report(tmp_path, route, end, reason):
+    """The run ends with the refusal, and the table still counts the runs it cancelled."""
     held = pull(1, "BLOCKED", headRefName="renovate/dep-1", isDraft=True, labels=(SESSION,))
     forge = Forge(repository(held, session_pair()[1], rules=LINEAR))
     head = {"head_sha": held["headRefOid"], "head_branch": held["headRefName"]}
@@ -22491,14 +22525,12 @@ def test_cancels_before_a_refusal_stay_in_the_report(tmp_path, fault):
         "head": {**source, "repo": {"full_name": "fleet/app"}},
     }
     good = (200, json.dumps(listed).encode())
-    if fault == "re-read":
-        forge.rest_faults["GET /repos/{owner}/{repo}/pulls/{id}"] = [good, good, 403]
-    else:
-        done_twice = [(202, b"{}")] * 2
-        route = "POST /repos/{owner}/{repo}/actions/runs/{id}/cancel"
-        forge.rest_faults[route] = [*done_twice, 500, 500, 500]
+    before = {RE_READ_ROUTE: good, RUN_READ_ROUTE: QUEUED_RUN, CANCEL_ROUTE: (202, b"{}")}
+    forge.rest_faults[route] = [before[route]] * 2 + end
     done, summary = train(tmp_path, forge, session_authors="lusoris")
     assert done.returncode == 1, done.stdout + done.stderr
+    assert reason in done.stdout + done.stderr + summary, summary
+    assert "Traceback" not in done.stderr, done.stderr
     kept = "hold kept: not proven that the train set the label"
     row = f"| #1 | BLOCKED | {kept}; cancelled 2 queued runs on the held draft |"
     assert row in summary, summary

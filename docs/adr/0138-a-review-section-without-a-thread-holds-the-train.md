@@ -118,10 +118,11 @@ forge confirmed before that, such as a label, an arm or a disarm, stays in the n
 No later step takes it out again, in a run without a refusal either: the train
 records a confirmed write apart from its verdict on the pull request, and a new
 verdict replaces only the verdict before it. The runs that it cancelled on a
-held draft before a refusal are named too. Two label writes stand elsewhere: the
-refusal names a refresh label that could not be removed again, and the request that
-the update bot builds its branch again is the verdict itself. The row of the account
-counts the confirmed writes to a pull request, and no cancelled run. A pull request
+held draft before a refusal are counted there too. Two label writes stand elsewhere:
+the refusal names a refresh label whose removal was not confirmed, and the request
+that the update bot builds its branch again is the verdict itself. In the row of the
+account, a repository whose run ended without a refusal counts as updated when a
+write to a pull request was confirmed; a cancelled run does not count. A pull request
 that was only due to land shows that no landing was confirmed.
 
 The list can shift while the train reads it, so it can show a pull request on two
