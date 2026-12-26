@@ -4538,7 +4538,7 @@ def test_queued_dependency_evaluates_release_evidence_before_queue_verdict(
     assert decision == (reason or "in the merge queue")
     writes = []
     monkeypatch.setattr(train_mod, "graphql", lambda *args: writes.append(args))
-    train_mod.disarm_red_scanning({}, [(update, decision)], {}, conf)
+    train_mod.disarm_red_scanning({}, [(update, decision)], train_mod.Notes(), conf)
     assert writes == ([({}, train_mod.DEQUEUE, {"id": update["id"]})] if reason else [])
 
 
@@ -4589,7 +4589,7 @@ def test_release_age_keeps_a_dependency_head_under_direct_train_control(tmp_path
     monkeypatch.setattr(
         train_mod, "graphql", confirms(train_mod, lambda *args: mutations.append(args))
     )
-    train_mod.disarm_red_scanning({}, [(update, reason)], {}, conf)
+    train_mod.disarm_red_scanning({}, [(update, reason)], train_mod.Notes(), conf)
     assert mutations == [({}, train_mod.DISARM, {"id": update["id"]})]
     assert not rules.in_flight(update, reason)
 
@@ -4635,7 +4635,7 @@ def test_disarmed_pull_reads_as_unarmed_in_the_same_sweep(
     branch = "renovate/crates" if conf_extra else "feat/change-1"
     held = pull(1, "CLEAN", labels=labels, headRefName=branch, autoMergeRequest={"enabledAt": OLD})
     conf = {"hold": set(), "dependency": ("renovate/",), "security": set(), **conf_extra}
-    mutations, notes = [], {}
+    mutations, notes = [], train_mod.Notes()
     monkeypatch.setattr(
         train_mod, "graphql", confirms(train_mod, lambda *args: mutations.append(args))
     )
@@ -4703,7 +4703,7 @@ def test_behind_pull_request_is_armed_and_updated(tmp_path):
     done, summary = train(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == [armed(1), updated(1)]
-    assert "| #1 | BEHIND | armed, updated from the default branch |" in summary
+    assert "| #1 | BEHIND | armed; updated from the default branch |" in summary
 
 
 def test_behind_with_incomplete_labels_is_not_armed_or_updated(tmp_path):
@@ -4847,7 +4847,7 @@ def test_conflict_moves_to_the_next_pull_request(tmp_path):
     done, summary = train(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == [armed(1), updated(1), armed(2), updated(2)]
-    assert "| #1 | BEHIND | armed, conflicts with the default branch |" in summary
+    assert "| #1 | BEHIND | armed; conflicts with the default branch |" in summary
 
 
 def test_no_new_commits_is_no_error(tmp_path):
@@ -4856,7 +4856,7 @@ def test_no_new_commits_is_no_error(tmp_path):
     done, summary = train(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == [armed(1), updated(1)]
-    assert "| #1 | BEHIND | armed, already up to date with the default branch |" in summary
+    assert "| #1 | BEHIND | armed; already up to date with the default branch |" in summary
     assert "updated from" not in summary, summary
 
 
@@ -10139,7 +10139,7 @@ def test_superseded_cancelled_runs_leave_the_pull_request_behind(tmp_path):
     done, summary = train(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == [armed(1), updated(1)]
-    assert "| #1 | BEHIND | armed, updated from the default branch |" in summary
+    assert "| #1 | BEHIND | armed; updated from the default branch |" in summary
 
 
 def test_with_every_suite_judged_the_superseded_runs_hold_it_red(tmp_path):
@@ -11260,11 +11260,14 @@ def test_session_and_security_hold_additions_draft_only_once(tmp_path):
 def test_session_and_security_hold_release_ready_only_once(tmp_path):
     update = train_held(pull(1, "BLOCKED", isDraft=True, labels=(HOLD, SESSION)))
     forge = Forge(repository(update))
-    done, _ = train(tmp_path, forge, session_authors="lusoris")
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == [("unlabel", 1, HOLD), ("ready", "PR_1"), ("unlabel", 1, SESSION)], (
         forge.writes
     )
+    # Both labels went in one run, so the note names both releases.
+    released = "released from the security hold; released from the session hold: "
+    assert f"| #1 | BLOCKED | {released}" in summary, summary
 
 
 @pytest.mark.parametrize("raw", ["0", "49", "x", "1.5", "-1", ""])
@@ -11440,7 +11443,8 @@ def test_retitled_armed_pull_request_is_re_armed_with_new_headline(tmp_path):
         )
     ]
     assert "### fleet/app: re-armed #1" in summary, summary
-    assert "| #1 | BLOCKED | re-armed: title changed after arming |" in summary, summary
+    steps = "disarmed: title changed after arming; re-armed: title changed after arming"
+    assert f"| #1 | BLOCKED | {steps} |" in summary, summary
 
 
 def test_unsigned_bot_retitled_armed_pull_request_is_disarmed_and_skipped(tmp_path):
@@ -11460,8 +11464,8 @@ def test_unsigned_bot_retitled_armed_pull_request_is_disarmed_and_skipped(tmp_pa
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == [disarmed(1)], forge.writes
     assert (
-        "| #1 | BLOCKED | skipped: bot pull request without Signed-off-by, its producer signs it |"
-        in summary
+        "| #1 | BLOCKED | disarmed: title changed after arming; "
+        "skipped: bot pull request without Signed-off-by, its producer signs it |" in summary
     )
     assert "### fleet/app: disarmed #1: its commits carry no Signed-off-by" in summary
     assert "- fleet/app #1" in summary.splitlines()
@@ -14461,7 +14465,7 @@ def test_re_arm_drifted_keeps_red_scan_guard_for_an_armed_pull(tmp_path, monkeyp
     )
     conf = {"hold": set(), "dependency": (), "security": set(), "method": "SQUASH"}
     monkeypatch.setattr(train_mod, "graphql", lambda *args: pytest.fail(f"write {args[1][:40]}"))
-    notes = {}
+    notes = train_mod.Notes()
     assert (
         train_mod.re_arm_drifted({}, conf, [(retitled, "merge state BLOCKED")], {}, notes) is None
     )
@@ -14889,7 +14893,7 @@ def test_no_clean_pull_request_loses_auto_merge_unread(tmp_path):
 
 def _read_phase(merge_train, monkeypatch, *, clock=None, refuse=(), held=(1, 2, 3)):
     """One read phase over three armed pull requests: the calls in order, pulls and notes."""
-    events, notes = [], {}
+    events, notes = [], merge_train.Notes()
     rows = [
         (pull(n, "BLOCKED", author={"login": "person"}, autoMergeRequest={"enabledAt": OLD}), "x")
         for n in (1, 2, 3)
@@ -15216,11 +15220,95 @@ def test_a_refused_re_arm_reads_as_disarmed(tmp_path):
 def test_a_hold_note_keeps_a_confirmed_disarm(tmp_path, monkeypatch):
     """The hold replaces the verdict, but not the note of an earlier write."""
     merge_train = load_train(tmp_path, monkeypatch)
-    changes = {n: [f"labelled {HOLD}"] for n in (1, 2, 3)}
-    notes = {1: "disarmed: red", 2: "dequeued: red", 3: "land"}
-    merge_train.note_hold_changes(types.SimpleNamespace(changes=changes), notes)
     held = f"labelled {HOLD}"
+    notes = merge_train.Notes({1: "land", 2: "land", 3: "land"})
+    notes.wrote(1, "disarmed: red")
+    notes.wrote(2, "dequeued: red")
+    changes = {n: [held] for n in (1, 2, 3)}
+    merge_train.note_hold_changes(types.SimpleNamespace(changes=changes), notes)
     assert notes == {1: f"disarmed: red; {held}", 2: f"dequeued: red; {held}", 3: held}
+
+
+@pytest.mark.parametrize(
+    ("answer", "tail", "code"),
+    [
+        (None, "updated from the default branch", 0),
+        ((422, NO_NEW), "already up to date with the default branch", 0),
+        ((422, f"{CONFLICT}."), "conflicts with the default branch", 0),
+        ((403, "Resource not accessible by integration"), "behind", 1),
+    ],
+    ids=["updated", "no-new-commits", "conflict", "refused"],
+)
+@pytest.mark.parametrize(
+    ("armed_before", "setting", "step"),
+    [
+        (True, {"required_status": "lanes/booked"}, "disarmed"),
+        (False, {}, "armed"),
+    ],
+    ids=["disarm", "arm"],
+)
+def test_the_write_before_an_update_stays_in_the_report(
+    tmp_path, answer, tail, code, armed_before, setting, step
+):
+    """Whatever the forge answers to the update, the report names the write before it."""
+    fields = {"author": {"login": "person"}, "status": ctx("lanes/booked", "SUCCESS")}
+    if armed_before:
+        fields["autoMergeRequest"] = {"enabledAt": OLD}
+    forge = Forge(repository(pull(1, "BEHIND", **fields), rules=()))
+    if answer:
+        forge.update_answers[1] = answer
+    done, summary = train(tmp_path, forge, **setting)
+    assert done.returncode == code, done.stdout + done.stderr
+    assert forge.writes[0] == (disarmed(1) if armed_before else armed(1)), forge.writes
+    note = re.search(r"\| #1 \| BEHIND \| (.*) \|", summary)[1]
+    assert note.startswith(step), summary
+    if not code:
+        assert note == f"{step}; {tail}", summary
+        # A disarm or an arm is a change, so the account row counts it with or without the update.
+        assert "| fleet | 1 | 0 | 1 | 0 |" in summary, summary
+
+
+def test_two_confirmed_writes_are_both_in_the_report(tmp_path):
+    """The train takes a queued entry out and ends its auto-merge; the note names both."""
+    entry = pull(
+        1,
+        "BLOCKED",
+        author={"login": "person"},
+        autoMergeRequest={"enabledAt": OLD},
+        isInMergeQueue=True,
+        status=ctx("lanes/booked", "FAILURE"),
+        suites=["SUCCESS", suite(1001, "FAILURE", 10, None, "github-code-scanning")],
+    )
+    forge = Forge(repository(entry))
+    done, summary = train(tmp_path, forge, required_status="lanes/booked")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes[-1] == disarmed(1), forge.writes
+    note = re.search(r"\| #1 \| BLOCKED \| (.*) \|", summary)[1]
+    assert re.fullmatch(r"dequeued: status lanes/booked .*; disarmed: .*", note), summary
+
+
+def test_no_later_note_takes_a_confirmed_write_out(tmp_path, monkeypatch):
+    """A plain assignment replaces the verdict; a write and an added note stay before it."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    notes = merge_train.Notes({1: "behind"})
+    assert (notes[1], notes.verdict(1), notes.changed(1)) == ("behind", "behind", False)
+    notes.wrote(1, "disarmed: red")
+    assert (notes[1], notes.verdict(1), notes.changed(1)) == ("disarmed: red", "", True)
+    notes[1] = "first"
+    notes[1] = "second"
+    assert notes[1] == "disarmed: red; second"
+    notes.add(1, "cancelled 2 runs")
+    notes[1] = "third"
+    assert notes[1] == "disarmed: red; second; cancelled 2 runs; third"
+    notes.update({1: "fourth", 2: "behind"})
+    assert notes[1] == "disarmed: red; second; cancelled 2 runs; fourth"
+    notes.add(2, "cancelled 1 run")
+    notes.add(3, "cancelled 3 runs")
+    assert (notes[2], notes[3]) == ("behind; cancelled 1 run", "cancelled 3 runs")
+    assert not notes.changed(2)
+    assert not notes.changed(3)
+    with pytest.raises(KeyError):
+        notes[4]
 
 
 def test_a_held_update_that_was_disarmed_first_counts_as_updated(tmp_path):
@@ -15245,17 +15333,26 @@ def test_a_held_update_that_was_disarmed_first_counts_as_updated(tmp_path):
         ("refreshed", True),
         ("held as a draft", True),
         ("released", True),
-        ("behind; held as a draft: security update #2 is open", True),
-        ("behind; generated files committed", True),
+        ("labelled hold; held as a draft: security update #2 is open", True),
+        ("generated files committed", True),
         ("already up to date with the default branch", False),
         ("conflicts with the default branch", False),
         ("not armed: held", False),
     ],
 )
-def test_every_part_of_a_note_counts_as_a_change(tmp_path, monkeypatch, note, moved):
-    """A note can hold several steps, and the change need not be the first of them."""
+def test_every_part_of_a_step_counts_as_a_change(tmp_path, monkeypatch, note, moved):
+    """A step can hold several parts, and the change need not be the first of them."""
     merge_train = load_train(tmp_path, monkeypatch)
-    assert merge_train.moved_something({1: "behind", 2: note}) is moved
+    notes = merge_train.Notes({1: "behind"})
+    notes.wrote(2, note)
+    notes[2] = "conflicts with the default branch"
+    assert merge_train.moved_something(notes) is moved
+
+
+def test_a_verdict_is_no_change_whatever_it_says(tmp_path, monkeypatch):
+    """Only what the forge confirmed counts, not a wait whose text begins like a write."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    assert not merge_train.moved_something(merge_train.Notes({1: "held for retry", 2: "queued"}))
 
 
 def test_a_second_release_keeps_the_note_of_the_first(tmp_path, monkeypatch):
@@ -15617,7 +15714,7 @@ def test_a_draft_made_in_this_run_keeps_time_for_its_cancels(tmp_path, monkeypat
         "sweep_started": 5100.0 - merge_train.SWEEP_SECONDS,
         "actions_write": right,
     }
-    notes = {1: "land", 2: "merge state BLOCKED", 3: "land"}
+    notes = merge_train.Notes({1: "land", 2: "merge state BLOCKED", 3: "land"})
     held, refused = merge_train.apply_holds(CANCEL_ENV, conf, rows, notes, plan, live=True)
     assert (drafted, refused) == ([2], [])
     late = "review body: not read: the time to read reviews in this run was over"
@@ -15823,7 +15920,7 @@ def test_a_slow_answer_leaves_auto_merge_on_and_ends_the_reads(tmp_path, monkeyp
     armed = {"enabledAt": OLD}
     picks = [pull(n, "CLEAN", author=APP_AUTHOR, autoMergeRequest=armed) for n in (1, 2)]
     conf = {"sweep_started": clock.now + 10 - merge_train.SWEEP_SECONDS}
-    notes, refused = {}, []
+    notes, refused = merge_train.Notes(), []
     assert merge_train.read_review_holds(env, conf, picks, notes, refused) == {}
     assert (notes, refused) == ({}, [])
     assert opened.count("graphql") == 1
@@ -15882,7 +15979,7 @@ def test_a_refusal_with_a_late_text_is_still_a_hold(tmp_path, monkeypatch, code,
         pull(number, "CLEAN", author=APP_AUTHOR, autoMergeRequest={"enabledAt": OLD})
         for number in (1, 2)
     ]
-    writes, notes = [], {}
+    writes, notes = [], merge_train.Notes()
     monkeypatch.setattr(merge_train, "disarm", lambda _env, listed: writes.append(listed["number"]))
     conf = {"sweep_started": clock.now + 2 - merge_train.SWEEP_SECONDS}
     holds = merge_train.read_review_holds(env, conf, picks, notes, [])
@@ -15914,7 +16011,7 @@ def test_a_complete_refusal_in_an_answer_is_a_hold_at_any_time(tmp_path, monkeyp
     merge_train = load_train(tmp_path, monkeypatch)
     clock, opened, env = _slow_reviews(merge_train, monkeypatch, refuse=answer, takes=3)
     armed = pull(1, "CLEAN", author=APP_AUTHOR, autoMergeRequest={"enabledAt": OLD})
-    writes, notes = [], {}
+    writes, notes = [], merge_train.Notes()
     monkeypatch.setattr(merge_train, "disarm", lambda _env, listed: writes.append(listed["number"]))
     conf = {"sweep_started": clock.now + left - merge_train.SWEEP_SECONDS}
     holds = merge_train.read_review_holds(env, conf, [armed], notes, [])
@@ -16247,7 +16344,7 @@ def test_a_read_without_time_to_repeat_ends_the_reads(tmp_path, monkeypatch):
     clock, opened, env = _slow_reviews(merge_train, monkeypatch, refuse=502)
     conf = {"sweep_started": clock.now + 4 - merge_train.SWEEP_SECONDS}
     picks = [pull(number, "CLEAN", author=APP_AUTHOR) for number in (1, 2)]
-    assert merge_train.read_review_holds(env, conf, picks, {}, []) == {}
+    assert merge_train.read_review_holds(env, conf, picks, merge_train.Notes(), []) == {}
     assert opened == ["graphql"]
     assert clock.now == 5000.0
 
@@ -17183,7 +17280,7 @@ def test_required_status_set_behind_pull_updated_without_arming(tmp_path):
         ("arm", "PR_1", f"{1:040x}", "SQUASH"),
         updated(1),
     ]
-    assert "armed, updated from the default branch" in summary_unset
+    assert "armed; updated from the default branch" in summary_unset
 
 
 @pytest.mark.parametrize("auto_merge", [True, False], ids=["auto-merge-on", "auto-merge-off"])
@@ -17202,7 +17299,7 @@ def test_required_status_set_armed_behind_pull_disarmed_before_update(tmp_path, 
     done, summary = train(tmp_path, forge, required_status="lanes/booked")
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == [disarmed(1), updated(1)], forge.writes
-    assert "| #1 | BEHIND | disarmed, updated from the default branch |" in summary, summary
+    assert "| #1 | BEHIND | disarmed; updated from the default branch |" in summary, summary
 
     forge_unset = Forge(repository(pull(1, "BEHIND", **fields), rules=(), auto_merge=auto_merge))
     done_unset, summary_unset = train(tmp_path, forge_unset)
@@ -20841,7 +20938,7 @@ def test_adr92_review_bots_disarms_before_update(tmp_path):
     done, summary = train(tmp_path, forge, review_bots="CodeRabbitAI[bot]")
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == [disarmed(1), updated(1)]
-    assert "| #1 | BEHIND | disarmed, updated from the default branch |" in summary
+    assert "| #1 | BEHIND | disarmed; updated from the default branch |" in summary
 
 
 def test_adr92_review_bots_drifted_not_re_armed(tmp_path):
@@ -21803,7 +21900,7 @@ def test_held_draft_cancel_fails_closed_without_the_write_setting(
     mod = load_train(tmp_path, monkeypatch)
     calls = []
     monkeypatch.setattr(mod, "call", fake_cancel_call(calls))
-    notes = {}
+    notes = mod.Notes()
     mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, conf)
     assert [call for call in calls if call[0] == "POST"] == [("POST", "cancel")] * cancels
     expected = "cancelled 1 queued runs on the held draft" if cancels else mod.NO_CANCEL_RIGHT
@@ -21933,7 +22030,7 @@ def test_held_draft_cancel_stops_when_the_sweep_budget_is_spent(
     checks = iter([False] * spent_after + [True] * 20)
     monkeypatch.setattr(mod, "call", fake_cancel_call(calls))
     monkeypatch.setattr(mod, "over_budget", lambda started: next(checks))
-    notes = {}
+    notes = mod.Notes()
     conf = {**CANCEL_CONF, "sweep_started": 0.0}
     mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, conf)
     assert [call[1] for call in calls] == sent
@@ -22119,7 +22216,7 @@ def test_run_gone_before_its_re_read_is_skipped_and_the_next_cancelled(tmp_path,
         ("GET", "actions/runs/78"): {"id": 78, "status": "queued", "run_attempt": 1},
     }
     monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
-    notes = {}
+    notes = mod.Notes()
     mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, CANCEL_CONF)
     assert [call for call in calls if call[0] == "POST"] == [("POST", "actions/runs/78/cancel")]
     assert notes == {5: "cancelled 1 queued runs on the held draft (1 started or ended first)"}
@@ -22136,7 +22233,7 @@ def test_pull_readied_between_cancels_keeps_the_rest_of_its_runs(tmp_path, monke
         ("GET", "actions/runs/78"): {"id": 78, "status": "queued", "run_attempt": 1},
     }
     monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
-    notes = {}
+    notes = mod.Notes()
     mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, CANCEL_CONF)
     assert [call for call in calls if call[0] == "POST"] == [("POST", "actions/runs/77/cancel")]
     assert notes == {5: f"cancelled 1 queued runs on the held draft; {mod.NOT_HELD_NOTE}"}
@@ -22149,7 +22246,7 @@ def test_pull_gone_at_the_re_read_keeps_its_runs_without_a_refusal(tmp_path, mon
     gone = mod.RefusedError("GET fixture/repos/fleet/app/pulls/5: HTTP 404 Not Found")
     answers = {("GET", "actions/runs"): two_queued_runs(), ("GET", "pulls/5"): gone}
     monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
-    notes = {}
+    notes = mod.Notes()
     mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, CANCEL_CONF)
     assert [call for call in calls if call[0] == "POST"] == []
     assert notes == {5: mod.NOT_HELD_NOTE}
@@ -22313,7 +22410,7 @@ def test_without_dependency_branches_no_held_draft_is_swept(tmp_path, monkeypatc
     mod = load_train(tmp_path, monkeypatch)
     calls = []
     monkeypatch.setattr(mod, "call", fake_cancel_call(calls))
-    notes = {}
+    notes = mod.Notes()
     mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, {"actions_write": True})
     assert [call for call in calls if call[0] == "POST"] == []
     assert notes == {5: mod.NOT_HELD_NOTE}
@@ -22331,7 +22428,7 @@ def test_refusal_after_a_cancel_keeps_the_count_on_its_head(tmp_path, monkeypatc
         ("GET", "actions/runs/78"): refused,
     }
     monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
-    notes = {}
+    notes = mod.Notes()
     mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, CANCEL_CONF)
     assert [call for call in calls if call[0] == "POST"] == [("POST", "actions/runs/77/cancel")]
     assert notes == {
@@ -22351,7 +22448,7 @@ def test_refused_pull_re_read_is_not_an_actions_refusal(tmp_path, monkeypatch):
         ("GET", "actions/runs/77"): {"id": 77, "status": "queued", "run_attempt": 1},
     }
     monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
-    notes = {}
+    notes = mod.Notes()
     with pytest.raises(mod.RefusedError, match="pulls/5: HTTP 403"):
         mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, CANCEL_CONF)
     assert [call for call in calls if call[0] == "POST"] == [("POST", "actions/runs/77/cancel")]
@@ -22371,7 +22468,7 @@ def test_refused_run_list_is_noted_on_its_own_head_only(tmp_path, monkeypatch):
     }
     monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
     held = [*HELD_FIVE, {"number": 6, "headRefOid": "c" * 40, "headRefName": "b"}]
-    notes = {}
+    notes = mod.Notes()
     mod.cancel_held_draft_runs(CANCEL_ENV, held, notes, CANCEL_CONF)
     assert notes == {
         5: "cancelled 1 queued runs on the held draft",
@@ -23039,7 +23136,7 @@ def test_slow_dispatch_reads_leave_time_for_the_run_cancels(tmp_path, monkeypatc
         "ready_batch": 1,
         "dependency": ("b",),
     }
-    notes = {}
+    notes = mod.Notes()
     removals = [(held, SESSION, "released")]
     plan = mod.dependency_holds([(held, "")], [], removals)
     mod.apply_dependency_holds(CANCEL_ENV, plan, notes, conf)
