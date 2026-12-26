@@ -1692,7 +1692,8 @@ def toggle_refresh(env, pull):
     call(url, env["TRAIN_TOKEN"], "POST", {"labels": [REFRESH_LABEL]})
     name = urllib.parse.quote(REFRESH_LABEL, safe="")
     try:
-        call(f"{url}/{name}", env["TRAIN_TOKEN"], "DELETE")
+        with refuse_garbled(f"DELETE {url}/{name}"):
+            call(f"{url}/{name}", env["TRAIN_TOKEN"], "DELETE")
     except RefusedError as err:
         if "HTTP 404" not in str(err):
             add_refusal_context(err, f"PR {pull['number']} labelled {REFRESH_LABEL}")
@@ -1786,6 +1787,8 @@ def cancel_run(env, run_id, started):
         if "HTTP 404" not in str(err):
             raise
         return "skipped"
+    if not isinstance(run, dict):
+        raise RefusedError(f"GET {api}/actions/runs/{run_id}: the answer is not a run")
     if run.get("status") not in CANCEL_STATUSES or run.get("run_attempt") != 1:
         return "skipped"
     if budget_spent(started):
@@ -2091,6 +2094,8 @@ def held_draft_head(env, number, prefixes):
         if "HTTP 404" not in str(err):
             raise
         return None
+    if not isinstance(pull, dict):
+        raise RefusedError(f"GET {api}/pulls/{number}: the answer is not a pull request")
     labels = {label.get("name") for label in pull.get("labels") or []}
     if pull.get("state") != "open" or pull.get("draft") is not True or not labels & HOLD_LABELS:
         return None
@@ -2174,8 +2179,9 @@ def cancel_head_runs(env, key, numbers, notes, conf):
         counts = {"cancelled": 0, "skipped": 0}
         try:
             note, stop = cancel_pull_runs(env, key, numbers, run_ids, conf, counts)
-        except RefusedError:
-            # The forge confirmed these cancels before the refusal that ends the run.
+        except Exception:
+            # The forge confirmed these cancels. An answer that is not JSON gets here as a
+            # ValueError and turns into a refusal further out.
             add_notes(notes, numbers, cancel_note(counts, ""))
             raise
     add_notes(notes, numbers, note)
