@@ -60,13 +60,15 @@ that its configuration asks for. So it proves only that wait. It proves nothing
 to the train where `renovate.json` or the shared preset holds one of these, at
 any depth:
 
-- an `extends` entry other than the shared preset and nine built-in presets of
-  Renovate, by their full names. Each of the nine was read in Renovate 45.51.4
+- an `extends` entry other than the shared preset and ten built-in presets of
+  Renovate, by their full names. Each of the ten was read in Renovate 45.51.4
   with all it extends;
   [`tests/update_age_table.json`](../../tests/update_age_table.json) names its
-  line. Another name for the same preset, an entry with an argument and
-  `config:best-practices` are not on the list. The last one gives some updates
-  of npm no age;
+  line. One of them, `:timezone`, is taken with its argument too, a plain zone
+  name such as `:timezone(Europe/Berlin)`: it fills the field `timezone`, which
+  moves schedules and no age. Another name for the same preset, any other entry
+  with an argument and `config:best-practices` are not on the list. The last one
+  gives some updates of npm no age;
 - a `minimumReleaseAge` shorter than `min_age_days`, zero included, or in a form
   the reader does not know;
 - a `minimumReleaseAgeBehaviour` other than `timestamp-required`: Renovate then

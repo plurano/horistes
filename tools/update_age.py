@@ -62,7 +62,8 @@ SHARED = "github>plurano/horistes"
 # commit and the built-in ones of Renovate that were read with all they extend, at the line of
 # lib/config/presets/internal in 45.51.4. None sets an age or changes the status. Any other
 # entry is a gap: another name for a preset, one with an argument, which can bring in any
-# text, or config:best-practices, which gives some updates of npm no age.
+# text (save the zone of :timezone, ZONED), or config:best-practices, which gives some
+# updates of npm no age.
 PRESETS = frozenset(
     {
         SHARED,
@@ -71,12 +72,16 @@ PRESETS = frozenset(
         ":gitSignOff",  # default.preset.ts:284
         ":maintainLockFilesWeekly",  # default.preset.ts:363
         ":semanticCommits",  # default.preset.ts:524
+        ":timezone",  # default.preset.ts:689
         "docker:pinDigests",  # docker.preset.ts:36
         "helpers:disableTypesNodeMajor",  # helpers.preset.ts:4
         "helpers:pinGitHubActionDigests",  # helpers.preset.ts:118
         "helpers:pinGitHubActionDigestsToSemver",  # helpers.preset.ts:127
     }
 )
+# :timezone with its argument, which fills the timezone field and nothing else. Only a plain zone
+# name is taken: Renovate puts the text of an argument into the preset as it stands.
+ZONED = re.compile(r":timezone\([A-Za-z]+(?:/[A-Za-z0-9_+-]+){0,2}\)")
 # Settings that change an age or the status in ways this reader does not follow.
 UNJUDGED = {
     "ignorePresets",
@@ -307,7 +312,7 @@ def shorter(age, days):
 def object_gap(given, days):
     """Why one object of a configuration takes the proof from a success, or ""."""
     for name in listed(given.get("extends", [])):
-        if name not in PRESETS:
+        if (":timezone" if ZONED.fullmatch(name) else name) not in PRESETS:
             return f"the Renovate configuration extends {name}, which is not a judged preset"
     for key in sorted(UNJUDGED & given.keys()):
         return f"the Renovate configuration sets {key}, which is not judged here"
