@@ -77,7 +77,7 @@ consumer commands if passed indiscriminately.
   the name of a covered tool but is not read as a pin, are reported on standard
   error and left untouched; finding no covered pin across declared files fails
   the run. Unknown platform tokens, orphan digest lines without an immediately preceding version line,
-  and conflicting versions of the same tool within a file fail closed.
+  and pins of one tool with conflicting versions within a file fail closed.
 - Network transfers use `urllib` over HTTPS before and after redirects, send the
   bearer token strictly to `api.github.com` without forwarding it on any
   redirect, cap the bytes while hashing archives to temporary files, and retry

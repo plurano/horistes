@@ -347,13 +347,18 @@ def load_declared_paths(root: Path) -> set[str]:
     return _regenerate_module().declared_paths(root)
 
 
+def _line_count(text: str) -> int:
+    """Lines in a text; a last line without its line end counts too."""
+    return text.count("\n") + (not text.endswith("\n") and text != "")
+
+
 def split_lines(text: str) -> list[tuple[str, str]]:
     """Split text strictly on LF and CRLF without breaking on Unicode line separators."""
     if not text:
         return []
-    raw_parts = text.split("\n")
-    if len(raw_parts) > MAX_FILE_LINES:
+    if _line_count(text) > MAX_FILE_LINES:
         raise DigestError(f"file exceeds {MAX_FILE_LINES} lines")
+    raw_parts = text.split("\n")
     lines = [
         (part[:-1], "\r\n") if part.endswith("\r") else (part, "\n") for part in raw_parts[:-1]
     ]
@@ -600,7 +605,6 @@ def _is_read_digest(
 def _scan_assignment(
     rel_path: str,
     line_no: int,
-    idx: int,
     body: str,
     assign: re.Match[str],
     active: _ActiveVersion | None,
@@ -615,7 +619,7 @@ def _scan_assignment(
     covered = _covered_digest_key(name)
     if covered is not None and not _names_longer_tool(active, covered[0], name):
         pin = _record_covered_digest(
-            rel_path, line_no, idx, body, assign, covered, active, seen_versions
+            rel_path, line_no, line_no - 1, body, assign, covered, active, seen_versions
         )
         if pin is None:
             return None
@@ -649,7 +653,7 @@ def parse_file_pins(
             active = None
         else:
             active = _scan_assignment(
-                rel_path, idx + 1, idx, body, assign, active, seen_versions, pins, uncovered_notes
+                rel_path, idx + 1, body, assign, active, seen_versions, pins, uncovered_notes
             )
         if not _is_read_digest(assign, active, pins, idx):
             _note_unread_digest(rel_path, idx + 1, body, uncovered_notes)
@@ -882,7 +886,7 @@ def parse_checksum_text(
     where: str,
 ) -> str:
     """Extract the single 64-hex SHA-256 entry for asset_name from a checksum file."""
-    if text.count("\n") >= MAX_CHECKSUM_LINES:
+    if _line_count(text) > MAX_CHECKSUM_LINES:
         raise DigestError(f"{where}: {checksum_name} exceeds {MAX_CHECKSUM_LINES} lines")
     lines = split_lines(text)
     if per_asset:
@@ -1155,10 +1159,10 @@ def _collect_files(
     uncovered_notes: list[str] = []
     for rel_path in declared:
         target = root / rel_path
-        if not target.exists():
-            uncovered_notes.append(f"{rel_path}: declared file does not exist")
-            continue
         with _located(rel_path):
+            if not target.exists():
+                uncovered_notes.append(f"{rel_path}: declared file does not exist")
+                continue
             try:
                 text = target.read_bytes().decode("utf-8")
             except UnicodeDecodeError as err:

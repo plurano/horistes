@@ -460,6 +460,42 @@ def test_a_declared_file_with_too_many_lines_is_named(tmp_path, tool_digests, mo
     assert (tmp_path / "tool-versions.env").read_text() == text
 
 
+@pytest.mark.parametrize("last", ["\n", ""], ids=["ended", "open"])
+def test_a_text_of_exactly_the_line_limit_is_read(tool_digests, monkeypatch, last):
+    """A text at the limit passes and one line more fails, with or without the last line end."""
+    monkeypatch.setattr(tool_digests, "MAX_FILE_LINES", 3)
+    monkeypatch.setattr(tool_digests, "MAX_CHECKSUM_LINES", 3)
+    entry = f"{ZEROS}  a.tar.gz"
+
+    def checksum(text: str) -> str:
+        return tool_digests.parse_checksum_text(
+            text, "a.tar.gz", per_asset=False, checksum_name="sums", where="w"
+        )
+
+    assert len(tool_digests.split_lines("x\nx\nx" + last)) == 3
+    assert checksum(f"x\nx\n{entry}" + last) == ZEROS
+    monkeypatch.setattr(tool_digests, "MAX_FILE_LINES", 2)
+    with pytest.raises(tool_digests.DigestError, match="file exceeds 2 lines"):
+        tool_digests.split_lines("x\nx\nx" + last)
+    monkeypatch.setattr(tool_digests, "MAX_FILE_LINES", 9)
+    monkeypatch.setattr(tool_digests, "MAX_CHECKSUM_LINES", 2)
+    with pytest.raises(tool_digests.DigestError, match="sums exceeds 2 lines"):
+        checksum(f"x\nx\n{entry}" + last)
+
+
+def test_a_declared_file_that_cannot_be_looked_up_is_named(tmp_path, tool_digests, monkeypatch):
+    """A failure while looking for a declared file carries the name of that file."""
+    write_repo(tmp_path, ["tool-versions.env"], {"tool-versions.env": "A=1\n"})
+
+    def refuse(self, **_kwargs):
+        raise PermissionError("no access")
+
+    monkeypatch.setattr(tool_digests, "load_declared_paths", lambda _root: {"tool-versions.env"})
+    monkeypatch.setattr(tool_digests.Path, "exists", refuse)
+    with pytest.raises(tool_digests.DigestError, match=r"^tool-versions\.env: no access"):
+        tool_digests.run(tmp_path)
+
+
 def test_a_checksum_file_with_too_many_lines_names_the_pin(
     tmp_path, tool_digests, monkeypatch, capsys
 ):

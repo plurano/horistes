@@ -110,6 +110,8 @@ install the GitHub CLI (`gh`) on the runner so provenance verification can run.
 ```text
 tool-versions.env
 .github/workflows/ci.yml
+go.mod
+go.sum
 ```
 
 `.github/regenerate.json`:
