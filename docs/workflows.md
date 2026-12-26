@@ -311,6 +311,14 @@ another merge moved the pull request is a note, and the next run serves its
 new state. A failed
 release pull request step gets one second attempt after 30 seconds.
 
+### Merge queue entries
+
+A pull request in the merge queue that gets a hold label leaves the queue at the
+next sweep with the switch on. So does one whose labels the train could not read in
+full, and the train neither queues nor merges it until it can. Until that sweep the
+forge can still land the entry: remove it on the forge to stop it at once
+([ADR-0144](adr/0144-a-hold-label-takes-an-entry-out-of-the-queue.md)).
+
 ### Required commit status
 
 When `required_status` names a commit status context, the train requires that
