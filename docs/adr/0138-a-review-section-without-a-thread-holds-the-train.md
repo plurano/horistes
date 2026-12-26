@@ -76,23 +76,35 @@ of pull requests already shows the reason, and only then reads reviews. A hold
 from a review turns it off before the next review is read. What makes a held
 update a draft still runs after the reads.
 
+The forge can refuse one of these writes. The train then still tries the others,
+and it still labels the updates that wait for a security update or a session, and
+makes them drafts. A refused label also skips the draft that goes with it. After
+a first refusal, each of these two steps stops when the time given below is over.
+An answer to a write that is not usable JSON counts as a refusal too. The run in
+this repository then ends with the first refusal. It releases no draft, updates
+no branch and lands nothing.
+
 These reads end for one repository after `REVIEW_READ_SECONDS` (300), or with the
 sweep when that is earlier. The same end applies to an answer that is still
 arriving, and to the lookups of rights. Every wait for a part of an answer, from
 the status line and the headers to the last piece of the body, is at most as long
-as the time that is left. Only the start of a request, before the answer, can take
-longer. The name lookup has no limit here, and connecting to each address of the
-host, the TLS handshake and sending the request each get the time that was left at
-the start. A pull request whose read was cut, or failed with too little time left
-for a repeat, counts as not reached. Only the failures that the train repeats
-count here: a gateway error, a dropped connection, a timeout and a cut body. Every
-other refusal is a hold at any time, such as HTTP 403, an error in a complete
-GraphQL answer, or a complete answer that is not usable JSON. For an HTTP error
-the status is enough, also when the time ends inside its text. When the time ends
-in the lookup of a right, a finding that no open lookup could clear still holds
-the pull request. What was not reached is held for this run and keeps its
-auto-merge, as in a repository that the sweep did not reach. The one read just
-before a landing is separate and has no such limit.
+as the time that is left. Only the start of a request, before the answer, can
+take longer. The name lookup has no limit here, and connecting to each address of
+the host, the TLS handshake and sending the request each get the time that was
+left at the start. A pull request whose read was cut, or failed with too little
+time left for a repeat, counts as not reached. Only the failures that the train
+repeats count here: a gateway error, a dropped connection, a timeout and a cut
+body. Every other refusal is a hold at any time, such as HTTP 403, an error in a
+complete GraphQL answer, or a complete answer that is not usable JSON. A complete
+answer is also a hold when any value in it is missing, is not of the kind that
+the query asks for, or is null where a rule needs a value. The check walks the
+query itself, so it covers every field the query names. The rules skip what they
+do not know, so such a value could otherwise hide a finding. For an HTTP error
+the status line is enough, also when the time ends in the headers or the text
+after it. When the time ends in the lookup of a right, a finding that no open
+lookup could clear still holds the pull request. What was not reached is held for
+this run and keeps its auto-merge, as in a repository that the sweep did not
+reach. The one read just before a landing is separate and has no such limit.
 
 ## Consequences
 
@@ -118,7 +130,8 @@ before a landing is separate and has no such limit.
   part that overruns it no longer applies.
 - When the forge refuses to turn auto-merge off or to take an entry out of the
   queue, the train still tries the other holds the list shows and then reads the
-  reviews. Each of the two parts has the time above for itself. Then the pass over
+  reviews and makes the drafts. Each of the three parts has the time above for
+  itself. Then the pass over
   that repository ends and is reported as refused, as after every refused write: a
   train that cannot take back a permission to merge should not move the default
   branch.
@@ -174,7 +187,11 @@ before a landing is separate and has no such limit.
   `test_review_reads_of_one_repository_end_with_their_share_or_the_sweep` check
   the time limit.
 - `test_a_refused_disarm_does_not_keep_the_other_holds_from_the_forge` and
-  `test_a_refused_known_hold_does_not_stop_the_review_reads` check that a refusal
-  ends the pass only after the last hold.
+  `test_a_refused_known_hold_does_not_stop_the_review_reads` check that the holds
+  after a refusal are still tried. The tests named `still_drafts`,
+  `releases_no_held`, `other_drafts` and `drafts_after` check how such a run ends.
+- `test_a_value_of_another_kind_inside_the_answer_is_a_hold` puts wrong values into
+  the answer, and `test_every_value_the_query_asks_for_is_checked` one into each
+  field of the query.
 - `test_a_clean_mark_in_an_example_does_not_clear_a_review` checks each mark
   inside and outside a fence and a comment.
