@@ -42,6 +42,14 @@ consumer commands if passed indiscriminately.
   the tree after the last command, so a later consumer command could otherwise
   rewrite a pin that the generator had already compared with the publisher,
   and repeated passes would settle on that value.
+- The set of paths in `.github/generated-files` stays the same during a run.
+  `check_declaration` refuses the artifact otherwise. The action packages by the
+  set it read first and `tool_digests.py` reads the file again later, so a
+  command that shortened the list could hide a pin from the check and still
+  have it packaged.
+- Without POSIX process groups the action cannot stop a process that an `argv`
+  command leaves behind. `check_isolation` therefore refuses to run `argv` and
+  built-in commands together there.
 - [`actions/regenerate/action.yml`](../../actions/regenerate/action.yml) sets
   `TOOL_DIGESTS_TOKEN` from `github.token` in the generation step environment.
   `regenerate.py` strips `TOOL_DIGESTS_TOKEN` from the environment of consumer
@@ -156,6 +164,13 @@ consumer commands if passed indiscriminately.
   - Leaving the token out of the environment is no isolation. A consumer command
     runs as the same user and can read the environment of its parent process, so
     the job token needs no more than read rights.
+  - An `argv` command never runs after the correction within a pass. One that
+    verifies an archive against the old digest fails in the first pass, and a
+    higher `passes` value does not change that. One that copies the digests needs
+    at least three passes, and with fewer its output can keep the old digests
+    without an error. [`docs/actions.md`](../actions.md) states both.
+  - A process that an `argv` command moves into its own session survives the
+    process group and can still rewrite a verified pin.
 - **Neutral**:
   - Uncovered `<TOOL>_VERSION` pairs beside covered pins remain untouched and
     emit a diagnostic line on standard error.
@@ -203,5 +218,9 @@ consumer commands if passed indiscriminately.
   - `test_bad_config`
   - `test_builtin_tool_digests_accepted`
   - `test_no_consumer_command_follows_a_builtin`
+  - `test_a_changed_declaration_refuses_the_artifact`
+  - `test_a_reworded_declaration_is_still_packaged`
+  - `test_mixed_commands_need_process_groups`
+  - `test_a_failing_digest_reader_ends_the_run_in_the_first_pass`
   - `test_argv_command_does_not_see_tool_digests_token`
   - `test_git_never_sees_the_built_in_token`

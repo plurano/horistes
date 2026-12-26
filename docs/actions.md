@@ -79,10 +79,13 @@ the commands in `.github/regenerate.json`. This example runs Go module tidying.
 The action runs 1–64 commands in order from the repository root without a
 shell. Each timeout is 1–3600 seconds. On POSIX the action stops the generator's
 process group on exit or timeout, while platforms without process groups can
-stop only the direct child on timeout.
+stop only the direct child on timeout. There the action refuses a list that
+holds both `argv` and built-in commands, because a process left by an `argv`
+command could rewrite a pin after its check.
 A single pass is the default. With 2–8 passes, the whole list repeats until
 a pass leaves the files unchanged.
-Failure to settle, a deletion or an undeclared change fails the step.
+Failure to settle, a deletion or an undeclared change fails the step. So does
+a command that changes the set of paths in `.github/generated-files`.
 Because the train commits only file contents, existing outputs must keep
 their executable status from `HEAD` and new outputs must be non-executable.
 On filesystems that cannot represent executable bits, the action fails closed
@@ -136,9 +139,21 @@ go.sum
 
 Built-in commands come after every `argv` command. The last write to a pin is
 then the one that was compared with the publisher, and an `argv` command after
-a built-in is a configuration error. If an `argv` command reads the digests,
-set `passes` to 3 or more: the second pass gives it the corrected digests, and
-the third shows that nothing changes any more.
+a built-in is a configuration error. A process that an `argv` command moves
+into a session of its own is outside this rule: the action cannot stop it, so do
+not start one.
+
+In the first pass every `argv` command sees the old digests next to the new
+version. This has two results for a command that reads the digests:
+
+- A command that verifies an archive against them, such as an installer, fails
+  there and ends the run before the built-in corrects anything. More passes do
+  not help. Install such a tool in a workflow step outside `regenerate.json`, or
+  keep a digest script of your own in front of the reader.
+- A command that only copies the digests into its output needs `passes` set to 3
+  or more: the second pass gives it the corrected digests, and the third shows
+  that nothing changes any more. With one pass its output keeps the old digests,
+  and the action reports no error.
 
 #### Pin forms
 

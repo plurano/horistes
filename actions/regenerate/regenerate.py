@@ -325,15 +325,32 @@ def run_command(root: Path, cmd: Command) -> None:
         raise subprocess.CalledProcessError(code, cmd.argv)
 
 
+def check_isolation(commands: list[Command]) -> None:
+    """Refuse a mix of command kinds where a finished command can leave a writer behind."""
+    if len({cmd.builtin for cmd in commands}) > 1 and not hasattr(os, "killpg"):
+        raise RuntimeError(
+            "argv and built-in commands need POSIX process groups to run together: "
+            "a process left by an argv command could rewrite a verified pin"
+        )
+
+
+def check_declaration(root: Path, allowed: set[str]) -> None:
+    """Require the path set that a built-in command read to be the one that is packaged."""
+    if declared_paths(root) != allowed:
+        raise RefusedError(f"the paths in {DECLARED} changed during regeneration")
+
+
 def generate(
     root: Path, commands: list[Command], passes: int, allowed: set[str]
 ) -> dict[str, bytes]:
     """Run whole passes until consecutive trees agree, or run once unconditionally."""
+    check_isolation(commands)
     previous = {}
     for _ in range(passes):
         for cmd in commands:
             run_command(root, cmd)
         current = snapshot(root, allowed)
+        check_declaration(root, allowed)
         if passes == 1 or current == previous:
             return current
         previous = current

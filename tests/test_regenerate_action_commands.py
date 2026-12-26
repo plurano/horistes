@@ -216,11 +216,64 @@ def test_no_consumer_command_follows_a_builtin(tmp_path, order, refused):
         done = invoke(root, "check")
         assert done.returncode == 0, done.stderr
     else:
-        done = invoke(root)
-        assert done.returncode == 2
-        assert f"commands[{refused}] sets argv after a built-in command" in done.stderr
+        for mode in ("check", "write"):
+            done = invoke(root, mode)
+            assert done.returncode == 2
+            assert f"commands[{refused}] sets argv after a built-in command" in done.stderr
         assert not (tmp_path / "out").exists()
     assert (root / GENERATED).read_bytes() == b"old"
+
+
+@pytest.mark.parametrize("passes", [1, 3])
+@pytest.mark.parametrize("rest", ["", "tracked\nadded"], ids=["shorter", "longer"])
+def test_a_changed_declaration_refuses_the_artifact(tmp_path, passes, rest):
+    """A command that edits the declared path set cannot have its other output packaged."""
+    listed = f"{DECLARED}\n{rest}"
+    edit = command(
+        f"p.write_bytes(b'unchecked')\nPath({DECLARED!r}).write_text({listed!r}, encoding='utf-8')"
+    )
+    root = checkout(tmp_path, edit, passes=passes, declared=f"{DECLARED}\ntracked\n{GENERATED}")
+    done = invoke(root)
+    assert done.returncode == 1, done.stderr
+    assert f"the paths in {DECLARED} changed during regeneration" in done.stderr
+    assert not (tmp_path / "out").exists()
+
+
+def test_a_reworded_declaration_is_still_packaged(tmp_path):
+    """A new comment or order leaves the path set alone, so the artifact is written."""
+    listed = f"{GENERATED}\n{DECLARED} # new\n"
+    edit = command(f"Path({DECLARED!r}).write_text({listed!r}, encoding='utf-8')")
+    root = checkout(tmp_path, edit, declared=f"{DECLARED}\n{GENERATED}")
+    done = invoke(root)
+    assert done.returncode == 0, done.stderr
+    assert (tmp_path / "out/files" / DECLARED).read_text(encoding="utf-8") == listed
+
+
+@pytest.mark.parametrize(("kinds", "refused"), [("ab", True), ("aa", False), ("bb", False)])
+def test_mixed_commands_need_process_groups(tmp_path, monkeypatch, kinds, refused):
+    """Without process groups a survivor of an argv command could rewrite a verified pin."""
+    regenerate_action = _load_regenerate()
+    started = []
+    root = checkout(tmp_path)
+    monkeypatch.delattr(regenerate_action.os, "killpg", raising=False)
+    monkeypatch.setattr(regenerate_action, "run_command", lambda _root, cmd: started.append(cmd))
+    commands = [regenerate_action.Command(["tool"], 1, builtin=kind == "b") for kind in kinds]
+    if refused:
+        with pytest.raises(RuntimeError, match="need POSIX process groups"):
+            regenerate_action.generate(root, commands, 1, {GENERATED})
+        assert not started
+    else:
+        assert regenerate_action.generate(root, commands, 1, {GENERATED}) == {}
+        assert started == commands
+
+
+def test_a_failing_digest_reader_ends_the_run_in_the_first_pass(tmp_path):
+    """More passes do not help a command that refuses the old digest before the built-in."""
+    reader = command("p.write_bytes(p.read_bytes() + b'.')\nraise SystemExit(5)")
+    root = checkout(tmp_path, reader, BUILTIN, passes=8)
+    done = invoke(root)
+    assert done.returncode == 2 and "exit status 5" in done.stderr
+    assert (root / GENERATED).read_bytes() == b"old."
 
 
 def test_argv_command_does_not_see_tool_digests_token(tmp_path, monkeypatch):
