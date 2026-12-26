@@ -491,6 +491,23 @@ def repository(
     }
 
 
+def confirms(mod, record=lambda *_args: None):
+    """A stand-in for `graphql` that records a write and gives the answer of a forge that did it."""
+
+    def write(*args):
+        record(*args)
+        return {
+            mod.DEQUEUE: {"dequeuePullRequest": {"mergeQueueEntry": {"id": "MQE_1"}}},
+            mod.DISARM: {
+                "disablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": None}}
+            },
+            mod.DRAFT: {"convertPullRequestToDraft": {"pullRequest": {"isDraft": True}}},
+            mod.READY: {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": False}}},
+        }[args[1]]
+
+    return write
+
+
 # The train documents and their generated variants are checked against these tables below.
 GRAPHQL_MUTATIONS = {
     "Arm": "enablePullRequestAutoMerge",
@@ -4549,7 +4566,9 @@ def test_release_age_keeps_a_dependency_head_under_direct_train_control(tmp_path
     reason = "merge state BLOCKED"
     assert rules.in_flight(update, reason)
     mutations = []
-    monkeypatch.setattr(train_mod, "graphql", lambda *args: mutations.append(args))
+    monkeypatch.setattr(
+        train_mod, "graphql", confirms(train_mod, lambda *args: mutations.append(args))
+    )
     train_mod.disarm_red_scanning({}, [(update, reason)], {}, conf)
     assert mutations == [({}, train_mod.DISARM, {"id": update["id"]})]
     assert not rules.in_flight(update, reason)
@@ -4597,7 +4616,9 @@ def test_disarmed_pull_reads_as_unarmed_in_the_same_sweep(
     held = pull(1, "CLEAN", labels=labels, headRefName=branch, autoMergeRequest={"enabledAt": OLD})
     conf = {"hold": set(), "dependency": ("renovate/",), "security": set(), **conf_extra}
     mutations, notes = [], {}
-    monkeypatch.setattr(train_mod, "graphql", lambda *args: mutations.append(args))
+    monkeypatch.setattr(
+        train_mod, "graphql", confirms(train_mod, lambda *args: mutations.append(args))
+    )
     train_mod.disarm_red_scanning({}, [(held, "land")], notes, conf)
     assert mutations == [({}, train_mod.DISARM, {"id": held["id"]})]
     assert notes[1].startswith("disarmed: ")
@@ -14814,7 +14835,7 @@ def _read_phase(merge_train, monkeypatch, *, clock=None, refuse=(), held=(1, 2, 
             raise merge_train.RefusedError(f"refused {number}")
 
     monkeypatch.setattr(merge_train, "read_review_hold", read)
-    monkeypatch.setattr(merge_train, "graphql", write)
+    monkeypatch.setattr(merge_train, "graphql", confirms(merge_train, write))
     if clock:
         monkeypatch.setattr(merge_train, "over_budget", lambda _started: next(clock))
     conf = {"dependency": ("renovate/",), "security": frozenset({"security"}), "hold": {"hold"}}
@@ -14988,6 +15009,54 @@ def test_a_refused_review_hold_still_cancels_the_runs_of_held_drafts(tmp_path, f
     assert "graphql Disarm" in summary, summary
 
 
+STILL_A_DRAFT = json.dumps(
+    {"data": {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": True}}}}
+).encode()
+
+
+@pytest.mark.parametrize(
+    ("fault", "text"),
+    [
+        pytest.param(DENIED, "graphql Ready", id="refused"),
+        pytest.param((200, STILL_A_DRAFT), "did not report it ready for review", id="still-draft"),
+        pytest.param((200, b"<html>"), "graphql Ready: the answer is not valid JSON", id="html"),
+    ],
+)
+def test_a_refused_release_still_cancels_the_runs_of_held_drafts(tmp_path, fault, text):
+    """The first refused release ends the releases, not the cancel step; the run then fails."""
+    held = [
+        pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        for n in (1, 2, 3)
+    ]
+    person = {"login": "person", "__typename": "User"}
+    forge = Forge(repository(*held, pull(4, "CLEAN", author=person), rules=LINEAR))
+    # A waiting run leaves the ready batch free, so only the refusal keeps the drafts held.
+    forge.runs = [
+        {"id": 200 + row["number"], "head_sha": row["headRefOid"]}
+        | {"head_branch": row["headRefName"], "status": "waiting"}
+        for row in held
+    ]
+    done_ready = {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": False}}}
+    forge.rest_faults["Ready"] = [(200, json.dumps({"data": done_ready}).encode()), fault]
+    done, summary = train(tmp_path, forge, session_authors="lusoris", ready_batch="3")
+    assert done.returncode == 1, done.stdout + done.stderr
+    # 1 was released before the refusal; 2 and 3 keep their label and stay drafts.
+    assert forge.writes == [("unlabel", 1, SESSION), ("cancel", 202), ("cancel", 203)], forge.writes
+    assert text in summary, summary
+
+
+@pytest.mark.parametrize("name", ["disarm", "draft", "mark_ready", "dequeue"])
+def test_an_unreadable_answer_to_a_write_is_a_refusal(tmp_path, monkeypatch, name):
+    """Such an answer refuses one repository; it must not end the sweep of all of them."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(merge_train, "graphql", lambda *_args: json.loads("<html>"))
+    listed = pull(1, "CLEAN", autoMergeRequest={"enabledAt": OLD}, isInMergeQueue=True)
+    before = json.dumps(listed)
+    with pytest.raises(merge_train.RefusedError, match="the answer is not valid JSON"):
+        getattr(merge_train, name)({}, listed)
+    assert json.dumps(listed) == before
+
+
 def test_a_refusal_in_the_cancel_step_does_not_hide_the_first(tmp_path, monkeypatch):
     """The report names the write that left a held pull request armed."""
     merge_train = load_train(tmp_path, monkeypatch)
@@ -15053,6 +15122,76 @@ def test_a_draft_the_forge_does_not_confirm_is_read_and_refused(tmp_path, answer
     assert forge.writes == [("label", 1, HOLD), ("disarm", "PR_1")], forge.writes
     assert "#1: the forge did not report it a draft" in summary, summary
     assert "held as a draft" not in summary, summary
+
+
+GONE = object()
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        pytest.param({"disarm": {"enabledAt": OLD}, "dequeue": None, "mark_ready": True}, id="no"),
+        pytest.param({"disarm": GONE, "dequeue": GONE, "mark_ready": GONE}, id="state-missing"),
+        pytest.param({"disarm": "", "dequeue": 7, "mark_ready": None}, id="other-value"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("name", "path", "text"),
+    [
+        (
+            "disarm",
+            ("disablePullRequestAutoMerge", "pullRequest", "autoMergeRequest"),
+            "auto-merge off",
+        ),
+        ("dequeue", ("dequeuePullRequest", "mergeQueueEntry", "id"), "its queue entry removed"),
+        (
+            "mark_ready",
+            ("markPullRequestReadyForReview", "pullRequest", "isDraft"),
+            "it ready for review",
+        ),
+    ],
+)
+def test_a_write_the_forge_does_not_confirm_is_refused(
+    tmp_path, monkeypatch, name, path, text, bad
+):
+    """No answer that leaves the state open lets the train go on as if the write had worked."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    whole = {} if bad[name] is GONE else {path[2]: bad[name]}
+    answers = [{path[0]: {path[1]: whole}}, {path[0]: {path[1]: None}}, {path[0]: None}, {}, None]
+    for answer in answers:
+        monkeypatch.setattr(merge_train, "graphql", lambda *_, answer=answer: answer)
+        listed = pull(1, "CLEAN", autoMergeRequest={"enabledAt": OLD}, isInMergeQueue=True)
+        before = json.dumps(listed)
+        with pytest.raises(
+            merge_train.RefusedError, match=f"^#1: the forge did not report {text}$"
+        ):
+            getattr(merge_train, name)({}, listed)
+        assert json.dumps(listed) == before, answer
+
+
+def test_a_write_the_forge_confirms_changes_the_listed_state(tmp_path, monkeypatch):
+    """The other direction: the answers of a forge that did the write are accepted."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(merge_train, "graphql", confirms(merge_train))
+    listed = pull(1, "CLEAN", autoMergeRequest={"enabledAt": OLD}, isInMergeQueue=True)
+    for write in (merge_train.disarm, merge_train.dequeue, merge_train.mark_ready):
+        write({}, listed)
+    assert (listed["autoMergeRequest"], listed["isInMergeQueue"]) == (None, False)
+
+
+def test_a_disarm_the_forge_does_not_confirm_fails_the_run_and_lands_nothing(tmp_path):
+    """The hold is not in place, so the run goes red and nothing lands in it."""
+    person = {"login": "person", "__typename": "User"}
+    armed = pull(1, "BLOCKED", author=person, autoMergeRequest={"enabledAt": OLD})
+    forge = Forge(repository(armed, pull(4, "CLEAN", author=person), rules=LINEAR))
+    forge.review_details[1] = a_review_finding()
+    still = {"pullRequest": {"autoMergeRequest": {"enabledAt": OLD}}}
+    answer = json.dumps({"data": {"disablePullRequestAutoMerge": still}}).encode()
+    forge.rest_faults["Disarm"] = [(200, answer)]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.writes == [], forge.writes
+    assert "#1: the forge did not report auto-merge off" in summary, summary
 
 
 def test_an_update_the_list_calls_a_draft_is_still_read(tmp_path, monkeypatch):
@@ -15733,7 +15872,9 @@ def test_a_known_hold_leaves_auto_merge_before_any_review_is_read(tmp_path, monk
         return "review body: finding"
 
     monkeypatch.setattr(merge_train, "read_review_hold", read)
-    monkeypatch.setattr(merge_train, "graphql", lambda _env, _q, v: events.append(v["id"]))
+    monkeypatch.setattr(
+        merge_train, "graphql", confirms(merge_train, lambda _env, _q, v: events.append(v["id"]))
+    )
     armed = {"enabledAt": OLD}
     first = pull(1, "BLOCKED", author={"login": "person"}, autoMergeRequest=armed)
     held = pull(2, "BLOCKED", author={"login": "person"}, autoMergeRequest=armed, labels=["hold"])
@@ -15764,7 +15905,9 @@ def test_updates_are_drafts_before_any_review_is_read(tmp_path, monkeypatch):
         raise StopError
 
     monkeypatch.setattr(merge_train, "read_review_hold", read)
-    monkeypatch.setattr(merge_train, "graphql", lambda _env, _q, v: events.append(v["id"]))
+    monkeypatch.setattr(
+        merge_train, "graphql", confirms(merge_train, lambda _env, _q, v: events.append(v["id"]))
+    )
     monkeypatch.setattr(merge_train, "call", lambda url, *_args: events.append(url.split("/")[-2]))
     reasons = {1: "x", 2: "land", 3: "merge state BLOCKED"}
     monkeypatch.setattr(merge_train, "verdict", lambda listed, *_args: reasons[listed["number"]])
@@ -21370,7 +21513,8 @@ def test_release_waits_when_the_sweep_budget_is_spent(tmp_path, monkeypatch, spe
     mod = load_train(tmp_path, monkeypatch)
     calls = []
     monkeypatch.setattr(mod, "call", fake_cancel_call(calls))
-    monkeypatch.setattr(mod, "graphql", lambda *args: calls.append(("READY", args[2]["id"])))
+    ready = confirms(mod, lambda *args: calls.append(("READY", args[2]["id"])))
+    monkeypatch.setattr(mod, "graphql", ready)
     monkeypatch.setattr(mod, "over_budget", lambda started: spent)
     drafts = {5}
     changes = {}
@@ -21509,7 +21653,8 @@ def test_release_waits_when_the_budget_runs_out_after_the_queue_read(tmp_path, m
     calls = []
     checks = iter([False, False, True])
     monkeypatch.setattr(mod, "call", fake_cancel_call(calls))
-    monkeypatch.setattr(mod, "graphql", lambda *args: calls.append(("READY", args[2]["id"])))
+    ready = confirms(mod, lambda *args: calls.append(("READY", args[2]["id"])))
+    monkeypatch.setattr(mod, "graphql", ready)
     monkeypatch.setattr(mod, "over_budget", lambda started: next(checks))
     drafts = {5, 6}
     changes = {}
@@ -22114,7 +22259,7 @@ def test_jobs_are_read_release_by_release(tmp_path, monkeypatch):
     runs = [stale_run(n) for n in (601, 602, 603)]
     order = []
     monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": runs})
-    monkeypatch.setattr(mod, "graphql", lambda *args: order.append(args[2]["id"]))
+    monkeypatch.setattr(mod, "graphql", confirms(mod, lambda *args: order.append(args[2]["id"])))
     monkeypatch.setattr(mod, "call", lambda *_: None)
 
     def page(_env, run_id, _deadline):
@@ -22141,7 +22286,7 @@ def test_budget_spent_on_jobs_reads_keeps_the_release_with_a_free_slot(tmp_path,
     monkeypatch.setattr(mod, "budget_spent", lambda _started: next(spent, True))
     monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": runs})
     monkeypatch.setattr(mod, "read_job_page", lambda *_: pytest.fail("jobs read past the budget"))
-    monkeypatch.setattr(mod, "graphql", lambda *_: None)
+    monkeypatch.setattr(mod, "graphql", confirms(mod))
     monkeypatch.setattr(mod, "call", lambda *_: None)
     changes, drafts = release_drafts(mod, (5, 6), {"ready_batch": 4, "sweep_started": 0.0})
     assert changes == {5: ["released"], 6: [mod.RELEASE_BUDGET_NOTE]}
@@ -22473,7 +22618,7 @@ def test_partial_release_refusal_names_the_completed_ready(tmp_path, monkeypatch
     """A refused label deletion reports the READY that the release already completed."""
     mod = load_train(tmp_path, monkeypatch)
     monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": []})
-    monkeypatch.setattr(mod, "graphql", lambda *_: None)
+    monkeypatch.setattr(mod, "graphql", confirms(mod))
 
     def refuse(*_args):
         raise mod.RefusedError("HTTP 403")

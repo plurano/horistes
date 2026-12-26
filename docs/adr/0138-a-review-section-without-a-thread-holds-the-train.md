@@ -88,18 +88,28 @@ releases none, as [ADR-0065](0065-the-train-yields-to-a-lander-lease.md) says. A
 hold from a review takes the pull request out of the queue and turns auto-merge
 off before the next review is read. A held update is released only after all reads.
 
-The forge can refuse one of these writes. The train then still tries the others. A
-refused label also skips the draft that goes with it. An answer that does not say
-that the update is a draft now counts as a refusal, and that update is read like
-any other. After a first refusal, the
-writes for what the list shows stop when the time given below is over, and so do
-the drafts. Each of these two steps has that time for itself. An answer to a write
-that is not usable JSON counts as a refusal too. The run in this repository then
-still cancels the runs on held drafts that have not started, as
+The train checks what the forge answers when it makes a draft, turns auto-merge
+off, takes an entry out of the queue or marks a held update ready again. An answer
+that does not report that new state counts as a refusal, and so does an answer to
+one of these four writes that is not usable JSON.
+
+When the forge refuses one of the writes that hold a pull request, the train still
+tries the others. A refused label also skips the draft that goes with it. An update
+whose draft is refused in this way is read like any other. After a first refusal,
+the writes for what the list shows stop when the time given below is over, and so
+do the drafts. Each of these two steps has that time for itself. After such a
+refusal the train releases no draft.
+
+The releases come after all holds, one after the other, and the first refusal ends
+them. A draft that was released before it stays released. The drafts after it keep
+their hold.
+
+After a refusal in either step, the run in this repository still cancels the runs
+on held drafts that have not started, as
 [ADR-0106](0106-the-train-cancels-queued-runs-on-a-held-draft.md) says, because
 that step ends no hold and moves no branch. This includes a draft whose hold would
 have ended in this run, because it stays held. After it the run ends with the first
-refusal. It releases no draft, updates no branch and lands nothing.
+refusal. It updates no branch and lands nothing.
 
 The list can shift while the train reads it, so it can show a pull request on two
 pages, in two states. The train then uses only the row that it read last, because
@@ -232,9 +242,17 @@ reach. The one read just before a landing is separate and has no such limit.
   `test_a_refused_known_hold_does_not_stop_the_review_reads` check that the holds
   after a refusal are still tried, and
   `test_a_refused_review_hold_still_cancels_the_runs_of_held_drafts` that the
-  cancel step still runs. `test_a_refusal_in_the_cancel_step_does_not_hide_the_first`
-  checks that the first refusal stays in the report. The tests named `still_drafts`,
+  cancel step still runs. `test_a_refused_release_still_cancels_the_runs_of_held_drafts`
+  checks the same for the releases, and
+  `test_a_refusal_in_the_cancel_step_does_not_hide_the_first` that the first refusal
+  stays in the report. The tests named `still_drafts`,
   `releases_no_held`, `other_drafts` and `drafts_after` check how such a run ends.
+- `test_a_write_the_forge_does_not_confirm_is_refused`,
+  `test_an_unreadable_answer_to_a_write_is_a_refusal` and
+  `test_a_write_the_forge_confirms_changes_the_listed_state` check the answers to
+  the writes, and
+  `test_a_disarm_the_forge_does_not_confirm_fails_the_run_and_lands_nothing` how a
+  run with such an answer ends.
 - `test_a_value_of_another_kind_inside_the_answer_is_a_hold` puts wrong values into
   the answer, and `test_every_value_the_query_asks_for_is_checked` one into each
   field of the query.

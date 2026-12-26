@@ -297,6 +297,8 @@ mutation CreateCommit($input: CreateCommitOnBranchInput!) {
   }
 }
 """
+# An answer to a write that does not say what the write did; None is a value of the forge.
+WRITE_UNKNOWN = object()
 ACCEPTABLE = ("UNSTABLE", "HAS_HOOKS")
 NO_NEW_COMMITS = "There are no new commits on the base branch."
 CONFLICT = "merge conflict between base and head"
@@ -1117,6 +1119,21 @@ def graphql(env, query, variables, *, deadline=None):
     return answer["data"]
 
 
+def written(answer, *keys):
+    """The value under keys in the answer to a write, or WRITE_UNKNOWN when it is not there."""
+    for key in keys:
+        if not isinstance(answer, dict) or key not in answer:
+            return WRITE_UNKNOWN
+        answer = answer[key]
+    return answer
+
+
+def write_state(env, query, pull):
+    """The answer to a write that sets the state of one pull; refused when it is not JSON."""
+    with refuse_garbled(f"graphql {graphql_name(query)}"):
+        return graphql(env, query, {"id": pull["id"]})
+
+
 def pull_page_budget_message(query):
     return f"graphql {graphql_name(query)}: sweep budget of {SWEEP_SECONDS} s spent before the read"
 
@@ -1537,8 +1554,14 @@ def land(env, conf, pull, queue):
 
 
 def disarm(env, pull):
-    """Take auto-merge off; the pull then reads as unarmed for the rest of the sweep."""
-    graphql(env, DISARM, {"id": pull["id"]})
+    """Take auto-merge off; the pull then reads as unarmed for the rest of the sweep.
+
+    Refused unless the answer says that auto-merge is off now (record 0138).
+    """
+    answer = write_state(env, DISARM, pull)
+    armed = written(answer, "disablePullRequestAutoMerge", "pullRequest", "autoMergeRequest")
+    if armed is not None:
+        raise RefusedError(f"#{pull['number']}: the forge did not report auto-merge off")
     pull["autoMergeRequest"] = None
 
 
@@ -1550,11 +1573,16 @@ def arm(env, conf, pull):
 
 def draft(env, pull):
     """Make it a draft; refused unless the answer says that it is one now (record 0138)."""
-    answer = graphql(env, DRAFT, {"id": pull["id"]})
-    for key in ("convertPullRequestToDraft", "pullRequest", "isDraft"):
-        answer = answer.get(key) if isinstance(answer, dict) else None
-    if answer is not True:
+    answer = write_state(env, DRAFT, pull)
+    if written(answer, "convertPullRequestToDraft", "pullRequest", "isDraft") is not True:
         raise RefusedError(f"#{pull['number']}: the forge did not report it a draft")
+
+
+def mark_ready(env, pull):
+    """Take the draft state off; refused unless the answer says so (record 0138)."""
+    answer = write_state(env, READY, pull)
+    if written(answer, "markPullRequestReadyForReview", "pullRequest", "isDraft") is not False:
+        raise RefusedError(f"#{pull['number']}: the forge did not report it ready for review")
 
 
 def update(env, pull):
@@ -1979,7 +2007,7 @@ def apply_hold_removals(env, removals, remaining, drafts, changes, conf):
             if wait:
                 changes.setdefault(number, []).extend([wait, *evidence])
                 continue
-            graphql(env, READY, {"id": pull["id"]})
+            mark_ready(env, pull)
             drafts.remove(number)
             readied += 1
             if queue.note:
@@ -2233,12 +2261,18 @@ def apply_hold_additions(env, plan, conf, refused):
 def apply_dependency_holds(env, plan, notes, conf):
     """Release holds and cancel runs on held drafts, after apply_hold_additions.
 
-    Only the last remaining hold may ready a draft.
+    Only the last remaining hold may ready a draft. The first refusal ends the releases; the
+    runs are still cancelled, and then it is raised (record 0138).
     """
     remaining, drafts, changes = plan.remaining, plan.drafts, plan.changes
-    apply_hold_removals(env, plan.removals, remaining, drafts, changes, conf)
+    refused = []
+    with keep_refusal(refused):
+        apply_hold_removals(env, plan.removals, remaining, drafts, changes, conf)
     notes.update({number: "; ".join(messages) for number, messages in changes.items()})
-    cancel_planned_draft_runs(env, plan, notes, conf)
+    with keep_refusal(refused):
+        cancel_planned_draft_runs(env, plan, notes, conf)
+    if refused:
+        raise refused[0]
 
 
 def cancel_planned_draft_runs(env, plan, notes, conf):
@@ -2783,8 +2817,13 @@ def re_arm_drifted(env, conf, served, held, notes):
 
 
 def dequeue(env, pull):
-    """Take the entry out of the queue; the pull then reads as not queued."""
-    graphql(env, DEQUEUE, {"id": pull["id"]})
+    """Take the entry out of the queue; the pull then reads as not queued.
+
+    Refused unless the answer names the entry that was taken out (record 0138).
+    """
+    answer = write_state(env, DEQUEUE, pull)
+    if not isinstance(written(answer, "dequeuePullRequest", "mergeQueueEntry", "id"), str):
+        raise RefusedError(f"#{pull['number']}: the forge did not report its queue entry removed")
     pull["isInMergeQueue"] = False
 
 
