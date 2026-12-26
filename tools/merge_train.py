@@ -27,6 +27,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+from collections import UserDict
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime, timedelta
@@ -1614,26 +1615,21 @@ def update(env, pull):
 
 
 def prepare_update(env, conf, pull, notes, arming):
-    """Arm or disarm before updating; the frame of the note after it, None when not eligible.
-
-    The caller fills the frame with what the update did. An unsigned bot leaves the next row
-    eligible. notes gets only what the forge confirmed, because the update can still be refused.
-    """
+    """Arm or disarm before updating; False when an unsigned bot leaves the next row eligible."""
     if arming:
         try:
             arm(env, conf, pull)
         except UnsignedBotError as err:
             notes[pull["number"]] = err.note
-            return None
-        notes[pull["number"]] = "armed"
-        return "armed, {}"
+            return False
+        notes.wrote(pull["number"], "armed")
+        return True
     if needs_publication(pull, conf):
-        return "{}, release evidence will be checked again"
+        return True
     if (conf.get("required_status") or conf.get("review_bots")) and pull["autoMergeRequest"]:
         disarm(env, pull)
-        notes[pull["number"]] = "disarmed"
-        return "disarmed, {}"
-    return "{}"
+        notes.wrote(pull["number"], "disarmed")
+    return True
 
 
 def advance(env, conf, repo, rows, notes, check_retry=None):
@@ -1650,7 +1646,7 @@ def advance(env, conf, repo, rows, notes, check_retry=None):
             notes[pull["number"]] = "not armed: code-scanning check failed"
             continue
         if not labels_complete(pull):
-            if not notes.get(pull["number"], "").startswith("disarmed: "):
+            if not notes.changed(pull["number"]):
                 notes[pull["number"]] = HOLD_LABELS_INCOMPLETE
             continue
         hold = check_retry(pull) if check_retry is not None else None
@@ -1662,16 +1658,19 @@ def advance(env, conf, repo, rows, notes, check_retry=None):
             continue
         if arming and late_review_hold(env, conf, pull, notes, arming=True):
             continue
-        frame = prepare_update(env, conf, pull, notes, arming)
-        if frame is None:
+        if not prepare_update(env, conf, pull, notes, arming):
             continue
         done = update(env, pull)
-        if done is not None:
-            notes[pull["number"]] = frame.format(done)
-            return
-        before = notes.get(pull["number"])
-        kept = f"{before}, " if before in {"armed", "disarmed"} else ""
-        notes[pull["number"]] = f"{kept}conflicts with the default branch"
+        if done is None:
+            notes[pull["number"]] = "conflicts with the default branch"
+            continue
+        if needs_publication(pull, conf):
+            done = f"{done}, release evidence will be checked again"
+        if done.startswith(UPDATED_NOTE):
+            notes.wrote(pull["number"], done)
+        else:
+            notes[pull["number"]] = done
+        return
 
 
 def read_job_page(env, run_id, deadline=None):
@@ -2178,15 +2177,48 @@ def cancel_head_runs(env, key, numbers, notes, conf):
     return full, stop
 
 
-def add_note(notes, number, note):
-    """Append one note to a pull request's notes."""
-    notes[number] = f"{notes[number]}; {note}" if number in notes else note
+class Notes(UserDict):
+    """The note of each pull request: what the forge confirmed, then the newest verdict.
+
+    A plain assignment replaces the verdict only. What wrote() and add() recorded stays in
+    front of it, so no later step can take a confirmed write out of the report (record 0138).
+    """
+
+    def __init__(self, *args):
+        """Start with these verdicts, and no write."""
+        self.kept, self.writes = {}, {}
+        super().__init__(*args)
+
+    def __getitem__(self, number):
+        """The whole note, as the report shows it."""
+        verdict = self.data[number]
+        return "; ".join([*self.kept.get(number, ()), *([verdict] if verdict else ())])
+
+    def wrote(self, number, step):
+        """Record a write the forge confirmed; the verdict before it is over."""
+        self.kept.setdefault(number, []).append(step)
+        self.writes.setdefault(number, []).append(step)
+        self.data[number] = ""
+
+    def add(self, number, note):
+        """Record a note beside the verdict; both stay."""
+        before = self.data.get(number)
+        self.kept.setdefault(number, []).extend([before, note] if before else [note])
+        self.data[number] = ""
+
+    def verdict(self, number):
+        """The newest verdict alone, empty when a write or an added note came after it."""
+        return self.data.get(number, "")
+
+    def changed(self, number):
+        """Whether the forge confirmed a write to this pull request."""
+        return number in self.writes
 
 
 def add_notes(notes, numbers, note):
-    """Append one note, when there is one, to each pull request on a head."""
+    """Add one note, when there is one, to each pull request on a head."""
     for number in numbers if note else ():
-        add_note(notes, number, note)
+        notes.add(number, note)
 
 
 def cancel_held_draft_runs(env, held_drafts, notes, conf):
@@ -2210,7 +2242,7 @@ def cancel_held_draft_runs(env, held_drafts, notes, conf):
             break
     for note, on in ((MORE_RUNS_NOTE, truncated), (CANCEL_BUDGET_NOTE, stop == "budget")):
         if on:
-            add_note(notes, first, note)
+            notes.add(first, note)
 
 
 def labelled_items(env, label, started):
@@ -2282,14 +2314,12 @@ def apply_hold_additions(env, plan, conf, refused):
 
 
 def note_hold_changes(plan, notes):
-    """Put the labels and drafts the forge confirmed into the notes of the report.
+    """Put what the hold steps did into the notes, in place of the verdict.
 
-    They replace the verdict, but a disarm or dequeue that the forge confirmed stays.
+    A release that waits says so there too; moved_something counts no such text as a change.
     """
     for number, messages in plan.changes.items():
-        before = notes.get(number, "")
-        kept = [before] if before.startswith(("disarmed: ", "dequeued: ")) else []
-        notes[number] = "; ".join([*kept, *messages])
+        notes.wrote(number, "; ".join(messages))
 
 
 def apply_dependency_holds(env, plan, notes, conf):
@@ -2801,7 +2831,7 @@ def regenerate(env, conf, repo, rows, notes):
             notes[pull["number"]] = f"merge state {state or 'missing'}: not regenerated"
             return f"#{pull['number']} merge state {state or 'missing'}: regenerate waits"
         commit_generated_files(env, conf, pull, art, changed)
-        notes[pull["number"]] = "generated files committed"
+        notes.wrote(pull["number"], "generated files committed")
         return f"committed generated files to #{pull['number']}"
     return None
 
@@ -2809,17 +2839,16 @@ def regenerate(env, conf, repo, rows, notes):
 def re_arm_after_review(env, conf, pull, notes):
     """Read reviews before disarming and re-arming a drifted headline; unread stays armed."""
     if late_review_hold(env, conf, pull, notes, arming=True):
-        if notes[pull["number"]].startswith("disarmed: "):
-            return f"disarmed #{pull['number']}"
-        return None
+        # The forge confirmed the disarm of the late hold in the listed state.
+        return None if pull.get("autoMergeRequest") else f"disarmed #{pull['number']}"
     disarm(env, pull)
-    notes[pull["number"]] = "disarmed: title changed after arming"
+    notes.wrote(pull["number"], "disarmed: title changed after arming")
     try:
         arm(env, conf, pull)
     except UnsignedBotError as err:
         notes[pull["number"]] = err.note
         return f"disarmed #{pull['number']}: its commits carry no Signed-off-by"
-    notes[pull["number"]] = "re-armed: title changed after arming"
+    notes.wrote(pull["number"], "re-armed: title changed after arming")
     return f"re-armed #{pull['number']}"
 
 
@@ -2853,8 +2882,8 @@ def re_arm_drifted(env, conf, served, held, notes):
             continue
         if conf.get("required_status") or conf.get("review_bots"):
             disarm(env, pull)
-            notes[pull["number"]] = (
-                "disarmed: title changed after arming, the train lands it directly"
+            notes.wrote(
+                pull["number"], "disarmed: title changed after arming, the train lands it directly"
             )
             return f"disarmed #{pull['number']}"
         outcome = re_arm_after_review(env, conf, pull, notes)
@@ -2900,14 +2929,14 @@ def disarm_red_scanning(env, rows, notes, conf):
             if status_hold:
                 with keep_refusal(refused):
                     dequeue(env, pull)
-                    notes[pull["number"]] = f"dequeued: {status_hold}"
+                    notes.wrote(pull["number"], f"dequeued: {status_hold}")
         if not pull.get("autoMergeRequest"):
             continue
         cause = has_red_code_scanning(pull) or auto_merge_hold(pull, reason, conf)
         if cause:
             with keep_refusal(refused):
                 disarm(env, pull)
-                notes[pull["number"]] = f"disarmed: {cause}"
+                notes.wrote(pull["number"], f"disarmed: {cause}")
     return refused
 
 
@@ -3475,11 +3504,11 @@ def read_review_holds(env, conf, picks, notes, refused, reserve=0):
         if pull.get("isInMergeQueue"):
             with keep_refusal(refused):
                 dequeue(env, pull)
-                notes[number] = f"dequeued: {hold}"
+                notes.wrote(number, f"dequeued: {hold}")
         if pull.get("autoMergeRequest"):
             with keep_refusal(refused):
                 disarm(env, pull)
-                notes[number] = f"disarmed: {hold}"
+                notes.wrote(number, f"disarmed: {hold}")
     return holds
 
 
@@ -3531,7 +3560,7 @@ def apply_holds(env, conf, verdicts, notes, plan, *, live):
     listed = notes if live else None
     rows = hold_review_bodies(env, conf, verdicts, listed, refused, plan)
     for pull, reason in rows:
-        if not notes[pull["number"]].startswith(("disarmed: ", "dequeued: ")):
+        if not notes.changed(pull["number"]):
             notes[pull["number"]] = reason
     return rows, refused
 
@@ -3550,8 +3579,9 @@ def late_review_hold(env, conf, pull, notes, *, arming=False):
         return False
     if pull.get("autoMergeRequest"):
         disarm(env, pull)
-        hold = f"disarmed: {hold}"
-    notes[pull["number"]] = hold
+        notes.wrote(pull["number"], f"disarmed: {hold}")
+    else:
+        notes[pull["number"]] = hold
     return True
 
 
@@ -3564,10 +3594,14 @@ def land_clean(env, conf, repo, served, notes):
                 notes[pull["number"]] = hold
                 return hold
             try:
-                done = notes[pull["number"]] = land(env, conf, pull, repo.get("mergeQueue"))
+                done = land(env, conf, pull, repo.get("mergeQueue"))
             except UnsignedBotError as err:
                 notes[pull["number"]] = err.note
                 continue
+            if done in {"landed", "queued"}:
+                notes.wrote(pull["number"], done)
+            else:
+                notes[pull["number"]] = done
             return f"{done} #{pull['number']}"
     return None
 
@@ -3831,8 +3865,7 @@ def dependency_publication_hold(env, pull, minimum, now, started=None):
 
 def run(env, conf, repo, now, notes=None):
     """Execute one merge train cycle across served pull requests."""
-    if notes is None:
-        notes = {}
+    notes = Notes() if notes is None else notes
     pulls = repo["pullRequests"]["nodes"]
     release_age_repos = conf.get("release_age_repositories")
     if release_age_repos and env["GITHUB_REPOSITORY"].casefold() in release_age_repos:
@@ -3886,7 +3919,8 @@ def serve_cycle(env, conf, repo, served, notes, now, held, lease):
     outcome = regenerate(env, conf, repo, served, notes)
     if outcome:
         return outcome
-    refused = {num: note for num, note in notes.items() if note.startswith(FILES_REFUSED)}
+    verdicts = {num: notes.verdict(num) for num in notes}
+    refused = {num: note for num, note in verdicts.items() if note.startswith(FILES_REFUSED)}
     outcome = (
         re_arm_drifted(env, conf, served, held, notes)
         or land_clean(env, conf, repo, served, notes)
@@ -3895,7 +3929,7 @@ def serve_cycle(env, conf, repo, served, notes, now, held, lease):
     for number, note in refused.items():
         # A later step replaces the note; the reason for the missing files stays beside it.
         if note not in notes[number]:
-            add_note(notes, number, note)
+            notes.add(number, note)
     return outcome
 
 
@@ -3916,8 +3950,8 @@ def serve_pending(env, conf, repo, served, notes, now, lease):
     )
     if not outcome:
         advance(env, conf, repo, served, notes, check_retry)
-    if released and notes[released[0]] != released[1]:
-        notes[released[0]] += f"; {released[1]}"
+    if released and notes.verdict(released[0]) != released[1]:
+        notes.add(*released)
     return outcome or "no pull request at a mergeable state"
 
 
@@ -4206,7 +4240,7 @@ def close_issues(env, conf, installation, target, now):
 def unsigned_bot_entries(target, notes):
     """The formatted unsigned bot pull requests skipped during this repository run."""
     return [
-        f"{target['full_name']} #{num}" for num, note in notes.items() if note == SKIP_UNSIGNED_BOT
+        f"{target['full_name']} #{num}" for num, note in notes.items() if SKIP_UNSIGNED_BOT in note
     ]
 
 
@@ -4257,8 +4291,9 @@ MOVED_NOTES = (
 
 
 def moved_something(notes):
-    """Whether a part of a note says that this run changed a pull request."""
-    parts = (part for note in notes.values() for part in note.split("; "))
+    """Whether a confirmed write in the notes changed a pull request, whatever came after it."""
+    steps = (step for steps in notes.writes.values() for step in steps)
+    parts = (part for step in steps for part in step.split("; "))
     return any(
         part.startswith(MOVED_NOTES) or part == "generated files committed" for part in parts
     )
@@ -4277,7 +4312,7 @@ def one(env, conf, installation, target, now, started):
         "dispatch_notes": [],
     }
     section_notes = []
-    notes = {}
+    notes = Notes()
     reader = PullPageReader(started)
     try:
         repo = fetch(local, conf, reader)
