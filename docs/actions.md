@@ -104,6 +104,14 @@ The composite step passes `TOOL_DIGESTS_TOKEN` from `github.token` only to the
 built-in generator (`python3 -I -B .../tool_digests.py`); consumer `argv`
 commands receive an environment copy without `TOOL_DIGESTS_TOKEN`. For `ZIZMOR`,
 install the GitHub CLI (`gh`) on the runner so provenance verification can run.
+A repository whose own Renovate managers already move version and digest together
+does not need the command for those pins; ADR-0145 names the tools for which that
+works.
+
+The command corrects digests and moves no version. The preset has managers for
+the version lines of `CARGO_DENY`, `CARGO_MUTANTS`, `CARGO_SEMVER_CHECKS`,
+`GITLEAKS`, `GOLANGCI_LINT` and `TRIVY`. For `ACTIONLINT`, `LEFTHOOK`,
+`OSV_SCANNER` and `ZIZMOR` the repository needs a Renovate manager of its own.
 
 `.github/generated-files`:
 

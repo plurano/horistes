@@ -14,7 +14,7 @@ SPDX-License-Identifier: EUPL-1.2
 The shared Renovate preset in [`default.json`](../../default.json) updates bare
 `<TOOL>_VERSION` pins that precede archive SHA-256 digests in workflows and
 `tool-versions.env` ([ADR-0131](0131-the-preset-reads-tool-pins-with-digests.md)).
-Renovate's regex managers rewrite the version line while leaving the companion
+The managers of that preset rewrite the version line and leave the companion
 `<TOOL>_SHA256...` digest lines at the previous release's hashes. Every such
 dependency proposal therefore fails archive verification until a generator
 recomputes the digests and uploads an artifact for the merge train
@@ -94,6 +94,31 @@ consumer commands if passed indiscriminately.
 
 ## Alternatives
 
+- **Let Renovate move version and digest together.** Its
+  `github-release-attachments` data source does this for actionlint and gitleaks
+  in this repository
+  ([ADR-0036](0036-the-update-bot-moves-pinned-release-tools-and-checksums.md)).
+  By its source code (Renovate 45.51.1) it serves five of the ten tools in the
+  table: `ACTIONLINT`, `GITLEAKS`, `LEFTHOOK`, `OSV_SCANNER` and `TRIVY`. It
+  does not serve the other five:
+  - `CARGO_DENY` publishes files that hold the digest without a file name. For
+    the Linux and macOS archives the data source returns the digest of that file
+    and not of the archive. The Windows file holds the digest in upper case, so
+    a lower-case pin does not match it, and the data source hashes the download
+    without a comparison.
+  - The checksum file of `GOLANGCI_LINT` is larger than the 5120 bytes the data
+    source reads. It then hashes the download without a comparison and without
+    a message.
+  - `CARGO_MUTANTS`, `CARGO_SEMVER_CHECKS` and `ZIZMOR` have no checksum file.
+    The data source hashes the download and checks neither the forge record nor
+    the provenance.
+
+  The generator is needed for these five in any case. Serving the other five
+  with it adds no second mechanism, and consumers keep their version lines; the
+  data source needs the release tag with its `v` there. A repository whose own
+  managers already use the data source for those tools can keep them. This
+  choice is to be revisited when Renovate serves all ten tools with a verified
+  digest; the generator is then removed.
 - **Maintain per-repository digest update scripts.** Each consumer would repeat
   publisher URL templates, redirect stripping, and checksum parsing, requiring
   coordinated patches whenever an upstream release layout changes.
