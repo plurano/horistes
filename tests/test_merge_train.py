@@ -13773,6 +13773,31 @@ def test_coderabbit_section_without_thread_is_a_finding(tmp_path, monkeypatch, b
 
 
 @pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (None, False),
+        ("", False),
+        (" \n\n", False),
+        ("<!-- coderabbit-ai-generated:v1 -->", False),
+        ("<!-- one -->\n\n<!-- two -->\n", False),
+        ("<!-- Actionable comments posted: 0 -->", False),
+        ("<!--\n```\nexample\n```\n-->", True),
+        ("<!--\na note\n-->", True),
+        ("<!-- never closed", True),
+        ("<!-- Nitpick comments: 2 -->", True),
+        ("<!-- > [!CAUTION] -->", True),
+        ("<!-- <summary>Architecture Findings</summary> -->", True),
+    ],
+)
+def test_a_coderabbit_body_of_comments_is_read_like_any_other(
+    tmp_path, monkeypatch, body, expected
+):
+    """A body that shows nothing is clean only when its comments hide nothing either."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    assert merge_train._bot_body_has_finding("coderabbitai", body) is expected
+
+
+@pytest.mark.parametrize(
     ("start", "end"),
     [("```\n", "\n```"), ("~~~\n", "\n~~~"), ("<!-- ", " -->")],
 )
@@ -14523,13 +14548,23 @@ def test_held_pull_requests_do_not_keep_a_later_one_unread(tmp_path, monkeypatch
 
 
 def test_an_armed_pull_request_is_read_before_the_run_picks_the_others(tmp_path, monkeypatch):
-    """Unread, it would lose the auto-merge a person turned on, without any finding."""
+    """Only one drawn pull request goes first: the forge could merge an armed one unread."""
     merge_train = load_train(tmp_path, monkeypatch)
     for run in range(51000000000, 51000000020):
         _, reads = _read_by_run(merge_train, monkeypatch, 30, run, armed=(9, 30))
         assert reads[:5] == [1, 2, 3, 4, 5]
-        assert set(reads[5:7]) == {9, 30}
+        assert set(reads[6:8]) == {9, 30}
         assert len(reads) == 10
+
+
+@pytest.mark.parametrize("armed", [range(6, 25), range(12, 31)], ids=["older", "younger"])
+def test_armed_pull_requests_do_not_keep_the_others_unread(tmp_path, monkeypatch, armed):
+    """When the time ends after six reads in every run, each other one is still read in some run."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    seen = set()
+    for run in range(51000000000, 51000000200):
+        seen.update(_read_by_run(merge_train, monkeypatch, 30, run, armed=armed)[1][:6])
+    assert seen == set(range(1, 31)) - set(armed)
 
 
 @pytest.mark.parametrize(
@@ -14873,6 +14908,85 @@ def test_a_refused_read_of_rights_keeps_its_reason_up_to_the_end(tmp_path, monke
         merge_train.collaborator_right(env, "maintainer", clock.now + left)
     assert not isinstance(caught.value, merge_train.ReadTimeOverError)
     assert opened == ["permission"]
+
+
+@pytest.mark.parametrize(("code", "over"), [(403, False), (404, False), (502, True), (503, True)])
+def test_a_refusal_with_a_late_text_is_still_a_hold(tmp_path, monkeypatch, code, over):
+    """The status says it all for HTTP 403; a gateway error counts as cut, like before."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    clock, opened, env = _slow_reviews(merge_train, monkeypatch, refuse=code, takes=3)
+    picks = [
+        pull(number, "CLEAN", author=APP_AUTHOR, autoMergeRequest={"enabledAt": OLD})
+        for number in (1, 2)
+    ]
+    writes, notes = [], {}
+    monkeypatch.setattr(merge_train, "disarm", lambda _env, listed: writes.append(listed["number"]))
+    conf = {"sweep_started": clock.now + 2 - merge_train.SWEEP_SECONDS}
+    holds = merge_train.read_review_holds(env, conf, picks, notes, [])
+    assert opened == ["graphql"]
+    assert writes == list(holds) == list(notes) == ([] if over else [1])
+    assert all(f"HTTP {code}" in hold for hold in holds.values())
+
+
+def _two_findings(merge_train, answers, rights):
+    """The hold of reviews 1701 and 1702 when the time ends at the first login not in rights."""
+    detail = _detail(
+        reviews=[_bot_review(n, "coderabbitai", "Nitpick comments: 1") for n in (1701, 1702)],
+        comments=[_maintainer_answer(login, review_id=number) for login, number in answers],
+    )
+    asked = []
+
+    def right(login):
+        asked.append(login)
+        if login not in rights:
+            raise merge_train.ReadTimeOverError("read deadline reached")
+        return rights[login]
+
+    listed = pull(1, "CLEAN", author=APP_AUTHOR)
+    return asked, partial(merge_train.review_body_hold, listed, detail, right)
+
+
+@pytest.mark.parametrize(
+    ("answers", "rights", "asked", "held"),
+    [
+        ([("one", 1702)], {}, ["one"], 1701),
+        ([("one", 1701)], {}, ["one"], 1702),
+        ([("one", 1701), ("two", 1701)], {"one": True}, ["one"], 1702),
+        ([("one", 1701), ("two", 1702)], {"one": False}, ["one", "two"], 1701),
+        ([(f"login{n}", 1701) for n in range(5)] + [("last", 1702)], {}, ["login0"], 1702),
+    ],
+    ids=["first-open", "second-open", "first-answered", "no-right", "answer-past-the-limit"],
+)
+def test_a_finding_without_an_open_answer_holds_when_the_time_ends(
+    tmp_path, monkeypatch, answers, rights, asked, held
+):
+    """No lookup of rights could still clear it, so the pull request was reached."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    logins, hold = _two_findings(merge_train, answers, rights)
+    assert hold() == (
+        f"review body: coderabbitai review {held} has findings "
+        f"without a reply naming pullrequestreview-{held}"
+    )
+    assert logins == asked
+
+
+@pytest.mark.parametrize(
+    ("answers", "rights"),
+    [
+        ([("one", 1701), ("one", 1702)], {}),
+        ([("one", 1701), ("two", 1702)], {}),
+        ([("one", 1701), ("two", 1702)], {"one": True}),
+    ],
+    ids=["one-login", "two-logins", "one-of-two-answered"],
+)
+def test_findings_that_a_lookup_could_clear_count_as_not_reached(
+    tmp_path, monkeypatch, answers, rights
+):
+    """Each open finding has an answer whose right is unread, so nothing is known yet."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    _, hold = _two_findings(merge_train, answers, rights)
+    with pytest.raises(merge_train.ReadTimeOverError):
+        hold()
 
 
 def test_a_spent_time_starts_no_read_of_rights(tmp_path, monkeypatch):

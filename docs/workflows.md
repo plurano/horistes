@@ -139,7 +139,8 @@ later in the sweep. This accounting step never cancels a run. The separate
 cancellation rule still applies to not-started runs
 on held drafts
 ([ADR-0106](adr/0106-the-train-cancels-queued-runs-on-a-held-draft.md),
-[ADR-0137](adr/0137-queued-runs-without-jobs-leave-the-release-count.md)).
+[ADR-0137](adr/0137-queued-runs-without-jobs-leave-the-release-count.md),
+[ADR-0138](adr/0138-a-review-section-without-a-thread-holds-the-train.md)).
 GITHUB_TOKEN gets `actions: write` only, to dispatch the release caller from the
 train job that already holds the app key. A run lands at most one pull request per
 repository: the oldest the forge reports CLEAN, through the merge call with

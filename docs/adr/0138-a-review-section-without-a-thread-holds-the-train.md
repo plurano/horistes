@@ -49,7 +49,9 @@ findings there as a prompt. That is also so for a count, a caution mark and a
 mark of a clean review, so an example can neither hold nor clear a body. A
 fence that never closes makes the body a finding.
 The rule reads the body with its HTML comments. All 2,094 comments in the 280
-bodies have one line, and none has a heading, a `<summary>` or a fence.
+bodies have one line, and none has a heading, a `<summary>` or a fence. A body
+that has only comments is read by the same rule. It is clean when they hide
+nothing.
 
 The checks of [ADR-0070](0070-the-train-holds-on-unanswered-review-bodies.md)
 stay in place, and so does its way to answer a review.
@@ -58,11 +60,15 @@ One run read the reviews of at most `REVIEW_READS` (10) pull requests in a
 repository. More held pull requests would now use up these reads in every run,
 and a later one would never be read. So when more than ten wait, only the first
 `REVIEW_FIRST` (5) go in serving order, security updates and the oldest first.
-Every other pull request with auto-merge on is read as well. The train turns
-auto-merge off on a pull request it has not read, and that costs a request too,
-which can fail and stop the run for the whole repository. The rest of the ten
-reads, and at least one, go to those without auto-merge. The number and the
-attempt of the workflow run pick among them, a new draw each time.
+Every other pull request with auto-merge on is read as well. Unread, it keeps
+its auto-merge, and the forge can merge it before the train finds a reason to
+hold it. The rest of the ten reads, and at least one, go to those without
+auto-merge. The number and the attempt of the workflow run pick among them, a
+new draw each time.
+
+The first one drawn is read before the other pull requests with auto-merge on.
+Behind them it could stay unread in every run, when they use up the time below.
+The other drawn ones follow at the end.
 
 A hold must reach the forge soon, because the forge can merge a pull request with
 auto-merge on at any time. So the train first turns auto-merge off where the list
@@ -79,9 +85,11 @@ longer. The name lookup has no limit here, and connecting to each address of the
 host, the TLS handshake and sending the request each get the time that was left at
 the start. A pull request whose read was cut, or failed with too little time left
 for a repeat, counts as not reached. An answer that refuses the read, such as HTTP
-403, is a hold up to the end. What was not reached is held for this run and keeps
-its auto-merge, as in a repository that the sweep did not reach. The one read just
-before a landing is separate and has no such limit.
+403, is a hold, also when the time ends inside its text. When the time ends in the
+lookup of a right, a finding that no open lookup could clear still holds the pull
+request. What was not reached is held for this run and keeps its auto-merge, as in
+a repository that the sweep did not reach. The one read just before a landing is
+separate and has no such limit.
 
 ## Consequences
 
@@ -97,10 +105,14 @@ before a landing is separate and has no such limit.
   them reads more than ten, up to the `PULL_LIMIT` pull requests it lists, while
   the time lasts. A forge that answers slowly can delay the hold of one that was
   not reached until a later run. Its required checks and thread rules still apply.
+- The limit of one repository does not keep time for the next one. When several
+  repositories use up their share, the sweep can end before the last ones, and
+  their holds wait for a later run. The summary names each repository that was not
+  reached.
 - The reads of queued runs in
   [ADR-0137](0137-queued-runs-without-jobs-leave-the-release-count.md) use the same
-  request, so they now end at their deadline too. That record still says that a
-  slow part of an answer can overrun it.
+  request, so they now end at their deadline too. The description there of a slow
+  part that overruns it no longer applies.
 - When the forge refuses to turn auto-merge off or to take an entry out of the
   queue, the train still tries the other holds the list shows and then reads the
   reviews. Each of the two parts has the time above for itself. Then the pass over
@@ -148,6 +160,13 @@ before a landing is separate and has no such limit.
 - `test_a_known_hold_leaves_auto_merge_before_any_review_is_read` and
   `test_a_review_hold_takes_auto_merge_off_before_the_next_read` check the order
   of the writes and the reads.
+- `test_armed_pull_requests_do_not_keep_the_others_unread` ends the time after
+  six reads in every run and checks that each other one still gets its turn.
+- `test_a_finding_without_an_open_answer_holds_when_the_time_ends` and
+  `test_a_refusal_with_a_late_text_is_still_a_hold` check what is certain although
+  the time ended.
+- `test_a_coderabbit_body_of_comments_is_read_like_any_other` checks bodies that
+  show nothing.
 - `test_reads_end_with_their_time_and_the_unread_stay_held_and_armed` and
   `test_review_reads_of_one_repository_end_with_their_share_or_the_sweep` check
   the time limit.

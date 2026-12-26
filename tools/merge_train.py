@@ -1105,14 +1105,16 @@ def add_refusal_context(err, context):
 def read_in_time(deadline):
     """Raise ReadTimeOverError when the deadline cut the read or leaves no time to repeat it.
 
-    A complete refusal before the deadline, such as HTTP 403, stays what it is.
+    A refusal that no repeat changes, such as HTTP 403, stays what it is, also when the
+    deadline cut its text: the status was read.
     """
     try:
         yield
     except RefusedError as err:
         now = time.monotonic()
         wait = READ_BACKOFF_SECONDS if transient(err) else 0
-        if deadline is None or now + wait < deadline:
+        final = isinstance(err.__cause__, urllib.error.HTTPError) and not transient(err)
+        if deadline is None or final or now + wait < deadline:
             raise
         raise ReadTimeOverError(str(err)) from err
 
@@ -2868,7 +2870,8 @@ def _coderabbit_finding(posted):
     """Whether a CodeRabbit review carries a finding, from its body with its comments.
 
     What stands in a closed code fence is an example: a count, a caution mark, a comment or
-    a mark of a clean review. Lines that hide each other make the section unknown.
+    a mark of a clean review. Lines that hide each other make the section unknown. A body
+    of comments alone is clean when none of them holds one of these.
     """
     shown = "\n".join(_outside_fences(posted) or ())
     clean = _strip_html_comments(shown)
@@ -2877,6 +2880,8 @@ def _coderabbit_finding(posted):
             return True
     if _unknown_section(posted):
         return True
+    if not clean.strip():
+        return False
     return "Actionable comments posted:" not in clean and not _has_review_info(clean)
 
 
@@ -2895,14 +2900,14 @@ def _codacy_finding(body):
 
 
 def _bot_body_has_finding(login, raw_body):
-    """Whether a bot review body carries a finding after stripping HTML comments."""
+    """Whether a bot review body carries a finding, for most bots without its comments."""
+    if login == "coderabbitai":
+        return _coderabbit_finding(raw_body or "")
     body = _strip_html_comments(raw_body or "").strip()
     if login == "codacy-production":
         return _codacy_finding(body)
     if not body:
         return False
-    if login == "coderabbitai":
-        return _coderabbit_finding(raw_body)
     if login == "sourcery-ai":
         return _sourcery_finding(body)
     return True
@@ -2969,20 +2974,35 @@ def _candidate_findings(candidates, remaining, candidate):
     ]
 
 
+def _certain_findings(candidates, remaining, unread):
+    """Still-unanswered findings that no login with an unread right has answered."""
+    return [
+        finding
+        for finding, answers in candidates
+        if finding in remaining and not any(login in unread for login, _ in answers)
+    ]
+
+
 def _maintainer_unanswered(pr_author, detail, unanswered, right):
-    """Remaining findings after at most ANSWER_RIGHTS globally ordered permission reads."""
+    """Remaining findings after at most ANSWER_RIGHTS globally ordered permission reads.
+
+    When the time ends, the findings that no further read could clear remain. Without one
+    the end of the time raises.
+    """
     candidates = [
         (finding, _answer_candidates(pr_author, detail, finding[1])) for finding in unanswered
     ]
     allowed = _ranked_logins(answers for _, answers in candidates)[:ANSWER_RIGHTS]
     remaining = set(unanswered)
-    for candidate in allowed:
+    for position, candidate in enumerate(allowed):
         pending = _candidate_findings(candidates, remaining, candidate)
         if not pending:
             continue
         try:
             granted = right(candidate)
         except ReadTimeOverError:
+            if certain := _certain_findings(candidates, remaining, set(allowed[position:])):
+                return certain
             raise
         except RefusedError as err:
             raise RefusedError(f"cannot read the right of {candidate}: {err}") from err
@@ -3118,7 +3138,7 @@ def read_review_hold(env, pull, review_bots=frozenset(), started=None):
     """The review-body hold of one pull request, or None; a failed read holds it.
 
     A read that the end of its time cut raises: the pull request was not reached.
-    The reads of rights end at the same time.
+    The reads of rights end at the same time; a finding that none of them could clear holds.
     """
     deadline = None if started is None else started + SWEEP_SECONDS
     try:
@@ -3147,10 +3167,10 @@ def review_read_picks(env, eligible):
     """The pull requests whose review bodies this run reads.
 
     The first REVIEW_FIRST go in serving order. When more are eligible than REVIEW_READS,
-    every other one with auto-merge on is read too: unread, it would lose it, and to turn
-    it off costs a request as well. The run's own number and attempt pick among the rest,
-    up to REVIEW_READS in all and at least one, so that no pull request can keep a later
-    one unread in every run.
+    every other one with auto-merge on is read too: unread, it keeps it, and the forge can
+    merge it. The run's own number and attempt pick among the rest, up to REVIEW_READS in
+    all and at least one, so that no pull request can keep a later one unread in every run.
+    One of these goes before those with auto-merge on, which could use up the time.
     """
     first, later = eligible[:REVIEW_FIRST], eligible[REVIEW_FIRST:PULL_LIMIT]
     if len(eligible) > REVIEW_READS:
@@ -3158,7 +3178,8 @@ def review_read_picks(env, eligible):
         later.sort(key=lambda pull: hashlib.sha256(f"{run} {pull['number']}".encode()).digest())
         armed = [pull for pull in later if pull.get("autoMergeRequest")]
         others = [pull for pull in later if not pull.get("autoMergeRequest")]
-        later = armed + others[: max(1, REVIEW_READS - REVIEW_FIRST - len(armed))]
+        drawn = others[: max(1, REVIEW_READS - REVIEW_FIRST - len(armed))]
+        later = drawn[:1] + armed + drawn[1:]
     return first + later
 
 
