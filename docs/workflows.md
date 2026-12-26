@@ -275,8 +275,8 @@ state, so a session blocked by an unresolved conversation still waits while a
 run is pending, within the bound below. The hold is off by default. It releases when
 no session waits or the update's first hold reaches `session_hold_hours`
 (default 4, whole hours 1–48); an update that reaches the bound is never
-session-held again. A managed hold label keeps an update from landing even when
-a person marks it ready, and the next run drafts it again. Full query pages
+session-held again. The train lands no update with a managed hold label, even
+when a person marks it ready, and the next run drafts it again. Full query pages
 fail closed: 30 check suites count as pending, more than 100 open pull requests
 keep the hold within the bound, and 20 label events without the session event
 release the update. The train job runs one at a time per app client. Security
