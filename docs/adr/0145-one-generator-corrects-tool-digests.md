@@ -37,6 +37,11 @@ consumer commands if passed indiscriminately.
   isolated mode (`-I -B`) executing
   [`actions/regenerate/tool_digests.py`](../../actions/regenerate/tool_digests.py)
   from the repository root.
+- Built-in commands stand after every `argv` command; `check_order` raises
+  `ValueError` for any other order before a command runs. The artifact holds
+  the tree after the last command, so a later consumer command could otherwise
+  rewrite a pin that the generator had already compared with the publisher,
+  and repeated passes would settle on that value.
 - [`actions/regenerate/action.yml`](../../actions/regenerate/action.yml) sets
   `TOOL_DIGESTS_TOKEN` from `github.token` in the generation step environment.
   `regenerate.py` strips `TOOL_DIGESTS_TOKEN` from the environment of consumer
@@ -197,5 +202,6 @@ consumer commands if passed indiscriminately.
 - [`tests/test_regenerate_action_commands.py`](../../tests/test_regenerate_action_commands.py):
   - `test_bad_config`
   - `test_builtin_tool_digests_accepted`
+  - `test_no_consumer_command_follows_a_builtin`
   - `test_argv_command_does_not_see_tool_digests_token`
   - `test_git_never_sees_the_built_in_token`

@@ -192,6 +192,37 @@ def test_builtin_tool_digests_accepted(tmp_path):
     assert done.returncode == 0, done.stderr
 
 
+BUILTIN = {"builtin": "tool-digests", "timeout": 120}
+
+
+@pytest.mark.parametrize(
+    ("order", "refused"),
+    [
+        ("b", None),
+        ("ab", None),
+        ("aab", None),
+        ("abb", None),
+        ("ba", 1),
+        ("aba", 2),
+        ("bba", 2),
+        ("baab", 1),
+    ],
+)
+def test_no_consumer_command_follows_a_builtin(tmp_path, order, refused):
+    """Refuse a later argv command, which could rewrite a pin after its verification."""
+    commands = [BUILTIN if kind == "b" else command("p.write_bytes(b'late')") for kind in order]
+    root = checkout(tmp_path, *commands, passes=3)
+    if refused is None:
+        done = invoke(root, "check")
+        assert done.returncode == 0, done.stderr
+    else:
+        done = invoke(root)
+        assert done.returncode == 2
+        assert f"commands[{refused}] sets argv after a built-in command" in done.stderr
+        assert not (tmp_path / "out").exists()
+    assert (root / GENERATED).read_bytes() == b"old"
+
+
 def test_argv_command_does_not_see_tool_digests_token(tmp_path, monkeypatch):
     """Strip TOOL_DIGESTS_TOKEN from consumer argv commands while keeping it for builtins."""
     regenerate_action = _load_regenerate()

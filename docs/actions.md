@@ -128,11 +128,17 @@ go.sum
 {
   "schema": "horistes.regenerate.v1",
   "commands": [
-    {"builtin": "tool-digests", "timeout": 300},
-    {"argv": ["go", "mod", "tidy"], "timeout": 300}
+    {"argv": ["go", "mod", "tidy"], "timeout": 300},
+    {"builtin": "tool-digests", "timeout": 300}
   ]
 }
 ```
+
+Built-in commands come after every `argv` command. The last write to a pin is
+then the one that was compared with the publisher, and an `argv` command after
+a built-in is a configuration error. If an `argv` command reads the digests,
+set `passes` to 3 or more: the second pass gives it the corrected digests, and
+the third shows that nothing changes any more.
 
 #### Pin forms
 
@@ -183,6 +189,7 @@ and a wrong command item is named by its place in the list:
 
 - A command item sets both `argv` and `builtin`, sets neither, or names an
   unknown `builtin`.
+- An `argv` command follows a built-in command.
 - Declared files contain no covered tool pin. Pairs of an `X.Y.Z` version
   and a digest that belong to a tool outside the table are reported on standard
   error as not covered and left unchanged. So is every other line that holds a 64-digit digest and contains the name of

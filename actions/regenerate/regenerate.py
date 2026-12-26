@@ -100,6 +100,15 @@ def command(value: object, index: int) -> Command:
     return Command(_validate_argv(item["argv"], name), timeout)
 
 
+def check_order(commands: list[Command]) -> None:
+    """Keep built-in commands last, so no consumer command rewrites a verified pin."""
+    verified = False
+    for index, cmd in enumerate(commands):
+        if verified and not cmd.builtin:
+            raise ValueError(f"commands[{index}] sets argv after a built-in command")
+        verified = verified or cmd.builtin
+
+
 def read_config(path: Path) -> tuple[int, list[Command]]:
     """Validate the entire command list before starting any command."""
     data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique_object)
@@ -110,7 +119,9 @@ def read_config(path: Path) -> tuple[int, list[Command]]:
     commands = config.get("commands")
     if not isinstance(commands, list) or not 1 <= len(commands) <= 64:
         raise ValueError("commands must be an array of 1 to 64 commands")
-    return passes, [command(item, index) for index, item in enumerate(commands)]
+    parsed = [command(item, index) for index, item in enumerate(commands)]
+    check_order(parsed)
+    return passes, parsed
 
 
 def check_path(root: Path, path: str) -> None:
