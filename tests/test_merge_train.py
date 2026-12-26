@@ -8038,6 +8038,178 @@ def test_call_spent_deadline_before_first_attempt_refuses(tmp_path, monkeypatch,
     assert timeouts == clock.sleeps == []
 
 
+def _dripped(part: str) -> tuple[bytes, bytes]:
+    """The bytes a slow forge sends at once, and those it sends one at a time."""
+    body = b'{"permission": "write"}'
+    status, sized = b"HTTP/1.1 200 OK\r\n", b"Content-Length: %d\r\n\r\n" % len(body)
+    pad = b"X-Pad: " + b"p" * 60 + b"\r\n"
+    chunked = status + b"Transfer-Encoding: chunked\r\n\r\n"
+    framed = b";pad=%s\r\n%s\r\n0\r\n\r\n" % (b"p" * 60, body)
+    return {
+        "status-line": (b"", b"HTTP/1.1 200 " + b"O" * 60 + b"\r\n" + sized + body),
+        "headers": (status, pad + sized + body),
+        "chunk-size": (chunked, b"%x" % len(body) + framed),
+        "body": (status + sized, body),
+        "refused-body": (b"HTTP/1.1 403 Forbidden\r\nContent-Length: 60\r\n\r\n", b"n" * 60),
+    }[part]
+
+
+@contextlib.contextmanager
+def _dripping_forge(part: str, pause: float, redirect: bool = False):
+    """A real server on this host that sends one part of its answer byte by byte.
+
+    With redirect, the first request is sent on at once and the second one is slow.
+    Gives the address and the list of requested paths.
+    """
+    at_once, slowly = _dripped(part)
+    asked: list[str] = []
+    stop = threading.Event()
+
+    class SlowHandler(BaseHTTPRequestHandler):
+        """Write the raw answer, so that the test decides on every byte."""
+
+        def do_GET(self):
+            """Send the redirect or the slow answer."""
+            length = int(self.headers.get("Content-Length", 0))
+            self.rfile.read(length)
+            asked.append(self.path)
+            self.close_connection = True
+            if redirect and len(asked) == 1:
+                moved = b"HTTP/1.1 302 Found\r\nLocation: /moved\r\nContent-Length: 0\r\n\r\n"
+                self.wfile.write(moved)
+                return
+            with contextlib.suppress(OSError):
+                self.wfile.write(at_once)
+                for byte in slowly:
+                    if stop.wait(pause):
+                        return
+                    self.wfile.write(bytes([byte]))
+
+        def do_POST(self):
+            """Answer the review query in the same way."""
+            self.do_GET()
+
+        def log_message(self, *_):
+            """Keep the test output free of access lines."""
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), SlowHandler)
+    server.daemon_threads = True
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05})
+    thread.start()
+    try:
+        yield f"http://127.0.0.1:{server.server_port}", asked
+    finally:
+        stop.set()
+        server.shutdown()
+        thread.join(10)
+        server.server_close()
+
+
+DRIPPED_PARTS = ("status-line", "headers", "chunk-size", "body", "refused-body")
+
+
+@pytest.mark.parametrize("follow", [True, False], ids=["follow", "stay"])
+@pytest.mark.parametrize("part", DRIPPED_PARTS)
+def test_no_part_of_a_slow_answer_outlasts_the_deadline(tmp_path, monkeypatch, part, follow):
+    """Each wait is short, on a real connection; only the clock can end the read."""
+    mod = load_train(tmp_path, monkeypatch)
+    with _dripping_forge(part, pause=0.1) as (address, asked):
+        started = time.monotonic()
+        with pytest.raises(mod.RefusedError, match="read deadline reached|timed out"):
+            mod.call(f"{address}/run", "tok", "GET", redirect=follow, deadline=started + 0.5)
+        assert time.monotonic() - started < 4
+    assert asked == ["/run"]
+
+
+@pytest.mark.parametrize("part", DRIPPED_PARTS[:-1])
+@pytest.mark.parametrize("allowance", [None, 30], ids=["no-deadline", "in-time"])
+def test_a_slow_answer_inside_the_deadline_is_used(tmp_path, monkeypatch, part, allowance):
+    """The same answers are read to their end when the time allows it."""
+    mod = load_train(tmp_path, monkeypatch)
+    with _dripping_forge(part, pause=0.001) as (address, _):
+        deadline = None if allowance is None else time.monotonic() + allowance
+        answer = mod.call(f"{address}/run", "tok", "GET", deadline=deadline)
+    assert answer == {"permission": "write"}
+
+
+def test_a_redirect_gets_no_new_time(tmp_path, monkeypatch):
+    """The answer behind a redirect ends at the deadline of the first request."""
+    mod = load_train(tmp_path, monkeypatch)
+    with _dripping_forge("headers", pause=0.1, redirect=True) as (address, asked):
+        started = time.monotonic()
+        with pytest.raises(mod.RefusedError, match="read deadline reached|timed out"):
+            mod.call(f"{address}/run", "tok", "GET", deadline=started + 0.5)
+        assert time.monotonic() - started < 4
+    assert asked == ["/run", "/moved"]
+
+
+@pytest.mark.parametrize("part", ["headers", "chunk-size"])
+def test_a_slow_review_read_counts_as_time_over(tmp_path, monkeypatch, part):
+    """The review query of the sweep ends too, and the pull request counts as not reached."""
+    mod = load_train(tmp_path, monkeypatch)
+    with _dripping_forge(part, pause=0.1) as (address, asked):
+        env = {
+            "GITHUB_REPOSITORY": "acme/widgets",
+            "GITHUB_API_URL": address,
+            "GITHUB_GRAPHQL_URL": f"{address}/graphql",
+            "TRAIN_TOKEN": "tok",
+        }
+        begun = time.monotonic()
+        with pytest.raises(mod.ReadTimeOverError):
+            mod.read_review_hold(
+                env, pull(1, "CLEAN"), frozenset(), begun + 0.5 - mod.SWEEP_SECONDS
+            )
+        assert time.monotonic() - begun < 4
+    assert asked == ["/graphql"]
+
+
+def test_each_wait_ends_with_the_time_that_is_left(tmp_path, monkeypatch):
+    """The reader sets the socket wait again before every read, and stops at the deadline."""
+    mod = load_train(tmp_path, monkeypatch)
+    clock, waits = _FakeClock(start=50.0), []
+    monkeypatch.setattr(mod, "time", clock)
+    sock = types.SimpleNamespace(settimeout=waits.append)
+    reader = mod.TimedReader(sock, io.BytesIO(b"abc"), clock.now + mod.TIMEOUT + 10)
+    for passed in (0, 20, 15):
+        clock.now += passed
+        assert reader.readinto(bytearray(1)) == 1
+    clock.now += 5
+    with pytest.raises(TimeoutError, match="read deadline reached"):
+        reader.readinto(bytearray(1))
+    assert waits == [mod.TIMEOUT, 20.0, 5.0]
+
+
+def test_a_connection_gets_only_the_time_that_is_left(tmp_path, monkeypatch):
+    """The connection of a redirect does not start with the full wait again."""
+    mod = load_train(tmp_path, monkeypatch)
+    clock = _FakeClock(start=50.0)
+    monkeypatch.setattr(mod, "time", clock)
+    kind = http.client.HTTPConnection
+    assert mod.timed_connection(kind, clock.now + 2, "forge.invalid", timeout=30).timeout == 2
+    with pytest.raises(TimeoutError, match="read deadline reached"):
+        mod.timed_connection(kind, clock.now, "forge.invalid", timeout=30)
+
+
+@pytest.mark.parametrize("scheme", ["http", "https"])
+def test_both_schemes_read_with_the_deadline(tmp_path, monkeypatch, scheme):
+    """A request with a deadline uses the timed response for http and for https."""
+    mod = load_train(tmp_path, monkeypatch)
+    kinds = {"http": http.client.HTTPConnection, "https": http.client.HTTPSConnection}
+    made = []
+
+    def do_open(self, connect, request, **options):
+        """Build the connection as the library does, and send nothing."""
+        made.append(connect(request.host, timeout=request.timeout, **options))
+        raise urllib.error.URLError("not sent")
+
+    monkeypatch.setattr(urllib.request.AbstractHTTPHandler, "do_open", do_open)
+    with pytest.raises(mod.RefusedError, match="not sent"):
+        mod.call(f"{scheme}://forge.invalid/run", "tok", "GET", deadline=time.monotonic() + 60)
+    assert [type(connection) for connection in made] == [kinds[scheme]]
+    assert made[0].response_class.func is mod.TimedResponse
+    assert 0 < made[0].timeout <= mod.TIMEOUT
+
+
 class _TrickledAnswer:
     """An answer whose body arrives in small pieces, one second of the fake clock apart."""
 
@@ -14564,11 +14736,11 @@ def test_a_read_that_its_time_cut_keeps_auto_merge(tmp_path, monkeypatch):
     assert all(listed["autoMergeRequest"] for listed, _ in rows)
 
 
-def _slow_reviews(merge_train, monkeypatch, *, slow="", refuse=None):
+def _slow_reviews(merge_train, monkeypatch, *, slow="", refuse=None, takes=0):
     """A forge with one finding answered by a maintainer; one answer takes a second per byte.
 
-    slow is the end of the address that answers slowly. Returns the clock, the requests in
-    order and the environment.
+    slow is the end of the address that answers slowly; takes is the seconds of a refusal.
+    Returns the clock, the requests in order and the environment.
     """
     clock, opened = _FakeClock(start=5000.0), []
     detail = _detail(
@@ -14583,6 +14755,7 @@ def _slow_reviews(merge_train, monkeypatch, *, slow="", refuse=None):
             """Record the kind of read, then answer or fail."""
             opened.append(request.full_url.rsplit("/", 1)[1])
             if refuse is not None:
+                clock.now += takes
                 raise merge_train.urllib.error.HTTPError(
                     request.full_url, refuse, "refused", {}, io.BytesIO(b"no")
                 )
@@ -14628,6 +14801,7 @@ def test_a_slow_answer_without_a_limit_is_read_to_its_end(tmp_path, monkeypatch,
     """The read just before a landing has no time of its own."""
     merge_train = load_train(tmp_path, monkeypatch)
     clock, opened, env = _slow_reviews(merge_train, monkeypatch, slow=slow)
+    monkeypatch.setattr(merge_train, "SWEEP_SECONDS", 3)
     assert merge_train.read_review_hold(env, pull(1, "CLEAN", author=APP_AUTHOR)) is None
     assert opened == ["graphql", "permission"]
     assert clock.now > 5010.0
@@ -14701,12 +14875,24 @@ def test_a_spent_time_starts_no_read_of_rights(tmp_path, monkeypatch):
     assert opened == []
 
 
-def test_a_missing_collaborator_is_an_answer_even_at_the_end_of_the_time(tmp_path, monkeypatch):
+@pytest.mark.parametrize("takes", [0, 2], ids=["in-time", "after-the-deadline"])
+def test_a_missing_collaborator_is_an_answer_even_at_the_end(tmp_path, monkeypatch, takes):
     """HTTP 404 is complete: the login has no right, however little time is left."""
     merge_train = load_train(tmp_path, monkeypatch)
-    clock, opened, env = _slow_reviews(merge_train, monkeypatch, refuse=404)
+    clock, opened, env = _slow_reviews(merge_train, monkeypatch, refuse=404, takes=takes)
     assert merge_train.collaborator_right(env, "maintainer", clock.now + 1) is False
     assert opened == ["permission"]
+
+
+def test_a_read_without_time_to_repeat_ends_the_reads(tmp_path, monkeypatch):
+    """The seconds that are left after a passing fault start no read of the next one."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    clock, opened, env = _slow_reviews(merge_train, monkeypatch, refuse=502)
+    conf = {"sweep_started": clock.now + 4 - merge_train.SWEEP_SECONDS}
+    picks = [pull(number, "CLEAN", author=APP_AUTHOR) for number in (1, 2)]
+    assert merge_train.read_review_holds(env, conf, picks, {}, []) == {}
+    assert opened == ["graphql"]
+    assert clock.now == 5000.0
 
 
 def test_a_known_hold_leaves_auto_merge_before_any_review_is_read(tmp_path, monkeypatch):
@@ -16633,10 +16819,15 @@ TRANSPORT_URL = {
     "release_off_get": (0, "url"),
 }
 TRANSPORT_NAMES = {*TRANSPORT_URL, "request_once"}
+HANDLER_CLASSES = {
+    "urllib.request.HTTPRedirectHandler": "NoRedirect",
+    "urllib.request.HTTPHandler": "TimedHTTP",
+    "urllib.request.HTTPSHandler": "TimedHTTPS",
+}
 OPENER_SETUP = ast.dump(
     ast.parse(
-        "forge_opener = urllib.request.build_opener() if redirect "
-        "else urllib.request.build_opener(NoRedirect)"
+        "forge_opener = urllib.request.build_opener(*timed) if redirect "
+        "else urllib.request.build_opener(NoRedirect, *timed)"
     ).body[0]
 )
 TRANSPORT_FORWARDS = {
@@ -16847,12 +17038,12 @@ def transport_reference(node, parent):
 
 
 def allowed_opener_use(name, ref, node, parents, tree):
-    """Allow only the production request adapter's opener construction and handler class."""
+    """Allow only the production request adapter's opener construction and handler classes."""
     parent = parents.get(node)
-    if ref == "urllib.request.HTTPRedirectHandler":
+    if ref in HANDLER_CLASSES:
         return (
             isinstance(parent, ast.ClassDef)
-            and parent.name == "NoRedirect"
+            and parent.name == HANDLER_CLASSES[ref]
             and parent in tree.body
             and node in parent.bases
         )

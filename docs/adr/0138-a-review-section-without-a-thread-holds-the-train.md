@@ -5,7 +5,7 @@ SPDX-License-Identifier: EUPL-1.2
 
 # ADR-0138: A review section without a thread holds the train
 
-- **Status**: Accepted (amends [ADR-0070](0070-the-train-holds-on-unanswered-review-bodies.md))
+- **Status**: Accepted (amends [ADR-0070](0070-the-train-holds-on-unanswered-review-bodies.md) and [ADR-0137](0137-queued-runs-without-jobs-leave-the-release-count.md))
 - **Date**: 2026-12-24
 - **Authors**: Lusoris
 
@@ -72,9 +72,11 @@ update a draft still runs after the reads.
 
 These reads end for one repository after `REVIEW_READ_SECONDS` (300), or with the
 sweep when that is earlier. The same end applies to an answer that is still
-arriving, and to the lookups of rights. The clock is checked between the pieces of
-an answer, and a single wait for the forge is never longer than the time that was
-left when its request began. A pull request whose read was cut, or failed with too
+arriving, and to the lookups of rights. Every wait for a part of an answer, from
+the status line and the headers to the last piece of the body, is at most as long as
+the time that is left. Only the start of a request can take longer: the name lookup
+has no limit here, and a host with several addresses gets the time that is left for
+each of them. A pull request whose read was cut, or failed with too
 little time left for a repeat, counts as not reached. An answer that refuses the
 read, such as HTTP 403, is a hold up to the end. What was not reached is held for
 this run and keeps its auto-merge, as in a repository that the sweep did not reach.
@@ -94,6 +96,10 @@ The one read just before a landing is separate and has no such limit.
   them reads more than ten, up to the `PULL_LIMIT` pull requests it lists, while
   the time lasts. A forge that answers slowly can delay the hold of one that was
   not reached until a later run. Its required checks and thread rules still apply.
+- The reads of queued runs in
+  [ADR-0137](0137-queued-runs-without-jobs-leave-the-release-count.md) use the same
+  request, so they now end at their deadline too. That record still says that a
+  slow part of an answer can overrun it.
 - When the forge refuses to turn auto-merge off or to take an entry out of the
   queue, the train still tries the other holds the list shows and then reads the
   reviews. Each of the two parts has the time above for itself. Then the pass over

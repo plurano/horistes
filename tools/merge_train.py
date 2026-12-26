@@ -844,6 +844,74 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class TimedReader(io.RawIOBase):
+    """The bytes of one answer; each wait for the socket ends at the deadline.
+
+    Status line, headers, chunk sizes and body all come through here.
+    """
+
+    def __init__(self, sock, raw, deadline):
+        super().__init__()
+        self.sock, self.raw, self.deadline = sock, raw, deadline
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        timeout = attempt_timeout(self.deadline)
+        if timeout is None:
+            raise TimeoutError("read deadline reached before the end of the answer")
+        self.sock.settimeout(timeout)
+        return self.raw.readinto(buffer)
+
+    def close(self):
+        self.raw.close()
+        super().close()
+
+
+class TimedResponse(http.client.HTTPResponse):
+    """An HTTP answer that is read up to a deadline."""
+
+    def __init__(self, deadline, sock, *args, **options):
+        super().__init__(sock, *args, **options)
+        self.fp = io.BufferedReader(TimedReader(sock, self.fp.detach(), deadline))
+
+
+def timed_connection(kind, deadline, host, *, timeout, **options):
+    """A connection of this kind; a redirect gets only the time that is left."""
+    timeout = attempt_timeout(deadline)
+    if timeout is None:
+        raise TimeoutError("read deadline reached before the connection")
+    connection = kind(host, timeout=timeout, **options)
+    connection.response_class = partial(TimedResponse, deadline)
+    return connection
+
+
+class TimedHTTP(urllib.request.HTTPHandler):
+    """Open http addresses with a deadline."""
+
+    def __init__(self, deadline):
+        super().__init__()
+        self.deadline = deadline
+
+    def http_open(self, req):
+        return self.do_open(
+            partial(timed_connection, http.client.HTTPConnection, self.deadline), req
+        )
+
+
+class TimedHTTPS(urllib.request.HTTPSHandler):
+    """Open https addresses with a deadline; certificates are checked as by default."""
+
+    def __init__(self, deadline):
+        super().__init__()
+        self.deadline = deadline
+
+    def https_open(self, req):
+        kind = http.client.HTTPSConnection
+        return self.do_open(partial(timed_connection, kind, self.deadline), req)
+
+
 class Redirect(dict):
     """The unfollowed redirect of a request; a type no JSON answer can have."""
 
@@ -915,8 +983,8 @@ def read_body(answer, deadline=None, limit=None):
     Without a limit it is one byte over the artifact cap, so the caller can see an excess.
 
     The socket timeout bounds each wait, not their sum, so the clock is checked between the
-    pieces read1 returns. One read1 call can itself wait more than once and end after the
-    deadline; a body that is complete after its first piece is used even then.
+    pieces read1 returns; TimedReader ends the waits inside one piece. A body that is
+    complete after its first piece is used even after the deadline.
     """
     if limit is None:
         limit = MAX_ARTIFACT_BYTES + 1
@@ -941,8 +1009,11 @@ def request_once(url, token, method, body, raw, redirect, timeout=TIMEOUT, deadl
         request.add_header("Authorization", f"Bearer {token}")
     request.add_header("Accept", "application/vnd.github+json")
     request.add_header("X-GitHub-Api-Version", "2022-11-28")
+    timed = () if deadline is None else (TimedHTTP(deadline), TimedHTTPS(deadline))
     forge_opener = (
-        urllib.request.build_opener() if redirect else urllib.request.build_opener(NoRedirect)
+        urllib.request.build_opener(*timed)
+        if redirect
+        else urllib.request.build_opener(NoRedirect, *timed)
     )
     try:
         with forge_opener.open(request, timeout=timeout) as answer:
@@ -1054,8 +1125,6 @@ def read_graphql(env, query, variables, *, started=None, deadline=None):
         try:
             with read_in_time(deadline):
                 return graphql(env, query, variables, deadline=deadline)
-        except ReadTimeOverError:
-            raise
         except RefusedError as err:
             if not transient(err):
                 raise
@@ -1775,7 +1844,7 @@ def release_wait(env, queue, started, readied, batch):
 
     Jobs are read one run at a time, only while the batch is full and the stale runs left
     could still open a slot. A release with a free slot therefore needs no jobs read. No read
-    starts in the last CANCEL_RESERVE_SECONDS of the budget; a slow one can still overrun.
+    starts in the last CANCEL_RESERVE_SECONDS of the budget, and a running one ends then.
     """
     if queue.count is None:
         return queue.note
