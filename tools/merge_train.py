@@ -2128,15 +2128,14 @@ def refused_note(err):
     return f"{RUNS_REFUSED_NOTE}: {str(err).splitlines()[0]}"
 
 
-def cancel_pull_runs(env, key, numbers, run_ids, conf):
+def cancel_pull_runs(env, key, numbers, run_ids, conf, counts):
     """Cancel one held head's runs, re-reading its pull requests before each; (note, stop).
 
-    stop is "budget" or "refused" when the sweep's cancels end on this head, else "". A refusal
-    keeps the count of the runs already cancelled. A person may ready, close or push a pull
-    request between two cancels; the forge still leaves a gap between the last re-read and
-    the cancel it allows.
+    stop is "budget" or "refused" when the sweep's cancels end on this head, else "". counts
+    is the caller's, so a refusal that raises keeps the runs already cancelled. A person may
+    ready, close or push a pull request between two cancels; the forge still leaves a gap
+    between the last re-read and the cancel it allows.
     """
-    counts = {"cancelled": 0, "skipped": 0}
     kept, stop = "", ""
     for run_id in run_ids:
         kept, spent = held_check(env, key, numbers, conf)
@@ -2172,7 +2171,13 @@ def cancel_head_runs(env, key, numbers, notes, conf):
     note, stop = NO_CANCEL_RIGHT, ""
     # Fail closed: a setting without the minted right is a token without actions: write.
     if conf.get("actions_write", False):
-        note, stop = cancel_pull_runs(env, key, numbers, run_ids, conf)
+        counts = {"cancelled": 0, "skipped": 0}
+        try:
+            note, stop = cancel_pull_runs(env, key, numbers, run_ids, conf, counts)
+        except RefusedError:
+            # The forge confirmed these cancels before the refusal that ends the run.
+            add_notes(notes, numbers, cancel_note(counts, ""))
+            raise
     add_notes(notes, numbers, note)
     return full, stop
 
@@ -2211,7 +2216,7 @@ class Notes(UserDict):
         return self.data.get(number, "")
 
     def changed(self, number):
-        """Whether the forge confirmed a write to this pull request."""
+        """Whether wrote() recorded a step for this pull request."""
         return number in self.writes
 
 

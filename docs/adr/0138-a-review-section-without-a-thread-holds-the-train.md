@@ -117,9 +117,12 @@ request whose branch the forge did not move does not read as updated. What the
 forge confirmed before that, such as a label, an arm or a disarm, stays in the note.
 No later step takes it out again, in a run without a refusal either: the train
 records a confirmed write apart from its verdict on the pull request, and a new
-verdict replaces only the verdict before it. The row of the account counts only
-the confirmed writes. A pull request that was only due to land shows that no
-landing was confirmed.
+verdict replaces only the verdict before it. The runs that it cancelled on a
+held draft before a refusal are named too. Two label writes stand elsewhere: the
+refusal names a refresh label that could not be removed again, and the request that
+the update bot builds its branch again is the verdict itself. The row of the account
+counts the confirmed writes to a pull request, and no cancelled run. A pull request
+that was only due to land shows that no landing was confirmed.
 
 The list can shift while the train reads it, so it can show a pull request on two
 pages, in two states. The train then uses only the row that it read last, because
