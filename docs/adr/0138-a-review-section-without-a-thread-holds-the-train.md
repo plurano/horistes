@@ -5,7 +5,7 @@ SPDX-License-Identifier: EUPL-1.2
 
 # ADR-0138: A review section without a thread holds the train
 
-- **Status**: Accepted (amends [ADR-0070](0070-the-train-holds-on-unanswered-review-bodies.md) and [ADR-0137](0137-queued-runs-without-jobs-leave-the-release-count.md))
+- **Status**: Accepted (amends [ADR-0070](0070-the-train-holds-on-unanswered-review-bodies.md), [ADR-0106](0106-the-train-cancels-queued-runs-on-a-held-draft.md) and [ADR-0137](0137-queued-runs-without-jobs-leave-the-release-count.md))
 - **Date**: 2026-12-24
 - **Authors**: Lusoris
 
@@ -89,12 +89,24 @@ hold from a review takes the pull request out of the queue and turns auto-merge
 off before the next review is read. A held update is released only after all reads.
 
 The forge can refuse one of these writes. The train then still tries the others. A
-refused label also skips the draft that goes with it. After a first refusal, the
+refused label also skips the draft that goes with it. An answer that does not say
+that the update is a draft now counts as a refusal, and that update is read like
+any other. After a first refusal, the
 writes for what the list shows stop when the time given below is over, and so do
 the drafts. Each of these two steps has that time for itself. An answer to a write
 that is not usable JSON counts as a refusal too. The run in this repository then
-ends with the first refusal. It releases no draft, updates no branch and lands
-nothing.
+still cancels the runs on held drafts that have not started, as
+[ADR-0106](0106-the-train-cancels-queued-runs-on-a-held-draft.md) says, because
+that step ends no hold and moves no branch. This includes a draft whose hold would
+have ended in this run, because it stays held. After it the run ends with the first
+refusal. It releases no draft, updates no branch and lands nothing.
+
+The list can shift while the train reads it, so it can show a pull request on two
+pages, in two states. The train then uses only the row that it read last, because
+an older row can say that auto-merge is off, or that the pull request is a draft,
+when that is no longer true. For the word that another pull request replaces it,
+both rows count, as
+[ADR-0126](0126-an-unread-repository-leaves-the-sweep-green.md) says.
 
 These reads end for one repository after `REVIEW_READ_SECONDS` (300), or with the
 sweep when that is earlier. The same end applies to an answer that is still
@@ -144,9 +156,9 @@ reach. The one read just before a landing is separate and has no such limit.
 - When the forge refuses to turn auto-merge off or to take an entry out of the
   queue, the train still tries the other holds the list shows, then makes the
   drafts and then reads the reviews. Each of the three parts has the time above
-  for itself. Then the pass over that repository ends and is reported as refused,
-  as after every refused write: a train that cannot take back a permission to
-  merge should not move the default branch.
+  for itself. After the cancels on held drafts the pass over that repository ends
+  and is reported as refused, as after every refused write: a train that cannot
+  take back a permission to merge should not move the default branch.
 - The rule reads Markdown headings that start with `#`, and closed `<summary>`
   elements, also with attributes or in capitals. What can hide a section holds
   the pull request: a comment of several lines, a `<summary>` tag without its
@@ -191,6 +203,14 @@ reach. The one read just before a landing is separate and has no such limit.
 - `test_updates_are_drafts_before_any_review_is_read` checks that in a whole run,
   and `test_an_update_drafted_in_this_run_is_not_read` that a refused draft is
   still read.
+- `test_the_row_read_last_decides_what_a_review_hold_writes`,
+  `test_an_update_that_left_draft_between_two_pages_is_drafted_again`,
+  `test_a_supersession_in_either_row_ends_the_session_hold` and
+  `test_a_supersession_in_either_row_keeps_the_replaced_one_open` check a pull
+  request on two pages.
+- `test_a_draft_the_forge_does_not_confirm_is_read_and_refused` and
+  `test_an_update_the_list_calls_a_draft_is_still_read` check that only a draft
+  the forge confirmed in this run spares the read.
 - `test_every_queued_pull_request_is_read_like_an_armed_one`,
   `test_a_review_hold_takes_a_queued_one_out_before_the_next_read` and
   `test_a_review_hold_on_a_queued_and_armed_one_ends_both` check queued ones.
@@ -210,7 +230,10 @@ reach. The one read just before a landing is separate and has no such limit.
   the time limit.
 - `test_a_refused_disarm_does_not_keep_the_other_holds_from_the_forge` and
   `test_a_refused_known_hold_does_not_stop_the_review_reads` check that the holds
-  after a refusal are still tried. The tests named `still_drafts`,
+  after a refusal are still tried, and
+  `test_a_refused_review_hold_still_cancels_the_runs_of_held_drafts` that the
+  cancel step still runs. `test_a_refusal_in_the_cancel_step_does_not_hide_the_first`
+  checks that the first refusal stays in the report. The tests named `still_drafts`,
   `releases_no_held`, `other_drafts` and `drafts_after` check how such a run ends.
 - `test_a_value_of_another_kind_inside_the_answer_is_a_hold` puts wrong values into
   the answer, and `test_every_value_the_query_asks_for_is_checked` one into each

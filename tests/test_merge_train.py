@@ -14884,17 +14884,125 @@ def test_a_refused_dequeue_of_a_review_hold_does_not_stop_the_others(tmp_path, m
     assert notes == {1: "review body: finding", 2: "dequeued: review body: finding", 3: "x"}
 
 
-@pytest.mark.parametrize("state", ["queued", "armed"])
-def test_a_pull_request_on_two_pages_is_read_and_held_once(tmp_path, monkeypatch, state):
-    """A second write for it would be refused and would end the run."""
+def two_page_forge(older, newer, *others):
+    """A forge whose list shows one pull request on two pages, first as older, then as newer."""
+    forge = Forge(repository(newer, *others, rules=LINEAR))
+    forge.active_reads["fleet/app"] = forge.reads["fleet/app"][0]
+    pages = [repository(older, rules=LINEAR), repository(newer, *others, rules=LINEAR)]
+    pages[0]["pullRequests"]["pageInfo"] = {"hasNextPage": True, "endCursor": "A"}
+    forge.rest_faults["PullPage"] = [
+        (200, json.dumps({"data": {"repository": page}}).encode()) for page in pages
+    ]
+    return forge
+
+
+def a_review_finding():
+    """The review details of a pull request with one unanswered finding in a review body."""
+    return _detail(reviews=[_bot_review(1701, "coderabbitai", "Nitpick comments: 1")])
+
+
+@pytest.mark.parametrize(
+    ("older", "newer", "writes"),
+    [
+        pytest.param({}, {"autoMergeRequest": {"enabledAt": OLD}}, ["disarm"], id="armed-later"),
+        pytest.param({"autoMergeRequest": {"enabledAt": OLD}}, {}, [], id="disarmed-meanwhile"),
+        pytest.param(*[{"autoMergeRequest": {"enabledAt": OLD}}] * 2, ["disarm"], id="armed-twice"),
+        pytest.param({}, {"isInMergeQueue": True}, ["dequeue"], id="queued-later"),
+        pytest.param(*[{"isInMergeQueue": True}] * 2, ["dequeue"], id="queued-twice"),
+    ],
+)
+def test_the_row_read_last_decides_what_a_review_hold_writes(tmp_path, older, newer, writes):
+    """An older row hides that the pull request is armed now, or takes auto-merge off twice."""
+    person = {"login": "person", "__typename": "User"}
+    forge = two_page_forge(*(pull(1, "BLOCKED", author=person, **row) for row in (older, newer)))
+    forge.review_details[1] = a_review_finding()
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [(write, "PR_1") for write in writes], forge.writes
+    assert summary.count("| #1 |") == 1, summary
+    # Neither armed nor queued now, a blocked pull request needs no read.
+    assert ("coderabbitai review 1701 has findings" in summary) is bool(writes), summary
+
+
+def test_an_update_that_left_draft_between_two_pages_is_drafted_again(tmp_path):
+    """The older row says draft; the forge could merge the ready one ahead of the fix."""
+    update, fix = held_pair()
+    forge = two_page_forge({**update, "isDraft": True, "autoMergeRequest": None}, update, fix)
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [("label", 1, HOLD), ("draft", "PR_1")], forge.writes
+    assert summary.count("| #1 |") == 1, summary
+
+
+@pytest.mark.parametrize("named", ["older", "newer", None])
+def test_a_supersession_in_either_row_ends_the_session_hold(tmp_path, named):
+    """One row counts for the state, but a replaced session holds no update (record 0126)."""
+    update, session = session_pair()
+    rows = [session | {"body": "Superseded by #9." * (named == row)} for row in ("older", "newer")]
+    forge = two_page_forge(*rows, update)
+    done, _ = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (("label", 1, SESSION) in forge.writes) is (named is None), forge.writes
+    assert (landed(1) in forge.writes) is (named is not None), forge.writes
+
+
+@pytest.mark.parametrize("named", ["older", "newer", None])
+def test_a_supersession_in_either_row_keeps_the_replaced_one_open(tmp_path, named):
+    """The pull request it replaces must not land, whichever row says so (record 0126)."""
+    person = {"login": "person", "__typename": "User"}
+    rows = [
+        pull(2, "BLOCKED", author=person, body="Supersedes #1." * (named == row))
+        for row in ("older", "newer")
+    ]
+    forge = two_page_forge(*rows, pull(1, "CLEAN", author=person))
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == ([] if named else [landed(1)]), forge.writes
+
+
+def test_the_row_read_last_stands_at_the_place_of_the_first(tmp_path, monkeypatch):
+    """The landing order follows the list, so a second row must not send it to the end."""
     merge_train = load_train(tmp_path, monkeypatch)
-    events, rows, _, phase = _read_phase(merge_train, monkeypatch, held=(1,))
-    if state == "queued":
-        _queue_all(rows)
-    rows.append((dict(rows[0][0]), rows[0][1]))
-    assert phase(live=True)[1] == []
-    write = "dequeue" if state == "queued" else "disarm"
-    assert events == [("read", 1), (write, 1), ("read", 2), ("read", 3)]
+    first, second, again = pull(1, "BLOCKED"), pull(2, "CLEAN"), pull(1, "CLEAN")
+    assert merge_train.latest_rows([first, second, again]) == [again, second]
+    assert merge_train.latest_rows([]) == []
+
+
+@pytest.mark.parametrize("fix_open", [True, False], ids=["fix-open", "no-fix-open"])
+def test_a_refused_review_hold_still_cancels_the_runs_of_held_drafts(tmp_path, fix_open):
+    """The cancel step ends no hold and lands nothing, so a refusal does not skip it."""
+    _, held, fix = held_updates()
+    held |= {"isDraft": True, "labels": {"nodes": [{"name": HOLD}]}}
+    person = {"login": "person", "__typename": "User"}
+    armed = pull(1, "BLOCKED", author=person, autoMergeRequest={"enabledAt": OLD})
+    clean = pull(4, "CLEAN", author=person)
+    forge = Forge(repository(armed, held, *([fix] if fix_open else []), clean, rules=LINEAR))
+    forge.review_details[1] = a_review_finding()
+    forge.rest_faults["Disarm"] = [DENIED]
+    head = {"head_sha": held["headRefOid"], "head_branch": held["headRefName"]}
+    # A waiting run leaves the ready batch free, so only the refusal keeps the draft held.
+    forge.runs = [{"id": 201, **head, "status": "waiting"}]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.writes == [("cancel", 201)], forge.writes
+    assert "graphql Disarm" in summary, summary
+
+
+def test_a_refusal_in_the_cancel_step_does_not_hide_the_first(tmp_path, monkeypatch):
+    """The report names the write that left a held pull request armed."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    first = merge_train.RefusedError("the disarm was refused")
+
+    def cancel(*_args):
+        raise merge_train.RefusedError("the run list was refused")
+
+    monkeypatch.setattr(merge_train, "apply_holds", lambda *_args, **_kw: ([], [first]))
+    monkeypatch.setattr(merge_train, "cancel_planned_draft_runs", cancel)
+    monkeypatch.setattr(merge_train, "verdict", lambda *_args: "merge state BLOCKED")
+    monkeypatch.setattr(merge_train, "plan_dependency_holds", lambda *_args: None)
+    conf = {"switch": "on", "security": frozenset()}
+    with pytest.raises(merge_train.RefusedError, match="the disarm was refused"):
+        merge_train.run(CANCEL_ENV, conf, repository(pull(1, "CLEAN")), NOW)
 
 
 def test_an_update_drafted_in_this_run_is_not_read(tmp_path, monkeypatch):
@@ -14908,6 +15016,7 @@ def test_an_update_drafted_in_this_run_is_not_read(tmp_path, monkeypatch):
         events.append(("draft", variables["id"]))
         if variables["id"] == "PR_2":
             raise merge_train.RefusedError("refused 2")
+        return {"convertPullRequestToDraft": {"pullRequest": {"isDraft": True}}}
 
     monkeypatch.setattr(merge_train, "graphql", write)
     monkeypatch.setattr(merge_train, "call", lambda *_args: None)
@@ -14915,6 +15024,48 @@ def test_an_update_drafted_in_this_run_is_not_read(tmp_path, monkeypatch):
     _, refused = merge_train.apply_holds(env, *phase.args[1:], live=True)
     assert [str(err) for err in refused] == ["refused 2"]
     assert events == [("draft", "PR_1"), ("draft", "PR_2"), ("read", 2), ("read", 3)]
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param({"pullRequest": {"isDraft": False}}, id="still-ready"),
+        pytest.param({"pullRequest": {"isDraft": None}}, id="no-state"),
+        pytest.param({"pullRequest": {}}, id="state-missing"),
+        pytest.param({"pullRequest": None}, id="no-pull-request"),
+        pytest.param(None, id="no-answer"),
+        pytest.param("data", id="no-data"),
+    ],
+)
+def test_a_draft_the_forge_does_not_confirm_is_read_and_refused(tmp_path, answer):
+    """The forge accepted the write, but the update can still merge ahead of the fix."""
+    person = {"login": "person", "__typename": "User"}
+    update, fix = held_pair()
+    update |= {"author": person, "mergeStateStatus": "BLOCKED"}
+    update["autoMergeRequest"] = {"enabledAt": OLD}
+    forge = Forge(repository(update, fix, pull(4, "CLEAN", author=person), rules=LINEAR))
+    forge.review_details[1] = a_review_finding()
+    data = None if answer == "data" else {"convertPullRequestToDraft": answer}
+    forge.rest_faults["Draft"] = [(200, json.dumps({"data": data}).encode())]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    # The refused draft is not in the writes; auto-merge ends and nothing lands.
+    assert forge.writes == [("label", 1, HOLD), ("disarm", "PR_1")], forge.writes
+    assert "#1: the forge did not report it a draft" in summary, summary
+    assert "held as a draft" not in summary, summary
+
+
+def test_an_update_the_list_calls_a_draft_is_still_read(tmp_path, monkeypatch):
+    """The list said draft, so this run only labels it; that shows nothing about it now."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, _, phase = _read_phase(merge_train, monkeypatch, held=())
+    rows[0][0]["isDraft"] = True
+    plan = merge_train.dependency_holds(rows, [(rows[0][0], HOLD, "held as a draft")], [])
+    monkeypatch.setattr(merge_train, "call", lambda *_args: events.append("label"))
+    env = {**CANCEL_ENV, "TRAIN_TOKEN": "t"}
+    _, refused = merge_train.apply_holds(env, *phase.args[1:-1], plan, live=True)
+    assert (refused, list(plan.changes)) == ([], [1])
+    assert events == ["label", ("read", 1), ("read", 2), ("read", 3)]
 
 
 def test_a_dry_run_reads_reviews_and_disarms_nothing(tmp_path, monkeypatch):

@@ -1283,7 +1283,7 @@ def pull_pages(env, conf, reader):
     """Judge each page as it arrives and read at most PULL_LIMIT rows, oldest first.
 
     The list can shift between two reads, so a pull may come on two pages. Both rows are kept:
-    a supersession that only one of them names still counts.
+    a supersession that only one of them names still counts. For the rest, see latest_rows.
     An outage after the first answer is a refusal: a fault in that answer must not turn green.
     """
     owner, name = env["GITHUB_REPOSITORY"].split("/", 1)
@@ -1310,6 +1310,16 @@ def pull_pages(env, conf, reader):
         variables["after"] = cursor
     connection["nodes"] = pulls
     return repo
+
+
+def latest_rows(pulls):
+    """One row for each pull request, the one read last, at the place of the first.
+
+    A pull request on two pages can have changed between the reads (record 0138). The row read
+    last says whether it is armed, queued or a draft now. An older row would hide that, and a
+    write for what it says can be refused or come a second time.
+    """
+    return list({pull["number"]: pull for pull in pulls}.values())
 
 
 def fetch(env, conf, reader):
@@ -1538,6 +1548,15 @@ def arm(env, conf, pull):
         raise RefusedError(f"#{pull['number']}: the forge returned no auto-merge request")
 
 
+def draft(env, pull):
+    """Make it a draft; refused unless the answer says that it is one now (record 0138)."""
+    answer = graphql(env, DRAFT, {"id": pull["id"]})
+    for key in ("convertPullRequestToDraft", "pullRequest", "isDraft"):
+        answer = answer.get(key) if isinstance(answer, dict) else None
+    if answer is not True:
+        raise RefusedError(f"#{pull['number']}: the forge did not report it a draft")
+
+
 def update(env, pull):
     """Merge the default branch into the head branch; False when it conflicts."""
     url = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/pulls/{pull['number']}"
@@ -1647,6 +1666,7 @@ class DependencyHolds(NamedTuple):
     remaining: dict
     drafts: set
     changes: dict
+    drafted: set
     unread: bool
 
 
@@ -1654,7 +1674,7 @@ def dependency_holds(rows, additions, removals, unread=False):
     """The plan of these additions and removals, before its first write."""
     remaining = {pull["number"]: set(label_names(pull)) for pull, _ in rows}
     drafts = {pull["number"] for pull, _ in rows if pull["isDraft"]}
-    return DependencyHolds(rows, additions, removals, remaining, drafts, {}, unread)
+    return DependencyHolds(rows, additions, removals, remaining, drafts, {}, set(), unread)
 
 
 def plan_dependency_holds(repo, rows, conf, now):
@@ -1669,7 +1689,7 @@ def plan_dependency_holds(repo, rows, conf, now):
     ]
     removals = [(pull, SECURITY_HOLD_LABEL, "released from the security hold") for pull in release]
     unread = repo["pullRequests"]["pageInfo"]["hasNextPage"]
-    replaced = superseded([pull for pull, _ in rows])
+    replaced = superseded(repo["pullRequests"]["nodes"])
     why, hold, release = session_hold(rows, default_branch, conf, now, unread, replaced)
     hours = conf["session_hold"] // timedelta(hours=1)
     additions += [
@@ -2204,8 +2224,9 @@ def apply_hold_additions(env, plan, conf, refused):
                 call(url, env["TRAIN_TOKEN"], "POST", {"labels": [label]})
                 plan.remaining[number].add(label)
             if number not in plan.drafts:
-                graphql(env, DRAFT, {"id": pull["id"]})
+                draft(env, pull)
                 plan.drafts.add(number)
+                plan.drafted.add(number)
             plan.changes.setdefault(number, []).append(note)
 
 
@@ -2214,20 +2235,25 @@ def apply_dependency_holds(env, plan, notes, conf):
 
     Only the last remaining hold may ready a draft.
     """
-    rows, remaining, drafts, changes = plan.rows, plan.remaining, plan.drafts, plan.changes
+    remaining, drafts, changes = plan.remaining, plan.drafts, plan.changes
     apply_hold_removals(env, plan.removals, remaining, drafts, changes, conf)
     notes.update({number: "; ".join(messages) for number, messages in changes.items()})
+    cancel_planned_draft_runs(env, plan, notes, conf)
+
+
+def cancel_planned_draft_runs(env, plan, notes, conf):
+    """Cancel runs on the drafts the plan still holds; releases and lands nothing."""
     # Only same-repository dependency branches are the train's: a hold label alone is not.
     held_drafts = [
         pull
-        for pull, _ in rows
-        if pull["number"] in drafts
-        and remaining[pull["number"]] & HOLD_LABELS
+        for pull, _ in plan.rows
+        if pull["number"] in plan.drafts
+        and plan.remaining[pull["number"]] & HOLD_LABELS
         and pull["headRefName"].startswith(conf.get("dependency", ()))
         and pull.get("isCrossRepository") is False
     ]
     if plan.unread:
-        held_drafts += held_past_window(env, rows, conf)
+        held_drafts += held_past_window(env, plan.rows, conf)
     cancel_held_draft_runs(env, held_drafts, notes, conf)
 
 
@@ -3348,8 +3374,6 @@ def read_review_holds(env, conf, picks, notes, refused):
         if over_budget(started):
             break
         number = pull["number"]
-        if number in holds:  # listed on two pages
-            continue
         try:
             hold = holds[number] = read_review_hold(env, pull, bots, started)
         except ReadTimeOverError:
@@ -3370,7 +3394,8 @@ def read_review_holds(env, conf, picks, notes, refused):
 def hold_review_bodies(env, conf, rows, notes, refused, drafted=frozenset()):
     """Replace verdict reasons with the review-body holds of the pull requests read.
 
-    review_read_picks chooses them; one in drafted was just made a draft and needs no read.
+    review_read_picks chooses them; the forge just made each one in drafted a draft, so it
+    needs no read.
     An eligible pull request that is not chosen is neither queued nor has auto-merge on; it
     is held unread and read in a later run. One that the time did not reach is held too, and
     stays queued or armed as in a repository the sweep did not reach.
@@ -3408,7 +3433,7 @@ def apply_holds(env, conf, verdicts, notes, plan, *, live):
         refused = disarm_red_scanning(env, verdicts, notes, conf)
         apply_hold_additions(env, plan, conf, refused)
     listed = notes if live else None
-    rows = hold_review_bodies(env, conf, verdicts, listed, refused, frozenset(plan.changes))
+    rows = hold_review_bodies(env, conf, verdicts, listed, refused, plan.drafted)
     for pull, reason in rows:
         if not notes[pull["number"]].startswith(("disarmed: ", "dequeued: ")):
             notes[pull["number"]] = reason
@@ -3722,7 +3747,7 @@ def run(env, conf, repo, now, notes=None):
             ),
         }
     replaced = superseded(pulls)
-    verdicts = [(pull, verdict(pull, repo, conf, now, replaced)) for pull in pulls]
+    verdicts = [(pull, verdict(pull, repo, conf, now, replaced)) for pull in latest_rows(pulls)]
     notes.update({pull["number"]: reason for pull, reason in verdicts})
     live = conf["switch"] != "off"
     # A security update a review body holds is still the fix the others wait for (record 0062).
@@ -3730,6 +3755,8 @@ def run(env, conf, repo, now, notes=None):
     rows, refused = apply_holds(env, conf, verdicts, notes, plan, live=live)
     if refused:
         # The other holds were tried while time was left; nothing is released or landed now.
+        with keep_refusal(refused):
+            cancel_planned_draft_runs(env, plan, notes, conf)
         raise refused[0]
     if not live:
         dry_note_unsigned_dependencies(env, conf, repo, rows, notes)
