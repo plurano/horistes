@@ -8,6 +8,7 @@ SPDX-License-Identifier: EUPL-1.2
 - **Status**: Accepted
 - **Date**: 2026-11-12
 - **Authors**: Lusoris
+- Amended by [ADR-0148](0148-the-train-lifts-only-holds-it-set.md): the train lifts and redrafts only holds it set itself.
 
 ## Context
 

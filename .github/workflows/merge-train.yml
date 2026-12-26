@@ -51,13 +51,17 @@
 #   write per run goes to the dependency update whose head has waited longest,
 #   so an update re-pushed on every default-branch push cannot keep the write
 #   from one never served (decision record 0060).
-# - Security hold: while a security update the train serves is open, every
-#   other dependency update to the default branch is turned into a draft and
-#   labelled "merge-train: security hold", so neither the forge's auto-merge
-#   nor the update bot's own merge moves the default branch ahead of the fix.
-#   Once no such security update is open, the train marks the held pull
-#   requests ready again and removes the label. A held pull request a person
-#   marks ready keeps the label and is not held again (decision record 0062).
+# - Security and session holds: while a security update the train serves is
+#   open, every other dependency update to the default branch is turned into a
+#   draft and labelled "merge-train: security hold", so neither the forge's
+#   auto-merge nor the update bot's own merge moves the default branch ahead of
+#   the fix (decision record 0062). While a listed session pull request waits,
+#   dependency updates wait in the same way under "merge-train: session hold"
+#   up to `session_hold_hours` (decision record 0079). The train lifts or
+#   redrafts a hold only when the train itself set that label on a bot
+#   dependency update, and marks a draft ready only when the train itself made
+#   it a draft. A hold set by a person or another bot is lifted by a person
+#   (decision record 0148).
 # - `required_status` takes whitespace-separated `owner/repo=context` entries
 #   and at most one bare context as a fallback (decision record 0124).
 #   Where a context resolves, the train holds pull requests without SUCCESS
@@ -299,7 +303,7 @@ jobs:
           """Merge train rules: verdicts, issues, squash message, pull query; review settle imported."""
 
           import re
-          from datetime import datetime, timedelta
+          from datetime import UTC, datetime, timedelta
 
           from review_state import is_bot_dependency as is_bot_dependency
           from review_state import review_settle
@@ -320,6 +324,8 @@ jobs:
           REFRESH_LABEL = "merge-train: refresh"
           SECURITY_HOLD_LABEL = "merge-train: security hold"
           SESSION_HOLD_LABEL = "merge-train: session hold"
+          MANAGED_EVENT_PAGE = 50
+          OLDER_EVENT_PAGE = 100
           RELEASE_HEAD = "release-please--"
           RELEASE_LABEL = "autorelease:"
           REFRESH_LIMIT = 3
@@ -398,17 +404,116 @@ jobs:
               return frozenset(label["name"] for label in pull["labels"]["nodes"])
 
 
+          def _own_logins(conf):
+              """Casefolded slug and [bot] logins, or empty."""
+              raw = conf.get("bot_login") if isinstance(conf, dict) else None
+              slug = raw.casefold().removesuffix("[bot]") if isinstance(raw, str) else ""
+              if not slug or slug != slug.strip() or "[bot]" in slug:
+                  return frozenset()
+              return frozenset({slug, f"{slug}[bot]"})
+
+
+          def _own_target(pull, conf):
+              """Whether this is an update on a dependency branch of the repository itself."""
+              dep = conf.get("dependency") if isinstance(conf, dict) else None
+              if isinstance(dep, str):
+                  dep = (dep,) if dep else ()
+              ok_dep = (
+                  isinstance(dep, tuple)
+                  and 1 <= len(dep) <= 100
+                  and all(isinstance(p, str) and p for p in dep[:100])
+              )
+              if not ok_dep or not isinstance(pull, dict):
+                  return False
+              # Not the author: an update bot with a personal token opens them as a person.
+              head = pull.get("headRefName")
+              return (
+                  isinstance(head, str)
+                  and head.startswith(dep)
+                  and pull.get("isCrossRepository") is False
+              )
+
+
+          def _managed_entry(node, label):
+              """(valid, (utc_instant, actor) or None) for a managed node."""
+              kind = node.get("__typename") if isinstance(node, dict) else None
+              ok_kind = kind in ("LabeledEvent", "ConvertToDraftEvent")
+              raw = node.get("createdAt") if ok_kind else None
+              try:
+                  dt = datetime.fromisoformat(raw) if isinstance(raw, str) else None
+              except (ValueError, OverflowError):
+                  dt = None
+              if dt is None or dt.tzinfo is None:
+                  return False, None
+              when = dt.astimezone(UTC)
+              if kind == "ConvertToDraftEvent":
+                  return True, (when, node.get("actor")) if label is None else None
+              tag = node.get("label")
+              if not isinstance(tag, dict) or not isinstance(tag.get("name"), str):
+                  return False, None
+              return True, (when, node.get("actor")) if tag["name"] == label else None
+
+
+          def newest_event(nodes, label):
+              """(readable, newest event that set label, or that made a draft when label is None)."""
+              if not isinstance(nodes, list) or len(nodes) > OLDER_EVENT_PAGE:
+                  return False, None
+              hits = []
+              for idx, node in enumerate(nodes[:OLDER_EVENT_PAGE]):
+                  ok, hit = _managed_entry(node, label)
+                  if not ok:
+                      return False, None
+                  if hit is not None:
+                      hits.append((hit[0], idx, node))
+              return True, max(hits, key=lambda item: item[:2])[2] if hits else None
+
+
+          def _managed_nodes(pull):
+              managed = pull.get("managed") if isinstance(pull, dict) else None
+              return managed.get("nodes") if isinstance(managed, dict) else None
+
+
+          def older_events_wanted(pull, conf):
+              """What a full first page of events leaves open on a held update; None is the draft event.
+
+              A page that is not full holds the whole history, so an absent event was never written.
+              """
+              nodes = _managed_nodes(pull)
+              if not isinstance(nodes, list) or len(nodes) < MANAGED_EVENT_PAGE:
+                  return []
+              held = sorted(label_names(pull) & {SECURITY_HOLD_LABEL, SESSION_HOLD_LABEL})
+              if not held or not _own_logins(conf) or not _own_target(pull, conf):
+                  return []
+              wanted = [*held, None] if pull["isDraft"] else held
+              return [label for label in wanted if newest_event(nodes, label) == (True, None)]
+
+
+          def own_hold(pull, conf, label=None):
+              """Train ownership of label, or draft conversion when label is None."""
+              logins = _own_logins(conf)
+              nodes = _managed_nodes(pull) if logins and _own_target(pull, conf) else None
+              node = newest_event(nodes, label)[1]
+              actor = node.get("actor") if node else None
+              return (
+                  isinstance(actor, dict)
+                  and actor.get("__typename") == "Bot"
+                  and isinstance(actor.get("login"), str)
+                  and actor["login"].casefold() in logins
+              )
+
+
           def dependency_hold_target(pull, default_branch, conf, label):
               """An update this hold may mark, or draft again; a draft only while the other hold keeps it."""
               labels = label_names(pull)
               other = {SECURITY_HOLD_LABEL, SESSION_HOLD_LABEL} - {label}
+              other_own = any(own_hold(pull, conf, name) for name in sorted(labels & other)[:2])
+              # The same rule as for lifting it, so the train sets no hold that it cannot lift.
               return (
-                  pull["headRefName"].startswith(conf["dependency"])
+                  _own_target(pull, conf)
                   and not is_security(pull, conf)
-                  and (not pull["isDraft"] or bool(labels & other))
-                  and not pull["isCrossRepository"]
+                  and (not pull["isDraft"] or other_own)
                   and pull["baseRefName"] == default_branch
-                  and (label not in labels or not pull["isDraft"])
+                  and (label not in labels or (not pull["isDraft"] and own_hold(pull, conf, label)))
               )
 
 
@@ -427,7 +532,12 @@ jobs:
                   for pull, reason in reasons
                   if is_security(pull, conf) and (reason in served or reason.startswith("merge state"))
               ]
-              marked = [pull for pull, _ in rows if SECURITY_HOLD_LABEL in label_names(pull)]
+              marked = [
+                  pull
+                  for pull, _ in rows
+                  if SECURITY_HOLD_LABEL in label_names(pull)
+                  and own_hold(pull, conf, SECURITY_HOLD_LABEL)
+              ]
               if not fixes:
                   return None, [], marked
               hold = [
@@ -897,6 +1007,13 @@ jobs:
                   }
                   holds: timelineItems(itemTypes: [LABELED_EVENT], first: 20) {
                     nodes { ... on LabeledEvent { createdAt label { name } } }
+                  }
+                  managed: timelineItems(itemTypes: [LABELED_EVENT, CONVERT_TO_DRAFT_EVENT], last: 50) {
+                    nodes {
+                      __typename
+                      ... on LabeledEvent { createdAt actor { __typename login } label { name } }
+                      ... on ConvertToDraftEvent { createdAt actor { __typename login } }
+                    }
                   }
                   refreshes: timelineItems(itemTypes: [UNLABELED_EVENT], last: 5) {
                     nodes { ... on UnlabeledEvent { createdAt label { name } } }

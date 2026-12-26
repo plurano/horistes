@@ -280,7 +280,15 @@ run is pending, within the bound below. The hold is off by default. It releases 
 no session waits or the update's first hold reaches `session_hold_hours`
 (default 4, whole hours 1–48); an update that reaches the bound is never
 session-held again. A managed hold label keeps an update from landing even when
-a person marks it ready, and the next run drafts it again. Full query pages
+a person marks it ready, and the next run drafts it again. The train lifts
+`merge-train: security hold` and `merge-train: session hold`, and redrafts a
+readied update, only when the train itself set that label on a dependency
+branch of the repository. It marks a held draft ready only when the train itself
+converted it to a draft. The account that opened the update does not count,
+because an update bot can run with a personal token. A hold set by a person or
+another bot stays until a person lifts it, and the summary says why the hold was
+kept. The train looks back over the newest 500 label and draft events of an
+update; a hold set before those stays too ([ADR-0148](adr/0148-the-train-lifts-only-holds-it-set.md)). Full query pages
 fail closed: 30 check suites count as pending, more than 100 open pull requests
 keep the hold within the bound, and 20 label events without the session event
 release the update. The train job runs one at a time per app client. Security
@@ -288,8 +296,9 @@ updates keep landing, and a draft stays a draft until both managed holds are
 gone
 ([ADR-0079](adr/0079-dependency-updates-wait-while-a-session-pull-request-lands.md)).
 To turn the hold off, clear `session_authors` and keep the train enabled until
-a run has removed every `merge-train: session hold` label; a train without the
-hold, such as an older pin, does not release those drafts.
+a run has removed every `merge-train: session hold` label it set itself; a train
+without the hold, such as an older pin, does not release those drafts. Where the
+summary says `hold kept`, a person removes the label and marks the draft ready.
 
 ### Forge failures
 
