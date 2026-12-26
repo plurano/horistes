@@ -128,12 +128,15 @@ reads fails or gives no usable answer, or the run list shows an unusable ID,
 attempt or time, the run still counts and the sweep goes on. The train checks
 one run at a time, and only while a release has no free slot and the runs left
 to check could still open one. In the last five minutes of the sweep budget no
-such read starts, to leave time for the run cancels on held drafts. A read
-that started before is given up at that point, in whatever part of the answer
-it is. Only the start of a request, before the answer, can take longer: the
-name lookup has no limit here, and connecting to each address of the host, the
-TLS handshake and sending each get the time that was left at the start. So the
-time for the run cancels is not guaranteed. The summary names each run that
+such read starts, to leave time for the run cancels on held drafts. When a
+repository has such drafts, or open pull requests past the list, and the
+installation may cancel runs, its review reads end at that point at the
+latest. A read that started before is given up at that point, in whatever part
+of the answer it is. Only the start of a request, before the answer, can take
+longer: the name lookup has no limit here, and connecting to each address of
+the host, the TLS handshake and sending each get the time that was left at the
+start. So the time for the run cancels is not guaranteed. The summary names
+each run that
 left the count or could not be verified, also when the repository is refused
 later in the sweep. This accounting step never cancels a run. The separate
 cancellation rule still applies to not-started runs

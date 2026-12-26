@@ -111,7 +111,8 @@ READ_BACKOFF_SECONDS = 5
 RETRY_CODES = (502, 503, 504)
 SWEEP_SECONDS = 1500
 # In this last part of the budget no optional read of a stale run starts, to leave time for the run
-# cancels on held drafts that come after. A slow read that is already running can still use some.
+# cancels on held drafts that come after. The review reads leave it free only when such cancels can
+# come (record 0138). A slow read that is already running can still use some.
 CANCEL_RESERVE_SECONDS = 300
 # Events whose old queued runs may leave the release count once they are proven to have no jobs.
 # Measured on push and dynamic (code scanning) runs too: the forge can keep one queued for weeks.
@@ -2275,10 +2276,10 @@ def apply_dependency_holds(env, plan, notes, conf):
         raise refused[0]
 
 
-def cancel_planned_draft_runs(env, plan, notes, conf):
-    """Cancel runs on the drafts the plan still holds; releases and lands nothing."""
+def planned_held_drafts(plan, conf):
+    """The drafts the plan still holds, as far as they are the train's."""
     # Only same-repository dependency branches are the train's: a hold label alone is not.
-    held_drafts = [
+    return [
         pull
         for pull, _ in plan.rows
         if pull["number"] in plan.drafts
@@ -2286,6 +2287,18 @@ def cancel_planned_draft_runs(env, plan, notes, conf):
         and pull["headRefName"].startswith(conf.get("dependency", ()))
         and pull.get("isCrossRepository") is False
     ]
+
+
+def cancels_can_come(plan, conf):
+    """Whether the cancel step can find runs on held drafts, and the token may cancel them."""
+    if not conf.get("actions_write", False):
+        return False
+    return plan.unread or bool(planned_held_drafts(plan, conf))
+
+
+def cancel_planned_draft_runs(env, plan, notes, conf):
+    """Cancel runs on the drafts the plan still holds; releases and lands nothing."""
+    held_drafts = planned_held_drafts(plan, conf)
     if plan.unread:
         held_drafts += held_past_window(env, plan.rows, conf)
     cancel_held_draft_runs(env, held_drafts, notes, conf)
@@ -3391,24 +3404,25 @@ def review_read_picks(env, eligible):
     return first + later
 
 
-def review_reads_started(sweep_started):
+def review_reads_started(sweep_started, reserve=0):
     """A start from which SWEEP_SECONDS end the review reads of one repository.
 
-    They end after REVIEW_READ_SECONDS, or with the sweep when that is earlier.
+    They end after REVIEW_READ_SECONDS, or reserve seconds before the sweep when that is earlier.
     """
     share = time.monotonic() + REVIEW_READ_SECONDS - SWEEP_SECONDS
-    return share if sweep_started is None else min(share, sweep_started)
+    return share if sweep_started is None else min(share, sweep_started - reserve)
 
 
-def read_review_holds(env, conf, picks, notes, refused):
+def read_review_holds(env, conf, picks, notes, refused, reserve=0):
     """The review-body hold, or None, of each pull request read before the time is up.
 
     With notes, a hold takes the pull request out of the queue and turns auto-merge off
-    before the next read; a refusal goes into refused.
+    before the next read; a refusal goes into refused. The reads leave the last reserve
+    seconds of the sweep free.
     """
     holds = {}
     bots = conf.get("review_bots", frozenset())
-    started = review_reads_started(conf.get("sweep_started"))
+    started = review_reads_started(conf.get("sweep_started"), reserve)
     for pull in picks:
         if over_budget(started):
             break
@@ -3430,22 +3444,25 @@ def read_review_holds(env, conf, picks, notes, refused):
     return holds
 
 
-def hold_review_bodies(env, conf, rows, notes, refused, drafted=frozenset()):
+def hold_review_bodies(env, conf, rows, notes, refused, plan=None):
     """Replace verdict reasons with the review-body holds of the pull requests read.
 
-    review_read_picks chooses them; the forge just made each one in drafted a draft, so it
-    needs no read.
+    review_read_picks chooses them; the forge just made each one in plan.drafted a draft, so
+    it needs no read. When run cancels can come after the reads, these leave
+    CANCEL_RESERVE_SECONDS of the sweep for them; else they can use the whole sweep.
     An eligible pull request that is not chosen is neither queued nor has auto-merge on; it
     is held unread and read in a later run. One that the time did not reach is held too, and
     stays queued or armed as in a repository the sweep did not reach.
     """
+    drafted = plan.drafted if plan else ()
+    reserve = CANCEL_RESERVE_SECONDS if plan and cancels_can_come(plan, conf) else 0
     eligible = [
         pull
         for pull, reason in serving_order(rows, conf)[:PULL_LIMIT]
         if pull["number"] not in drafted and review_body_eligible(pull, reason, conf)
     ]
     picks = review_read_picks(env, eligible)
-    holds = read_review_holds(env, conf, picks, notes, refused)
+    holds = read_review_holds(env, conf, picks, notes, refused, reserve)
     conf["review_reads"] = len(holds)
     unread = dict.fromkeys(
         (pull["number"] for pull in eligible),
@@ -3472,7 +3489,7 @@ def apply_holds(env, conf, verdicts, notes, plan, *, live):
         refused = disarm_red_scanning(env, verdicts, notes, conf)
         apply_hold_additions(env, plan, conf, refused)
     listed = notes if live else None
-    rows = hold_review_bodies(env, conf, verdicts, listed, refused, plan.drafted)
+    rows = hold_review_bodies(env, conf, verdicts, listed, refused, plan)
     for pull, reason in rows:
         if not notes[pull["number"]].startswith(("disarmed: ", "dequeued: ")):
             notes[pull["number"]] = reason

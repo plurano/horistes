@@ -15255,6 +15255,105 @@ def test_review_reads_of_one_repository_end_with_their_share_or_the_sweep(
     assert merge_train.over_budget(started)
 
 
+@pytest.mark.parametrize(
+    ("sweep_started", "end"), [(None, 5300), (5000, 5300), (4100, 5300), (4099, 5299), (3800, 5000)]
+)
+def test_a_reserve_ends_the_review_reads_before_the_sweep(
+    tmp_path, monkeypatch, sweep_started, end
+):
+    """The reserve comes off the end of the sweep, not off the share of the repository."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    now = [5000.0]
+    monkeypatch.setattr(merge_train.time, "monotonic", lambda: now[0])
+    reserve = merge_train.CANCEL_RESERVE_SECONDS
+    started = merge_train.review_reads_started(sweep_started, reserve)
+    now[0] = float(end)
+    assert not merge_train.over_budget(started)
+    now[0] = end + 0.5
+    assert merge_train.over_budget(started)
+
+
+RESERVE_CASES = {
+    "held-draft": ({}, False, True, True),
+    "past-the-list": ({"labels": []}, True, True, True),
+    "no-draft": ({"isDraft": False}, False, True, False),
+    "draft-without-a-hold": ({"labels": []}, False, True, False),
+    "fork": ({"isCrossRepository": True}, False, True, False),
+    "person-branch": ({"headRefName": "feat/x"}, False, True, False),
+    "held-draft-without-the-right": ({}, False, False, False),
+    "past-the-list-without-the-right": ({"labels": []}, True, False, False),
+}
+
+
+@pytest.mark.parametrize(
+    ("changes", "unread", "right", "kept"), RESERVE_CASES.values(), ids=RESERVE_CASES
+)
+def test_review_reads_leave_time_for_the_cancels_only_when_some_can_come(
+    tmp_path, monkeypatch, changes, unread, right, kept
+):
+    """100 s before the end of the sweep: the reads wait for a held draft, else they go on."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(merge_train.time, "monotonic", lambda: 5000.0)
+    reads = []
+    monkeypatch.setattr(
+        merge_train, "read_review_hold", lambda _env, listed, *_: reads.append(listed["number"])
+    )
+    fields = {
+        "isDraft": True,
+        "isCrossRepository": False,
+        "headRefName": "renovate/x",
+        "labels": [merge_train.SECURITY_HOLD_LABEL],
+        **changes,
+    }
+    rows = [
+        (pull(1, "CLEAN", author=APP_AUTHOR), "land"),
+        (pull(2, "BLOCKED", author=APP_AUTHOR, **fields), "draft"),
+    ]
+    plan = merge_train.dependency_holds(rows, [], [], unread)
+    left = merge_train.CANCEL_RESERVE_SECONDS - 200
+    conf = {
+        "dependency": ("renovate/",),
+        "security": frozenset(),
+        "sweep_started": 5000.0 + left - merge_train.SWEEP_SECONDS,
+        "actions_write": right,
+    }
+    held = merge_train.hold_review_bodies(CANCEL_ENV, conf, rows, {}, [], plan)
+    late = "review body: not read: the time to read reviews in this run was over"
+    assert reads == ([] if kept else [1])
+    assert held[0][1] == (late if kept else "land")
+
+
+@pytest.mark.parametrize("right", [True, False])
+def test_a_draft_made_in_this_run_keeps_time_for_its_cancels(tmp_path, monkeypatch, right):
+    """Through apply_holds: the update becomes a draft, then the reads leave time for it."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(merge_train.time, "monotonic", lambda: 5000.0)
+    reads, drafted = [], []
+    monkeypatch.setattr(merge_train, "call", lambda *_args: {})
+    monkeypatch.setattr(merge_train, "draft", lambda _env, listed: drafted.append(listed["number"]))
+    monkeypatch.setattr(
+        merge_train, "read_review_hold", lambda _env, listed, *_: reads.append(listed["number"])
+    )
+    fields = {"isDraft": False, "isCrossRepository": False, "headRefName": "renovate/x"}
+    rows = [
+        (pull(1, "CLEAN", author=APP_AUTHOR), "land"),
+        (pull(2, "BLOCKED", author=APP_AUTHOR, **fields), "merge state BLOCKED"),
+    ]
+    additions = [(rows[1][0], merge_train.SECURITY_HOLD_LABEL, "held as a draft")]
+    plan = merge_train.dependency_holds(rows, additions, [])
+    conf = {
+        "dependency": ("renovate/",),
+        "security": frozenset(),
+        "sweep_started": 5100.0 - merge_train.SWEEP_SECONDS,
+        "actions_write": right,
+    }
+    notes = {1: "land", 2: "merge state BLOCKED"}
+    held, refused = merge_train.apply_holds(CANCEL_ENV, conf, rows, notes, plan, live=True)
+    assert (drafted, refused) == ([2], [])
+    assert reads == ([] if right else [1])
+    assert (held[0][1] == "land") is not right
+
+
 def test_a_refused_known_hold_does_not_stop_the_review_reads(tmp_path, monkeypatch):
     """The labelled first is refused; the labelled second and the reviewed third still go out."""
     merge_train = load_train(tmp_path, monkeypatch)

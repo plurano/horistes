@@ -119,7 +119,13 @@ both rows count, as
 [ADR-0126](0126-an-unread-repository-leaves-the-sweep-green.md) says.
 
 These reads end for one repository after `REVIEW_READ_SECONDS` (300), or with the
-sweep when that is earlier. The same end applies to an answer that is still
+sweep when that is earlier. The cancels of waiting runs on held drafts come after
+them. When the repository has held drafts of the train, or open pull requests that
+the list did not show, and the installation has the right to cancel runs, the reads
+therefore end at the latest `CANCEL_RESERVE_SECONDS` (300) before the sweep does.
+In every other case nothing waits for that time, and the reads can use it. The
+writes of known holds keep no reserve: a hold on a landing matters more than a
+waiting run. The end of the reads also applies to an answer that is still
 arriving, and to the lookups of rights. Every wait for a part of an answer, from
 the status line and the headers to the last piece of the body, is at most as long
 as the time that is left. Only the start of a request, before the answer, can
@@ -159,6 +165,10 @@ reach. The one read just before a landing is separate and has no such limit.
   repositories use up their share, the sweep can end before the last ones, and
   their holds wait for a later run. The summary names each repository that was not
   reached.
+- A repository that has held drafts and that every run reaches only in the last 300
+  seconds of the sweep lands no pull request that needs a review read, until the
+  drafts are released or a run reaches it earlier. The summary says that the time
+  to read reviews was over.
 - The reads of queued runs in
   [ADR-0137](0137-queued-runs-without-jobs-leave-the-release-count.md) use the same
   request, so they now end at their deadline too. The description there of a slow
@@ -237,7 +247,10 @@ reach. The one read just before a landing is separate and has no such limit.
   show nothing.
 - `test_reads_end_with_their_time_and_the_unread_stay_held_and_armed` and
   `test_review_reads_of_one_repository_end_with_their_share_or_the_sweep` check
-  the time limit.
+  the time limit. `test_a_reserve_ends_the_review_reads_before_the_sweep`,
+  `test_review_reads_leave_time_for_the_cancels_only_when_some_can_come` and
+  `test_a_draft_made_in_this_run_keeps_time_for_its_cancels` check the time that
+  is kept for the cancels.
 - `test_a_refused_disarm_does_not_keep_the_other_holds_from_the_forge` and
   `test_a_refused_known_hold_does_not_stop_the_review_reads` check that the holds
   after a refusal are still tried, and
