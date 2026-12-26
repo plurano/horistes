@@ -2,12 +2,27 @@
 # SPDX-License-Identifier: EUPL-1.2
 """Check generator configuration, command failures, timeouts and convergence."""
 
+import importlib.util
 import json
 import os
+import secrets
+import subprocess
+import sys
 import time
 
 import pytest
-from test_regenerate_action import CONFIG, DECLARED, GENERATED, SCHEMA, checkout, command, invoke
+from test_regenerate_action import (
+    ACTION,
+    CONFIG,
+    DECLARED,
+    GENERATED,
+    SCHEMA,
+    SCRIPT,
+    checkout,
+    command,
+    invoke,
+    isolated_env,
+)
 
 
 @pytest.mark.skipif(not hasattr(os, "killpg"), reason="requires POSIX process groups")
@@ -89,6 +104,13 @@ def test_command_error(tmp_path, cmd, reason):
         ({"commands": [{"argv": ["tool", 1], "timeout": 1}]}, "argv"),
         ({"commands": [{"argv": "tool", "timeout": 1}]}, "argv"),
         ({"commands": [{"argv": [""], "timeout": 1}]}, "argv"),
+        (
+            {"commands": [{"argv": ["tool"], "builtin": "tool-digests", "timeout": 1}]},
+            "commands[0]",
+        ),
+        ({"commands": [{"timeout": 1}]}, "commands[0]"),
+        ({"commands": [{"builtin": "unknown", "timeout": 1}]}, "commands[0]"),
+        ({"commands": [{"builtin": 1, "timeout": 1}]}, "commands[0]"),
     ],
 )
 def test_bad_config(tmp_path, override, field):
@@ -147,3 +169,74 @@ def test_never_settles(tmp_path):
     assert done.returncode == 1 and "did not settle" in done.stderr
     assert (root / GENERATED).read_bytes() == b"oldxxxxxxxx"
     assert not (tmp_path / "out").exists()
+
+
+def _load_regenerate():
+    """Load actions/regenerate/regenerate.py by path for unit checks."""
+    spec = importlib.util.spec_from_file_location("regenerate_commands_check", SCRIPT)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_builtin_tool_digests_accepted(tmp_path):
+    """Accept the tool-digests builtin in check mode and map it to isolated tool_digests.py."""
+    regenerate_action = _load_regenerate()
+    parsed = regenerate_action.command({"builtin": "tool-digests", "timeout": 120}, 0)
+    assert parsed.builtin is True
+    assert parsed.timeout == 120
+    assert parsed.argv == [sys.executable, "-I", "-B", str(ACTION / "tool_digests.py")]
+    root = checkout(tmp_path, {"builtin": "tool-digests", "timeout": 120})
+    done = invoke(root, "check")
+    assert done.returncode == 0, done.stderr
+
+
+def test_argv_command_does_not_see_tool_digests_token(tmp_path, monkeypatch):
+    """Strip TOOL_DIGESTS_TOKEN from consumer argv commands while keeping it for builtins."""
+    regenerate_action = _load_regenerate()
+    token_value = secrets.token_hex(8)
+    monkeypatch.setenv("TOOL_DIGESTS_TOKEN", token_value)
+    assert "TOOL_DIGESTS_TOKEN" not in regenerate_action._command_env(builtin=False)
+    assert regenerate_action._command_env(builtin=True)["TOOL_DIGESTS_TOKEN"] == token_value
+    probe = command("import os\np.write_text(str('TOOL_DIGESTS_TOKEN' in os.environ))")
+    root = checkout(tmp_path, probe)
+    env = {**isolated_env(), "TOOL_DIGESTS_TOKEN": token_value}
+    done = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            str(SCRIPT),
+            "write",
+            "--root",
+            str(root),
+            "--out",
+            str(tmp_path / "out"),
+        ],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=15,
+    )
+    assert done.returncode == 0, done.stderr
+    assert (tmp_path / "out/files" / GENERATED).read_text(encoding="utf-8") == "False"
+
+
+def test_git_never_sees_the_built_in_token(tmp_path, monkeypatch):
+    """Give the two git calls of the action an environment without the token."""
+    regenerate_action = _load_regenerate()
+    seen: list[dict[str, str]] = []
+
+    def record(argv, **kwargs):
+        """Keep the environment and answer like git with nothing to report."""
+        seen.append(kwargs["env"])
+        return subprocess.CompletedProcess(argv, 1, b"")
+
+    monkeypatch.setenv("TOOL_DIGESTS_TOKEN", secrets.token_hex(8))
+    monkeypatch.setattr(regenerate_action.subprocess, "run", record)
+    regenerate_action.git("status", root=tmp_path)
+    regenerate_action.check_ignored(tmp_path, {"a.txt"})
+    assert len(seen) == 2
+    assert all(env and "TOOL_DIGESTS_TOKEN" not in env for env in seen)

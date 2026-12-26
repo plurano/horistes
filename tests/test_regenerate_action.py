@@ -409,7 +409,11 @@ def test_action_contract():
     assert action["runs"]["using"] == "composite"
     step, upload = action["runs"]["steps"]
     assert step["id"] == "generate" and step["shell"] == "bash"
-    assert step["env"] == {"CONFIG": "${{ inputs.config }}", "OUT": "${{ inputs.out }}"}
+    assert step["env"] == {
+        "CONFIG": "${{ inputs.config }}",
+        "OUT": "${{ inputs.out }}",
+        "TOOL_DIGESTS_TOKEN": "${{ github.token }}",
+    }
     assert "${{" not in step["run"]
     assert upload["if"] == "inputs.upload == 'true' && steps.generate.outputs.regenerated == 'true'"
     assert_action_pin(upload["uses"], "actions/upload-artifact")

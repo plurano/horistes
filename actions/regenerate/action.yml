@@ -33,6 +33,7 @@ runs:
       env:
         CONFIG: ${{ inputs.config }}
         OUT: ${{ inputs.out }}
+        TOOL_DIGESTS_TOKEN: ${{ github.token }}
       run: |
         # upload-artifact accepts multiple lines and glob patterns. Require one literal directory.
         case "$OUT" in

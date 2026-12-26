@@ -24,6 +24,8 @@ from typing import NamedTuple
 
 DECLARED = ".github/generated-files"
 CONFIG = ".github/regenerate.json"
+TOKEN_ENV = "TOOL_DIGESTS_TOKEN"
+BUILTINS = {"tool-digests": "tool_digests.py"}
 MAX_ARTIFACT_BYTES = 16 * 1024 * 1024  # tools/merge_train.py check_zip_members
 TREE_BATCH_SIZE = 256
 
@@ -33,10 +35,11 @@ class RefusedError(Exception):
 
 
 class Command(NamedTuple):
-    """A shell-free invocation and its deadline in seconds."""
+    """A shell-free invocation, its deadline in seconds, and whether it is built in."""
 
     argv: list[str]
     timeout: int
+    builtin: bool = False
 
 
 def unique_object(pairs: list[tuple[str, object]]) -> dict:
@@ -65,17 +68,36 @@ def bounded(value: object, name: str, maximum: int) -> int:
     return value
 
 
-def command(value: object, index: int) -> Command:
-    """Read one invocation, identifying the failing command and field."""
-    name = f"commands[{index}]"
-    item = fields(value, name, {"argv", "timeout"})
-    argv = item.get("argv")
+def _builtin_argv(value: object, name: str) -> list[str]:
+    """Resolve a declared built-in command name to its isolated Python invocation."""
+    if not isinstance(value, str) or value not in BUILTINS:
+        raise ValueError(f"unknown {name}.builtin {value!r}")
+    script = Path(__file__).resolve().parent / BUILTINS[value]
+    return [sys.executable, "-I", "-B", str(script)]
+
+
+def _validate_argv(argv: object, name: str) -> list[str]:
+    """Require a non-empty string argument vector with no NUL bytes or empty executable."""
     if not isinstance(argv, list) or not argv:
         raise ValueError(f"{name}.argv must be a non-empty array")
     for pos, arg in enumerate(argv):
         if not isinstance(arg, str) or "\0" in arg or (pos == 0 and not arg):
             raise ValueError(f"invalid {name}.argv[{pos}]")
-    return Command(argv, bounded(item.get("timeout"), f"{name}.timeout", 3600))
+    return argv
+
+
+def command(value: object, index: int) -> Command:
+    """Read one invocation, identifying the failing command and field."""
+    name = f"commands[{index}]"
+    item = fields(value, name, {"argv", "builtin", "timeout"})
+    has_argv, has_builtin = "argv" in item, "builtin" in item
+    if has_argv == has_builtin:
+        state = "both argv and builtin" if has_argv else "neither argv nor builtin"
+        raise ValueError(f"{name} must set one of argv or builtin, got {state}")
+    timeout = bounded(item.get("timeout"), f"{name}.timeout", 3600)
+    if has_builtin:
+        return Command(_builtin_argv(item["builtin"], name), timeout, builtin=True)
+    return Command(_validate_argv(item["argv"], name), timeout)
 
 
 def read_config(path: Path) -> tuple[int, list[Command]]:
@@ -127,7 +149,12 @@ def git(*args: str, root: Path) -> bytes:
     where the literal-pathspec scan can read them.
     """
     return subprocess.run(
-        ["git", *args], cwd=root, stdout=subprocess.PIPE, timeout=60, check=True
+        ["git", *args],
+        cwd=root,
+        env=_command_env(builtin=False),
+        stdout=subprocess.PIPE,
+        timeout=60,
+        check=True,
     ).stdout
 
 
@@ -144,6 +171,7 @@ def check_ignored(root: Path, allowed: set[str]) -> None:
     result = subprocess.run(
         ["git", "check-ignore", "--no-index", "--stdin", "-z"],
         cwd=root,
+        env=_command_env(builtin=False),
         input="".join(f"./{path}\0" for path in sorted(allowed)).encode(),
         stdout=subprocess.PIPE,
         timeout=60,
@@ -254,14 +282,23 @@ def stop(process: subprocess.Popen, groups: bool) -> None:
         os.killpg(pid, signal.SIGKILL)
 
 
+def _command_env(builtin: bool) -> dict[str, str]:
+    """Expose TOOL_DIGESTS_TOKEN only to built-in commands."""
+    if builtin:
+        return dict(os.environ)
+    return {key: value for key, value in os.environ.items() if key != TOKEN_ENV}
+
+
 def run_command(root: Path, cmd: Command) -> None:
     """Run the consumer's validated argv directly, reserving stdout for the summary."""
     groups = hasattr(os, "killpg")
+    env = _command_env(cmd.builtin)
     # nosemgrep: dangerous-subprocess-use-audit expires 2027-04-03 category D: consumer argv only
     process = subprocess.Popen(
         # nosemgrep: dangerous-subprocess-use-tainted-env-args expires 2027-04-03 category D: direct
         cmd.argv,
         cwd=root,
+        env=env,
         stdout=sys.stderr,
         start_new_session=groups,
     )
