@@ -486,6 +486,7 @@ class RefusedError(Exception):
     """A forge call that failed or was refused."""
 
     unsigned_bots = ()
+    section = ()
 
 
 class UnreadError(RefusedError):
@@ -2260,6 +2261,11 @@ def apply_hold_additions(env, plan, conf, refused):
             plan.changes.setdefault(number, []).append(note)
 
 
+def note_hold_changes(plan, notes):
+    """Put the labels and drafts the forge confirmed into the notes of the report."""
+    notes.update({number: "; ".join(messages) for number, messages in plan.changes.items()})
+
+
 def apply_dependency_holds(env, plan, notes, conf):
     """Release holds and cancel runs on held drafts, after apply_hold_additions.
 
@@ -2270,7 +2276,7 @@ def apply_dependency_holds(env, plan, notes, conf):
     refused = []
     with keep_refusal(refused):
         apply_hold_removals(env, plan.removals, remaining, drafts, changes, conf)
-    notes.update({number: "; ".join(messages) for number, messages in changes.items()})
+    note_hold_changes(plan, notes)
     with keep_refusal(refused):
         cancel_planned_draft_runs(env, plan, notes, conf)
     if refused:
@@ -3818,6 +3824,7 @@ def run(env, conf, repo, now, notes=None):
     rows, refused = apply_holds(env, conf, verdicts, notes, plan, live=live)
     if refused:
         # The other holds were tried while time was left; nothing is released or landed now.
+        note_hold_changes(plan, notes)
         with keep_refusal(refused):
             cancel_planned_draft_runs(env, plan, notes, conf)
         raise refused[0]
@@ -4200,6 +4207,33 @@ def warn_cannot_cancel(installation, notes):
     annotate("warning", "Merge train cannot cancel", f"{account} has not accepted actions: write")
 
 
+def refused_report(name, repo, notes):
+    """The report of a repository whose run a refusal ended, with what was noted until then."""
+    pulls = latest_rows(repo["pullRequests"]["nodes"])
+    rows = [(pull, notes[pull["number"]]) for pull in pulls if pull["number"] in notes]
+    return report(name, repo, rows, notes, "refused before the end, the notes are from before it")
+
+
+MOVED_NOTES = (
+    "armed",
+    "re-armed",
+    "updated",
+    "queued",
+    "dequeued",
+    "refreshed",
+    "held",
+    "released",
+)
+
+
+def moved_something(notes):
+    """Whether a note says that this run changed a pull request."""
+    return any(
+        note.startswith(MOVED_NOTES) or note == "generated files committed"
+        for note in notes.values()
+    )
+
+
 def one(env, conf, installation, target, now, started):
     """The train in one repository, with a token for that repository alone."""
     rights = repository_rights(conf, installation)
@@ -4225,27 +4259,13 @@ def one(env, conf, installation, target, now, started):
         add_refusal_context(err, ", ".join(conf["dispatch_notes"]))
         add_refusal_context(err, reader.split_note())
         err.unsigned_bots = unsigned_bot_entries(target, notes)
+        # Without notes the run read nothing, and there is no row to report.
+        err.section = refused_report(target["full_name"], repo, notes) if notes else []
         raise
     finally:
         # Before revoke, so a later refusal in this repository cannot skip the warning.
         warn_cannot_cancel(installation, notes)
         revoke(env, token)
-    moved = any(
-        note.startswith(
-            (
-                "armed",
-                "re-armed",
-                "updated",
-                "queued",
-                "dequeued",
-                "refreshed",
-                "held",
-                "released",
-            )
-        )
-        or note == "generated files committed"
-        for note in notes.values()
-    )
     section = report(target["full_name"], repo, rows, notes, outcome) if rows else []
     if split_note := reader.split_note():
         section_notes.insert(0, split_note)
@@ -4256,7 +4276,7 @@ def one(env, conf, installation, target, now, started):
     return (
         outcome,
         section,
-        moved,
+        moved_something(notes),
         bool(repo["releaseConfig"] and repo["releaseManifest"]),
         unsigned_bots,
     )
@@ -4364,6 +4384,7 @@ def sweep(env, conf, started):
                 tally["refused"] += 1
                 refusals.append(f"{target['full_name']}: {refusal_line(err)}")
                 unsigned_bots.extend(err.unsigned_bots)
+                sections.extend([*err.section, ""] if err.section else [])
                 continue
             tally["landed"] += outcome.startswith("landed")
             tally["updated"] += moved

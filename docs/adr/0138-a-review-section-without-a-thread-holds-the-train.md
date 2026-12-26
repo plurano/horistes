@@ -109,7 +109,10 @@ on held drafts that have not started, as
 [ADR-0106](0106-the-train-cancels-queued-runs-on-a-held-draft.md) says, because
 that step ends no hold and moves no branch. This includes a draft whose hold would
 have ended in this run, because it stays held. After it the run ends with the first
-refusal. It updates no branch and lands nothing.
+refusal. It updates no branch and lands nothing. The summary then names the refusal
+and also shows the table of this repository, with what was noted for each pull
+request until the run ended: the holds and releases that the forge confirmed, and
+the runs that the train cancelled after the refusal.
 
 The list can shift while the train reads it, so it can show a pull request on two
 pages, in two states. The train then uses only the row that it read last, because
@@ -264,7 +267,10 @@ reach. The one read just before a landing is separate and has no such limit.
   cancel step still runs. `test_a_refused_release_still_cancels_the_runs_of_held_drafts`
   checks the same for the releases, and
   `test_a_refusal_in_the_cancel_step_does_not_hide_the_first` that the first refusal
-  stays in the report. The tests named `still_drafts`,
+  stays in the report. `test_a_hold_set_before_a_refusal_stays_in_the_report` checks
+  the table after a refusal, and
+  `test_a_repository_that_was_not_listed_has_no_report_of_a_refusal` that a refused
+  list gives none. The tests named `still_drafts`,
   `releases_no_held`, `other_drafts` and `drafts_after` check how such a run ends.
 - `test_a_write_the_forge_does_not_confirm_is_refused`,
   `test_an_unreadable_answer_to_a_write_is_a_refusal` and
