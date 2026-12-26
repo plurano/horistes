@@ -570,6 +570,42 @@ def test_actionlint_ignore_without_its_bounds_fails(tree, old, new, said):
     assert said in done.stderr
 
 
+@pytest.mark.parametrize("late", [0, 1], ids=["first-ends-early", "last-ends-early"])
+def test_each_entry_is_judged_by_its_own_line(tree, late):
+    """Two files or two rules can ignore the same text and end on different days."""
+    days = ["2026-10-31", "2026-12-31"]
+    ends = days if late == 0 else days[::-1]
+    files = [".github/workflows/a.yml", ".github/workflows/b.yml"]
+    text = "---\npaths:\n" + "".join(
+        f"  {name}:\n    ignore:\n      - 'same' # expires {day} category D: linter lacks it\n"
+        for name, day in zip(files, ends, strict=True)
+    )
+    rules = "---\nrules:\n" + "".join(
+        f"  {rule}:\n    ignore:\n      - old.yml # expires {day} category D: another tool\n"
+        for rule, day in zip(["one-rule", "two-rule"], ends, strict=True)
+    )
+    tree.write({**dict.fromkeys(files, "---\n"), LINTED: text, CONFIG: rules})
+    done = tree.tool("exceptions.py", "check", "--today", "2026-11-01")
+    assert done.returncode == 1
+    assert done.stderr.count("expired on 2026-10-31") == 2
+    assert f"{files[late]}: 'same' expired" in done.stderr
+    assert f"{['one-rule', 'two-rule'][late]} for old.yml expired" in done.stderr
+
+
+def test_the_second_entry_of_a_file_is_judged_by_its_own_line(tree):
+    second = "      - 'other' # expires 2026-10-31 category D: linter lacks it\n"
+    done = linted(tree, IGNORE + second, "2026-11-01")
+    assert done.returncode == 1
+    assert "'other' expired on 2026-10-31" in done.stderr
+    assert done.stderr.count("expired") == 1
+
+
+def test_actionlint_entry_in_a_flow_list_has_no_directive(tree):
+    done = linted(tree, "---\npaths:\n  .github/workflows/train.yml:\n    ignore: ['x', 'x']\n")
+    assert done.returncode == 1
+    assert done.stderr.count("has no `# expires") == 2
+
+
 def test_actionlint_settings_without_paths_pass(tree):
     done = linted(tree, "---\nself-hosted-runner:\n  labels:\n    - ubuntu-26.04\n")
     assert done.returncode == 0, done.stderr
@@ -818,7 +854,8 @@ def real_check(day: str) -> subprocess.CompletedProcess:
 
 
 def test_real_repository_passes_on_the_renewal_date():
-    done = real_check("2026-12-04")
+    """The day of the newest renewal: an entry may end at most 120 days after it."""
+    done = real_check("2026-12-24")
     assert done.returncode == 0, done.stderr
     assert "accepted finding(s)" in done.stdout
 
