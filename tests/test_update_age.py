@@ -6,7 +6,10 @@ update_age_table.json holds the rows and the answer each has to get. It is the s
 operations repository, whose landing helper judges by the same module.
 """
 
+import gzip
+import io
 import json
+import tarfile
 import time
 from pathlib import Path
 
@@ -258,3 +261,91 @@ def test_the_last_rule_of_the_preset_that_matches_decides(rules, waits):
 def test_a_name_in_an_unknown_form_refuses_the_preset(name):
     with pytest.raises(ValueError, match="unknown form"):
         update_age.own_rules(json.dumps({"packageRules": [{**FREE, "matchPackageNames": [name]}]}))
+
+
+def taken(row):
+    """What the third proof says of the shared scenario after the edits of this row."""
+    case = json.loads(json.dumps(TABLE["taken"]["scenario"]))
+    for keys, value in row["edits"]:
+        target = case
+        for key in keys[:-1]:
+            target = target[key]
+        if keys[-1] == "+":
+            target.append(value)
+        else:
+            target[keys[-1]] = value
+    head, texts = case["head"], case["texts"]
+    forge = update_age.Forge(
+        compare=lambda base, _sha: {"files": case["files"], "merge_base_commit": {"sha": base}},
+        text=lambda file, commit: texts["head" if commit == head else "base"][file],
+        engine=lambda file, _commit: case["engine"][file],
+        names=lambda _commit: case["names"],
+        blob=lambda sha: case["blobs"][sha].encode(),
+        tree=lambda _commit: case["tree"],
+        holds=lambda _repository, commit: commit not in case["strays"],
+        signed=lambda _payload, signature: "fleet-key" in signature,
+    )
+    rows = (case["pull"], case["pushes"], case["commits"])
+    return update_age.taken_over_gap(head, *rows, RULES, forge)
+
+
+@pytest.mark.parametrize("row", TABLE["taken"]["rows"], ids=named("case"))
+def test_a_taken_over_head_needs_proven_commits_and_own_moves_alone(row):
+    assert taken(row) == row["gap"]
+
+
+def test_the_rows_of_a_taken_over_head_have_both_answers():
+    assert {bool(row["gap"]) for row in TABLE["taken"]["rows"]} == {True, False}
+
+
+def archive(*entries, form=tarfile.USTAR_FORMAT):
+    """A tar stream of (name, type, content) entries."""
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w", format=form) as tar:
+        for name, kind, content in entries:
+            info = tarfile.TarInfo(name)
+            info.type, info.size = kind, len(content)
+            tar.addfile(info, io.BytesIO(content))
+    return raw.getvalue()
+
+
+PLAIN = archive(("a/b", tarfile.REGTYPE, b"x" * 700), ("c", tarfile.REGTYPE, b""))
+END = 512 + 1024 + 512
+
+
+def test_a_plain_archive_is_read_whole():
+    assert list(update_age.members(PLAIN)) == [("a/b", b"x" * 700), ("c", b"")]
+    assert update_age.unpacked(gzip.compress(PLAIN)) == PLAIN
+
+
+@pytest.mark.parametrize(
+    "stream",
+    [
+        archive(("l", tarfile.SYMTYPE, b"")),
+        archive(("d", tarfile.DIRTYPE, b"")),
+        archive(("\u00e4" * 200, tarfile.REGTYPE, b"y"), form=tarfile.PAX_FORMAT),
+        archive(("n" * 300, tarfile.REGTYPE, b"y"), form=tarfile.GNU_FORMAT),
+        PLAIN[:END] + bytes(512) + PLAIN,
+        PLAIN[:END],
+        PLAIN[:800],
+    ],
+    ids=["link", "folder", "pax", "gnu", "a second archive", "no end", "a cut file"],
+)
+def test_another_form_of_archive_is_refused(stream):
+    """What the build would unpack and this reader would not see keeps the wait."""
+    with pytest.raises(update_age.OtherChangeError):
+        list(update_age.members(stream))
+
+
+@pytest.mark.parametrize(
+    "packed",
+    [
+        gzip.compress(PLAIN) * 2,
+        gzip.compress(PLAIN)[:-9],
+        gzip.compress(bytes(update_age.ARCHIVE_BYTES + 1), 1),
+    ],
+    ids=["two streams", "a cut stream", "past the bound"],
+)
+def test_another_form_of_stream_is_refused(packed):
+    with pytest.raises(update_age.OtherChangeError):
+        update_age.unpacked(packed)

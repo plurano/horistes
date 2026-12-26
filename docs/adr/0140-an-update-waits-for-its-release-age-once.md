@@ -8,7 +8,7 @@ SPDX-License-Identifier: EUPL-1.2
 - **Status**: Accepted (amends
   [ADR-0046](0046-the-merge-train-counts-the-minimum-age-from-the-pull-request.md)
   and [ADR-0076](0076-train-holds-on-a-required-status.md))
-- **Date**: 2026-12-24
+- **Date**: 2026-12-24, third proof 2026-12-26
 - **Authors**: Lusoris
 
 ## Context
@@ -99,6 +99,73 @@ A success covers the packages an update names. It says nothing of these:
 - **Digests of container images.** The shared preset gives a new digest no age,
   since a re-pushed tag restarts it. It passes with its group.
 
+### A head the fleet repaired
+
+An update whose branch the fleet repaired is no longer pushed by Renovate, so
+neither proof above applies, although its outside packages can be the same as
+before. A third proof counts for such a head
+(`taken_over_gap` in [`tools/update_age.py`](../../tools/update_age.py)). The
+landing helper of the operations repository asks it. The train does not: it
+holds no copy of the fleet's signing key, so such a head keeps waiting there.
+
+Every commit of the pull request is proven by itself, in any order:
+
+- the forge signed it for Renovate, and Renovate's app itself pushed it to the
+  branch; or
+- the fleet's signing key signed it. The caller checks the signature against the
+  key git signs with; the module binds it to the commit. The name of an account
+  proves nothing.
+
+The newest push still leaves the branch at the judged head, and the forge lists
+every commit (at most 100) and every changed file (under 300).
+
+No free text is judged: a word list cannot tell every line that fetches a
+package or names a version. Every file that differs from the base is of one of
+these kinds, each proven by its structure. It is modified, not new, renamed or
+removed, save a part of the source archive. Any other file keeps the wait, and
+the report names the first one.
+
+| File | What has to hold |
+| :--- | :--- |
+| `.github/workflows/*.yml` | only pin lines of own projects differ, in the forms of the table above |
+| `CLAUDE.md`, `.codex/rules.md`, `.cursor/rules/hiss-invariants.mdc`, `.gemini/GEMINI.md`, `.github/copilot-instructions.md`, `.windsurfrules` | nothing beyond a change the forge shows whole: the engine compiles them from `AGENTS.md` and nothing runs them |
+| `renovate.json` | only rules that switch updates off are added or given further names |
+| `.github/rulesets/*.json` | strict JSON with no doubled key; a ruleset declares no dependency |
+| `.standards.yaml` | only its `exceptions` differ, read as YAML with no doubled key |
+| the engine's devcontainer files | the engine's own, as below |
+
+Tests, tools, documents, `go.mod`, requirements, lock files and vendored code are
+not in the list, so a head that repairs one of them keeps the wait. That covers a
+large part of the repairs; they wait their three days.
+
+A change of `renovate.json` is compared value by value with the base. Every
+setting outside `packageRules` is as it was, and so is every rule, in its order,
+save two cases: a new rule that holds `enabled: false` with a description and
+conditions on names, files, managers or datasources alone, and a rule with
+`enabled: false` that is the same but for further entries in
+`matchPackageNames`, none of which starts with `!`. An age that the same head
+loosens therefore keeps the wait.
+
+The devcontainer files are held to the engine at the one commit this pull request
+pins it to, which is on the engine's default branch:
+
+- `Dockerfile.praetor` equals the engine's own rendering at that commit, save the
+  digest of the captured source, the copied parts and the archive's sum;
+- the parts have that sum, and every file in the archive is the engine's file at
+  that commit, byte for byte;
+- the archive holds the whole source the engine captures: the module files, each
+  Go file of every package that `cmd/standardsctl` reaches, and what those files
+  embed;
+- the digest line of the Dockerfile is the digest of exactly these files;
+- `devcontainer.json` differs from its base only in the record of the bundle and
+  in the engine's default options of the Go feature, read from its source.
+
+The rule for the captured source repeats the engine's own
+(`internal/devcontainer/bootstrap_closure.go`). A change of that rule in the
+engine keeps the wait until the module follows. The engine's generator is not
+run. The images and the linter in that Dockerfile are outside releases: they move
+with the engine's release, which passed its own gates.
+
 ### Which settings count
 
 The train reads `renovate.json` in the root of the repository at the tip of the
@@ -178,6 +245,12 @@ second one beside it.
 
 ### Alternatives
 
+- Judge the changed lines of tests, tools and `run` blocks for versions and names
+  of package managers: rejected after a review. Of 52 planted outside changes, 33
+  passed: a bare version number, a command written as a list, a program the word
+  list lacks.
+- Keep the wait for every update with devcontainer files: rejected. Each new pin
+  of the engine that the fleet repairs carries them.
 - Set `min_age_days` to 0: rejected. Updates of Dependabot, and updates Renovate
   opens before the release is old enough, would then wait for nothing.
 - Let the name in the commit prove an own project: rejected after two reviews.
@@ -212,8 +285,8 @@ second one beside it.
   golusoris/goenvoy with 43 took 47 reads. The train looks at the sweep's time
   budget once, before the first of them.
 - The landing helper of the operations repository judges by the same module, and
-  both tests read the same table of 186 settings, 68 changes and 45 rows of
-  pushes, statuses and commits
+  both tests read the same table of 186 settings, 80 changes, 45 rows of
+  pushes, statuses and commits and 125 rows of a repaired head
   ([`tests/test_update_age.py`](../../tests/test_update_age.py)). What the train
   does with the answers stands in
   [`tests/test_merge_train.py`](../../tests/test_merge_train.py).
