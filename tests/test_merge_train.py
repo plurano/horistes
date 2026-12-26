@@ -2660,6 +2660,7 @@ def test_clean_pull_request_is_queued_where_the_branch_has_a_merge_queue(tmp_pat
     assert forge.writes == [queued(2)]
     assert "### fleet/app: queued #2" in summary
     assert "| #2 | CLEAN | queued |" in summary
+    assert "| fleet | 1 | 0 | 1 | 0 |" in summary, summary
 
 
 def test_without_the_queue_check_the_merge_is_refused(tmp_path):
@@ -4831,6 +4832,7 @@ def test_armed_behind_pull_request_is_updated(tmp_path):
     assert forge.writes == [updated(1)]
     assert "armed and in flight" not in summary
     assert "| #1 | BEHIND | updated from the default branch |" in summary
+    assert "| fleet | 1 | 0 | 1 | 0 |" in summary, summary
 
 
 def test_armed_behind_goes_before_an_older_unarmed_one(tmp_path):
@@ -10241,6 +10243,7 @@ def test_a_pull_request_stopped_at_the_draft_step_is_refreshed(tmp_path, state):
     assert done.returncode == 0, done.stdout + done.stderr
     assert "### fleet/app: refreshed #1" in summary
     assert f"| #1 | {state} | refreshed: its red runs stopped at the draft step |" in summary
+    assert "| fleet | 1 | 0 | 1 | 0 |" in summary, summary
 
 
 def test_the_refresh_adds_the_label_then_removes_it_and_reads_only_the_red_run(tmp_path):
@@ -10957,6 +10960,7 @@ def test_session_hold_release_when_session_is_gone(tmp_path, draft, missing):
     )
     assert forge.writes == expected, forge.writes
     assert "released from the session hold: no session pull request waits" in summary
+    assert "| fleet | 1 | 0 | 1 | 0 |" in summary, summary
 
 
 @pytest.mark.parametrize("change", ["red", "draft", "held"])
@@ -15347,6 +15351,24 @@ def test_every_part_of_a_step_counts_as_a_change(tmp_path, monkeypatch, note, mo
     notes.wrote(2, note)
     notes[2] = "conflicts with the default branch"
     assert merge_train.moved_something(notes) is moved
+
+
+def test_a_late_disarm_and_a_re_arm_are_recorded_as_writes(tmp_path, monkeypatch):
+    """Both are confirmed by the forge, so a later verdict must not replace them."""
+    mod = load_train(tmp_path, monkeypatch)
+    armed_pull = pull(1, "BLOCKED", autoMergeRequest=armed_squash())
+    conf = {"dependency": (), "review_bots": frozenset({"bot"})}
+    monkeypatch.setattr(mod, "disarm", lambda _env, node: node.update(autoMergeRequest=None))
+    monkeypatch.setattr(mod, "arm", lambda *_args: None)
+    monkeypatch.setattr(mod, "read_review_hold", lambda *_args: "a late review")
+    late = mod.Notes()
+    assert mod.late_review_hold({}, conf, armed_pull, late)
+    monkeypatch.setattr(mod, "read_review_hold", lambda *_args: "")
+    again = mod.Notes()
+    assert mod.re_arm_after_review({}, conf, armed_pull, again) == "re-armed #1"
+    steps = [f"{word}: title changed after arming" for word in ("disarmed", "re-armed")]
+    assert late.writes == {1: ["disarmed: a late review"]}
+    assert again.writes == {1: steps}
 
 
 def test_a_verdict_is_no_change_whatever_it_says(tmp_path, monkeypatch):
@@ -21592,6 +21614,7 @@ def test_t1_planted_undraft_redraft_cancels_queued_runs_on_held_head(tmp_path):
     assert len(remaining_on_head) == 0
     assert [r["id"] for r in forge.runs if r["status"] != "cancelled"] == [104, 105]
     assert "cancelled 3 queued runs on the held draft" in summary
+    assert "| fleet | 1 | 0 | 1 | 0 |" in summary, summary
 
 
 def later_attempt_forge(attempt):
@@ -22452,7 +22475,33 @@ def test_refused_pull_re_read_is_not_an_actions_refusal(tmp_path, monkeypatch):
     with pytest.raises(mod.RefusedError, match="pulls/5: HTTP 403"):
         mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, CANCEL_CONF)
     assert [call for call in calls if call[0] == "POST"] == [("POST", "actions/runs/77/cancel")]
-    assert notes == {}
+    assert notes == {5: "cancelled 1 queued runs on the held draft"}
+
+
+@pytest.mark.parametrize("fault", ["re-read", "cancel"])
+def test_cancels_before_a_refusal_stay_in_the_report(tmp_path, fault):
+    """The run ends with the refusal, and the table still names the runs it cancelled."""
+    held = pull(1, "BLOCKED", headRefName="renovate/dep-1", isDraft=True, labels=(SESSION,))
+    forge = Forge(repository(held, session_pair()[1], rules=LINEAR))
+    head = {"head_sha": held["headRefOid"], "head_branch": held["headRefName"]}
+    forge.runs = [{"id": n, **head, "status": "queued"} for n in (201, 202, 203)]
+    source = {"sha": held["headRefOid"], "ref": held["headRefName"]}
+    listed = {
+        **{"number": 1, "state": "open", "draft": True, "labels": [{"name": SESSION}]},
+        "head": {**source, "repo": {"full_name": "fleet/app"}},
+    }
+    good = (200, json.dumps(listed).encode())
+    if fault == "re-read":
+        forge.rest_faults["GET /repos/{owner}/{repo}/pulls/{id}"] = [good, good, 403]
+    else:
+        done_twice = [(202, b"{}")] * 2
+        route = "POST /repos/{owner}/{repo}/actions/runs/{id}/cancel"
+        forge.rest_faults[route] = [*done_twice, 500, 500, 500]
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 1, done.stdout + done.stderr
+    kept = "hold kept: not proven that the train set the label"
+    row = f"| #1 | BLOCKED | {kept}; cancelled 2 queued runs on the held draft |"
+    assert row in summary, summary
 
 
 def test_refused_run_list_is_noted_on_its_own_head_only(tmp_path, monkeypatch):
