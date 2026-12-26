@@ -1588,8 +1588,12 @@ def mark_ready(env, pull):
         raise RefusedError(f"#{pull['number']}: the forge did not report it ready for review")
 
 
+UPDATED_NOTE = "updated from the default branch"
+CURRENT_NOTE = "already up to date with the default branch"
+
+
 def update(env, pull):
-    """Merge the default branch into the head branch; False when it conflicts."""
+    """Merge the default branch into the head branch; what the forge did, None on a conflict."""
     url = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/pulls/{pull['number']}"
     try:
         call(
@@ -1602,21 +1606,18 @@ def update(env, pull):
         )
     except RefusedError as err:
         if NO_NEW_COMMITS in str(err):
-            return True
+            return CURRENT_NOTE
         if CONFLICT in str(err):
-            return False
+            return None
         raise
-    return True
-
-
-UPDATED_NOTE = "updated from the default branch"
+    return UPDATED_NOTE
 
 
 def prepare_update(env, conf, pull, notes, arming):
-    """Arm or disarm before updating; the note for after the update, None when not eligible.
+    """Arm or disarm before updating; the frame of the note after it, None when not eligible.
 
-    An unsigned bot leaves the next row eligible. notes gets only what the forge confirmed,
-    because the update can still be refused.
+    The caller fills the frame with what the update did. An unsigned bot leaves the next row
+    eligible. notes gets only what the forge confirmed, because the update can still be refused.
     """
     if arming:
         try:
@@ -1625,14 +1626,14 @@ def prepare_update(env, conf, pull, notes, arming):
             notes[pull["number"]] = err.note
             return None
         notes[pull["number"]] = "armed"
-        return f"armed, {UPDATED_NOTE}"
+        return "armed, {}"
     if needs_publication(pull, conf):
-        return f"{UPDATED_NOTE}, release evidence will be checked again"
+        return "{}, release evidence will be checked again"
     if (conf.get("required_status") or conf.get("review_bots")) and pull["autoMergeRequest"]:
         disarm(env, pull)
         notes[pull["number"]] = "disarmed"
-        return f"disarmed, {UPDATED_NOTE}"
-    return UPDATED_NOTE
+        return "disarmed, {}"
+    return "{}"
 
 
 def advance(env, conf, repo, rows, notes, check_retry=None):
@@ -1661,13 +1662,16 @@ def advance(env, conf, repo, rows, notes, check_retry=None):
             continue
         if arming and late_review_hold(env, conf, pull, notes, arming=True):
             continue
-        updated = prepare_update(env, conf, pull, notes, arming)
-        if updated is None:
+        frame = prepare_update(env, conf, pull, notes, arming)
+        if frame is None:
             continue
-        if update(env, pull):
-            notes[pull["number"]] = updated
+        done = update(env, pull)
+        if done is not None:
+            notes[pull["number"]] = frame.format(done)
             return
-        notes[pull["number"]] = "conflicts with the default branch"
+        before = notes.get(pull["number"])
+        kept = f"{before}, " if before in {"armed", "disarmed"} else ""
+        notes[pull["number"]] = f"{kept}conflicts with the default branch"
 
 
 def read_job_page(env, run_id, deadline=None):
@@ -1692,6 +1696,7 @@ def toggle_refresh(env, pull):
         call(f"{url}/{name}", env["TRAIN_TOKEN"], "DELETE")
     except RefusedError as err:
         if "HTTP 404" not in str(err):
+            add_refusal_context(err, f"PR {pull['number']} labelled {REFRESH_LABEL}")
             raise
 
 
@@ -4241,6 +4246,7 @@ def refused_report(name, repo, notes):
 MOVED_NOTES = (
     "armed",
     "re-armed",
+    "disarmed",
     "updated",
     "queued",
     "dequeued",
@@ -4251,10 +4257,10 @@ MOVED_NOTES = (
 
 
 def moved_something(notes):
-    """Whether a note says that this run changed a pull request."""
+    """Whether a part of a note says that this run changed a pull request."""
+    parts = (part for note in notes.values() for part in note.split("; "))
     return any(
-        note.startswith(MOVED_NOTES) or note == "generated files committed"
-        for note in notes.values()
+        part.startswith(MOVED_NOTES) or part == "generated files committed" for part in parts
     )
 
 

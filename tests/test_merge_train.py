@@ -4827,15 +4827,17 @@ def test_conflict_moves_to_the_next_pull_request(tmp_path):
     done, summary = train(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == [armed(1), updated(1), armed(2), updated(2)]
-    assert "| #1 | BEHIND | conflicts with the default branch |" in summary
+    assert "| #1 | BEHIND | armed, conflicts with the default branch |" in summary
 
 
 def test_no_new_commits_is_no_error(tmp_path):
     forge = Forge(repository(pull(1, "BEHIND"), pull(2, "BEHIND")))
     forge.update_answers[1] = (422, NO_NEW)
-    done, _ = train(tmp_path, forge)
+    done, summary = train(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == [armed(1), updated(1)]
+    assert "| #1 | BEHIND | armed, already up to date with the default branch |" in summary
+    assert "updated from" not in summary, summary
 
 
 def test_other_update_refusal_fails(tmp_path):
@@ -15098,7 +15100,7 @@ def test_a_refused_update_is_not_reported_as_done(tmp_path, armed, required, not
 
 
 def test_a_refused_label_or_draft_leaves_the_confirmed_half_in_the_table(tmp_path):
-    """A hold and a release are two writes each; the table names the one that was made."""
+    """A hold is two writes; the table names the one that was made."""
     _, update, fix = held_updates()
     forge = Forge(repository(update, fix, rules=LINEAR))
     forge.rest_faults["Draft"] = [DENIED]
@@ -15143,6 +15145,67 @@ def test_a_hold_note_keeps_a_confirmed_disarm(tmp_path, monkeypatch):
     merge_train.note_hold_changes(types.SimpleNamespace(changes=changes), notes)
     held = f"labelled {HOLD}"
     assert notes == {1: f"disarmed: red; {held}", 2: f"dequeued: red; {held}", 3: held}
+
+
+def test_a_held_update_that_was_disarmed_first_counts_as_updated(tmp_path):
+    """The hold note comes after the kept disarm, and the account row still counts the change."""
+    forge = Forge(repository(*held_pair(), rules=LINEAR))
+    done, summary = train(tmp_path, forge, required_status="lanes/booked")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [disarmed(1), ("label", 1, HOLD), ("draft", "PR_1")], forge.writes
+    assert "| fleet | 1 | 0 | 1 | 0 |" in summary, summary
+    assert "disarmed: status lanes/booked absent: held; held as a draft: " in summary, summary
+
+
+@pytest.mark.parametrize(
+    ("note", "moved"),
+    [
+        ("armed", True),
+        ("re-armed: the commit", True),
+        ("disarmed: red", True),
+        ("updated from the default branch", True),
+        ("queued", True),
+        ("dequeued: red", True),
+        ("refreshed", True),
+        ("held as a draft", True),
+        ("released", True),
+        ("behind; held as a draft: security update #2 is open", True),
+        ("behind; generated files committed", True),
+        ("already up to date with the default branch", False),
+        ("conflicts with the default branch", False),
+        ("not armed: held", False),
+    ],
+)
+def test_every_part_of_a_note_counts_as_a_change(tmp_path, monkeypatch, note, moved):
+    """A note can hold several steps, and the change need not be the first of them."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    assert merge_train.moved_something({1: "behind", 2: note}) is moved
+
+
+def test_a_second_release_keeps_the_note_of_the_first(tmp_path, monkeypatch):
+    """Two holds of one pull request end in one run, and the report names both."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    changes = {1: ["released: first"]}
+    merge_train.note_step(changes, 1, 1, "marked ready")
+    merge_train.note_step(changes, 1, 1, "released: second")
+    assert changes == {1: ["released: first", "released: second"]}
+
+
+def test_a_refresh_label_that_stays_on_is_named_in_the_refusal(tmp_path, monkeypatch):
+    """The label was added, so a refused removal leaves it on the pull request."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    methods = []
+
+    def write(_url, _token, method, _body=None):
+        methods.append(method)
+        if method == "DELETE":
+            raise merge_train.RefusedError("HTTP 403: no")
+
+    monkeypatch.setattr(merge_train, "call", write)
+    env = {**CANCEL_ENV, "TRAIN_TOKEN": "t"}
+    with pytest.raises(merge_train.RefusedError, match=f"^PR 1 labelled {REFRESH}: HTTP 403: no$"):
+        merge_train.toggle_refresh(env, pull(1, "CLEAN"))
+    assert methods == ["POST", "DELETE"]
 
 
 def test_a_refused_landing_does_not_read_as_a_landing(tmp_path):
@@ -19019,6 +19082,8 @@ def assert_reported_fault(case, reason, refusals, destinations, *, unread):
         reason = f"#1: could not ask the update bot to recreate it: {reason}"
     if case.endswith(" [remove_release_label]"):
         reason = f"PR 1 marked ready: {reason}"
+    if case == f"{REMOVE_LABEL_ROUTE} [toggle_refresh]":
+        reason = f"PR 1 labelled {REFRESH}: {reason}"
     entry = f"{target}: {reason}"
     if unread:
         assert refusals == []
@@ -22041,7 +22106,7 @@ def test_cancel_warning_survives_a_later_refusal(tmp_path, monkeypatch, capfd):
     monkeypatch.setattr(mod, "repository_rights", lambda conf, installation: {"actions": "read"})
     monkeypatch.setattr(mod, "mint", lambda *args: "fixture")
     monkeypatch.setattr(mod, "revoke", lambda *args: None)
-    monkeypatch.setattr(mod, "fetch", lambda *args: {})
+    monkeypatch.setattr(mod, "fetch", lambda *args: repository())
 
     def run(env, conf, repo, now, notes):
         notes[5] = mod.NO_CANCEL_RIGHT
