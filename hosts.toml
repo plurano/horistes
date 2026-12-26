@@ -30,6 +30,9 @@ forge = [
 "actions/checkout" = []
 # Mints and revokes an installation token through the forge's API.
 "actions/create-github-app-token" = []
+# Reads artifact metadata from the results service and deploys through the
+# forge API (read src/internal/api-client.js at v5.0.1, 2026-12-26).
+"actions/deploy-pages" = ["results-receiver.actions.githubusercontent.com"]
 # Downloads from the forge's artifact storage, which the forge list names.
 "actions/download-artifact" = []
 # Takes the toolchain from the runner's cache or the forge-hosted manifest;
@@ -41,6 +44,13 @@ forge = [
 "actions/setup-python" = []
 # Uploads to the forge's artifact storage.
 "actions/upload-artifact" = [
+    "results-receiver.actions.githubusercontent.com",
+    "*.blob.core.windows.net",
+]
+# Composite delegates to actions/upload-artifact; hosts.py reads the outer
+# declaration, not remote nested uses (read action.yml at v5.0.1, 2026-12-26).
+# Same artifact hosts as the nested upload action above.
+"actions/upload-pages-artifact" = [
     "results-receiver.actions.githubusercontent.com",
     "*.blob.core.windows.net",
 ]
@@ -86,6 +96,13 @@ reason = "checksum database for those modules"
 reason = "index of the hash-pinned tools in requirements/tools.txt, installed by `make tools`"
 
 [files.".github/workflows/ci.yml"."files.pythonhosted.org"]
+reason = "files of those tools"
+
+# The Pages build installs the same hash-pinned tools as the gate.
+[files.".github/workflows/pages.yml"."pypi.org"]
+reason = "index of the hash-pinned tools in requirements/tools.txt, installed by `make tools`"
+
+[files.".github/workflows/pages.yml"."files.pythonhosted.org"]
 reason = "files of those tools"
 
 # The pin check of this repository's own workflows (decision record 0017). It

@@ -1,0 +1,92 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+---
+site_name: Horistes
+site_url: https://plurano.github.io/horistes/
+site_description: >-
+  Reusable GitHub Actions workflows, composite actions and Renovate presets
+  called by a pinned commit.
+repo_url: https://github.com/plurano/horistes
+repo_name: plurano/horistes
+edit_uri: edit/main/docs/
+docs_dir: docs
+site_dir: site
+
+not_in_nav: |
+  /adr/[0-9]*.md
+
+validation:
+  omitted_files: warn
+  absolute_links: warn
+  unrecognized_links: warn
+  anchors: warn
+
+theme:
+  name: material
+  font: false
+  palette:
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: custom
+      accent: custom
+      toggle:
+        icon: material/brightness-4
+        name: Switch to light mode
+  features:
+    - navigation.instant
+    - navigation.tracking
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.action.edit
+    - toc.follow
+  icon:
+    repo: fontawesome/brands/github
+
+extra_css:
+  - stylesheets/horistes.css
+
+plugins:
+  - search
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences
+
+hooks:
+  - tools/docs_site.py
+
+nav:
+  - Home: index.md
+  - Start: adoption.md
+  - Guide:
+      - Renovate presets: renovate.md
+      - Action pins and runners: pins.md
+  - Reference:
+      - Workflows: workflows.md
+      - Composite actions: actions.md
+  - Status:
+      - Status and roadmap: status.md
+      - 0.1.0 (draft): releases/0.1.0.md
+  - Development:
+      - Maintaining Horistes: maintenance.md
+      - Decision records: adr/README.md
