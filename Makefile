@@ -210,4 +210,4 @@ verify-reuse: tools
 
 # Build the documentation site with the same hash-locked tools as the gate and CI.
 docs: tools
-	bash scripts/ci/mkdocs-build.sh
+	bash scripts/ci/mkdocs-build.sh --venv "$(VENV)"

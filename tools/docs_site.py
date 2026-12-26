@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
-"""MkDocs hooks: forge URLs for destinations outside docs/, and no forge request at page load."""
+"""MkDocs hooks: forge URLs for destinations outside docs/, and no outside load on a page."""
 
 from __future__ import annotations
 
@@ -16,6 +16,7 @@ from markdown.treeprocessors import Treeprocessor
 from markdown.util import AMP_SUBSTITUTE
 from mkdocs.config.defaults import MkDocsConfig
 from mkdocs.structure.pages import Page
+from site_check import PAGE_START, POLICY_TAG
 
 REPOSITORY = "https://github.com/plurano/horistes"
 # The theme script asks the forge API for star counts wherever it finds this mark.
@@ -54,6 +55,8 @@ def _destination(target: str, source: Path, root: Path, docs: Path) -> str:
         return _in_docs_target(target, url.path, source, docs, resolved)
     if not resolved.is_relative_to(root):
         raise ValueError(f"{source}: link escapes the repository: {target}")
+    if not resolved.exists():
+        raise ValueError(f"{source}: link target does not exist: {target}")
     kind = "tree" if resolved.is_dir() else "blob"
     path = "/".join(resolved.relative_to(root).parts)
     suffix = urlunsplit(("", "", "", url.query, url.fragment))
@@ -111,10 +114,16 @@ def on_page_markdown(markdown: str, *, page: Page, config: MkDocsConfig, **_kwar
 
 
 def on_post_page(output: str, **_kwargs: object) -> str:
-    """Keep the repository link but take out the mark that starts a request to the forge API."""
-    return output.replace(SOURCE_FACTS_MARK, "")
+    """Open the page with the content policy and take out the mark that asks the forge API.
+
+    The repository link itself stays.
+    """
+    if not output.startswith(PAGE_START):
+        raise ValueError(f"a page of the theme does not open with {PAGE_START!r}")
+    text = f"{PAGE_START}{POLICY_TAG}{output.removeprefix(PAGE_START)}"
+    return text.replace(SOURCE_FACTS_MARK, "")
 
 
-def on_post_template(output_content: str, **_kwargs: object) -> str:
-    """Do the same for pages built from a theme template, such as 404.html."""
-    return output_content.replace(SOURCE_FACTS_MARK, "")
+def on_post_template(output_content: str, *, template_name: str, **_kwargs: object) -> str:
+    """Do the same for pages built from a theme template, such as 404.html, not for a sitemap."""
+    return on_post_page(output_content) if template_name.endswith(".html") else output_content

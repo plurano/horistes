@@ -45,9 +45,10 @@ make no runtime requests to outside font, script, image or style hosts.
   image destinations that leave `docs/` to
   `https://github.com/plurano/horistes/blob/main/...` or `tree/main/...`
   during the MkDocs build. It changes the links the Markdown parser found, not
-  the Markdown text, so code, comments and tracked files stay as they are. Raw
-  HTML links are not rewritten; a test refuses a local link of a built page
-  that has no target. The hook also takes out the mark in the theme's
+  the Markdown text, so code, comments and tracked files stay as they are. A
+  link to a repository file that does not exist fails the build. Raw HTML links
+  are not rewritten. An image outside `docs/` fails the build check, because the
+  page would need it from the forge. The hook also takes out the mark in the theme's
   repository link that makes the theme script ask the forge API for star and
   fork counts in the reader's browser; the link itself stays.
 - Theme styling ([`docs/stylesheets/horistes.css`](../stylesheets/horistes.css))
@@ -65,14 +66,46 @@ make no runtime requests to outside font, script, image or style hosts.
   `make requirements`, so `make docs` (part of `make verify`) and CI use the
   same hash-pinned packages through
   [`scripts/ci/mkdocs-build.sh`](../../scripts/ci/mkdocs-build.sh).
+- Two guards keep the site from asking other hosts by mistake: a theme update, a
+  copied badge or a font link. They are no barrier against an author who hides
+  an address on purpose. Every page comes from reviewed Markdown in this
+  repository, and that review is the barrier.
+- The first guard is a content security policy that opens every page, set by the
+  build hook before anything else in the page. With it the browser loads files
+  of the site itself, inline scripts and styles, and pictures embedded in a
+  style. It refuses styles, scripts, fonts, pictures, media, frames and script
+  requests of another host, however the address is written.
+- The second guard is a check of the finished site. After each build the wrapper runs
+  [`tools/site_check.py`](../../tools/site_check.py) on the built pages. The
+  build fails when a page does not open with the exact start the theme writes
+  and this policy, when the site
+  holds a kind of file the check does not know, when a page holds the mark that
+  asks the forge API, and when a local file or heading named by a link, a source
+  attribute, a `url()` or an `@import` is not part of the site. It also searches
+  pages and styles for outside addresses, so a font or picture the policy would
+  block fails the build and does not leave a gap on the page. Both searches know
+  the usual forms, not every one a browser reads.
+  The Pages workflow uses the same wrapper, so it uploads only a site that
+  passed.
+- Links to other hosts work. The policy does not cover an early connection
+  (`preconnect`, `dns-prefetch`), a prerendered page, a redirect by markup or
+  script, or what a worker script of the site itself asks for. The search
+  refuses the markup forms of these when they are written in the usual way.
 - [`.github/workflows/pages.yml`](../../.github/workflows/pages.yml) builds and
   deploys the site to GitHub Pages on pushes to `main` (without a path filter)
   and on `workflow_dispatch`, without `pull_request` triggers or
-  `actions/configure-pages`. Its outside actions and PyPI tool hosts are
+  `actions/configure-pages`. Each branch has its own queue, so a build started
+  by hand on another branch cannot replace a waiting run of `main`. Its outside actions and PyPI tool hosts are
   declared in [`hosts.toml`](../../hosts.toml).
 
 ### Alternatives
 
+- **Prove by a search alone that pages name no other host.** Rejected: the
+  search has to read HTML and CSS exactly as each browser does. A review found
+  forms that passed it and still reached another host in Chrome.
+- **Refuse raw HTML in `docs/`.** Rejected: the front page needs a few elements
+  Markdown does not have, and the theme brings its own markup and scripts, which
+  such a rule would not see.
 - **Use `README.md` as the virtual home page.** Rejected: the forge front page
   and the documentation site landing page serve different reading paths, and
   sharing one file couples `README.md` changes to site navigation and causes
@@ -89,8 +122,8 @@ make no runtime requests to outside font, script, image or style hosts.
 ## Consequences
 
 - **Positive**: pull requests verify the strict site build inside `make verify`,
-  source links in `docs/` keep working on the forge, and built HTML and CSS
-  make no requests to outside hosts.
+  source links in `docs/` keep working on the forge, and a page that would ask
+  another host by mistake fails the build or is stopped by the browser.
 - **Negative**: [`docs/stylesheets/horistes.css`](../stylesheets/horistes.css)
   and `docs/assets/fonts/` copy the theme and font bundle from `vidiko/vmafx`
   until a shared documentation preset replaces them.
@@ -104,23 +137,30 @@ make no runtime requests to outside font, script, image or style hosts.
 ## Verification
 
 - `make docs` runs [`scripts/ci/mkdocs-build.sh`](../../scripts/ci/mkdocs-build.sh)
-  with `mkdocs build --strict`.
+  with `mkdocs build --strict` and then
+  [`tools/site_check.py`](../../tools/site_check.py) on the result.
 - [`tests/test_docs_site.py`](../../tests/test_docs_site.py) checks relative
   link rewriting, unchanged code, the target of every local link in the built
   pages, wrapper symlink and boundary refusals, the strict build of
-  the real tree, absence of outside hosts in built HTML and CSS (with a
-  planted outside font refused), absence of the forge API mark on every page, navigation coverage and tab order
+  the real tree, the policy at the start of every page, absence of
+  outside hosts in built HTML and CSS (with a planted outside font refused), absence of the forge API mark on every page, navigation coverage and tab order
   (`Development` last), relative targets in [`docs/index.md`](../index.md), and
   equality between the hero render snippet and its source in
   [`docs/adoption.md`](../adoption.md).
 - `make check-hosts`, `make verify-reuse`, `make check-links` and
   `make check-examples` verify workflow host declarations, font licence
   metadata and Markdown links and fenced examples.
+- Pages with outside addresses in markup, styles and scripts were opened in
+  headless Chrome 159 with and without the policy. Each reached the other host
+  without it. With it none of the styles, scripts, fonts, pictures, frames and
+  requests did; a prerendered page, a redirect and a worker script still did.
+  The built site reported no violation, and its search returned results.
 
 ## Revisit trigger
 
 Revisit when a shared documentation theme preset lands and can replace the
-copied stylesheet and vendored fonts.
+copied stylesheet and vendored fonts, and when `docs/` takes pages that nobody
+of this repository reviews.
 
 ## References
 

@@ -13,8 +13,10 @@ on:
 
 permissions: {}
 
+# One queue per branch: a build started by hand on another branch cannot push a waiting
+# run of main out of the queue.
 concurrency:
-  group: pages
+  group: pages-${{ github.ref }}
   cancel-in-progress: false
 
 jobs:

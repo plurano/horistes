@@ -4,14 +4,13 @@
 
 from __future__ import annotations
 
-import os
 import re
 import subprocess
 import sys
+import time
 from html.parser import HTMLParser
 from pathlib import Path
 from types import SimpleNamespace
-from urllib.parse import unquote, urlsplit
 
 import pytest
 import yaml
@@ -23,127 +22,19 @@ import ciwf
 import docs_site
 import examples
 import links
+import site_check
 from mkdocs.config import load_config
 from mkdocs.config.defaults import MkDocsConfig
 from mkdocs.plugins import PluginCollection
 from mkdocs.structure.files import File
 
 MAX_NAV_ITEMS = 512
-MAX_SITE_FILES = 4096
-MAX_ASSETS_PER_FILE = 4096
-LINK_RELS = frozenset(
-    {"stylesheet", "preload", "icon", "shortcut", "preconnect", "dns-prefetch", "modulepreload"}
-)
-CSS_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
-CSS_URL = re.compile(r"""url\(\s*(?:'([^']*)'|"([^"]*)"|([^)'"\s]+))\s*\)""", re.IGNORECASE)
-CSS_IMPORT = re.compile(r"""@import\s+(?:'([^']+)'|"([^"]+)")""", re.IGNORECASE)
+PAGE_HEAD = '\n<!doctype html>\n<html lang="en" class="no-js">\n  <head>'
 HERO_COMMAND_BLOCK = re.compile(
     r'<div\s+class="vx-hero__command"[^>]*>(?P<body>.*?)</div>',
     re.DOTALL,
 )
 HTML_ATTR_TARGET = re.compile(r"""\b(?:src|href)\s*=\s*(['"])(?P<target>.*?)\1""")
-
-
-def is_outside_url(raw: str) -> bool:
-    """Return True when a URL targets another host or a non-local scheme."""
-    cleaned = raw.strip()
-    if not cleaned or cleaned.startswith("#"):
-        return False
-    parsed = urlsplit(cleaned)
-    if parsed.netloc:
-        return True
-    return parsed.scheme not in ("", "data")
-
-
-def _pattern_targets(pattern: re.Pattern[str], text: str, kind: str) -> list[str]:
-    """Collect up to MAX_ASSETS_PER_FILE non-empty group matches for one CSS pattern."""
-    matches = list(pattern.finditer(text))
-    if len(matches) > MAX_ASSETS_PER_FILE:
-        raise ValueError(f"CSS exceeds {MAX_ASSETS_PER_FILE} {kind} references")
-    found: list[str] = []
-    for match in matches[:MAX_ASSETS_PER_FILE]:
-        target = next((group for group in match.groups() if group), "")
-        if target:
-            found.append(target)
-    return found
-
-
-def css_urls(css_text: str) -> list[str]:
-    """Extract every active url(...) and @import target from CSS source."""
-    stripped = CSS_COMMENT.sub("", css_text)
-    return _pattern_targets(CSS_URL, stripped, "url()") + _pattern_targets(
-        CSS_IMPORT, stripped, "@import"
-    )
-
-
-class _AssetParser(HTMLParser):
-    """Collect asset URLs from script, link, img, inline styles and style elements."""
-
-    def __init__(self) -> None:
-        """Initialise empty URL collection and style-element state."""
-        super().__init__()
-        self.urls: list[tuple[str, str]] = []
-        self._in_style = False
-        self._style_chunks: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        """Inspect tag attributes for external scripts, stylesheets, icons and images."""
-        attr_map = {key.lower(): (val or "") for key, val in attrs[:64]}
-        style_val = attr_map.get("style", "")
-        if style_val:
-            for target in css_urls(style_val)[:MAX_ASSETS_PER_FILE]:
-                self.urls.append((f"{tag}[style]", target))
-        if tag == "style":
-            self._in_style = True
-            self._style_chunks = []
-        elif tag in ("script", "img"):
-            self._collect_direct(tag, attr_map)
-        elif tag == "link":
-            rels = set(attr_map.get("rel", "").lower().split())
-            if rels & LINK_RELS:
-                self._collect_direct("link", attr_map)
-
-    def _collect_direct(self, tag: str, attr_map: dict[str, str]) -> None:
-        """Record src, href and srcset targets on an asset element."""
-        for key in ("src", "href"):
-            if attr_map.get(key):
-                self.urls.append((f"{tag}[{key}]", attr_map[key]))
-        srcset = attr_map.get("srcset", "")
-        for item in srcset.split(",")[:32]:
-            candidate = item.strip().split(" ", 1)[0]
-            if candidate:
-                self.urls.append((f"{tag}[srcset]", candidate))
-
-    def handle_data(self, data: str) -> None:
-        """Buffer CSS text inside <style> blocks."""
-        if self._in_style:
-            self._style_chunks.append(data)
-
-    def handle_endtag(self, tag: str) -> None:
-        """Scan buffered <style> CSS when the element closes."""
-        if tag == "style" and self._in_style:
-            self._in_style = False
-            for target in css_urls("".join(self._style_chunks))[:MAX_ASSETS_PER_FILE]:
-                self.urls.append(("style", target))
-
-
-class _LinkParser(HTMLParser):
-    """Collect the destination of every link and image, and every id a link can name."""
-
-    def __init__(self) -> None:
-        """Start with no destination and no id."""
-        super().__init__()
-        self.targets: list[str] = []
-        self.ids: set[str] = set()
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        """Read the href of a link, the src of an image and the id of any element."""
-        attr_map = {key: (val or "") for key, val in attrs[:64]}
-        if attr_map.get("id"):
-            self.ids.add(attr_map["id"])
-        key = {"a": "href", "img": "src"}.get(tag, "")
-        if key in attr_map:
-            self.targets.append(attr_map[key])
 
 
 class _TabsParser(HTMLParser):
@@ -182,30 +73,6 @@ class _TabsParser(HTMLParser):
             label = "".join(self._chunks).strip()
             if label:
                 self.tabs.append(label)
-
-
-def outside_host_findings(site_dir: Path) -> list[str]:
-    """Scan all built HTML and CSS files under site_dir and report any outside asset URLs."""
-    html_files = sorted(site_dir.rglob("*.html"))
-    css_files = sorted(site_dir.rglob("*.css"))
-    if not html_files or not css_files:
-        raise ValueError(f"expected built HTML and CSS files under {site_dir}")
-    if len(html_files) + len(css_files) > MAX_SITE_FILES:
-        raise ValueError(f"site exceeds {MAX_SITE_FILES} HTML/CSS files")
-    findings: list[str] = []
-    for html_path in html_files[:MAX_SITE_FILES]:
-        parser = _AssetParser()
-        parser.feed(html_path.read_text(encoding="utf-8"))
-        rel = html_path.relative_to(site_dir).as_posix()
-        for locus, target in parser.urls[:MAX_ASSETS_PER_FILE]:
-            if is_outside_url(target):
-                findings.append(f"{rel}: {locus} -> {target}")
-    for css_path in css_files[:MAX_SITE_FILES]:
-        rel = css_path.relative_to(site_dir).as_posix()
-        for target in css_urls(css_path.read_text(encoding="utf-8"))[:MAX_ASSETS_PER_FILE]:
-            if is_outside_url(target):
-                findings.append(f"{rel}: css -> {target}")
-    return findings
 
 
 def nav_tabs(nav: list[object]) -> list[str]:
@@ -248,10 +115,10 @@ def missing_non_adr_nav_pages(docs_dir: Path, nav: list[object]) -> list[str]:
     _, listed = nav_tabs_and_pages(nav)
     listed_set = set(listed)
     md_files = sorted(docs_dir.rglob("*.md"))
-    if len(md_files) > MAX_SITE_FILES:
-        raise ValueError(f"docs_dir exceeds {MAX_SITE_FILES} Markdown files")
+    if len(md_files) > site_check.MAX_SITE_FILES:
+        raise ValueError(f"docs_dir exceeds {site_check.MAX_SITE_FILES} Markdown files")
     missing: list[str] = []
-    for path in md_files[:MAX_SITE_FILES]:
+    for path in md_files[: site_check.MAX_SITE_FILES]:
         rel = path.relative_to(docs_dir).as_posix()
         if rel.startswith("adr/") and rel != "adr/README.md":
             continue
@@ -264,9 +131,9 @@ def index_link_problems(root: Path, index_path: Path) -> tuple[list[str], int]:
     """Check Markdown and HTML relative targets in index_path against root."""
     problems, count = links.check_links(root, [index_path])
     text = index_path.read_text(encoding="utf-8")
-    for line in links.unfenced_lines(text)[:MAX_SITE_FILES]:
+    for line in links.unfenced_lines(text)[: site_check.MAX_SITE_FILES]:
         masked = links.without_code_spans(line)
-        for match in list(HTML_ATTR_TARGET.finditer(masked))[:MAX_ASSETS_PER_FILE]:
+        for match in list(HTML_ATTR_TARGET.finditer(masked))[: site_check.MAX_SITE_FILES]:
             target = match.group("target").strip()
             if not target or links.is_skipped(target):
                 continue
@@ -309,6 +176,7 @@ def site(tmp_path: Path, site_markdown: tuple[list[object], dict[str, object]]) 
     (tmp_path / "templates" / "callers").mkdir(parents=True)
     (tmp_path / "README.md").write_text("# Forge front page\n", encoding="utf-8")
     (tmp_path / "Makefile").write_text("# Source\n", encoding="utf-8")
+    (tmp_path / "renovate.json").write_text("{}\n", encoding="utf-8")
     config = MkDocsConfig(config_file_path=str(tmp_path / "mkdocs.yml"))
     config.docs_dir = str(tmp_path / "docs")
     config.site_dir = str(tmp_path / "site")
@@ -337,9 +205,9 @@ def render(markdown: str, site: MkDocsConfig, source: str = "index.md") -> str:
 
 def destinations(html: str) -> list[str]:
     """The href and src values of the links and images in a rendered page, in order."""
-    parser = _LinkParser()
+    parser = site_check.PageParser()
     parser.feed(html)
-    return parser.targets
+    return [target for _, target in parser.urls]
 
 
 FORGE = "https://github.com/plurano/horistes"
@@ -448,55 +316,17 @@ def test_planted_escaping_link_refused(site: MkDocsConfig) -> None:
         render("[escape](../../outside.md)", site)
 
 
+@pytest.mark.parametrize("markdown", ["[gone](../missing.md)", "[gone](\n../missing.md)"])
+def test_planted_missing_repository_target_refused(site: MkDocsConfig, markdown: str) -> None:
+    """A link to a repository file that is not there fails instead of becoming a forge address."""
+    with pytest.raises(ValueError, match="link target does not exist"):
+        render(markdown, site)
+
+
 def test_planted_escaping_page_source_refused(site: MkDocsConfig) -> None:
     """A page src_uri that escapes docs_dir is refused before reading links."""
     with pytest.raises(ValueError, match="page source escapes docs_dir"):
         render("# Bad\n", site, "../README.md")
-
-
-def dead_local_links(site_dir: Path) -> list[str]:
-    """Return every link and image of the built pages whose local target or anchor is missing."""
-    pages: dict[Path, _LinkParser] = {}
-    files = sorted(site_dir.rglob("*.html"))
-    if not files or len(files) > MAX_SITE_FILES:
-        raise ValueError(f"expected 1 to {MAX_SITE_FILES} pages under {site_dir}")
-    for path in files[:MAX_SITE_FILES]:
-        pages[path] = _LinkParser()
-        pages[path].feed(path.read_text(encoding="utf-8"))
-    dead: list[str] = []
-    for path, parser in pages.items():
-        for target in parser.targets:
-            url = urlsplit(target)
-            if url.scheme or url.netloc:
-                continue
-            base = url.path.removeprefix("/horistes/") if url.path.startswith("/") else ""
-            found = (
-                (site_dir / base) if base or url.path == "/horistes/" else path.parent / url.path
-            )
-            found = path if not url.path else Path(os.path.normpath(unquote(str(found))))
-            if found.is_dir():
-                found /= "index.html"
-            anchor = unquote(url.fragment)
-            known = pages[found].ids if found in pages else set()
-            if not found.is_file() or (anchor and found in pages and anchor not in known):
-                dead.append(f"{path.relative_to(site_dir)}: {target}")
-    return dead
-
-
-def missing_css_files(site_dir: Path) -> list[str]:
-    """Return every local file a stylesheet of the built site names that is not there."""
-    sheets = sorted(site_dir.rglob("*.css"))
-    if not sheets or len(sheets) > MAX_SITE_FILES:
-        raise ValueError(f"expected 1 to {MAX_SITE_FILES} stylesheets under {site_dir}")
-    missing: list[str] = []
-    for sheet in sheets[:MAX_SITE_FILES]:
-        for target in css_urls(sheet.read_text(encoding="utf-8")):
-            url = urlsplit(target)
-            if url.scheme or url.netloc or not url.path:
-                continue
-            if not (sheet.parent / unquote(url.path)).is_file():
-                missing.append(f"{sheet.relative_to(site_dir)}: {target}")
-    return missing
 
 
 @pytest.fixture(scope="module")
@@ -533,7 +363,7 @@ def test_real_tree_strict_build(built_site: Path) -> None:
 
 def test_every_local_link_of_the_built_site_has_a_target(built_site: Path) -> None:
     """No page links to a missing local page, file or heading, raw HTML included."""
-    assert dead_local_links(built_site) == []
+    assert site_check.dead_local_links(built_site) == []
 
 
 @pytest.mark.parametrize(
@@ -542,20 +372,36 @@ def test_every_local_link_of_the_built_site_has_a_target(built_site: Path) -> No
         ('<a href="../Makefile">raw</a>', ["index.html: ../Makefile"]),
         ('<img src="missing.svg">', ["index.html: missing.svg"]),
         ('<a href="page/#gone">anchor</a>', ["index.html: page/#gone"]),
+        ('<script src="gone.js"></script>', ["index.html: gone.js"]),
+        ('<link rel="stylesheet" href="gone.css">', ["index.html: gone.css"]),
+        ('<source src="gone.webm">', ["index.html: gone.webm"]),
+        ('<video poster="gone.png"></video>', ["index.html: gone.png"]),
+        ('<area href="gone/">', ["index.html: gone/"]),
+        ('<img srcset="page/index.html 1x, gone.png 2x">', ["index.html: gone.png"]),
+        ('<svg><use xlink:href="#gone"/></svg>', ["index.html: #gone"]),
+        ('<a href="../beside.html">beside</a>', ["index.html: ../beside.html"]),
+        ('<a href="%2e%2e/beside.html">beside</a>', ["index.html: %2e%2e/beside.html"]),
+        ('<a href="/horistes/../beside.html">b</a>', ["index.html: /horistes/../beside.html"]),
+        ('<a href="/etc/passwd">machine</a>', ["index.html: /etc/passwd"]),
+        ('<a href="/">host</a>', ["index.html: /"]),
+        ('<a href="page/index.html/">file</a>', ["index.html: page/index.html/"]),
         ('<a href="page/#here">anchor</a><a href="/horistes/page/">p</a><a href="#top">t</a>', []),
     ],
 )
 def test_planted_dead_local_link_detected(tmp_path: Path, planted: str, dead: list[str]) -> None:
-    """The link check names a missing file and a missing heading, and passes real ones."""
+    """The check names a missing file or heading and a file beside the site, and no real one."""
+    (tmp_path / "beside.html").touch()
+    tmp_path /= "site"
+    tmp_path.mkdir()
     (tmp_path / "page").mkdir()
     (tmp_path / "page/index.html").write_text('<h2 id="here">Here</h2>', encoding="utf-8")
     (tmp_path / "index.html").write_text(f'<p id="top">{planted}</p>', encoding="utf-8")
-    assert dead_local_links(tmp_path) == dead
+    assert site_check.dead_local_links(tmp_path) == dead
 
 
 def test_every_local_file_of_the_built_stylesheets_exists(built_site: Path) -> None:
     """Each font and picture a stylesheet loads is part of the site."""
-    assert missing_css_files(built_site) == []
+    assert site_check.missing_css_files(built_site) == []
 
 
 def test_planted_missing_font_detected(tmp_path: Path) -> None:
@@ -567,7 +413,16 @@ def test_planted_missing_font_detected(tmp_path: Path) -> None:
         "c{mask:url(data:image/svg+xml,x)}d{src:url(https://example.org/x.woff2)}",
         encoding="utf-8",
     )
-    assert missing_css_files(tmp_path) == ["css/site.css: ../gone.woff2"]
+    (tmp_path / "index.html").write_text(
+        "<p style='mask:url(here.woff2)'></p><p style='mask:url(gone-a.svg)'></p>"
+        "<style>@import 'gone-b.css';</style>",
+        encoding="utf-8",
+    )
+    assert site_check.missing_css_files(tmp_path) == [
+        "css/site.css: ../gone.woff2",
+        "index.html: gone-a.svg",
+        "index.html: gone-b.css",
+    ]
 
 
 def test_pages_workflow_publishes_only_the_default_branch() -> None:
@@ -599,12 +454,145 @@ def test_pages_workflow_starts_from_main_and_uploads_only_the_built_site() -> No
     assert uploads == [{"path": "site"}]
 
 
+def test_pages_workflow_keeps_branch_builds_out_of_the_queue_of_main() -> None:
+    """Each branch has its own queue, and no waiting run is cancelled by a running one."""
+    workflow = yaml.safe_load((ROOT / ".github/workflows/pages.yml").read_text(encoding="utf-8"))
+    assert workflow["concurrency"] == {
+        "group": "pages-${{ github.ref }}",
+        "cancel-in-progress": False,
+    }
+
+
+def test_pages_workflow_gives_each_job_only_its_own_rights() -> None:
+    """The build job only reads, only the deploy job may publish, and no failure is ignored."""
+    workflow = yaml.safe_load((ROOT / ".github/workflows/pages.yml").read_text(encoding="utf-8"))
+    assert workflow["permissions"] == {}
+    rights = {name: job["permissions"] for name, job in workflow["jobs"].items()}
+    assert rights == {
+        "build": {"contents": "read"},
+        "deploy": {"pages": "write", "id-token": "write"},
+    }
+    assert workflow["jobs"]["deploy"]["needs"] == "build"
+    for job in workflow["jobs"].values():
+        assert "continue-on-error" not in job
+        assert not any("continue-on-error" in step for step in job["steps"])
+
+
+def test_site_check_passes_the_built_site(
+    built_site: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """The check that guards publishing accepts the real site."""
+    assert site_check.main([str(built_site)]) == 0
+    assert "PASS" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize(
+    ("html", "css", "problem"),
+    [
+        ("<script src='https://cdn.example.com/x.js'></script>", "", "loads another host"),
+        ("<iframe src='https://video.example.com/x'></iframe>", "", "loads another host"),
+        ('<div data-md-component="source"></div>', "", "asks the forge API"),
+        ("<a href='gone/'>gone</a>", "", "dead local link"),
+        ("<p>text</p>", "a{src:url(gone.woff2)}", "missing style file"),
+    ],
+)
+def test_site_check_refuses_each_planted_problem(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], html: str, css: str, problem: str
+) -> None:
+    """Every kind of problem alone makes the check end with 1 and is named."""
+    page = f"{PAGE_HEAD}{site_check.POLICY_TAG}</head><body>{html}</body></html>"
+    (tmp_path / "index.html").write_text(page, encoding="utf-8")
+    (tmp_path / "s.css").write_text(css, encoding="utf-8")
+    assert site_check.main([str(tmp_path)]) == 1
+    *errors, total = capsys.readouterr().err.splitlines()
+    assert errors
+    assert all(problem in line for line in errors)
+    assert f"{len(errors)} findings" in total
+
+
+@pytest.mark.parametrize(
+    "page",
+    [
+        f"{PAGE_HEAD}</head><body></body></html>",
+        f"{PAGE_HEAD}<script src='a.js'></script>{site_check.POLICY_TAG}</head></html>",
+        f"<!-- {PAGE_HEAD}{site_check.POLICY_TAG} -->{PAGE_HEAD}</head></html>",
+        f"<!DOCTYPE html><html><body><head>{site_check.POLICY_TAG}</head></html>",
+        f"{PAGE_HEAD}{site_check.POLICY_TAG.replace(' data:', ' data: https:')}</head></html>",
+        f"{PAGE_HEAD}<!-- {site_check.POLICY_TAG} --></head></html>",
+        f"\u00a0{PAGE_HEAD}{site_check.POLICY_TAG}</head></html>",
+        f"{PAGE_HEAD.replace('  <head>', '\u00a0<head>')}{site_check.POLICY_TAG}</head></html>",
+        f"{PAGE_HEAD.replace('  <head>', '\v<head>')}{site_check.POLICY_TAG}</head></html>",
+        f"{PAGE_HEAD.replace('no-js"', 'no-js')}{site_check.POLICY_TAG}</head></html>",
+        "",
+    ],
+)
+def test_a_page_that_does_not_open_with_the_policy_is_refused(tmp_path: Path, page: str) -> None:
+    """The exact policy stands first in the head, or the page is a finding."""
+    (tmp_path / "index.html").write_text(page, encoding="utf-8")
+    assert site_check.pages_without_policy(tmp_path) == ["index.html"]
+
+
+def test_the_policy_names_no_other_host() -> None:
+    """Nothing is allowed by default, and each exception names only the site or the page itself.
+
+    form-action and base-uri do not fall back to default-src, so a missing one is no refusal.
+    """
+    parts = dict(part.split(" ", 1) for part in site_check.POLICY.split("; "))
+    assert parts == {
+        "default-src": "'none'",
+        "script-src": "'self' 'unsafe-inline'",
+        "style-src": "'self' 'unsafe-inline'",
+        "img-src": "'self' data:",
+        "font-src": "'self'",
+        "connect-src": "'self'",
+        "worker-src": "'self'",
+        "manifest-src": "'self'",
+        "form-action": "'self'",
+        "base-uri": "'none'",
+    }
+
+
+@pytest.mark.parametrize("name", ["s.CSS", "page.htm", "page.HTML", "page.xhtml", "page"])
+def test_a_file_of_an_unknown_kind_is_refused(tmp_path: Path, name: str) -> None:
+    """A page or stylesheet under a name the check does not read is a finding."""
+    (tmp_path / "sub.d").mkdir()
+    (tmp_path / "a.css").write_text("a{}", encoding="utf-8")
+    (tmp_path / "sub.d" / name).write_text("a{}", encoding="utf-8")
+    assert site_check.unknown_files(tmp_path) == [f"sub.d/{name}"]
+
+
+def test_the_policy_step_refuses_a_page_of_another_shape() -> None:
+    """The build stops when the theme no longer opens its pages as the policy step expects."""
+    with pytest.raises(ValueError, match="does not open with"):
+        docs_site.on_post_page("<html><body></body></html>")
+
+
+def test_the_policy_step_leaves_other_templates_alone() -> None:
+    """The sitemap is a template too, but no page."""
+    assert docs_site.on_post_template("<urlset/>", template_name="sitemap.xml") == "<urlset/>"
+
+
+def test_unclosed_css_is_read_in_linear_time() -> None:
+    """An address that never closes runs to the end of the sheet once, not once per mark."""
+    start = time.monotonic()
+    assert site_check.css_urls(site_check.active_css("url(a " * 200_000)) == []
+    assert site_check.css_urls("url(" * 50_000) == []
+    assert time.monotonic() - start < 10
+
+
+@pytest.mark.parametrize("count", [0, 2])
+def test_site_check_refuses_a_wrong_call_or_an_empty_site(tmp_path: Path, count: int) -> None:
+    """A missing or extra argument and a folder without pages end with 3."""
+    assert site_check.main([str(tmp_path)] * count) == 3
+    assert site_check.main([str(tmp_path)]) == 3
+
+
 def test_no_built_page_asks_the_forge_for_repository_facts(built_site: Path) -> None:
     """Every page links the repository without the mark that makes the theme call the forge API."""
     pages = sorted(built_site.rglob("*.html"))
     assert built_site / "404.html" in pages
-    assert 0 < len(pages) <= MAX_SITE_FILES
-    for page in pages[:MAX_SITE_FILES]:
+    assert 0 < len(pages) <= site_check.MAX_SITE_FILES
+    for page in pages[: site_check.MAX_SITE_FILES]:
         text = page.read_text(encoding="utf-8")
         assert 'class="md-source"' in text, page
         assert 'data-md-component="source"' not in text, page
@@ -612,7 +600,7 @@ def test_no_built_page_asks_the_forge_for_repository_facts(built_site: Path) -> 
 
 def test_no_built_page_or_css_loads_another_host(built_site: Path) -> None:
     """No built HTML page or CSS stylesheet loads fonts, scripts, styles or images externally."""
-    assert outside_host_findings(built_site) == []
+    assert site_check.outside_host_findings(built_site) == []
 
 
 @pytest.mark.parametrize(
@@ -676,9 +664,122 @@ def test_planted_outside_font_and_assets_refused(
     """Planted external fonts, stylesheets, preloads, icons, scripts and images are refused."""
     (tmp_path / "index.html").write_text(html, encoding="utf-8")
     (tmp_path / "s.css").write_text(css, encoding="utf-8")
-    findings = outside_host_findings(tmp_path)
+    findings = site_check.outside_host_findings(tmp_path)
     assert findings
     assert any(expected_part in item for item in findings), findings
+
+
+OUTSIDE_HTML = {
+    "object": "<object data='https://x.example/a'></object>",
+    "local-object": "<object data='a.html'></object>",
+    "embed": "<embed src='https://x.example/a'>",
+    "local-portal": "<portal src='a.html'></portal>",
+    "local-embed": "<embed src='a.html'>",
+    "local-iframe": "<iframe src='a.html'></iframe>",
+    "srcdoc": "<p srcdoc='&lt;img src=a&gt;'></p>",
+    "tab-in-host": "<p data-next='/\t/x.example/a'>a</p>",
+    "iframe-srcdoc": "<iframe srcdoc='&lt;img src=a&gt;'></iframe>",
+    "base": "<base href='https://x.example/'>",
+    "local-base": "<base href='sub/'>",
+    "refresh": "<meta http-equiv='Refresh' content='0; url=other/'>",
+    "meta-content": "<meta property='og:image' content='https://x.example/a.png'>",
+    "poster": "<video poster='https://x.example/a.png'></video>",
+    "video": "<video src='https://x.example/a.webm'></video>",
+    "audio": "<audio src='https://x.example/a.ogg'></audio>",
+    "track": "<track src='https://x.example/a.vtt'>",
+    "source-srcset": "<source srcset='a.png 1x, https://x.example/a.png 2x'>",
+    "img-srcset": "<img srcset='//x.example/a.png 2x'>",
+    "image-input": "<input type='image' src='https://x.example/a.png'>",
+    "svg-image": "<svg><image href='https://x.example/a.png'/></svg>",
+    "svg-use": "<svg><use xlink:href='https://x.example/a.svg#i'/></svg>",
+    "background": "<table background='https://x.example/a.png'></table>",
+    "prefetch": "<link rel='prefetch' href='https://x.example/a'>",
+    "manifest": "<link rel='manifest' href='https://x.example/a'>",
+    "two-rels": "<link rel='canonical stylesheet' href='https://x.example/a'>",
+    "repeated-rel": "<link rel='stylesheet' rel='canonical' href='https://x.example/a'>",
+    "imagesrcset": "<link rel='preload' as='image' imagesrcset='https://x.example/a 1x'>",
+    "ping": "<a href='#' ping='https://x.example/a'>a</a>",
+    "form": "<form action='https://x.example/a'></form>",
+    "handler": "<p onclick='fetch(\"https://x.example/a\")'>a</p>",
+    "unknown-attribute": "<p data-next='//x.example/a'>a</p>",
+    "script-link": "<a href='javascript:load()'>a</a>",
+    "data-script": "<script src='data:text/javascript,load()'></script>",
+    "inline-script": "<script>import('https://x.example/a.js')</script>",
+    "inline-module": "<script type='module'>import '//x.example/a.js'</script>",
+    "escaped-slashes": '<script>fetch("https:\\/\\/x.example/a")</script>',
+    "unclosed-script": "<script>fetch('https://x.example/a')",
+    "style-attribute": "<p style='background:url(https://x.example/a)'>a</p>",
+    "style-element": "<style>p{background:url(//x.example/a)}</style>",
+    "unclosed-style": "<style>p{background:url(//x.example/a)}",
+    "backslashes": "<img src='\\\\x.example/a.png'>",
+    "mixed-slashes": "<img src='/\\x.example/a.png'>",
+    "tab-in-scheme": "<img src='ht\ttps://x.example/a.png'>",
+    "entity": "<img src='&#104;ttps://x.example/a.png'>",
+    "capitals": "<IMG SRC='HTTPS://x.example/a.png'>",
+    "wrong-namespace": "<svg xmlns='https://x.example/a'></svg>",
+}
+OUTSIDE_CSS = {
+    "image-set": 'p{background:image-set("https://x.example/a.png" 1x)}',
+    "src-function": 'p{background:src("//x.example/a.png")}',
+    "import-layer": '@import "https://x.example/a.css" layer(a);',
+    "escaped-letter": "p{background:url(\\68 ttps://x.example/a)}",
+    "escaped-slash": "p{background:url(\\2f\\2fx.example/a)}",
+    "escaped-function": "p{background:u\\72l(https://x.example/a)}",
+    "comment-in-string": 'p{content:"/*"}q{background:url(https://x.example/a)}r{content:"*/"}',
+    "string-in-comment": "/* ' */p{background:url(https://x.example/a)}/* ' */",
+    "after-embedded-picture": (
+        "p{mask:url('data:image/svg+xml,<svg/>')}q{mask:url(https://x.example/a)}"
+    ),
+    "after-escaped-quote": (
+        'p{mask:url("data:image/svg+xml,\\"")}q{mask:url(https://x.example/a)}'
+    ),
+    "escaped-quote-in-a-name": '.a\\"b{content:"/*"}r{mask:url(https://x.example/a)}',
+    "comment-in-address": "p{mask:url(/*)}q{mask:url(https://x.example/a)}/* */",
+    "comment-after-broken-string": (
+        "p{content:'\n}q{content:'/*'}r{mask:url(https://x.example/a)}/* */"
+    ),
+    "embedded-page": "p{mask:url('data:text/html,<img src=//x.example/a>')}",
+}
+
+
+def outside_findings(folder: Path, html: str, css: str) -> list[str]:
+    """Run the outside address check on a site of one page and one stylesheet."""
+    (folder / "index.html").write_text(html, encoding="utf-8")
+    (folder / "s.css").write_text(css, encoding="utf-8")
+    return site_check.outside_host_findings(folder)
+
+
+@pytest.mark.parametrize("html", OUTSIDE_HTML.values(), ids=OUTSIDE_HTML)
+def test_an_outside_address_is_refused_in_any_part_of_a_page(tmp_path: Path, html: str) -> None:
+    """The element, the attribute and the spelling make no difference."""
+    found = outside_findings(tmp_path, html, "")
+    assert found
+    assert all(item.startswith("index.html: ") for item in found)
+
+
+@pytest.mark.parametrize("css", OUTSIDE_CSS.values(), ids=OUTSIDE_CSS)
+def test_an_outside_address_is_refused_in_any_part_of_a_stylesheet(
+    tmp_path: Path, css: str
+) -> None:
+    """The CSS function, escapes and comment marks make no difference."""
+    assert outside_findings(tmp_path, "", css)
+    assert outside_findings(tmp_path, f"<style>{css}</style>", "")
+
+
+def test_links_namespaces_and_embedded_pictures_are_no_outside_load(tmp_path: Path) -> None:
+    """What loads nothing by itself passes, and so does a commented-out address."""
+    html = (
+        "<link rel='canonical' href='https://x.example/'><a href='https://x.example/a'>a</a>"
+        "<map><area href='//x.example/a'></map><a href='mailto:a@x.example'>m</a>"
+        "<svg xmlns='http://www.w3.org/2000/svg' xmlns:xlink='http://www.w3.org/1999/xlink'></svg>"
+        "<p>https://x.example/ as text</p><script>const half = 1 / 2; // half</script>"
+    )
+    css = (
+        '/* https://x.example/ */ p{mask:url("data:image/svg+xml,<svg xmlns='
+        "'http://www.w3.org/2000/svg'>\\3c !-- https://x.example/ --></svg>\")}"
+        "q{background:url(../a.png)}"
+    )
+    assert outside_findings(tmp_path, html, css) == []
 
 
 def test_development_tab_is_last(built_site: Path) -> None:
@@ -770,10 +871,19 @@ def builder(site: MkDocsConfig) -> Path:
     (root / "mkdocs.yml").write_text("site_name: fixture\n", encoding="utf-8")
     (root / "tools").mkdir()
     (root / "tools/docs_site.py").write_text("# fixture\n", encoding="utf-8")
+    (root / "tools/site_check.py").write_text("# fixture\n", encoding="utf-8")
     binary = root / ".venv/bin"
     binary.mkdir(parents=True)
     python = binary / "python"
-    python.write_text("#!/bin/sh\nprintf '0+fixture\\n'\n", encoding="utf-8")
+    python.write_text(
+        "#!/bin/sh\n"
+        'case "$1" in\n'
+        '*/tools/site_check.py) printf "%s" "$2" >"${1%/tools/*}/checked-path"\n'
+        '  [ ! -e "${1%/tools/*}/bad-site" ] ;;\n'
+        "*) printf '0+fixture\\n' ;;\n"
+        "esac\n",
+        encoding="utf-8",
+    )
     python.chmod(0o755)
     mkdocs = binary / "mkdocs"
     mkdocs.write_text(
@@ -820,13 +930,64 @@ def test_wrapper_temporary_output_cleaned(builder: Path) -> None:
 
 
 def test_wrapper_keeps_requested_output(builder: Path) -> None:
-    """An explicit output directory survives the wrapper for artifact upload."""
+    """An explicit output directory is checked and survives the wrapper for artifact upload."""
     done = build_fixture(builder, "--site-dir", str(builder / "site"))
     assert done.returncode == 0, done.stdout + done.stderr
     assert (builder / "site/index.html").is_file()
+    checked = (builder / "checked-path").read_text(encoding="utf-8")
+    assert checked == str(builder / "site")
 
 
-@pytest.mark.parametrize("name", ["mkdocs.yml", "docs/index.md", "tools/docs_site.py", "docs"])
+def test_planted_bad_site_fails_the_wrapper(builder: Path) -> None:
+    """A site the check refuses fails the build, so the workflow uploads nothing."""
+    (builder / "bad-site").touch()
+    done = build_fixture(builder, "--site-dir", str(builder / "site"))
+    assert done.returncode == 1
+    assert "PASS" not in done.stdout
+
+
+@pytest.mark.parametrize("relative", [False, True])
+def test_wrapper_uses_the_named_tool_environment(builder: Path, relative: bool) -> None:
+    """The tools come from --venv, also when the checkout has no .venv."""
+    (builder / ".venv").rename(builder / "elsewhere")
+    assert "run make tools" in build_fixture(builder).stderr
+    named = f"{builder.name}/elsewhere" if relative else str(builder / "elsewhere")
+    done = build_fixture(builder, "--venv", named)
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_make_docs_passes_its_tool_environment() -> None:
+    """The docs target honours VENV like the other tool targets."""
+    done = subprocess.run(
+        ["make", "-n", "-o", "tools", "docs", "VENV=/planted/tools"],
+        cwd=ROOT,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    assert done.stdout.splitlines()[-1] == (
+        'bash scripts/ci/mkdocs-build.sh --venv "/planted/tools"'
+    )
+
+
+def test_wrapper_builds_below_a_symlinked_temporary_folder(
+    builder: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The folder the wrapper makes itself is used by its real path and removed."""
+    (builder / "scratch").mkdir()
+    (builder / "alias").symlink_to(builder / "scratch", target_is_directory=True)
+    monkeypatch.setenv("TMPDIR", str(builder / "alias"))
+    done = build_fixture(builder)
+    assert done.returncode == 0, done.stdout + done.stderr
+    used = Path((builder / "build-path").read_text(encoding="utf-8"))
+    assert used.parent == (builder / "scratch").resolve()
+    assert list((builder / "scratch").iterdir()) == []
+
+
+@pytest.mark.parametrize(
+    "name", ["mkdocs.yml", "docs/index.md", "tools/docs_site.py", "tools/site_check.py", "docs"]
+)
 def test_planted_symlink_input_refused(builder: Path, name: str) -> None:
     """Each direct input refuses a symlink even when its target is readable."""
     original = builder / name
@@ -847,19 +1008,29 @@ def test_planted_nested_symlink_input_refused(builder: Path) -> None:
     assert "symlink input refused" in done.stderr
 
 
-@pytest.mark.parametrize("nested", [False, True])
-def test_planted_symlink_output_refused(builder: Path, nested: bool) -> None:
+@pytest.mark.parametrize("tail", ["", "/", "//", "/.", "/nested", "/nested/"])
+def test_planted_symlink_output_refused(builder: Path, tail: str) -> None:
     """Neither an output symlink nor a symlink ancestor may redirect build writes."""
     destination = builder / "output"
     destination.mkdir()
     (destination / "sentinel").write_text("keep", encoding="utf-8")
     alias = builder / "alias"
     alias.symlink_to(destination, target_is_directory=True)
-    output = alias / "nested" if nested else alias
-    done = build_fixture(builder, "--site-dir", str(output))
+    done = build_fixture(builder, "--site-dir", f"{alias}{tail}")
     assert done.returncode != 0
     assert "symlink" in done.stderr
     assert (destination / "sentinel").read_text(encoding="utf-8") == "keep"
+    assert not (builder / "build-path").exists()
+
+
+@pytest.mark.parametrize("tail", ["", "/"])
+def test_planted_symlink_root_refused(builder: Path, tail: str) -> None:
+    """The checkout may not be named through a symlink, with or without a trailing slash."""
+    alias = builder.parent / f"{builder.name}-alias"
+    alias.symlink_to(builder, target_is_directory=True)
+    done = build_fixture(builder, "--root", f"{alias}{tail}")
+    assert done.returncode != 0
+    assert "symlink path refused" in done.stderr
     assert not (builder / "build-path").exists()
 
 
@@ -929,3 +1100,17 @@ def test_planted_invalid_arguments_refused(builder: Path, arguments: tuple[str, 
     done = build_fixture(builder, *arguments)
     assert done.returncode != 0
     assert not (builder / "build-path").exists()
+
+
+def test_site_check_names_a_page_without_policy_and_an_unknown_file(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Both rules are part of the check that guards publishing."""
+    (tmp_path / "index.html").write_text(f"{PAGE_HEAD}</head></html>", encoding="utf-8")
+    (tmp_path / "s.css").write_text("a{}", encoding="utf-8")
+    (tmp_path / "t.CSS").write_text("a{}", encoding="utf-8")
+    assert site_check.main([str(tmp_path)]) == 1
+    assert capsys.readouterr().err.splitlines()[:-1] == [
+        "FAIL: no content security policy: index.html",
+        "FAIL: unknown kind of file: t.CSS",
+    ]

@@ -5,7 +5,7 @@ SPDX-License-Identifier: EUPL-1.2
 
 # Status and roadmap
 
-Horistes is below version 1.0, and no release has been published yet. Until the first release is published on the [releases page](https://github.com/plurano/horistes/releases), callers pin a full commit on `main` ([ADR-0024](adr/0024-public-before-the-first-release.md)). Below version 1.0, a minor version update can break a caller ([ADR-0002](adr/0002-versioning-and-pinning.md)).
+Horistes is below version 1.0, and no release has been published yet. Until the first release is published on the [releases page](https://github.com/plurano/horistes/releases), callers pin a full commit on `main` ([ADR-0024](adr/0024-public-before-the-first-release.md)). Below version 1.0, a minor version update can break a caller ([ADR-0069](adr/0069-the-first-release-is-0-1-0-from-release-please.md)).
 
 Draft release notes for the initial release are kept in [Horistes 0.1.0](releases/0.1.0.md) ([ADR-0069](adr/0069-the-first-release-is-0-1-0-from-release-please.md)).
 
