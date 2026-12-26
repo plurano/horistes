@@ -10564,6 +10564,14 @@ def test_dependency_update_is_held_as_a_draft_while_a_security_update_is_open(tm
     assert "held as a draft: security update #2 is open" in summary, summary
 
 
+def test_a_dry_run_drafts_no_held_update(tmp_path):
+    """The hold is in the report; without the switch the train labels and drafts nothing."""
+    forge = Forge(repository(*held_pair(), rules=LINEAR))
+    done, _ = train(tmp_path, forge, switch="off")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [], forge.writes
+
+
 DENIED = (200, b'{"data": null, "errors": [{"type": "FORBIDDEN", "message": "no"}]}')
 
 
@@ -10631,8 +10639,9 @@ def test_drafts_after_a_refusal_end_with_their_time(tmp_path, monkeypatch, over,
     rows = [(pull(n, "CLEAN", labels=(HOLD,)), "land") for n in (1, 2, 3)]
     additions = [(listed, HOLD, "held") for listed, _ in rows]
     env = {"GITHUB_API_URL": "http://127.0.0.1", "GITHUB_REPOSITORY": "acme/widgets"}
-    with pytest.raises(mod.RefusedError, match="refused PR_1"):
-        mod.apply_dependency_holds(env, rows, additions, [], {}, {})
+    refused = []
+    mod.apply_hold_additions(env, mod.dependency_holds(rows, additions, []), {}, refused)
+    assert [str(err) for err in refused] == [f"refused PR_{number}" for number in tried]
     assert asked == [f"PR_{number}" for number in tried]
 
 
@@ -14667,7 +14676,7 @@ def test_review_body_reads_stop_at_the_bound_security_update_first(tmp_path):
     assert expected in summary, summary
 
 
-def _read_by_run(merge_train, monkeypatch, count, run, attempt=1, armed=()):
+def _read_by_run(merge_train, monkeypatch, count, run, attempt=1, armed=(), queued=()):
     """The rows of one run over `count` clean pull requests of people, and the numbers it read."""
     reads = []
 
@@ -14680,6 +14689,7 @@ def _read_by_run(merge_train, monkeypatch, count, run, attempt=1, armed=()):
     for listed, _ in rows:
         if listed["number"] in armed:
             listed["autoMergeRequest"] = {"enabledAt": OLD}
+        listed["isInMergeQueue"] = listed["number"] in queued
     conf = {"dependency": ("renovate/",), "security": frozenset({"security"})}
     env = {"GITHUB_RUN_ID": str(run), "GITHUB_RUN_ATTEMPT": str(attempt)}
     rows = merge_train.hold_review_bodies(env, conf, rows, None, [])
@@ -14751,6 +14761,16 @@ def test_every_armed_pull_request_is_read_and_one_of_the_others(
     assert seen == set(range(1, count + 1))
 
 
+def test_every_queued_pull_request_is_read_like_an_armed_one(tmp_path, monkeypatch):
+    """The forge merges a queued one without the train, so none of them waits for a draw."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    for run in range(51000000000, 51000000020):
+        _, reads = _read_by_run(merge_train, monkeypatch, 30, run, armed=(12,), queued=(9, 30))
+        assert reads[:5] == [1, 2, 3, 4, 5]
+        assert set(reads[6:9]) == {9, 12, 30}
+        assert len(reads) == 10
+
+
 def test_only_armed_pull_requests_are_all_read(tmp_path, monkeypatch):
     """With auto-merge on for all later ones, none is held unread."""
     merge_train = load_train(tmp_path, monkeypatch)
@@ -14799,7 +14819,13 @@ def _read_phase(merge_train, monkeypatch, *, clock=None, refuse=(), held=(1, 2, 
         monkeypatch.setattr(merge_train, "over_budget", lambda _started: next(clock))
     conf = {"dependency": ("renovate/",), "security": frozenset({"security"}), "hold": {"hold"}}
     notes.update(dict.fromkeys((1, 2, 3), "x"))
-    return events, rows, notes, partial(merge_train.apply_holds, {}, conf, rows, notes)
+    plan = merge_train.dependency_holds(rows, [], [])
+    return (
+        events,
+        rows,
+        notes,
+        partial(merge_train.apply_holds, CANCEL_ENV, conf, rows, notes, plan),
+    )
 
 
 def test_a_review_hold_takes_auto_merge_off_before_the_next_read(tmp_path, monkeypatch):
@@ -14810,6 +14836,85 @@ def test_a_review_hold_takes_auto_merge_off_before_the_next_read(tmp_path, monke
     assert events == [("read", 1), ("disarm", 1), ("read", 2), ("read", 3), ("disarm", 3)]
     assert notes == {2: "x", **dict.fromkeys((1, 3), "disarmed: review body: finding")}
     assert [bool(p["autoMergeRequest"]) for p, _ in rows] == [False, True, False]
+
+
+def _queue_all(rows):
+    """The three pull requests wait in the queue; the forge shows no auto-merge for them."""
+    for listed, _ in rows:
+        listed.update(isInMergeQueue=True, autoMergeRequest=None)
+
+
+def test_a_review_hold_takes_a_queued_one_out_before_the_next_read(tmp_path, monkeypatch):
+    """The queue could land a held pull request; one without a finding keeps its place."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, notes, phase = _read_phase(merge_train, monkeypatch, held=(1, 3))
+    _queue_all(rows)
+    phase(live=True)
+    assert events == [("read", 1), ("dequeue", 1), ("read", 2), ("read", 3), ("dequeue", 3)]
+    assert notes == {2: "x", **dict.fromkeys((1, 3), "dequeued: review body: finding")}
+    assert [listed["isInMergeQueue"] for listed, _ in rows] == [False, True, False]
+
+
+def test_a_review_hold_on_a_queued_and_armed_one_ends_both(tmp_path, monkeypatch):
+    """Either state alone is enough for the forge to merge it."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, _, phase = _read_phase(merge_train, monkeypatch, held=(1,))
+    rows[0][0]["isInMergeQueue"] = True
+    phase(live=True)
+    assert events == [("read", 1), ("dequeue", 1), ("disarm", 1), ("read", 2), ("read", 3)]
+    assert not rows[0][0]["isInMergeQueue"] and not rows[0][0]["autoMergeRequest"]
+
+
+def test_a_dry_run_leaves_a_held_entry_in_the_queue(tmp_path, monkeypatch):
+    """The hold is in the report, and nothing is written."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, _, phase = _read_phase(merge_train, monkeypatch)
+    _queue_all(rows)
+    assert [reason for _, reason in phase(live=False)[0]] == ["review body: finding"] * 3
+    assert events == [("read", 1), ("read", 2), ("read", 3)]
+
+
+def test_a_refused_dequeue_of_a_review_hold_does_not_stop_the_others(tmp_path, monkeypatch):
+    """The refused entry is reported as held, not as taken out, and the next one is tried."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, notes, phase = _read_phase(merge_train, monkeypatch, refuse=(1,), held=(1, 2))
+    _queue_all(rows)
+    assert [str(err) for err in phase(live=True)[1]] == ["refused 1"]
+    assert events == [("read", 1), ("dequeue", 1), ("read", 2), ("dequeue", 2), ("read", 3)]
+    assert notes == {1: "review body: finding", 2: "dequeued: review body: finding", 3: "x"}
+
+
+@pytest.mark.parametrize("state", ["queued", "armed"])
+def test_a_pull_request_on_two_pages_is_read_and_held_once(tmp_path, monkeypatch, state):
+    """A second write for it would be refused and would end the run."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, _, phase = _read_phase(merge_train, monkeypatch, held=(1,))
+    if state == "queued":
+        _queue_all(rows)
+    rows.append((dict(rows[0][0]), rows[0][1]))
+    assert phase(live=True)[1] == []
+    write = "dequeue" if state == "queued" else "disarm"
+    assert events == [("read", 1), (write, 1), ("read", 2), ("read", 3)]
+
+
+def test_an_update_drafted_in_this_run_is_not_read(tmp_path, monkeypatch):
+    """The forge merges no draft; one whose draft was refused is still read."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events, rows, _, phase = _read_phase(merge_train, monkeypatch, held=())
+    plan = phase.args[-1]
+    plan.additions.extend((rows[n][0], HOLD, "held as a draft") for n in (0, 1))
+
+    def write(_env, _query, variables):
+        events.append(("draft", variables["id"]))
+        if variables["id"] == "PR_2":
+            raise merge_train.RefusedError("refused 2")
+
+    monkeypatch.setattr(merge_train, "graphql", write)
+    monkeypatch.setattr(merge_train, "call", lambda *_args: None)
+    env = {**CANCEL_ENV, "TRAIN_TOKEN": "t"}
+    _, refused = merge_train.apply_holds(env, *phase.args[1:], live=True)
+    assert [str(err) for err in refused] == ["refused 2"]
+    assert events == [("draft", "PR_1"), ("draft", "PR_2"), ("read", 2), ("read", 3)]
 
 
 def test_a_dry_run_reads_reviews_and_disarms_nothing(tmp_path, monkeypatch):
@@ -15489,10 +15594,43 @@ def test_a_known_hold_leaves_auto_merge_before_any_review_is_read(tmp_path, monk
     }
     monkeypatch.setattr(merge_train, "verdict", lambda *_args: "merge state BLOCKED")
     last = pull(3, "BLOCKED", author={"login": "person"}, autoMergeRequest=armed)
-    repo = {"pullRequests": {"nodes": [first, last, held]}}
+    repo = {"defaultBranchRef": None, "pullRequests": {"nodes": [first, last, held]}}
     with pytest.raises(StopError):
-        merge_train.run({"GITHUB_REPOSITORY": "acme/widgets"}, conf, repo, NOW)
+        merge_train.run(CANCEL_ENV, conf, repo, NOW)
     assert events == [held["id"], ("read", 1), first["id"], ("read", 3)]
+
+
+def test_updates_are_drafts_before_any_review_is_read(tmp_path, monkeypatch):
+    """The reads can take minutes; what the list shows and the drafts go out before them."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    events = []
+
+    class StopError(Exception):
+        """Ends the run at the first review read."""
+
+    def read(_env, listed, _bots, _started):
+        events.append(("read", listed["number"]))
+        raise StopError
+
+    monkeypatch.setattr(merge_train, "read_review_hold", read)
+    monkeypatch.setattr(merge_train, "graphql", lambda _env, _q, v: events.append(v["id"]))
+    monkeypatch.setattr(merge_train, "call", lambda url, *_args: events.append(url.split("/")[-2]))
+    reasons = {1: "x", 2: "land", 3: "merge state BLOCKED"}
+    monkeypatch.setattr(merge_train, "verdict", lambda listed, *_args: reasons[listed["number"]])
+    update, fix = held_pair()
+    held = pull(3, "BLOCKED", autoMergeRequest={"enabledAt": OLD}, labels=["hold"])
+    conf = {
+        "hold": {"hold"},
+        "dependency": ("renovate/",),
+        "security": frozenset({"security"}),
+        "switch": "on",
+        "session_authors": frozenset(),
+        "session_hold": merge_train.timedelta(hours=12),
+    }
+    repo = repository(update, fix, held)
+    with pytest.raises(StopError):
+        merge_train.run({**CANCEL_ENV, "TRAIN_TOKEN": "t"}, conf, repo, NOW)
+    assert events == ["PR_3", "1", "PR_1", ("read", 2)]
 
 
 def test_another_attempt_of_a_run_reads_other_pull_requests(tmp_path, monkeypatch):
@@ -22155,7 +22293,8 @@ def test_slow_dispatch_reads_leave_time_for_the_run_cancels(tmp_path, monkeypatc
     conf = {**CANCEL_CONF, "sweep_started": 0.0, "ready_batch": 1, "dependency": ("b",)}
     notes = {}
     removals = [(held, SESSION, "released")]
-    mod.apply_dependency_holds(CANCEL_ENV, [(held, "")], [], removals, notes, conf)
+    plan = mod.dependency_holds([(held, "")], [], removals)
+    mod.apply_dependency_holds(CANCEL_ENV, plan, notes, conf)
     assert ("POST", "cancel") in calls, notes
     assert "not verified: read deadline spent" in notes[5]
 

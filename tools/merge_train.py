@@ -1638,13 +1638,29 @@ def toggle_refresh(env, pull):
             raise
 
 
-def hold_dependency_updates(env, repo, rows, notes, conf, now, refused=()):
-    """Plan both dependency holds before shared writes; return each newly held PR's label.
+class DependencyHolds(NamedTuple):
+    """The planned holds of one repository, and what their writes have changed so far."""
 
-    After an earlier refusal it still makes the drafts and releases nothing.
-    """
-    if repo["defaultBranchRef"] is None:
-        return {}
+    rows: list
+    additions: list
+    removals: list
+    remaining: dict
+    drafts: set
+    changes: dict
+    unread: bool
+
+
+def dependency_holds(rows, additions, removals, unread=False):
+    """The plan of these additions and removals, before its first write."""
+    remaining = {pull["number"]: set(label_names(pull)) for pull, _ in rows}
+    drafts = {pull["number"] for pull, _ in rows if pull["isDraft"]}
+    return DependencyHolds(rows, additions, removals, remaining, drafts, {}, unread)
+
+
+def plan_dependency_holds(repo, rows, conf, now):
+    """Plan both dependency holds before their shared writes; none under an invalid lease."""
+    if repo["defaultBranchRef"] is None or not lease_is_valid(repo, now):
+        return dependency_holds([], [], [])
     default_branch = repo["defaultBranchRef"]["name"]
     fix, hold, release = security_hold(rows, default_branch, conf)
     additions = [
@@ -1667,8 +1683,7 @@ def hold_dependency_updates(env, repo, rows, notes, conf, now, refused=()):
         )
         for pull in release
     ]
-    apply_dependency_holds(env, rows, additions, removals, notes, conf, unread, refused)
-    return {pull["number"]: label for pull, label, _ in additions}
+    return dependency_holds(rows, additions, removals, unread)
 
 
 def session_release_reason(pull, why, conf, now):
@@ -2171,45 +2186,37 @@ def held_past_window(env, rows, conf):
     return held
 
 
-def apply_hold_additions(env, additions, remaining, drafts, changes, conf, refused):
+def apply_hold_additions(env, plan, conf, refused):
     """Label and draft each held update; the refusals go into refused.
 
     After one, the others are tried until the time of the holds is over (record 0138).
     """
     api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
     started = review_reads_started(conf.get("sweep_started"))
-    for pull, label, note in additions:
+    for pull, label, note in plan.additions:
         if refused and over_budget(started):
             break
         number = pull["number"]
         with keep_refusal(refused):
             # A labelled update a person readied, or whose draft write failed, is drafted again.
-            if label not in remaining[number]:
+            if label not in plan.remaining[number]:
                 url = f"{api}/issues/{number}/labels"
                 call(url, env["TRAIN_TOKEN"], "POST", {"labels": [label]})
-                remaining[number].add(label)
-            if number not in drafts:
+                plan.remaining[number].add(label)
+            if number not in plan.drafts:
                 graphql(env, DRAFT, {"id": pull["id"]})
-                drafts.add(number)
-            changes.setdefault(number, []).append(note)
+                plan.drafts.add(number)
+            plan.changes.setdefault(number, []).append(note)
 
 
-def apply_dependency_holds(
-    env, rows, additions, removals, notes, conf=None, unread=False, refused=()
-):
-    """Share label, draft and ready writes; only the last remaining hold may ready a draft.
+def apply_dependency_holds(env, plan, notes, conf):
+    """Release holds and cancel runs on held drafts, after apply_hold_additions.
 
-    The first refusal, an earlier one or one of a draft, is raised before any release.
+    Only the last remaining hold may ready a draft.
     """
-    remaining = {pull["number"]: set(label_names(pull)) for pull, _ in rows}
-    drafts = {pull["number"] for pull, _ in rows if pull["isDraft"]}
-    changes, refused = {}, list(refused)
-    apply_hold_additions(env, additions, remaining, drafts, changes, conf or {}, refused)
-    if refused:
-        raise refused[0]
-    apply_hold_removals(env, removals, remaining, drafts, changes, conf)
+    rows, remaining, drafts, changes = plan.rows, plan.remaining, plan.drafts, plan.changes
+    apply_hold_removals(env, plan.removals, remaining, drafts, changes, conf)
     notes.update({number: "; ".join(messages) for number, messages in changes.items()})
-    conf = conf or {}
     # Only same-repository dependency branches are the train's: a hold label alone is not.
     held_drafts = [
         pull
@@ -2219,7 +2226,7 @@ def apply_dependency_holds(
         and pull["headRefName"].startswith(conf.get("dependency", ()))
         and pull.get("isCrossRepository") is False
     ]
-    if unread:
+    if plan.unread:
         held_drafts += held_past_window(env, rows, conf)
     cancel_held_draft_runs(env, held_drafts, notes, conf)
 
@@ -2749,6 +2756,12 @@ def re_arm_drifted(env, conf, served, held, notes):
     return None
 
 
+def dequeue(env, pull):
+    """Take the entry out of the queue; the pull then reads as not queued."""
+    graphql(env, DEQUEUE, {"id": pull["id"]})
+    pull["isInMergeQueue"] = False
+
+
 @contextlib.contextmanager
 def keep_refusal(refused):
     """Keep the refusal of one write in refused, so that the holds after it are still tried."""
@@ -2774,7 +2787,7 @@ def disarm_red_scanning(env, rows, notes, conf):
                 status_hold = reason
             if status_hold:
                 with keep_refusal(refused):
-                    graphql(env, DEQUEUE, {"id": pull["id"]})
+                    dequeue(env, pull)
                     notes[pull["number"]] = f"dequeued: {status_hold}"
         if not pull.get("autoMergeRequest"):
             continue
@@ -3281,9 +3294,14 @@ def read_review_hold(env, pull, review_bots=frozenset(), started=None):
         return f"{UNEXPECTED_SHAPE}{type(err).__name__}: {err}"[:200]
 
 
+def forge_may_merge(pull):
+    """Whether the forge can merge the pull request without the train: armed or queued."""
+    return bool(pull.get("autoMergeRequest") or pull.get("isInMergeQueue"))
+
+
 def review_body_eligible(pull, reason, conf):
     """Whether the train reads the review bodies of a pull request in this verdict."""
-    served = reason in ("land", "behind", "red") or bool(pull.get("autoMergeRequest"))
+    served = reason in ("land", "behind", "red") or forge_may_merge(pull)
     return served and not is_bot_dependency(pull, conf)
 
 
@@ -3291,17 +3309,18 @@ def review_read_picks(env, eligible):
     """The pull requests whose review bodies this run reads.
 
     The first REVIEW_FIRST go in serving order. When more are eligible than REVIEW_READS,
-    every other one with auto-merge on is read too: unread, it keeps it, and the forge can
-    merge it. The run's own number and attempt pick among the rest, up to REVIEW_READS in
-    all and at least one, so that no pull request can keep a later one unread in every run.
-    One of these goes before those with auto-merge on, which could use up the time.
+    every other one that is queued or has auto-merge on is read too: unread, it stays so,
+    and the forge can merge it. The run's own number and attempt pick among the rest, up to
+    REVIEW_READS in all and at least one, so that no pull request can keep a later one unread
+    in every run. One of these goes before those the forge can merge, which could use up the
+    time.
     """
     first, later = eligible[:REVIEW_FIRST], eligible[REVIEW_FIRST:PULL_LIMIT]
     if len(eligible) > REVIEW_READS:
         run = f"{env['GITHUB_RUN_ID']} {env['GITHUB_RUN_ATTEMPT']}"
         later.sort(key=lambda pull: hashlib.sha256(f"{run} {pull['number']}".encode()).digest())
-        armed = [pull for pull in later if pull.get("autoMergeRequest")]
-        others = [pull for pull in later if not pull.get("autoMergeRequest")]
+        armed = [pull for pull in later if forge_may_merge(pull)]
+        others = [pull for pull in later if not forge_may_merge(pull)]
         drawn = others[: max(1, REVIEW_READS - REVIEW_FIRST - len(armed))]
         later = drawn[:1] + armed + drawn[1:]
     return first + later
@@ -3319,7 +3338,8 @@ def review_reads_started(sweep_started):
 def read_review_holds(env, conf, picks, notes, refused):
     """The review-body hold, or None, of each pull request read before the time is up.
 
-    With notes, a hold takes auto-merge off before the next read; a refusal goes into refused.
+    With notes, a hold takes the pull request out of the queue and turns auto-merge off
+    before the next read; a refusal goes into refused.
     """
     holds = {}
     bots = conf.get("review_bots", frozenset())
@@ -3328,28 +3348,37 @@ def read_review_holds(env, conf, picks, notes, refused):
         if over_budget(started):
             break
         number = pull["number"]
+        if number in holds:  # listed on two pages
+            continue
         try:
             hold = holds[number] = read_review_hold(env, pull, bots, started)
         except ReadTimeOverError:
             break
-        if hold and notes is not None and pull.get("autoMergeRequest"):
+        if not hold or notes is None:
+            continue
+        if pull.get("isInMergeQueue"):
+            with keep_refusal(refused):
+                dequeue(env, pull)
+                notes[number] = f"dequeued: {hold}"
+        if pull.get("autoMergeRequest"):
             with keep_refusal(refused):
                 disarm(env, pull)
                 notes[number] = f"disarmed: {hold}"
     return holds
 
 
-def hold_review_bodies(env, conf, rows, notes, refused):
+def hold_review_bodies(env, conf, rows, notes, refused, drafted=frozenset()):
     """Replace verdict reasons with the review-body holds of the pull requests read.
 
-    review_read_picks chooses them. An eligible pull request that is not chosen has no
-    auto-merge on; it is held unread and read in a later run. One that the time did not
-    reach is held too, and keeps its auto-merge as in a repository the sweep did not reach.
+    review_read_picks chooses them; one in drafted was just made a draft and needs no read.
+    An eligible pull request that is not chosen is neither queued nor has auto-merge on; it
+    is held unread and read in a later run. One that the time did not reach is held too, and
+    stays queued or armed as in a repository the sweep did not reach.
     """
     eligible = [
         pull
         for pull, reason in serving_order(rows, conf)[:PULL_LIMIT]
-        if review_body_eligible(pull, reason, conf)
+        if pull["number"] not in drafted and review_body_eligible(pull, reason, conf)
     ]
     picks = review_read_picks(env, eligible)
     holds = read_review_holds(env, conf, picks, notes, refused)
@@ -3366,14 +3395,20 @@ def hold_review_bodies(env, conf, rows, notes, refused):
     ]
 
 
-def apply_holds(env, conf, verdicts, notes, *, live):
-    """Take auto-merge off what is held, what the list shows first.
+def apply_holds(env, conf, verdicts, notes, plan, *, live):
+    """Write every hold: what the list shows and the planned drafts, then the reviews.
 
-    Returns the rows with the review holds, and the refusals of the writes (ADR-0138).
-    It lands nothing, so it precedes the lease check. Without live nothing is written.
+    A review read can take minutes, in which the forge could merge an update ahead of a
+    security fix, so the drafts go first. Returns the rows with the review holds, and the
+    refusals of the writes (ADR-0138). It lands and releases nothing, so it precedes the
+    lease check. Without live nothing is written.
     """
-    refused = disarm_red_scanning(env, verdicts, notes, conf) if live else []
-    rows = hold_review_bodies(env, conf, verdicts, notes if live else None, refused)
+    refused = []
+    if live:
+        refused = disarm_red_scanning(env, verdicts, notes, conf)
+        apply_hold_additions(env, plan, conf, refused)
+    listed = notes if live else None
+    rows = hold_review_bodies(env, conf, verdicts, listed, refused, frozenset(plan.changes))
     for pull, reason in rows:
         if not notes[pull["number"]].startswith(("disarmed: ", "dequeued: ")):
             notes[pull["number"]] = reason
@@ -3639,6 +3674,15 @@ def lander_lease(repo, now):
         raise RefusedError(f"{err}") from err
 
 
+def lease_is_valid(repo, now):
+    """Whether lander_lease will answer; run refuses the repository later when it does not."""
+    try:
+        lander_lease(repo, now)
+    except RefusedError:
+        return False
+    return True
+
+
 def dependency_publication_hold(env, pull, minimum, now, started=None):
     """Hold an opted-in update unless every target clears the publication window."""
 
@@ -3681,18 +3725,19 @@ def run(env, conf, repo, now, notes=None):
     verdicts = [(pull, verdict(pull, repo, conf, now, replaced)) for pull in pulls]
     notes.update({pull["number"]: reason for pull, reason in verdicts})
     live = conf["switch"] != "off"
-    rows, refused = apply_holds(env, conf, verdicts, notes, live=live)
+    # A security update a review body holds is still the fix the others wait for (record 0062).
+    plan = plan_dependency_holds(repo, serving_order(verdicts, conf), conf, now)
+    rows, refused = apply_holds(env, conf, verdicts, notes, plan, live=live)
     if refused:
-        # The drafts protect an open security update; nothing is released or landed after.
-        hold_dependency_updates(env, repo, serving_order(verdicts, conf), notes, conf, now, refused)
+        # The other holds were tried while time was left; nothing is released or landed now.
         raise refused[0]
     if not live:
         dry_note_unsigned_dependencies(env, conf, repo, rows, notes)
         return rows, notes, "switched off: nothing landed or updated"
     lease = lander_lease(repo, now)
     served = serving_order(rows, conf)
-    # A security update a review body holds is still the fix the others wait for (record 0062).
-    held = hold_dependency_updates(env, repo, serving_order(verdicts, conf), notes, conf, now)
+    apply_dependency_holds(env, plan, notes, conf)
+    held = {pull["number"]: label for pull, label, _ in plan.additions}
     served = [
         (pull, f"labelled {held[pull['number']]}" if pull["number"] in held else reason)
         for pull, reason in served

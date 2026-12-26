@@ -57,32 +57,44 @@ The checks of [ADR-0070](0070-the-train-holds-on-unanswered-review-bodies.md)
 stay in place, and so does its way to answer a review.
 
 One run read the reviews of at most `REVIEW_READS` (10) pull requests in a
-repository. More held pull requests would now use up these reads in every run,
-and a later one would never be read. So when more than ten wait, only the first
+repository. More held pull requests would now use up these reads in every run, and
+a later one would never be read. So when more than ten wait, only the first
 `REVIEW_FIRST` (5) go in serving order, security updates and the oldest first.
-Every other pull request with auto-merge on is read as well. Unread, it keeps
-its auto-merge, and the forge can merge it before the train finds a reason to
-hold it. The rest of the ten reads, and at least one, go to those without
-auto-merge. The number and the attempt of the workflow run pick among them, a
+Every other pull request that waits in the merge queue or has auto-merge on is
+read as well. Unread, it stays so, and the forge can merge it before the train
+finds a reason to hold it. The exemption of dependency updates in
+[ADR-0093](0093-a-person-commit-ends-the-dependency-exemption.md) does not change.
+The rest of the ten reads, and at least one, go to those that the forge cannot
+merge by itself. The number and the attempt of the workflow run pick among them, a
 new draw each time.
 
-The first one drawn is read before the other pull requests with auto-merge on.
+The first one drawn is read before the other queued and armed pull requests.
 Behind them it could stay unread in every run, when they use up the time below.
 The other drawn ones follow at the end.
 
-A hold must reach the forge soon, because the forge can merge a pull request with
-auto-merge on at any time. So the train first turns auto-merge off where the list
-of pull requests already shows the reason, and only then reads reviews. A hold
-from a review turns it off before the next review is read. What makes a held
-update a draft still runs after the reads.
+A hold must reach the forge soon, because the forge can merge a queued or armed
+pull request at any time. So the train writes first what the list of pull requests
+already shows. It turns auto-merge off where a label, an incomplete list of
+labels, a required status that is missing or not successful, or failed code
+scanning holds the pull request, and where the train itself must check a
+dependency release. It takes an entry out of the queue only for a required status
+that is missing or not successful, or for a dependency release that is too young
+or whose age it cannot read. For another reason on the list, such as a hold label,
+the entry stays in the queue; this record does not change that. The train also
+makes a draft of each update that waits for a security update or a session. Only
+then it reads reviews, which can take minutes. An update that this run made a
+draft needs no read. With an invalid lander lease the train makes no draft and
+releases none, as [ADR-0065](0065-the-train-yields-to-a-lander-lease.md) says. A
+hold from a review takes the pull request out of the queue and turns auto-merge
+off before the next review is read. A held update is released only after all reads.
 
-The forge can refuse one of these writes. The train then still tries the others,
-and it still labels the updates that wait for a security update or a session, and
-makes them drafts. A refused label also skips the draft that goes with it. After
-a first refusal, each of these two steps stops when the time given below is over.
-An answer to a write that is not usable JSON counts as a refusal too. The run in
-this repository then ends with the first refusal. It releases no draft, updates
-no branch and lands nothing.
+The forge can refuse one of these writes. The train then still tries the others. A
+refused label also skips the draft that goes with it. After a first refusal, the
+writes for what the list shows stop when the time given below is over, and so do
+the drafts. Each of these two steps has that time for itself. An answer to a write
+that is not usable JSON counts as a refusal too. The run in this repository then
+ends with the first refusal. It releases no draft, updates no branch and lands
+nothing.
 
 These reads end for one repository after `REVIEW_READ_SECONDS` (300), or with the
 sweep when that is earlier. The same end applies to an answer that is still
@@ -103,7 +115,7 @@ do not know, so such a value could otherwise hide a finding. For an HTTP error
 the status line is enough, also when the time ends in the headers or the text
 after it. When the time ends in the lookup of a right, a finding that no open
 lookup could clear still holds the pull request. What was not reached is held for
-this run and keeps its auto-merge, as in a repository that the sweep did not
+this run and stays queued or armed, as in a repository that the sweep did not
 reach. The one read just before a landing is separate and has no such limit.
 
 ## Consequences
@@ -116,10 +128,11 @@ reach. The one read just before a landing is separate and has no such limit.
   order can stay unread for some runs. None of them has to wait for an older one
   to be answered. There is no fixed longest wait: a counter that moves with each
   run would skip the same ones again where runs are cancelled in a steady rhythm.
-- No pull request loses auto-merge because it was not read. A run with many of
-  them reads more than ten, up to the `PULL_LIMIT` pull requests it lists, while
-  the time lasts. A forge that answers slowly can delay the hold of one that was
-  not reached until a later run. Its required checks and thread rules still apply.
+- No pull request loses auto-merge or its place in the queue because it was not
+  read. A run with many of them reads more than ten, up to the `PULL_LIMIT` pull
+  requests it lists, while the time lasts. A forge that answers slowly can delay
+  the hold of one that was not reached until a later run. Its required checks and
+  thread rules still apply.
 - The limit of one repository does not keep time for the next one. When several
   repositories use up their share, the sweep can end before the last ones, and
   their holds wait for a later run. The summary names each repository that was not
@@ -129,12 +142,11 @@ reach. The one read just before a landing is separate and has no such limit.
   request, so they now end at their deadline too. The description there of a slow
   part that overruns it no longer applies.
 - When the forge refuses to turn auto-merge off or to take an entry out of the
-  queue, the train still tries the other holds the list shows and then reads the
-  reviews and makes the drafts. Each of the three parts has the time above for
-  itself. Then the pass over
-  that repository ends and is reported as refused, as after every refused write: a
-  train that cannot take back a permission to merge should not move the default
-  branch.
+  queue, the train still tries the other holds the list shows, then makes the
+  drafts and then reads the reviews. Each of the three parts has the time above
+  for itself. Then the pass over that repository ends and is reported as refused,
+  as after every refused write: a train that cannot take back a permission to
+  merge should not move the default branch.
 - The rule reads Markdown headings that start with `#`, and closed `<summary>`
   elements, also with attributes or in capitals. What can hide a section holds
   the pull request: a comment of several lines, a `<summary>` tag without its
@@ -176,6 +188,16 @@ reach. The one read just before a landing is separate and has no such limit.
 - `test_a_known_hold_leaves_auto_merge_before_any_review_is_read` and
   `test_a_review_hold_takes_auto_merge_off_before_the_next_read` check the order
   of the writes and the reads.
+- `test_updates_are_drafts_before_any_review_is_read` checks that in a whole run,
+  and `test_an_update_drafted_in_this_run_is_not_read` that a refused draft is
+  still read.
+- `test_every_queued_pull_request_is_read_like_an_armed_one`,
+  `test_a_review_hold_takes_a_queued_one_out_before_the_next_read` and
+  `test_a_review_hold_on_a_queued_and_armed_one_ends_both` check queued ones.
+- `test_bad_lease_description_with_security_hold_writes_nothing` checks that an
+  invalid lease stops the drafts.
+- `test_a_dry_run_leaves_a_held_entry_in_the_queue` and
+  `test_a_dry_run_drafts_no_held_update` check that a dry run writes nothing.
 - `test_armed_pull_requests_do_not_keep_the_others_unread` ends the time after
   six reads in every run and checks that each other one still gets its turn.
 - `test_a_finding_without_an_open_answer_holds_when_the_time_ends` and
