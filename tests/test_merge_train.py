@@ -15007,7 +15007,7 @@ def test_a_refused_review_hold_still_cancels_the_runs_of_held_drafts(tmp_path, f
     assert done.returncode == 1, done.stdout + done.stderr
     assert forge.writes == [("cancel", 201)], forge.writes
     assert "graphql Disarm" in summary, summary
-    assert ": refused before the end, the notes are from before it" in summary, summary
+    assert ": refused before the end, the notes stop there" in summary, summary
     assert re.search(rf"\| #{held['number']} \| CLEAN \| .*cancelled 1 queued", summary), summary
 
 
@@ -15075,9 +15075,83 @@ def test_a_repository_that_was_not_listed_has_no_report_of_a_refusal(tmp_path, m
     monkeypatch.setattr(merge_train, "revoke", lambda *_args: None)
     monkeypatch.setattr(merge_train, "fetch", refuse)
     target = {"name": "r", "full_name": "o/r", "id": 1}
+    conf = {"switch": "off", "required_status": ""}
     with pytest.raises(merge_train.RefusedError, match="the list was refused") as caught:
-        merge_train.one({}, {"switch": "off"}, {}, target, NOW, 0.0)
+        merge_train.one({}, conf, {}, target, NOW, 0.0)
     assert caught.value.section == []
+
+
+@pytest.mark.parametrize(
+    ("armed", "required", "note"),
+    [(False, "", "armed"), (True, "lanes/booked", "disarmed"), (True, "", "behind")],
+)
+def test_a_refused_update_is_not_reported_as_done(tmp_path, armed, required, note):
+    """The table names the write the forge confirmed, never the update it refused."""
+    fields = {"author": {"login": "person"}, "status": ctx("lanes/booked", "SUCCESS")}
+    behind = pull(1, "BEHIND", autoMergeRequest={"enabledAt": OLD} if armed else None, **fields)
+    forge = Forge(repository(behind, rules=()))
+    forge.rest_faults["PUT /repos/{owner}/{repo}/pulls/{id}/update-branch"] = [403]
+    done, summary = train(tmp_path, forge, required_status=required)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert f"| #1 | BEHIND | {note} |" in summary, summary
+    assert "updated from" not in summary, summary
+
+
+def test_a_refused_label_or_draft_leaves_the_confirmed_half_in_the_table(tmp_path):
+    """A hold and a release are two writes each; the table names the one that was made."""
+    _, update, fix = held_updates()
+    forge = Forge(repository(update, fix, rules=LINEAR))
+    forge.rest_faults["Draft"] = [DENIED]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    row = re.search(rf"\| #{update['number']} \| \w+ \| (.*) \|", summary)
+    assert row and row[1] == f"labelled {HOLD}", summary
+
+
+def test_a_refused_label_removal_does_not_read_as_a_release(tmp_path):
+    """The draft is ready, but its label is still on, so the table must not say released."""
+    held = pull(1, "BLOCKED", headRefName="renovate/go-snaps", isDraft=True, labels=(HOLD,))
+    forge = Forge(repository(held, rules=LINEAR))
+    forge.rest_faults[REMOVE_LABEL_ROUTE] = [403]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "| #1 | BLOCKED | marked ready" in summary, summary
+    assert "released" not in summary, summary
+
+
+def test_a_refused_re_arm_reads_as_disarmed(tmp_path):
+    """Auto-merge is off after the first write, so the table must not show the old state."""
+    retitled = pull(
+        1,
+        "BLOCKED",
+        title="chore(deps): update tool to v2",
+        autoMergeRequest=armed_squash("chore(deps): update tool to v1 (#1)"),
+    )
+    forge = Forge(repository(retitled))
+    forge.rest_faults["Arm"] = [DENIED]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.writes == [disarmed(1)], forge.writes
+    assert "| #1 | BLOCKED | disarmed: title changed after arming |" in summary, summary
+
+
+def test_a_hold_note_keeps_a_confirmed_disarm(tmp_path, monkeypatch):
+    """The hold replaces the verdict, but not the note of an earlier write."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    changes = {n: [f"labelled {HOLD}"] for n in (1, 2, 3)}
+    notes = {1: "disarmed: red", 2: "dequeued: red", 3: "land"}
+    merge_train.note_hold_changes(types.SimpleNamespace(changes=changes), notes)
+    held = f"labelled {HOLD}"
+    assert notes == {1: f"disarmed: red; {held}", 2: f"dequeued: red; {held}", 3: held}
+
+
+def test_a_refused_landing_does_not_read_as_a_landing(tmp_path):
+    """The verdict is a plan, so the table of a refused run says that nothing was confirmed."""
+    forge = Forge(repository(pull(1, "CLEAN"), rules=LINEAR))
+    forge.rest_faults["Merge"] = [DENIED]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "| #1 | CLEAN | clean, no landing confirmed |" in summary, summary
 
 
 @pytest.mark.parametrize("name", ["disarm", "draft", "mark_ready", "dequeue"])
