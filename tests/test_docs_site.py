@@ -959,7 +959,7 @@ def test_wrapper_uses_the_named_tool_environment(builder: Path, relative: bool) 
 def test_make_docs_passes_its_tool_environment() -> None:
     """The docs target honours VENV like the other tool targets."""
     done = subprocess.run(
-        ["make", "-n", "-o", "tools", "docs", "VENV=/planted/tools"],
+        ["make", "--no-print-directory", "-n", "-o", "tools", "docs", "VENV=/planted/tools"],
         cwd=ROOT,
         capture_output=True,
         text=True,
