@@ -58,9 +58,9 @@
 #   the fix (decision record 0062). While a listed session pull request waits,
 #   dependency updates wait in the same way under "merge-train: session hold"
 #   up to `session_hold_hours` (decision record 0079). The train lifts or
-#   redrafts a hold only when the train itself set that label on a bot
-#   dependency update, and marks a draft ready only when the train itself made
-#   it a draft. A hold set by a person or another bot is lifted by a person
+#   redrafts a hold only when the train itself set that label on a dependency
+#   branch of the same repository, whoever opened it, and marks a draft ready
+#   only when the train itself made it a draft. A person lifts any other hold
 #   (decision record 0148).
 # - `required_status` takes whitespace-separated `owner/repo=context` entries
 #   and at most one bare context as a fallback (decision record 0124).

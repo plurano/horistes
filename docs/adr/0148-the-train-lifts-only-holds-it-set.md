@@ -61,7 +61,8 @@ therefore affect both.
   dependency update has the train app as its actor. A pull request
   opened directly as a draft has no such event and is never marked ready by the
   train. When this barrier refuses, both the draft state and the hold label
-  remain, and the summary records `hold kept: the train did not make this a draft`.
+  remain, and the summary records
+  `hold kept: not proven that the train made this a draft`.
 
 The train sets a hold by the same rule it lifts one: `dependency_hold_target`
 uses the check of branch and repository (`_own_target`) that `own_hold` uses.
@@ -72,7 +73,8 @@ hold it is.
 A hold label that is not proven to be the train's records
 `hold kept: not proven that the train set the label` in the repository summary,
 without an extra write. This covers the up to 100 pull requests the train reads
-of a repository.
+of a repository. A sweep that an invalid lander lease stops plans no holds and
+records none of them.
 
 The page of open pull requests carries the newest 50 label and draft events of
 each. Label changes of another tool can push the train's own events off that
@@ -80,7 +82,10 @@ page, and the hold would then never be lifted. For a held update whose page is
 full and lacks a needed event, `complete_hold_events` reads up to 500 events
 back, 100 at a time, for at most 20 pull requests of a repository in one sweep.
 An event the train cannot read ends the search, and so does a failed read or a
-spent sweep budget: the hold stays, and a failed read is noted beside it.
+spent sweep budget: the hold stays, and a failed read is noted beside it, also
+when only the draft event is missing. The 20 are the first ones in the order the
+forge lists the pull requests, so updates that can never be proven may keep later
+ones from being read.
 
 ## Alternatives
 
@@ -113,10 +118,11 @@ spent sweep budget: the hold stays, and a failed read is noted beside it.
 - Removing the label-ownership check alone leaves the draft-conversion check
   beside `mark_ready` blocking readiness whenever the train was not the newest
   actor to convert the pull request to a draft.
-- A train-held update whose label or draft-conversion event has scrolled off the
-  `managed` timeline page, or whose page has an entry that cannot be read, fails
-  closed as not owned by the train, notes that the hold was kept in the summary,
-  and waits for a person to lift it.
+- A train-held update keeps its hold while the proof is missing: its event is
+  older than the 500 read, an entry before it cannot be read, the read failed, or
+  the update was not among the 20 looked up. The summary says that the hold was
+  kept. The next sweep tries again; where the proof stays missing, a person lifts
+  the hold.
 - The events are read at the start of the sweep. A label a person sets again
   between that read and the write of the train is not seen in that sweep.
 

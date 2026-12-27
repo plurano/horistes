@@ -23697,7 +23697,9 @@ def test_train_hold_with_non_train_or_missing_draft_event_keeps_draft_and_label(
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == [], forge.writes
     assert [call for call in forge.runs_calls if call[1] == "queued"] == [], forge.runs_calls
-    assert "| #1 | BLOCKED | hold kept: the train did not make this a draft |" in summary, summary
+    assert "| #1 | BLOCKED | hold kept: not proven that the train made this a draft |" in summary, (
+        summary
+    )
 
 
 @pytest.mark.parametrize(
@@ -23733,7 +23735,7 @@ def test_apply_hold_removals_draft_barrier_refuses_without_train_draft_event(
     mod.apply_hold_removals(CANCEL_ENV, removals, remaining, drafts, changes, OWN_CONF)
     assert drafts == {5}
     assert remaining == {5: {SESSION}}
-    assert changes == {5: ["hold kept: the train did not make this a draft"]}
+    assert changes == {5: ["hold kept: not proven that the train made this a draft"]}
 
 
 UNREADABLE_HOLD_EVENTS = {
@@ -23860,6 +23862,38 @@ def test_a_malformed_older_page_keeps_the_hold(tmp_path, answer):
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == [], summary
     assert "older events unread: " in summary
+
+
+def test_a_failed_read_is_noted_when_only_the_draft_event_is_missing(tmp_path):
+    """The label is proven on the first page; the draft event stands behind it, unread."""
+    forge = buried_hold(0)
+    label, drafted = forge.older_events[1]
+    later = [managed_event("LabeledEvent", label=f"risk:{i % 3}") for i in range(60)]
+    held = forge.reads["fleet/app"][0]["pullRequests"]["nodes"][0]
+    held["managed"] = {"nodes": [drafted, *later[:15], label, *later[15:]][-50:]}
+    forge.older_answers[1] = None
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.older_calls == [(1, None)]
+    assert forge.writes == [], summary
+    assert (
+        "hold kept: not proven that the train made this a draft; older events unread: " in summary
+    )
+    assert "not proven that the train set the label" not in summary
+
+
+@pytest.mark.parametrize(
+    "other", [{"isCrossRepository": True}, {"headRefName": "feat/own"}], ids=["fork", "own-branch"]
+)
+def test_no_older_event_is_read_for_a_pull_request_the_train_cannot_hold(tmp_path, other):
+    """The reads are few; a pull request the train never releases must not use them up."""
+    rules = load_rules(tmp_path)
+    (held,) = buried_hold(60).reads["fleet/app"][0]["pullRequests"]["nodes"]
+    held["managed"]["nodes"] = [
+        e for e in held["managed"]["nodes"] if e.get("label") != {"name": HOLD}
+    ]
+    assert rules.older_events_wanted(held, OWN_CONF) == [HOLD, None]
+    assert rules.older_events_wanted({**held, **other}, OWN_CONF) == []
 
 
 def test_older_hold_events_are_not_read_after_the_sweep_time(tmp_path, monkeypatch):

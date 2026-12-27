@@ -99,7 +99,7 @@ READY_BATCH_LIMIT = 100
 CANCEL_STATUSES = ("queued", "pending", "waiting", "requested")
 HOLD_LABELS = frozenset({SECURITY_HOLD_LABEL, SESSION_HOLD_LABEL})
 KEPT_LABEL_NOTE = "hold kept: not proven that the train set the label"
-KEPT_DRAFT_NOTE = "hold kept: the train did not make this a draft"
+KEPT_DRAFT_NOTE = "hold kept: not proven that the train made this a draft"
 NO_CANCEL_RIGHT = "queued runs not cancelled: the installation has not accepted actions: write"
 MORE_RUNS_NOTE = f"more runs than {RUN_PAGES} pages read on a held head"
 CANCEL_BUDGET_NOTE = "run cancels stopped: the sweep budget is spent"
@@ -1789,7 +1789,7 @@ def older_events(env, conf, number, wanted):
 def complete_hold_events(env, conf, pulls):
     """Look further back for who set a hold, where the first page of events does not say.
 
-    A failed read keeps the hold, like any other missing proof, and is noted beside it.
+    A failed read keeps the hold, like any other missing proof; note_kept_holds reports it.
     """
     short = [(pull, older_events_wanted(pull, conf)) for pull in pulls]
     for pull, wanted in [row for row in short if row[1]][:OLDER_EVENT_PULLS]:
@@ -2431,19 +2431,20 @@ def note_hold_changes(plan, notes):
 
 
 def note_kept_holds(plan, notes, conf):
-    """Note every hold label the train leaves alone because it did not set it."""
+    """Note every hold label not proven to be the train's, and every failed read of older events.
+
+    The read can fail for the draft event alone, while the label is proven: it is noted too.
+    """
     for pull, _ in plan.rows[:PULL_LIMIT]:
         kept = [
             label
             for label in sorted(label_names(pull) & HOLD_LABELS)[:2]
             if not own_hold(pull, conf, label)
         ]
-        if not kept:
-            continue
         number = pull["number"]
-        if notes.get(number) in (None, "draft"):
+        if kept and notes.get(number) in (None, "draft"):
             notes[number] = KEPT_LABEL_NOTE
-        elif KEPT_LABEL_NOTE not in notes[number]:
+        elif kept and KEPT_LABEL_NOTE not in notes[number]:
             notes.add(number, KEPT_LABEL_NOTE)
         if pull.get("olderUnread"):
             notes.add(number, pull["olderUnread"])
