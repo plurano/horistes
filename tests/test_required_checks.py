@@ -1103,6 +1103,17 @@ def test_pull_request_only_on_pr_and_failed_exemptions_fail(
     assert rc_fail == 0
     assert "Optional: failure (ran although not owed)" in out_fail
 
+    rc_cancelled, out_cancelled, _, _ = invoke_with_forge(
+        tree,
+        monkeypatch,
+        base_answers(
+            checks=[check_item(1, "Build", "success"), check_item(2, "Optional", "cancelled")]
+        ),
+        options=JudgeOptions(required=["Build", "Optional"], not_owed=["Optional"]),
+    )
+    assert rc_cancelled == 0
+    assert "Optional: cancelled (ran although not owed)" in out_cancelled
+
     rc_sfail, out_sfail, _, _ = invoke_with_forge(
         tree,
         monkeypatch,
@@ -5136,10 +5147,41 @@ def test_success_post_502_twice_withdraws_after_retry_and_reports_error() -> Non
     assert session.api_calls == 11
 
 
+class CrowdedListing(ReviewTransport):
+    """The first write lands behind a full page of other statuses.
+
+    With `peer`, another judge writes a success between the two status pages that the
+    retry reads before it decides whether to post.
+    """
+
+    def __init__(self, *, peer: bool) -> None:
+        super().__init__(status_history=[])
+        self.answers[CHECKS_URL] = {"check_runs": [check_item(2, "Build", "failure")]}
+        self.peer = peer
+        self.first_pages = 0
+
+    def __call__(
+        self, path: str, method: str = "GET", **kwargs: Any
+    ) -> tuple[int, dict[str, str], bytes]:
+        reply = super().__call__(path, method=method, **kwargs)
+        assert self.status_history is not None
+        if method == "POST" and len(self.posts) == 1:
+            self.status_history[:0] = _full_unrelated_status_page()
+        elif self.posts and path == STATUSES_URL:
+            self.first_pages += 1
+            if self.peer and self.first_pages == 2:  # one is the snapshot, two the preflight
+                self._post(REVIEW_POST_PATH, {"context": PUSH_CONTEXT, "state": "success"})
+        return reply
+
+
 def _stored_502_case(
-    *, only_if_pending: bool, retry_conclusion: str = "success", initial_conclusion: str = "success"
+    *,
+    only_if_pending: bool,
+    retry_conclusion: str = "success",
+    initial_conclusion: str = "success",
+    fake: ReviewTransport | None = None,
 ) -> tuple[int, str, str, ReviewTransport, ApiSession, list[bool]]:
-    fake = ReviewTransport()
+    fake = fake or ReviewTransport()
     fake.replies[CHECKS_URL] = iter(
         [
             {"check_runs": [check_item(1, "Build", initial_conclusion)]},
@@ -5179,6 +5221,28 @@ def test_stored_failure_confirmed_before_no_post_retry_finishes() -> None:
     assert rc == 0 and err == "", err
     assert fake.posts == [(REVIEW_POST_PATH, "failure")]
     assert fake.calls[-1] == ("GET", STATUSES_URL)
+
+
+@pytest.mark.parametrize(
+    ("peer", "written"),
+    [(False, ["failure"]), (True, ["failure", "success", "failure"])],
+    ids=["stable listing", "peer success between the pages"],
+)
+def test_stored_failure_on_page_two_is_confirmed_only_on_a_stable_listing(
+    peer: bool, written: list[str]
+) -> None:
+    """A success written during the page walk is seen, and the failure is posted again."""
+    rc, _, err, fake, _, _ = _stored_502_case(
+        only_if_pending=False,
+        initial_conclusion="failure",
+        retry_conclusion="failure",
+        fake=CrowdedListing(peer=peer),
+    )
+    assert rc == 0 and err == "", err
+    assert [state for _, state in fake.posts] == written
+    assert fake.status_history is not None
+    judged = [row for row in fake.status_history if row["context"] == PUSH_CONTEXT]
+    assert judged[0]["state"] == "failure"
 
 
 def test_success_post_502_stored_by_github_clears_reservation_only_on_fresh_decision() -> None:

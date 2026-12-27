@@ -38,7 +38,8 @@ def _ruleset_required_contexts() -> set[str]:
 def _judge_callers() -> list[tuple[str, str]]:
     """Every job of a workflow here that calls the tail or the sweep, as (file, job)."""
     found = []
-    for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+    folder = ROOT / ".github/workflows"
+    for path in sorted([*folder.glob("*.yml"), *folder.glob("*.yaml")]):
         jobs = yaml.safe_load(path.read_text(encoding="utf-8")).get("jobs") or {}
         for name, job in jobs.items():
             called = str(job.get("uses", "")).split("@", 1)[0]
@@ -180,10 +181,11 @@ def test_own_caller_equals_rendered_template(template_path: str, own_path: str) 
 
 @pytest.mark.parametrize(("caller", "job"), _judge_callers())
 def test_own_judge_caller_requires_the_ruleset_contexts(caller: str, job: str) -> None:
-    """Every caller of the judge, tail or sweep, lists exactly the ruleset required contexts."""
+    """Every caller, tail or sweep, lists the ruleset contexts and excuses none of them."""
     doc = yaml.safe_load((ROOT / ".github/workflows" / caller).read_text(encoding="utf-8"))
-    listed = json.loads(doc["jobs"][job]["with"]["required"])
-    assert sorted(listed) == sorted(_ruleset_required_contexts())
+    inputs = doc["jobs"][job]["with"]
+    assert sorted(json.loads(inputs["required"])) == sorted(_ruleset_required_contexts())
+    assert json.loads(inputs["not-owed"]) == []
 
 
 def test_the_judge_callers_are_found() -> None:
