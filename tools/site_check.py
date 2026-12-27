@@ -90,7 +90,8 @@ CSS_TOKEN = re.compile(
 )
 # What active_css() leaves escaped, because plain it would end an address or start a new one.
 CSS_MARKS = frozenset("\"'()\\@ \t\n\r\f")
-CSS_LEFT = r"\\(?:[acd] |.)"
+# Only one branch fits each escape: with two, an open address takes exponential time.
+CSS_LEFT = r"\\(?:[acd] |(?![acd] ).)"
 CSS_IN_DOUBLE = rf'"((?:[^"\\]|{CSS_LEFT})*)"'
 CSS_IN_SINGLE = rf"'((?:[^'\\]|{CSS_LEFT})*)'"
 CSS_URL = re.compile(
@@ -167,11 +168,11 @@ def own_address(target: str) -> SplitResult | None:
     The site is served over https, so a browser reads "https:page/" like "page/". The same
     form with another scheme names a host.
     """
-    url = urlsplit(_plain(target))
-    if url.scheme == "https" and not url.netloc:
-        rest = _plain(target).split(":", 1)[1]
-        return None if rest.startswith("//") else urlsplit(rest)
-    return None if url.scheme or url.netloc else url
+    plain = _plain(target)
+    url = urlsplit(plain)
+    if url.scheme == "https":
+        plain, url = plain.split(":", 1)[1], url._replace(scheme="")
+    return None if url.scheme or plain.startswith("//") else url
 
 
 class PageParser(HTMLParser):

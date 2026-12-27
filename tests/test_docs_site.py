@@ -397,6 +397,11 @@ def test_every_local_link_of_the_built_site_has_a_target(built_site: Path) -> No
         ('<a href="https:page/#here">p</a><a href="https:/horistes/page/">p</a>', []),
         ('<a href="http:gone.html">host</a><a href="https:///gone.example/">host</a>', []),
         ('<a href="https:\\\\gone.example/">host</a><a href="page\\index.html">p</a>', []),
+        ('<a href="https:here:one.html">p</a><a href="https:#top">t</a>', []),
+        ('<a href="https:gone:here.html">colon</a>', ["index.html: https:gone:here.html"]),
+        ('<a href="https:https://gone/x">path</a>', ["index.html: https:https://gone/x"]),
+        ('<a href="https:#gone">anchor</a>', ["index.html: https:#gone"]),
+        ('<a href="///horistes/gone/">host</a><a href="//horistes/gone/">host</a>', []),
         ('<svg><use xlink:href="#gone"/></svg>', ["index.html: #gone"]),
         ('<a href="../beside.html">beside</a>', ["index.html: ../beside.html"]),
         ('<a href="%2e%2e/beside.html">beside</a>', ["index.html: %2e%2e/beside.html"]),
@@ -413,7 +418,8 @@ def test_planted_dead_local_link_detected(tmp_path: Path, planted: str, dead: li
     tmp_path /= "site"
     tmp_path.mkdir()
     (tmp_path / "page").mkdir()
-    (tmp_path / "a,b.png").touch()
+    for name in ("a,b.png", "here:one.html", "here.html"):
+        (tmp_path / name).touch()
     (tmp_path / "page/index.html").write_text('<h2 id="here">Here</h2>', encoding="utf-8")
     (tmp_path / "index.html").write_text(f'<p id="top">{planted}</p>', encoding="utf-8")
     assert site_check.dead_local_links(tmp_path) == dead
@@ -467,6 +473,19 @@ def test_an_escape_ends_no_address_of_a_stylesheet(tmp_path: Path, css: str, tar
     (tmp_path / "site.css").write_text(css, encoding="utf-8")
     (tmp_path / "index.html").touch()
     assert site_check.missing_css_files(tmp_path) == [f"site.css: {target}"]
+
+
+@pytest.mark.parametrize("start", ['p{background:url("', "p{background:url('", "p{src:url("])
+@pytest.mark.parametrize("end", ["\n", "(", ""])
+@pytest.mark.parametrize("escape", ["\\a ", "\\c ", "\\d "])
+def test_escapes_in_an_open_address_are_read_in_linear_time(
+    start: str, end: str, escape: str
+) -> None:
+    """Each escape has one reading, so an address that never closes is given up at once."""
+    began = time.monotonic()
+    site_check.css_urls(site_check.active_css(start + escape * 20_000 + end))
+    site_check.css_urls(site_check.active_css('@import "' + escape * 20_000 + end))
+    assert time.monotonic() - began < 10
 
 
 @pytest.mark.parametrize("value", ["," * 200_000, "a 1x" + "," * 200_000, "a (" * 100_000])
