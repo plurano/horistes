@@ -1,0 +1,38 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+# Caller job permission: contents: read.
+---
+name: Default branch head
+description: Check the run ref and commit against the live default branch before deploying.
+outputs:
+  current:
+    description: True only for a run at the current tip of the default branch.
+    value: ${{ steps.head.outputs.current }}
+runs:
+  using: composite
+  steps:
+    - id: head
+      shell: bash
+      env:
+        GH_TOKEN: ${{ github.token }}
+        DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+      run: |
+        set -euo pipefail
+        # Ref names and lowercase commit IDs must match even with inherited Bash options.
+        shopt -u nocasematch
+        : "${DEFAULT_BRANCH:?missing default branch}"
+        if [[ "$GITHUB_REF" != "refs/heads/$DEFAULT_BRANCH" ]]; then
+          echo 'current=false' >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        head=$(timeout 60 gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$DEFAULT_BRANCH" --jq .object.sha)
+        if [[ ! "$head" =~ ^[0-9a-f]{40}$ ]]; then
+          echo "::error::GitHub returned an invalid default branch commit"
+          exit 1
+        fi
+        if [[ "$head" == "$GITHUB_SHA" ]]; then
+          echo 'current=true' >> "$GITHUB_OUTPUT"
+        else
+          echo "::notice::Skipping deployment because the default branch has advanced"
+          echo 'current=false' >> "$GITHUB_OUTPUT"
+        fi

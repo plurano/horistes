@@ -69,6 +69,11 @@ def _run_make(
     The target defaults to `check-tools-stamp`; `make` is looked up on the
     `PATH` of `env` when one is given.
     """
+    # This is an independent fixture, not a recursive Make recipe. The parent
+    # jobserver's descriptors do not survive subprocess.run's close_fds.
+    child_env = (os.environ if env is None else env).copy()
+    for key in ("MAKEFLAGS", "MFLAGS", "GNUMAKEFLAGS"):
+        child_env.pop(key, None)
     return subprocess.run(
         [
             "make",
@@ -84,7 +89,7 @@ def _run_make(
         text=True,
         timeout=30,
         check=False,
-        env=env,
+        env=child_env,
     )
 
 
@@ -110,8 +115,9 @@ def _setup_tree(tmp_path: Path, tools_content: str = "pytest==8.0.0\n") -> tuple
     return tools_txt, stamp
 
 
-def test_check_tools_stamp_positive(tmp_path: Path) -> None:
+def test_check_tools_stamp_positive(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Positive: stamp = sha256 hex + newline exits 0 with empty stderr."""
+    monkeypatch.setenv("MAKEFLAGS", "-j2 --jobserver-auth=99,100")
     tools_txt, stamp = _setup_tree(tmp_path)
     h = hashlib.sha256(tools_txt.read_bytes()).hexdigest()
     stamp.write_text(f"{h}\n", encoding="utf-8")

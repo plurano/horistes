@@ -1,5 +1,11 @@
 {
   "actions": {
+    "actions/default-head/action.yml": {
+      "inputs": {},
+      "outputs": [
+        "current"
+      ]
+    },
     "actions/docker-hub-mirror/action.yml": {
       "inputs": {
         "mirror": {
