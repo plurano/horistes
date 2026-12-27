@@ -121,6 +121,12 @@ ones from being read.
   later removes the other label also marks the update ready.
 - Queued runs on a held dependency draft are still cancelled, whoever set the
   label. That changes neither the label nor the draft.
+  The train reads the status and the attempt of a run again directly before it
+  cancels it, and leaves a later attempt alone. The forge cancels by run and not
+  by attempt. If the first attempt ends and a person starts it again between
+  that read and the cancel, the later attempt is cancelled too. This is the
+  window of one request that
+  [ADR-0106](0106-the-train-cancels-queued-runs-on-a-held-draft.md) names.
 - Removing the label-ownership check alone leaves the draft-conversion check
   beside `mark_ready` blocking readiness whenever the train was not the newest
   actor to convert the pull request to a draft.
