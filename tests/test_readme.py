@@ -27,7 +27,11 @@ WORKFLOW_STATUS_URL = re.compile(
 )
 WORKFLOW_LINK_URL = re.compile(r"^https://github\.com/([^/]+/[^/]+)/actions/workflows/([^/?#]+)$")
 NODE_LABEL = re.compile(r'\b([A-Za-z_][A-Za-z0-9_]*)\["([^"]+)"\](?::::([A-Za-z_][A-Za-z0-9_]*))?')
-HEREDOC_OPEN = re.compile(r"^cat\s*>\s*context\.toml\s*<<'?([A-Za-z0-9_]+)'?$")
+HEREDOC_OPEN = re.compile(r"^cat\s*>\s*context\.toml\s*<<('?)([A-Za-z0-9_]+)\1$")
+HEAD_EXPRESSION = "$(git rev-parse HEAD)"
+CONTEXT_STEP = "write context.toml"
+FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
+LICENCE_TEMPLATE = "templates/callers/licence.yml.tmpl"
 
 BADGE_GROUPS: dict[int, str] = {
     1: "release/version",
@@ -419,24 +423,31 @@ def section_markdown(markdown: str, heading: str) -> str | None:
 
 
 def _logical_shell_commands(block_lines: list[str]) -> tuple[list[str], list[str]]:
-    """Split a shell block into normal commands and any context.toml heredoc body."""
+    """Split a shell block into its commands and the context.toml body as the shell writes it.
+
+    CONTEXT_STEP stands in the commands where the heredoc opens. The shell expands an unquoted
+    heredoc only, so a quoted one keeps the commit expression as text.
+    """
     commands: list[str] = []
     heredoc_lines: list[str] = []
     heredoc_end = ""
+    commit = HEAD_EXPRESSION
     carry = ""
     for raw in block_lines[:MAX_LINES]:
         if heredoc_end:
-            if raw.strip() == heredoc_end:
+            if raw == heredoc_end:
                 heredoc_end = ""
             else:
-                heredoc_lines.append(raw)
+                heredoc_lines.append(raw.replace(HEAD_EXPRESSION, commit))
             continue
         stripped = raw.strip()
         if not carry and (not stripped or stripped.startswith("#")):
             continue
         heredoc = HEREDOC_OPEN.match(stripped) if not carry else None
         if heredoc:
-            heredoc_end = heredoc.group(1)
+            quote, heredoc_end = heredoc.groups()
+            commit = HEAD_EXPRESSION if quote else render.SAMPLE["Shared"]["Commit"]
+            commands.append(CONTEXT_STEP)
             continue
         if stripped.endswith("\\"):
             carry = f"{carry} {stripped[:-1].strip()}".strip()
@@ -462,22 +473,34 @@ def _toml_key_paths(mapping: dict[str, object]) -> set[str]:
 
 
 def _context_problems(heredoc_lines: list[str], adoption_section: str) -> list[str]:
-    """Verify that README's context.toml heredoc matches adoption.md's TOML fields."""
+    """Verify that README's context.toml has adoption.md's fields and renders the caller."""
     if not heredoc_lines:
         return ["README `Use a workflow` does not create `context.toml` for a fresh checkout"]
     toml_blocks = fenced_blocks(adoption_section, "toml")
     if not toml_blocks:
         return ["docs/adoption.md `Caller templates` holds no `toml` context example"]
-    readme_toml = "\n".join(heredoc_lines).replace(
-        "$(git rev-parse HEAD)", render.SAMPLE["Shared"]["Commit"]
-    )
     try:
-        readme_ctx = tomllib.loads(readme_toml)
+        readme_ctx = tomllib.loads("\n".join(heredoc_lines))
         adoption_ctx = tomllib.loads("\n".join(toml_blocks[0][1]))
     except tomllib.TOMLDecodeError as err:
         return [f"context.toml example is not valid TOML: {err}"]
     if _toml_key_paths(readme_ctx) != _toml_key_paths(adoption_ctx):
         return ["README context.toml fields differ from docs/adoption.md Caller templates"]
+    if not FULL_COMMIT.fullmatch(str(readme_ctx["Shared"]["Commit"])):
+        return ["README context.toml does not hold a full commit after the shell wrote it"]
+    template = (ROOT / LICENCE_TEMPLATE).read_text(encoding="utf-8")
+    try:
+        render.render(template, readme_ctx, LICENCE_TEMPLATE)
+    except ciwf.ReadError as err:
+        return [f"README context.toml does not render the caller: {err}"]
+    return []
+
+
+def _order_problems(steps: list[str]) -> list[str]:
+    """Verify that context.toml is written before the first command that reads it."""
+    readers = [at for at, step in enumerate(steps) if "--context context.toml" in step]
+    if CONTEXT_STEP in steps and readers and steps.index(CONTEXT_STEP) > readers[0]:
+        return ["README reads `context.toml` before it writes it"]
     return []
 
 
@@ -489,17 +512,18 @@ def start_command_problems(readme_text: str, adoption_text: str) -> list[str]:
         return ["README lacks `## Use a workflow`"]
     if adoption_sec is None:
         return ["docs/adoption.md lacks `## Caller templates`"]
-    readme_cmds: list[str] = []
+    readme_steps: list[str] = []
     heredoc_body: list[str] = []
     for _, lines in fenced_blocks(readme_sec, "sh")[:16]:
         cmds, body = _logical_shell_commands(lines)
-        readme_cmds.extend(cmds)
+        readme_steps.extend(cmds)
         heredoc_body.extend(body)
     adoption_cmds: list[str] = []
     for _, lines in fenced_blocks(adoption_sec, "sh")[:16]:
         cmds, _ = _logical_shell_commands(lines)
         adoption_cmds.extend(cmds)
-    problems = _context_problems(heredoc_body, adoption_sec)
+    problems = _context_problems(heredoc_body, adoption_sec) + _order_problems(readme_steps)
+    readme_cmds = [step for step in readme_steps if step != CONTEXT_STEP]
     if not readme_cmds or not adoption_cmds:
         return [*problems, "README or docs/adoption.md holds no start shell commands"]
     if readme_cmds != adoption_cmds:
@@ -685,6 +709,23 @@ def test_planted_opening_lines_violations_refused(
     assert any(expected in item for item in problems), problems
 
 
+def context_after_render(text: str) -> str:
+    """Move the block that writes context.toml behind the block that reads it."""
+    write, read = ("\n".join(["```sh", *body, "```"]) for _, body in fenced_blocks(text, "sh"))
+    both = f"{write}\n\n{read}"
+    assert text.count(both) == 1
+    return text.replace(both, f"{read}\n\n{write}")
+
+
+@pytest.mark.parametrize("branch", ["trunk", "release/1.x", "dev!"])
+def test_a_custom_branch_name_in_the_start_passes(branch: str) -> None:
+    """Every branch name the renderer takes is a valid start."""
+    old = 'DefaultBranch = "main"'
+    assert GOOD_README.count(old) == 1
+    edited = GOOD_README.replace(old, f'DefaultBranch = "{branch}"')
+    assert start_command_problems(edited, GOOD_ADOPTION) == []
+
+
 @pytest.mark.parametrize(
     ("readme_edit", "adoption_edit", "expected"),
     [
@@ -708,16 +749,53 @@ def test_planted_opening_lines_violations_refused(
             lambda text: text,
             "context.toml fields differ",
         ),
+        (
+            context_after_render,
+            lambda text: text,
+            "before it writes it",
+        ),
+        (
+            lambda text: text.replace("<<EOF\n", "<<'EOF'\n", 1),
+            lambda text: text,
+            "does not hold a full commit",
+        ),
+        (
+            lambda text: text.replace("\nEOF\n```\n", "\n EOF\n```\n", 1),
+            lambda text: text,
+            "not valid TOML",
+        ),
+        (
+            lambda text: text.replace('DefaultBranch = "main"', 'DefaultBranch = ["main"]', 1),
+            lambda text: text,
+            "DefaultBranch must be a Git branch name",
+        ),
+        (
+            lambda text: text.replace('RunnerTag = "ubuntu-26.04"', "RunnerTag = [1]", 1),
+            lambda text: text,
+            "field .RunnerTag is no text",
+        ),
     ],
-    ids=["readme-flag-drift", "adoption-output-drift", "missing-make-tools", "context-key-drift"],
+    ids=[
+        "readme-flag-drift",
+        "adoption-output-drift",
+        "missing-make-tools",
+        "context-key-drift",
+        "context-after-render",
+        "quoted-heredoc",
+        "indented-heredoc-end",
+        "branch-is-a-list",
+        "runner-is-a-list",
+    ],
 )
 def test_planted_start_command_violations_refused(
     readme_edit: Callable[[str], str],
     adoption_edit: Callable[[str], str],
     expected: str,
 ) -> None:
-    """Planted drift between README.md and docs/adoption.md start commands is refused."""
-    problems = start_command_problems(readme_edit(GOOD_README), adoption_edit(GOOD_ADOPTION))
+    """A start that drifts from docs/adoption.md or fails in a fresh checkout is refused."""
+    edited = (readme_edit(GOOD_README), adoption_edit(GOOD_ADOPTION))
+    assert edited != (GOOD_README, GOOD_ADOPTION)
+    problems = start_command_problems(*edited)
     assert any(expected in item for item in problems), problems
 
 
