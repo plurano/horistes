@@ -2356,10 +2356,9 @@ def train(
         source = source.replace("READ_BACKOFF_SECONDS = 5", "READ_BACKOFF_SECONDS = 0")
         path = tmp_path / "train.py"
         path.write_text(source, encoding="utf-8")
-        shutil.copyfile(ROOT / "tools/cargo_release_age.py", tmp_path / "cargo_release_age.py")
-        shutil.copyfile(ROOT / "tools/review_state.py", tmp_path / "review_state.py")
-        shutil.copyfile(ROOT / "tools/release_workflows.py", tmp_path / "release_workflows.py")
-        shutil.copyfile(ROOT / "tools/train_holds.py", tmp_path / "train_holds.py")
+        for name in TRAIN_MODULES:
+            if name != "merge_train":  # The changed copy above stands in for it.
+                shutil.copyfile(ROOT / "tools" / f"{name}.py", tmp_path / f"{name}.py")
         command = [sys.executable, *flags, str(path)]
     with train_environment(tmp_path, forge, settings) as env:
         Path(env["GITHUB_OUTPUT"]).unlink(missing_ok=True)  # Each sweep starts a new step.
@@ -2406,6 +2405,14 @@ def ctx(name, state):
     return {"contexts": [{"context": name, "state": state}]}
 
 
+# What a copy of the train needs beside it to run.
+TRAIN_MODULES = (
+    "review_state",
+    "merge_train",
+    "release_workflows",
+    "cargo_release_age",
+    "train_holds",
+)
 CHECKOUT = {
     "repository": "${{ job.workflow_repository }}",
     "ref": "${{ job.workflow_sha }}",
@@ -21389,7 +21396,7 @@ def test_adr92_mutation_run_uses_test_owned_report_paths(tmp_path, monkeypatch):
 def test_adr92_mutations_reject_defects(tmp_path, section, module_name, old, new, selector):
     root = tmp_path / "mutation"
     (root / "tools").mkdir(parents=True)
-    for name in ("review_state", "merge_train", "release_workflows", "cargo_release_age"):
+    for name in TRAIN_MODULES:
         source = (ROOT / "tools" / f"{name}.py").read_text()
         (root / "tools" / f"{name}.py").write_text(source)
     path = root / "tools" / f"{module_name}.py"
@@ -21584,7 +21591,7 @@ def test_adr93_mutations_reject_defects(tmp_path, section, module_name, old, new
     workflow = root / ".github/workflows/merge-train.yml"
     workflow.parent.mkdir(parents=True)
     workflow.write_text(TRAIN.read_text())
-    for name in ("review_state", "merge_train", "release_workflows", "cargo_release_age"):
+    for name in TRAIN_MODULES:
         (root / "tools" / f"{name}.py").write_text((ROOT / "tools" / f"{name}.py").read_text())
     path = workflow if module_name == "rules" else root / "tools" / f"{module_name}.py"
     source = path.read_text()
@@ -23881,6 +23888,28 @@ def test_a_failed_read_is_noted_when_only_the_draft_event_is_missing(tmp_path):
         "hold kept: not proven that the train made this a draft; older events unread: " in summary
     )
     assert "not proven that the train set the label" not in summary
+
+
+@pytest.mark.parametrize("actor", [TRAIN_ACTOR, PERSON_ACTOR], ids=["train", "person"])
+def test_a_refused_write_elsewhere_keeps_the_notes_on_kept_holds(tmp_path, actor):
+    """The refusal of another pull request ends the sweep; what was read before it is told."""
+    forge = buried_hold(0)
+    label = managed_event("LabeledEvent", actor, label=HOLD)
+    drafted = managed_event("ConvertToDraftEvent", TRAIN_ACTOR)
+    later = [managed_event("LabeledEvent", label=f"risk:{i % 3}") for i in range(60)]
+    nodes = forge.reads["fleet/app"][0]["pullRequests"]["nodes"]
+    nodes[0]["managed"] = {"nodes": [drafted, *later[:15], label, *later[15:]][-50:]}
+    forge.older_answers[1] = None
+    person = {"login": "person", "__typename": "User"}
+    nodes.append(pull(7, "BLOCKED", author=person, autoMergeRequest={"enabledAt": OLD}))
+    forge.review_details[7] = a_review_finding()
+    forge.rest_faults["Disarm"] = [DENIED]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.writes == [], summary
+    assert summary.count("older events unread: ") == 1
+    kept = "hold kept: not proven that the train set the label"
+    assert summary.count(kept) == (actor is PERSON_ACTOR)
 
 
 @pytest.mark.parametrize(

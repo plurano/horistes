@@ -303,7 +303,7 @@ jobs:
           """Merge train rules: verdicts, issues, squash message, pull query; review settle imported."""
 
           import re
-          from datetime import UTC, datetime, timedelta
+          from datetime import datetime, timedelta
 
           from review_state import is_bot_dependency as is_bot_dependency
           from review_state import review_settle

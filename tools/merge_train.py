@@ -4013,6 +4013,7 @@ def run(env, conf, repo, now, notes=None):
     if refused:
         # The other holds were tried while time was left; nothing is released or landed now.
         note_hold_changes(plan, notes)
+        note_kept_holds(plan, notes, conf)
         with keep_refusal(refused):
             cancel_planned_draft_runs(env, plan, notes, conf)
         raise refused[0]

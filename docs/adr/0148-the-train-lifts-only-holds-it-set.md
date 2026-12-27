@@ -78,9 +78,9 @@ hold it is.
 
 A hold label that is not proven to be the train's records
 `hold kept: not proven that the train set the label` in the repository summary,
-without an extra write. This covers the up to 100 pull requests the train reads
-of a repository. A sweep that an invalid lander lease stops plans no holds and
-records none of them.
+without an extra write, also when a refused write ends the sweep. This covers
+the up to 100 pull requests the train reads of a repository. A sweep that an
+invalid lander lease stops plans no holds and records none of them.
 
 The page of open pull requests carries the newest 50 label and draft events of
 each. Label changes of another tool can push the train's own events off that
@@ -125,10 +125,10 @@ ones from being read.
   beside `mark_ready` blocking readiness whenever the train was not the newest
   actor to convert the pull request to a draft.
 - A train-held update keeps its hold while the proof is missing: its event is
-  older than the 500 read, an entry before it cannot be read, the read failed, or
-  the update was not among the 20 looked up. The summary says that the hold was
-  kept. The next sweep tries again; where the proof stays missing, a person lifts
-  the hold.
+  older than the 500 read, an entry on a page read for it cannot be read, the
+  read failed, or the update was not among the 20 looked up. A sweep that tries
+  the release says in its summary that the hold was kept. The next sweep tries
+  again; where the proof stays missing, a person lifts the hold.
 - The events are read at the start of the sweep. A label a person sets again
   between that read and the write of the train is not seen in that sweep.
 
@@ -156,6 +156,11 @@ fail-closed handling:
 - `test_unreadable_hold_events_keep_hold_without_exception` and
   `test_own_hold_rejects_unknown_identity_and_ineligible_pull_shapes` cover
   missing, null, malformed and absent timeline events and ineligible pull shapes.
+- `test_a_failed_read_is_noted_when_only_the_draft_event_is_missing` and
+  `test_a_refused_write_elsewhere_keeps_the_notes_on_kept_holds` cover the notes
+  on a failed read and on kept holds.
+- `test_no_older_event_is_read_for_a_pull_request_the_train_cannot_hold` covers
+  the choice of the updates that are looked up.
 - `test_newest_hold_label_event_decides_ownership` covers label removal and
   re-application between a person and the train in both orders.
 - `test_a_hold_behind_later_label_changes_is_lifted` and
