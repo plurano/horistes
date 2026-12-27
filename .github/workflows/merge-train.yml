@@ -673,7 +673,7 @@ jobs:
                       notes[pull["number"]] = STILL_STOPPED
                       continue
                   toggle(pull)
-                  notes[pull["number"]] = "refreshed: its red runs stopped at the draft step"
+                  notes.wrote(pull["number"], "refreshed: its red runs stopped at the draft step")
                   return f"refreshed #{pull['number']}"
               return None
 
