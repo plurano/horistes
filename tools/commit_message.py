@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -472,6 +473,31 @@ def below_floor(version: tuple[int, ...]) -> str | None:
     )
 
 
+def _text_if_present(name: str) -> str | None:
+    """The text of a message file, or None when no file has this name."""
+    try:
+        return message_text(name)
+    except JudgeError as err:
+        if isinstance(err.__cause__, (FileNotFoundError, NotADirectoryError)):
+            return None
+        raise
+
+
+def _hook_message(name: str) -> str:
+    """Accept raw arguments and Lefthook 2.3.3's exact POSIX quoting without a shell."""
+    decoded = name[1:-1].replace("'\"'\"'", "'")
+    if shlex.quote(decoded) != name:
+        return message_text(name)
+    # Earlier releases pass literal filenames, so the quotes can be part of the
+    # name. Two files leave open which one git commits with.
+    literal = _text_if_present(name)
+    if literal is None:
+        return message_text(decoded)
+    if _text_if_present(decoded) is not None:
+        raise JudgeError(f"ambiguous Lefthook message filename: {name}")
+    return literal
+
+
 def _message_findings(message_file: str) -> list[str]:
     """Findings on one message file, judged as the commit git is about to make here."""
     refusal = below_floor(tuple(sys.version_info))
@@ -481,7 +507,10 @@ def _message_findings(message_file: str) -> list[str]:
     if top.returncode != 0:
         raise JudgeError(f"{Path.cwd()}: not a git repository")
     repo = Path(top.stdout.strip())
-    message = message_text(message_file)
+    if os.environ.get("LEFTHOOK_MESSAGE") == "1":
+        message = _hook_message(message_file)
+    else:
+        message = message_text(message_file)
     parents, tree = pending(repo)
     return judged(repo, tree, author_email(repo), parents, message)
 

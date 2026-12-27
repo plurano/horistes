@@ -5,7 +5,7 @@ SPDX-License-Identifier: EUPL-1.2
 
 # ADR-0130: The train checks the artifact producer
 
-- **Status**: Accepted
+- **Status**: Accepted; [ADR-0133](0133-a-malformed-download-refuses-one-pull-request.md) supersedes the download address clause
 - **Date**: 2026-12-22
 - **Authors**: Lusoris
 

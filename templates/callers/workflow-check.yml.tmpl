@@ -12,10 +12,10 @@ carries no version (decision record 0024).
 Required check: "Workflow check". The forge reports the calling job only as
 "Workflow check / Workflow check". The job `result` reports "Workflow check" and fails
 unless the call passed; the engine reads it as covering the calling job
-(cordanaLLM/praetor#1212, decision record 0030).
+(tekmora/praetor#1212, decision record 0030).
 
 Fields: .Shared.Repository, .Shared.Commit and .Shared.Version are working
-names until the engine renders caller templates (cordanaLLM/praetor#1211);
+names until the engine renders caller templates (tekmora/praetor#1211);
 .RunnerTag is the engine's own. The trigger is spelled out for the same reason:
 with the engine it becomes the hosted gate's trigger function.
 

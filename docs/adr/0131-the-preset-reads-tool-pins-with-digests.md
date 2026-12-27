@@ -5,7 +5,7 @@ SPDX-License-Identifier: EUPL-1.2
 
 # ADR-0131: The preset reads tool pins with digests
 
-- **Status**: Accepted
+- **Status**: Accepted. Superseded in part by [ADR-0142](0142-the-preset-reads-the-engine-pin.md) for new package rule keys.
 - **Date**: 2026-12-22
 - **Authors**: Lusoris
 

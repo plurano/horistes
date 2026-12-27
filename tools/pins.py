@@ -320,13 +320,6 @@ def _scan(work: Path, named: dict[str, str], token: str | None) -> dict[str, lis
     return found
 
 
-def _pairs(node: yaml.Node | None) -> dict[str, tuple[yaml.Node, yaml.Node]]:
-    """Key and value nodes of a mapping by key. A merge key never gets here: ciwf refuses it."""
-    if not isinstance(node, yaml.MappingNode):
-        return {}
-    return {key.value: (key, value) for key, value in node.value}
-
-
 def _comment(value: yaml.ScalarNode, lines: list[str]) -> str | None:
     """The text after `#` on the line where the value ends, or None when no comment follows."""
     row, col = value.end_mark.line, value.end_mark.column
@@ -344,20 +337,26 @@ def _call(pairs: dict, workflow: bool, lines: list[str]) -> Call | None:
     if "uses" not in pairs or not isinstance(pairs["uses"][1], yaml.ScalarNode):
         return None
     key, value = pairs["uses"]
-    given = _pairs(pairs["with"][1]) if "with" in pairs else {}
+    given = ciwf.node_pairs(pairs["with"][1]) if "with" in pairs else {}
     keys = {name: nodes[0].start_mark.line + 1 for name, nodes in given.items()}
     return Call(key.start_mark.line + 1, value.value, workflow, keys, _comment(value, lines))
 
 
 def _steps(pairs: dict) -> list[dict]:
     steps = pairs["steps"][1] if "steps" in pairs else None
-    return [_pairs(step) for step in steps.value] if isinstance(steps, yaml.SequenceNode) else []
+    return (
+        [ciwf.node_pairs(step) for step in steps.value]
+        if isinstance(steps, yaml.SequenceNode)
+        else []
+    )
 
 
 def _composed(path: Path) -> dict[str, tuple[yaml.Node, yaml.Node]]:
     """The top mapping of a file as nodes, which keep the line of every key and value."""
     try:
-        return _pairs(yaml.compose(path.read_text(encoding="utf-8"), Loader=ciwf.StrictLoader))
+        return ciwf.node_pairs(
+            yaml.compose(path.read_text(encoding="utf-8"), Loader=ciwf.StrictLoader)
+        )
     except (OSError, UnicodeDecodeError, yaml.YAMLError) as err:
         raise PinError(f"{path}: {err}") from err
 
@@ -368,12 +367,13 @@ def _calls(path: Path, kind: str) -> list[Call]:
     lines = path.read_text(encoding="utf-8").splitlines()
     if kind == "action":
         found = [
-            _call(step, False, lines) for step in _steps(_pairs(root.get("runs", (None, None))[1]))
+            _call(step, False, lines)
+            for step in _steps(ciwf.node_pairs(root.get("runs", (None, None))[1]))
         ]
         return [call for call in found if call]
     found = []
-    for _, node in _pairs(root.get("jobs", (None, None))[1]).values():
-        job = _pairs(node)
+    for _, node in ciwf.node_pairs(root.get("jobs", (None, None))[1]).values():
+        job = ciwf.node_pairs(node)
         found += [_call(job, True, lines), *(_call(step, False, lines) for step in _steps(job))]
     return [call for call in found if call]
 
@@ -468,7 +468,7 @@ def _texts(node: yaml.Node) -> list[tuple[int, str]]:
 
 def _below(pairs: dict, key: str) -> dict[str, tuple[yaml.Node, yaml.Node]]:
     """The mapping under one key of a mapping; empty when the key is absent or holds none."""
-    return _pairs(pairs[key][1]) if key in pairs else {}
+    return ciwf.node_pairs(pairs[key][1]) if key in pairs else {}
 
 
 def _label_places(top: dict) -> list[tuple[str, str, yaml.Node]]:
@@ -478,13 +478,13 @@ def _label_places(top: dict) -> list[tuple[str, str, yaml.Node]]:
     """
     places = []
     for event, (_, node) in _below(top, "on").items():
-        inputs = _below(_pairs(node), "inputs") if event in INPUT_EVENTS else {}
+        inputs = _below(ciwf.node_pairs(node), "inputs") if event in INPUT_EVENTS else {}
         for name, (_, given) in inputs.items():
-            spec = _pairs(given)
+            spec = ciwf.node_pairs(given)
             owner = f"input `{name}` of {event}"
             places += [(key, owner, spec[key][1]) for key in INPUT_KEYS if key in spec]
     for name, (_, node) in _below(top, "jobs").items():
-        job = _pairs(node)
+        job = ciwf.node_pairs(node)
         places += [(key, f"job `{name}`", job[key][1]) for key in JOB_KEYS if key in job]
     return places
 
