@@ -17,6 +17,10 @@ that a blocked font or picture shows up in the build and not as a gap on the pag
 address in a link, in the canonical address of a page or in an SVG namespace loads nothing
 and is allowed.
 
+A picture file is judged more strictly. Opened by its own address it is a document without
+the policy, so an SVG file may name no outside address at all, not even in a link or a
+comment; only the namespaces are allowed.
+
 No page may hold the mark that makes the theme ask the forge API, and every local link, file
 and heading the pages name, and every url() and @import of the styles, must be in the site.
 
@@ -27,6 +31,7 @@ Exit codes: 0 pass, 1 finding, 3 unreadable, empty or oversized site.
 
 from __future__ import annotations
 
+import html
 import os
 import re
 import sys
@@ -70,6 +75,9 @@ MAX_SITE_FILES = 8192
 # An address that names a host, after _plain() took out what a browser ignores.
 OUTSIDE = re.compile(r"\b(?:https?|wss?|ftps?):|(?<![\w:/.])//+[^\s/]", re.IGNORECASE)
 NAMESPACES = frozenset({"http://www.w3.org/2000/svg", "http://www.w3.org/1999/xlink"})
+SVG_NAMESPACE = re.compile(
+    r"\sxmlns(?::\w+)?\s*=\s*([\"'])(?:" + "|".join(map(re.escape, sorted(NAMESPACES))) + r")\1"
+)
 LINK_SCHEMES = frozenset({"", "http", "https", "mailto"})
 # These put another document or another base address into the page; the site needs none.
 REFUSED_TAGS = frozenset({"base", "embed", "fencedframe", "frame", "iframe", "object", "portal"})
@@ -155,6 +163,17 @@ def css_outside(css_text: str) -> list[str]:
     """Return each place where active CSS names another host, in any function or string."""
     text = _plain(CSS_ESCAPE.sub(_unescaped, css_text))
     return [text[match.start() : match.end() + 60] for match in OUTSIDE.finditer(text)]
+
+
+def svg_outside(svg_text: str) -> list[str]:
+    """Return each place where an SVG file names another host, in any part of it.
+
+    The text is read once with its XML escapes resolved and once with those of CSS on top.
+    """
+    text = html.unescape(SVG_NAMESPACE.sub(" ", svg_text))
+    plain = _plain(text)
+    hits = [plain[match.start() :][:60] for match in OUTSIDE.finditer(plain)]
+    return hits or css_outside(text)
 
 
 def srcset_urls(value: str) -> list[str]:
@@ -319,7 +338,7 @@ def unknown_files(site_dir: Path) -> list[str]:
 
 
 def outside_host_findings(site_dir: Path) -> list[str]:
-    """Return the outside addresses found in the usual forms of HTML and CSS."""
+    """Return the outside addresses found in the usual forms of HTML, CSS and SVG."""
     found: list[str] = []
     for path, page in read_pages(site_dir).items():
         name = path.relative_to(site_dir).as_posix()
@@ -328,6 +347,11 @@ def outside_host_findings(site_dir: Path) -> list[str]:
     for path, css in read_sheets(site_dir).items():
         name = path.relative_to(site_dir).as_posix()
         found.extend(f"{name}: css -> {hit}" for hit in css_outside(css))
+    for path in _site_files(site_dir, "*"):
+        if path.suffix == ".svg":
+            name = path.relative_to(site_dir).as_posix()
+            hits = svg_outside(path.read_text(encoding="utf-8"))
+            found.extend(f"{name}: svg -> {hit}" for hit in hits)
     return found
 
 

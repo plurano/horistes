@@ -508,6 +508,48 @@ def test_an_outside_address_is_refused_in_any_part_of_a_stylesheet(
     assert outside_findings(tmp_path, f"<style>{css}</style>", "")
 
 
+OUTSIDE_SVG = {
+    "image": "<image href='https://x.example/a.png'/>",
+    "xlink": "<use xlink:href='//x.example/a.svg#a'/>",
+    "link": "<a href='https://x.example/'><text>a</text></a>",
+    "style-element": "<style>@import '//x.example/a.css';</style>",
+    "style-cdata": "<style><![CDATA[@font-face{src:url(https://x.example/a.woff2)}]]></style>",
+    "attribute": "<rect fill='url(https://x.example/a.svg#a)'/>",
+    "script": "<script>fetch('https://x.example/a')</script>",
+    "style-instruction": "<?xml-stylesheet href='https://x.example/a.css'?>",
+    "xml-escape": "<image href='&#x68;ttps://x.example/a.png'/>",
+    "css-escape": "<style>p{fill:url(\\68 ttps://x.example/a)}</style>",
+    "other-namespace": "<g xmlns:a='https://x.example/a'/>",
+    "namespace-as-address": "<image href='http://www.w3.org/2000/svg'/>",
+    "comment": "<!-- https://x.example/ -->",
+}
+
+
+@pytest.mark.parametrize("part", OUTSIDE_SVG.values(), ids=OUTSIDE_SVG)
+def test_an_outside_address_is_refused_in_any_part_of_an_svg_file(
+    tmp_path: Path, part: str
+) -> None:
+    """A picture opened by its own address has no policy, so it may name no host at all."""
+    (tmp_path / "assets").mkdir()
+    (tmp_path / "assets" / "a.svg").write_text(
+        f"<svg xmlns='http://www.w3.org/2000/svg'>{part}</svg>", encoding="utf-8"
+    )
+    found = outside_findings(tmp_path, "", "")
+    assert found
+    assert all(item.startswith("assets/a.svg: svg -> ") for item in found)
+
+
+def test_an_svg_file_may_name_its_namespaces_and_its_own_parts(tmp_path: Path) -> None:
+    """The two namespaces, a part of the same picture and a file of the site pass."""
+    (tmp_path / "a.svg").write_text(
+        '<?xml version="1.0" encoding="UTF-8"?>\n<svg xmlns="http://www.w3.org/2000/svg"\n'
+        "  xmlns:xlink='http://www.w3.org/1999/xlink'><style>p{fill:url(#a)}</style>"
+        "<use xlink:href='#a'/><image href='../b.png'/><text>a / b</text></svg>",
+        encoding="utf-8",
+    )
+    assert outside_findings(tmp_path, "", "") == []
+
+
 def test_links_namespaces_and_embedded_pictures_are_no_outside_load(tmp_path: Path) -> None:
     """What loads nothing by itself passes, and so does a commented-out address."""
     html = (
