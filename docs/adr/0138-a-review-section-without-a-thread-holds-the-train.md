@@ -122,8 +122,18 @@ held draft before a refusal are counted there too. Two label writes stand elsewh
 the refusal names a refresh label whose removal was not confirmed, and the request
 that the update bot builds its branch again is the verdict itself. In the row of the
 account, a repository whose run ended without a refusal counts as updated when a
-write to a pull request was confirmed; a cancelled run does not count. A pull request
-that was only due to land shows that no landing was confirmed.
+write to a pull request was confirmed. Three writes do not count there: a landing,
+which has a column of its own, a cancelled run, and the request to the update bot. A
+pull request that was only due to land shows that no landing was confirmed.
+
+An answer in another shape than the train expects, such as a list instead of an
+object, counts as a refusal as well. It used to end the whole sweep, and the report of
+every write before it was lost. Now it ends the run of that repository, the report
+stays, and the next repository is served. The refusal names the last function, file and
+line outside the Python library, because an error in the train itself ends in the same
+place. An answer that is not valid JSON is refused where the request is read, and the
+refusal names the request. A token revocation whose answer is unreadable stays a
+warning. An issue that the run closed before a refusal is still listed.
 
 The list can shift while the train reads it, so it can show a pull request on two
 pages, in two states. The train then uses only the row that it read last, because

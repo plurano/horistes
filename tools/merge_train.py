@@ -23,6 +23,7 @@ import sys
 import textwrap
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -1067,7 +1068,6 @@ def request_once(url, token, method, body, raw, redirect, timeout=TIMEOUT, deadl
                 raise RefusedError(message) from cut
             if raw:
                 return content
-            text = content.decode()
     except urllib.error.HTTPError as err:
         try:
             if not redirect and err.code in (301, 302, 303, 307, 308):
@@ -1083,7 +1083,9 @@ def request_once(url, token, method, body, raw, redirect, timeout=TIMEOUT, deadl
         garbled = isinstance(err, http.client.BadStatusLine) and not isinstance(err, OSError)
         detail = "malformed status line" if garbled else err
         raise RefusedError(f"{method} {url}: {type(err).__name__}: {detail}") from err
-    return json.loads(text) if text else {}
+    with refuse_garbled(f"{method} {url}"):
+        text = content.decode()
+        return json.loads(text) if text else {}
 
 
 def graphql_name(query):
@@ -1133,9 +1135,8 @@ def written(answer, *keys):
 
 
 def write_state(env, query, pull):
-    """The answer to a write that sets the state of one pull; refused when it is not JSON."""
-    with refuse_garbled(f"graphql {graphql_name(query)}"):
-        return graphql(env, query, {"id": pull["id"]})
+    """The answer to a write that sets the state of one pull."""
+    return graphql(env, query, {"id": pull["id"]})
 
 
 def pull_page_budget_message(query):
@@ -1192,21 +1193,44 @@ def read_graphql(env, query, variables, *, started=None, deadline=None):
 
 @contextlib.contextmanager
 def refuse_garbled(what):
-    """Refuse a complete answer that cannot be decoded as UTF-8 JSON."""
+    """Refuse a complete answer that cannot be decoded as UTF-8 JSON.
+
+    request_once decodes every answer here, so each caller gets a refusal that names the request.
+    """
     try:
         yield
     except (ValueError, RecursionError) as err:
         raise RefusedError(f"{what}: the answer is not valid JSON: {err}") from err
 
 
+UNUSABLE = "an answer the train cannot use"
+LIBRARY = os.path.dirname(os.__file__) + os.sep
+
+
+@contextlib.contextmanager
+def refuse_unusable(what):
+    """Refuse what an answer of another shape does to the code that reads it.
+
+    One such answer must not end the sweep and lose the report of the writes before it. The
+    refusal names the last place outside the Python library, because a defect of the train
+    ends here too.
+    """
+    try:
+        yield
+    except (AttributeError, LookupError, RecursionError, TypeError, ValueError) as err:
+        frames = traceback.extract_tb(err.__traceback__)
+        place = [f for f in frames if not f.filename.startswith((LIBRARY, "<frozen"))][-1]
+        where = f"{place.name}, {os.path.basename(place.filename)} line {place.lineno}"
+        raise RefusedError(f"{what}: {type(err).__name__}: {err} ({where})") from err
+
+
 def read_page_data(env, query, variables, started):
     """One pull page answer; `started` is None for a page that can still be split."""
     name = f"graphql {graphql_name(query)}"
-    with refuse_garbled(name):
-        if started is None:
-            data = graphql(env, query, variables)
-        else:
-            data = read_graphql(env, query, variables, started=started)
+    if started is None:
+        data = graphql(env, query, variables)
+    else:
+        data = read_graphql(env, query, variables, started=started)
     if not isinstance(data, dict):
         raise RefusedError(f"{name}: data must be an object")
     return data
@@ -1596,15 +1620,9 @@ CURRENT_NOTE = "already up to date with the default branch"
 def update(env, pull):
     """Merge the default branch into the head branch; what the forge did, None on a conflict."""
     url = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/pulls/{pull['number']}"
+    body = {"expected_head_sha": pull["headRefOid"]}
     try:
-        call(
-            f"{url}/update-branch",
-            env["TRAIN_TOKEN"],
-            "PUT",
-            {
-                "expected_head_sha": pull["headRefOid"],
-            },
-        )
+        call(f"{url}/update-branch", env["TRAIN_TOKEN"], "PUT", body)
     except RefusedError as err:
         if NO_NEW_COMMITS in str(err):
             return CURRENT_NOTE
@@ -1692,8 +1710,7 @@ def toggle_refresh(env, pull):
     call(url, env["TRAIN_TOKEN"], "POST", {"labels": [REFRESH_LABEL]})
     name = urllib.parse.quote(REFRESH_LABEL, safe="")
     try:
-        with refuse_garbled(f"DELETE {url}/{name}"):
-            call(f"{url}/{name}", env["TRAIN_TOKEN"], "DELETE")
+        call(f"{url}/{name}", env["TRAIN_TOKEN"], "DELETE")
     except RefusedError as err:
         if "HTTP 404" not in str(err):
             add_refusal_context(err, f"PR {pull['number']} labelled {REFRESH_LABEL}")
@@ -1869,8 +1886,7 @@ def unchanged_dispatch(env, run_id, deadline=None):
     one listed.
     """
     url = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/actions/runs/{run_id}"
-    with refuse_garbled(f"run {run_id}"):
-        run = call(url, env["TRAIN_TOKEN"], "GET", deadline=deadline)
+    run = call(url, env["TRAIN_TOKEN"], "GET", deadline=deadline)
     if not isinstance(run, dict) or not dispatch_integer(run.get("id")) or run["id"] != run_id:
         raise RefusedError(f"run {run_id}: the answer is not this run")
     named = all(isinstance(run.get(name), str) and run[name] for name in ("event", "status"))
@@ -1888,8 +1904,7 @@ def unchanged_dispatch(env, run_id, deadline=None):
 
 def dispatch_without_jobs(env, run_id, deadline=None):
     """Whether the run has no jobs; missing or inconsistent evidence is refused."""
-    with refuse_garbled(f"jobs of run {run_id}"):
-        result = read_job_page(env, run_id, deadline)
+    result = read_job_page(env, run_id, deadline)
     count, jobs = (
         (result.get("total_count"), result.get("jobs"))
         if isinstance(result, dict)
@@ -2180,8 +2195,8 @@ def cancel_head_runs(env, key, numbers, notes, conf):
         try:
             note, stop = cancel_pull_runs(env, key, numbers, run_ids, conf, counts)
         except Exception:
-            # The forge confirmed these cancels. An answer that is not JSON gets here as a
-            # ValueError and turns into a refusal further out.
+            # The forge confirmed these cancels. An answer the train cannot use gets here as
+            # another error and turns into a refusal further out.
             add_notes(notes, numbers, cancel_note(counts, ""))
             raise
     add_notes(notes, numbers, note)
@@ -2424,8 +2439,6 @@ def artifact_producer(env, run_id, artifact_id, *, deadline=None):
     except RefusedError as err:
         err.args = (prefix + str(err),)
         raise
-    except (ValueError, RecursionError) as err:
-        raise RefusedError(f"{prefix}GET {url}: {err}") from err
     path = run.get("path") if isinstance(run, dict) else None
     if not isinstance(path, str) or not path:
         raise RefusedError(f"{prefix}GET {url}: no string path")
@@ -2519,8 +2532,7 @@ def artifact_list(env, conf, head_sha):
         f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/"
         f"actions/artifacts?name=regenerated-{head_sha}&per_page={ARTIFACT_PAGE}"
     )
-    with refuse_garbled(f"GET {url}"):
-        answer = call(url, env["TRAIN_TOKEN"], "GET")
+    answer = call(url, env["TRAIN_TOKEN"], "GET")
     if not isinstance(answer, dict) or not isinstance(answer.get("artifacts"), list):
         raise RefusedError(f"GET {url}: no artifacts list")
     if not all(readable_artifact(env, art) for art in answer["artifacts"][:ARTIFACT_PAGE]):
@@ -2918,7 +2930,7 @@ def dequeue(env, pull):
 def keep_refusal(refused):
     """Keep the refusal of one write in refused, so that the holds after it are still tried."""
     try:
-        with refuse_garbled("the answer to a write"):
+        with refuse_unusable(UNUSABLE):
             yield
     except RefusedError as err:
         refused.append(err)
@@ -3384,8 +3396,7 @@ def pull_review_bodies(env, number, deadline=None):
     owner, name = env["GITHUB_REPOSITORY"].split("/", 1)
     asked = {"owner": owner, "name": name, "number": number}
     query = f"graphql {graphql_name(REVIEW_BODIES)}"
-    with refuse_garbled(query):
-        data = read_graphql(env, REVIEW_BODIES, asked, deadline=deadline)
+    data = read_graphql(env, REVIEW_BODIES, asked, deadline=deadline)
     if not isinstance(data, dict):
         raise RefusedError(f"{query}: data must be an object")
     found = data
@@ -3405,7 +3416,7 @@ def collaborator_right(env, login, deadline=None):
         f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/collaborators/{user}/permission"
     )
     try:
-        with read_in_time(deadline), refuse_garbled(f"GET {url}"):
+        with read_in_time(deadline):
             answer = call(url, env["TRAIN_TOKEN"], "GET", deadline=deadline)
     except RefusedError as err:
         if "HTTP 404" in str(err):
@@ -4086,7 +4097,7 @@ def pages(env, token, path, key=None):
     by_name = {}
     for page in range(1, MAX_PAGES + 1):
         later = refuse_unread() if page > 1 else contextlib.nullcontext()
-        with later, refuse_garbled(f"GET {path}"):
+        with later:
             answer = call(f"{env['GITHUB_API_URL']}{path}?per_page=100&page={page}", token, "GET")
         batch = listing_batch(path, answer, key)
         for item in batch:
@@ -4103,11 +4114,13 @@ def mint(env, conf, installation, rights, repositories=None):
         body["repositories"] = repositories
     url = f"{env['GITHUB_API_URL']}/app/installations/{installation['id']}/access_tokens"
     try:
-        return call(url, app_jwt(env, conf), "POST", body)["token"]
+        answer = call(url, app_jwt(env, conf), "POST", body)
     except RefusedError as err:
         if "HTTP 422 " in str(err) and UNGRANTED in str(err):
             raise UngrantedError(str(err)) from err
         raise
+    with refuse_unusable("the answer to a token request"):
+        return answer["token"]
 
 
 def revoke(env, token):
@@ -4132,9 +4145,9 @@ def release_off_get(url, token):
             if cause.code == 404:
                 return RELEASE_OFF_NOT_FOUND
             raise ValueError(f"HTTP {cause.code}") from None
+        if isinstance(cause, (ValueError, RecursionError)):
+            raise ValueError("invalid repository metadata") from None
         raise ValueError("repository metadata request failed") from None
-    except (ValueError, UnicodeError):
-        raise ValueError("invalid repository metadata") from None
 
 
 def release_off_repository_id(api, token, entry):
@@ -4216,9 +4229,10 @@ def repositories(env, conf, installation, identity, started):
     return targets, resolved, warnings
 
 
-def close_issues(env, conf, installation, target, now):
-    """Close the open issues that pull requests the app merged name as closed; the lines to report.
+def close_issues(env, conf, installation, target, now, lines):
+    """Close the open issues that pull requests the app merged name as closed.
 
+    Each closed issue adds its line to lines at once, so a later refusal cannot take it away.
     The token for it carries issues write and nothing else, and is minted only when
     an issue is to be closed.
     """
@@ -4229,14 +4243,13 @@ def close_issues(env, conf, installation, target, now):
     since = now - timedelta(days=CLOSE_DAYS)
     found = issues_to_close(merged, target["full_name"], bot, since)
     if not found:
-        return []
+        return
     try:
         token = mint(env, conf, installation, ISSUE_RIGHTS, [target["name"]])
     except RefusedError as err:
         numbers = ", ".join(f"#{issue}" for _, _, issue in found)
         raise RefusedError(f"issues {numbers} stay open, no issues write: {err}") from err
     url = f"{env['GITHUB_API_URL']}/repos/{target['full_name']}/issues"
-    lines = []
     try:
         for number, oid, issue in found:
             text = f"Closed by #{number}, which the merge train merged as {oid}."
@@ -4245,7 +4258,6 @@ def close_issues(env, conf, installation, target, now):
             lines.append(f"Closed issue #{issue}: #{number} merged as {oid[:7]}.")
     finally:
         revoke(env, token)
-    return lines
 
 
 def unsigned_bot_entries(target, notes):
@@ -4310,11 +4322,20 @@ def moved_something(notes):
     )
 
 
+def with_section_notes(name, outcome, section, lines):
+    """The section followed by lines; without a section they get a heading of their own."""
+    if not lines:
+        return section
+    return [*(section or [f"### {name}: {refusal_line(outcome)}"]), "", *lines]
+
+
+@refuse_unusable(UNUSABLE)
 def one(env, conf, installation, target, now, started):
     """The train in one repository, with a token for that repository alone."""
     rights = repository_rights(conf, installation)
     token = mint(env, conf, installation, rights, [target["name"]])
-    local = {**env, "GITHUB_REPOSITORY": target["full_name"], "TRAIN_TOKEN": token}
+    name = target["full_name"]
+    local = {**env, "GITHUB_REPOSITORY": name, "TRAIN_TOKEN": token}
     conf = {
         **conf,
         "actions_write": rights.get("actions") == "write",
@@ -4322,40 +4343,38 @@ def one(env, conf, installation, target, now, started):
         "producer_reads": ProducerReadBudget(),
         "dispatch_notes": [],
     }
-    section_notes = []
+    closed = []
     notes = Notes()
     reader = PullPageReader(started)
     try:
-        repo = fetch(local, conf, reader)
-        with refuse_unread():
-            rows, notes, outcome = run(local, conf, repo, now, notes)
-            if conf["switch"] == "on":
-                section_notes.extend(close_issues(local, conf, installation, target, now))
+        # The whole result is built in here: after a write, no answer may cost the report.
+        with refuse_unusable(UNUSABLE):
+            repo = fetch(local, conf, reader)
+            with refuse_unread():
+                rows, notes, outcome = run(local, conf, repo, now, notes)
+                if conf["switch"] == "on":
+                    close_issues(local, conf, installation, target, now, closed)
+            section = report(name, repo, rows, notes, outcome) if rows else []
+            lines = [line for line in (reader.split_note(), *closed) if line]
+            return (
+                outcome,
+                with_section_notes(name, outcome, section, lines),
+                moved_something(notes),
+                bool(repo["releaseConfig"] and repo["releaseManifest"]),
+                unsigned_bot_entries(target, notes),
+            )
     except RefusedError as err:
         add_refusal_context(err, ", ".join(conf["dispatch_notes"]))
         add_refusal_context(err, reader.split_note())
         err.unsigned_bots = unsigned_bot_entries(target, notes)
         # Without notes the run read nothing, and there is no row to report.
-        err.section = refused_report(target["full_name"], repo, notes) if notes else []
+        section = refused_report(name, repo, notes) if notes else []
+        err.section = with_section_notes(name, "refused before the end", section, closed)
         raise
     finally:
         # Before revoke, so a later refusal in this repository cannot skip the warning.
         warn_cannot_cancel(installation, notes)
         revoke(env, token)
-    section = report(target["full_name"], repo, rows, notes, outcome) if rows else []
-    if split_note := reader.split_note():
-        section_notes.insert(0, split_note)
-    if section_notes:
-        section = section or [f"### {target['full_name']}: {refusal_line(outcome)}"]
-        section += ["", *section_notes]
-    unsigned_bots = unsigned_bot_entries(target, notes)
-    return (
-        outcome,
-        section,
-        moved_something(notes),
-        bool(repo["releaseConfig"] and repo["releaseManifest"]),
-        unsigned_bots,
-    )
 
 
 def release_is_off(target, conf, resolved):
@@ -4405,7 +4424,10 @@ def listed_installations(env, conf, started, result):
             result.accounts[account] = "suspended"
             continue
         try:
-            targets, resolved, warnings = repositories(env, conf, installation, identity, started)
+            with refuse_unusable(UNUSABLE):
+                targets, resolved, warnings = repositories(
+                    env, conf, installation, identity, started
+                )
         except UnreadError as err:
             result.unread.append(f"{account}: {refusal_line(err)}")
             result.unsigned_bots.extend(err.unsigned_bots)
