@@ -7,6 +7,25 @@ SPDX-License-Identifier: EUPL-1.2
 
 [Horistes](../README.md) · [Workflows](../README.md#workflows) · [Actions](../README.md#actions) · [Updates](../README.md#updates)
 
+## Overview
+
+Inputs, secrets, check names and hosts of each workflow are in the
+[workflow tables of the README](../README.md#workflows).
+
+| Workflow | What it does |
+| :--- | :--- |
+| `licence.yml` | checks that every file carries its licence information ([details](#licence-checks)) |
+| `secret-scan.yml` | scans the full Git history with Gitleaks; exceptions name one finding and expire ([ADR-0055](adr/0055-a-shared-secret-scan-keeps-dated-exceptions.md)) |
+| `osv-scan.yml` | scans pinned Python requirements for known vulnerabilities ([details](#python-dependency-scans)) |
+| `sign-off.yml` | checks the sign-off and the tool credit of each pull-request commit ([ADR-0095](adr/0095-pull-requests-check-the-full-sign-off-ident.md)) |
+| `workflow-check.yml` | lints workflows with actionlint and checks action pins with zizmor ([ADR-0057](adr/0057-a-shared-workflow-check.md)) |
+| `scorecard.yml` | runs the OpenSSF Scorecard checks ([details](#scorecard)) |
+| `draft-release.yml` | creates a draft release for a pushed tag ([details](#draft-releases)) |
+| `release-please.yml` | proposes release pull requests and creates releases from Conventional Commits ([ADR-0056](adr/0056-release-please-and-the-commit-hook-are-shared.md)) |
+| `hook-copy.yml` | checks a repository's copy of the shared commit-msg hook ([ADR-0056](adr/0056-release-please-and-the-commit-hook-are-shared.md)) |
+| `merge-train.yml` | lands clean pull requests one at a time and updates the next one ([details](#merge-train)) |
+| `merge-train-release.yml` | starts the releases that follow a merge train run ([ADR-0098](adr/0098-the-release-fan-out-runs-in-its-own-workflow-run.md)) |
+
 ## Licence checks
 
 The licence job reads the contents and takes no secret; the caller grants

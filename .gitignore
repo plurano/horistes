@@ -2,6 +2,7 @@
 __pycache__/
 *.pyc
 /.coverage*
+site/
 
 # The pre-push gate's local receipt.
 

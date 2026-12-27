@@ -12,8 +12,10 @@ SPDX-License-Identifier: EUPL-1.2
 A consumer's caller is rendered from `templates/callers/<name>.yml.tmpl`:
 
 ```sh
-.venv/bin/python tools/render.py render --template templates/callers/licence.yml.tmpl --context context.toml \
-  > licence-check.yml
+make tools
+.venv/bin/python tools/render.py render \
+  --template templates/callers/licence.yml.tmpl \
+  --context context.toml > licence-check.yml
 ```
 
 Run this from a Horistes checkout after preparing the context below. Copy
@@ -212,8 +214,10 @@ file, so `--runs` judges them again after the artifacts expired.
 ## Upgrading a pinned caller
 
 A caller names one full commit, with the version as a comment behind it.
-Nothing changes in your repository until you change that commit. There is no
-moving tag such as `v0` to follow.
+The code you call changes only with a commit in your repository that moves
+that pin. There is no moving tag such as `v0` to follow. With the
+[Renovate preset](renovate.md) the bot opens that change for you; it skips a
+pin that has no version comment. By hand:
 
 1. Pick a version on the [releases page](https://github.com/plurano/horistes/releases)
    and read its notes, breaking changes first.
