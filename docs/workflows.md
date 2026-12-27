@@ -322,6 +322,8 @@ refusal ends the run of a repository after its pull requests were listed, the
 summary still shows the table of that repository. A note there names a write only
 when the forge confirmed it
 ([ADR-0138](adr/0138-a-review-section-without-a-thread-holds-the-train.md)).
+An answer in a shape the train does not expect is a refusal of that repository
+too; it does not end the sweep.
 A failed token revocation is a warning, since the token
 expires within the hour. A merge or enqueue refused as not mergeable after
 another merge moved the pull request is a note, and the next run serves its

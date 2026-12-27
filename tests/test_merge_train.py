@@ -2446,6 +2446,27 @@ def _raising_opener(err: urllib.error.HTTPError):
     return StubOpener()
 
 
+READER_API = "https://api.github.test"
+
+
+def answered_with(body: bytes):
+    """A stand-in for build_opener whose requests are all answered 200 with this body."""
+
+    class StubAnswer(io.BytesIO):
+        """The body of a complete answer."""
+
+        headers = email.message.Message()
+
+    class StubOpener:
+        """Stand-in opener without a network."""
+
+        def open(self, request, timeout=None):
+            """Answer the request."""
+            return StubAnswer(body)
+
+    return lambda *_handlers: StubOpener()
+
+
 GRAPHQL_ENV = {"GITHUB_GRAPHQL_URL": "https://api.github.test/graphql", "TRAIN_TOKEN": "stand-in"}
 
 
@@ -2614,6 +2635,23 @@ def test_call_http_error_redirect_closed(tmp_path, monkeypatch):
     assert res == {"location": "https://api.github.test/redirected"}
     assert isinstance(res, merge_train.Redirect)
     assert err.closed
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        pytest.param(b"<html>", id="html"),
+        pytest.param(b"\xff", id="not-utf-8"),
+        pytest.param(b"[" * 200_000, id="deep"),
+    ],
+)
+def test_an_unreadable_answer_is_refused_where_it_is_read(tmp_path, monkeypatch, body):
+    """No caller has to expect a decoding error; the refusal names the request."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(merge_train.urllib.request, "build_opener", answered_with(body))
+    text = "^PUT https://api.github.test/x: the answer is not valid JSON: "
+    with pytest.raises(merge_train.RefusedError, match=text):
+        merge_train.call("https://api.github.test/x", "t", "PUT", {})
 
 
 def test_train_script_comes_from_the_workflow_commit():
@@ -3060,7 +3098,8 @@ def assert_listing_refused(tmp_path, path, reason, *bodies):
     assert "::warning title=Merge train not read::" not in done.stdout
     prefix = "::error title=Merge train refused::"
     (line,) = [line for line in done.stdout.splitlines() if line.startswith(prefix)]
-    assert f"GET {path}:" in line and reason in line
+    # A refused shape is named by the bare path, an unreadable answer by its whole address.
+    assert re.search(rf"GET (http://127\.0\.0\.1:\d+)?{path}(\?\S*)?: ", line) and reason in line
     if path == INSTALLATIONS_PATH:
         assert done.stdout.splitlines() == [line]
         assert not forge.minted and not summary
@@ -7734,9 +7773,9 @@ def assert_download_refused(tmp_path, forge, reason):
         pytest.param(
             b'{"location": "http://127.0.0.1:1/z"}', "expected 302 redirect", id="named-location"
         ),
-        pytest.param(b"PK not JSON", "unreadable download answer", id="non-json"),
-        pytest.param(b"\xff", "unreadable download answer", id="non-utf8"),
-        pytest.param(DEEP_JSON, "unreadable download answer", id="deep-json"),
+        pytest.param(b"PK not JSON", "the answer is not valid JSON", id="non-json"),
+        pytest.param(b"\xff", "the answer is not valid JSON", id="non-utf8"),
+        pytest.param(DEEP_JSON, "the answer is not valid JSON", id="deep-json"),
     ],
 )
 def test_download_answer_without_redirect_stays_on_pull(tmp_path, body, reason):
@@ -7794,7 +7833,7 @@ def test_unreadable_zip_member_stays_on_pull(tmp_path, offset, value):
 @pytest.mark.parametrize(
     ("fault", "reason"),
     [
-        pytest.param(b"PK not JSON", "unreadable download answer", id="answer"),
+        pytest.param(b"PK not JSON", "the answer is not valid JSON", id="answer"),
         pytest.param(b"{}", "expected 302 redirect to storage URL", id="no-redirect"),
         pytest.param("http://127.0.0.1:x/z", "unreadable storage URL", id="storage-address"),
         pytest.param("https://127.0.0.1/z", "storage URL scheme 'https' != 'http'", id="scheme"),
@@ -8021,13 +8060,10 @@ def test_deep_json_recursion_error_chained_in_both_sites(tmp_path, monkeypatch):
         json.loads(DEEP_JSON.decode())
     assert isinstance(list_err.value.__cause__, RecursionError)
 
-    def deep_call(*_, **__):
-        """Decode deeply nested JSON as request_once does."""
-        return json.loads(DEEP_JSON.decode())
-
-    monkeypatch.setattr(mod, "call", deep_call)
-    with pytest.raises(mod.RefusedError) as run_err:
-        mod.artifact_producer(CANCEL_ENV, 402, 102)
+    monkeypatch.setattr(mod.urllib.request, "build_opener", answered_with(DEEP_JSON))
+    env = {**CANCEL_ENV, "GITHUB_API_URL": READER_API}
+    with pytest.raises(mod.RefusedError, match="^artifact 102: GET ") as run_err:
+        mod.artifact_producer(env, 402, 102)
     assert isinstance(run_err.value.__cause__, RecursionError)
 
 
@@ -9581,8 +9617,11 @@ def test_planted_dependency_unsigned_note_without_value_error_refusal(tmp_path):
     done, summary = train(tmp_path, forge, flow, min_age_days="0", switch="off")
     assert CO_AUTHOR_SQUASH_REFUSAL not in summary
     out = done.stdout + done.stderr
-    assert "Traceback" in out
-    assert "ValueError: squash message holds a Co-authored-by line" in out
+    assert "Traceback" not in out
+    assert (
+        "an answer the train cannot use: ValueError: squash message holds a Co-authored-by line"
+        in out
+    )
 
 
 def test_switch_off_linear_history_behind_unsigned_update_reports_no_ask(tmp_path):
@@ -10023,14 +10062,28 @@ def test_issue_a_train_merge_names_is_closed(tmp_path):
 
 def test_without_the_close_step_the_issue_stays_open(tmp_path):
     """Mutation: the sweep without the close step leaves the planted issue open."""
-    call = "close_issues(local, conf, installation, target, now)"
+    call = "close_issues(local, conf, installation, target, now, closed)"
     text = script()
     assert text.count(call) == 1
     forge = Forge(repository(pull(1, "BLOCKED")))
     forge.merged_pulls["fleet/app"] = [merged_pull(5, (3, "OPEN"))]
-    done, _ = train(tmp_path, forge, text.replace(call, "[]"))
+    done, _ = train(tmp_path, forge, text.replace(call, "pass"))
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == []
+
+
+@pytest.mark.parametrize("listed", [True, False], ids=["with-table", "without-table"])
+def test_a_closed_issue_stays_in_the_report_of_a_refusal(tmp_path, listed):
+    """The second issue is refused; the summary still says that the first one was closed."""
+    forge = Forge(repository(*([pull(1, "BLOCKED")] if listed else [])))
+    forge.merged_pulls["fleet/app"] = [merged_pull(5, (3, "OPEN"), (4, "OPEN"))]
+    forge.rest_faults[ISSUE_COMMENT_ROUTE] = [(201, b"{}"), 403]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.writes == [("close", 3, "closed", "completed")], forge.writes
+    assert "Closed issue #3: #5 merged as 5555555." in summary, summary
+    assert "Closed issue #4" not in summary, summary
+    assert "### fleet/app: refused before the end" in summary, summary
 
 
 def test_landing_and_closing_in_one_run(tmp_path):
@@ -15093,6 +15146,7 @@ def test_a_refused_review_hold_still_cancels_the_runs_of_held_drafts(tmp_path, f
     assert re.search(rf"\| #{held['number']} \| CLEAN \| .*cancelled 1 queued", summary), summary
 
 
+GARBLED_READY = "/graphql: the answer is not valid JSON"
 STILL_A_DRAFT = json.dumps(
     {"data": {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": True}}}}
 ).encode()
@@ -15103,7 +15157,7 @@ STILL_A_DRAFT = json.dumps(
     [
         pytest.param(DENIED, "graphql Ready", id="refused"),
         pytest.param((200, STILL_A_DRAFT), "did not report it ready for review", id="still-draft"),
-        pytest.param((200, b"<html>"), "graphql Ready: the answer is not valid JSON", id="html"),
+        pytest.param((200, b"<html>"), GARBLED_READY, id="html"),
     ],
 )
 def test_a_refused_release_still_cancels_the_runs_of_held_drafts(tmp_path, fault, text):
@@ -15395,12 +15449,16 @@ def test_a_refresh_label_that_stays_on_is_named_in_the_refusal(tmp_path, monkeyp
     def write(_url, _token, method, _body=None):
         methods.append(method)
         if method == "DELETE" and garbled:
-            json.loads("<html>")
+            return read(_url, _token, method, _body)
         if method == "DELETE":
             raise merge_train.RefusedError("HTTP 403: no")
+        return {}
 
+    read = merge_train.call
+    monkeypatch.setattr(merge_train.urllib.request, "build_opener", answered_with(b"<html>"))
     monkeypatch.setattr(merge_train, "call", write)
-    env = {**CANCEL_ENV, "TRAIN_TOKEN": "t"}
+    # An address with a scheme, because the garbled answer passes the real reader.
+    env = {**CANCEL_ENV, "TRAIN_TOKEN": "t", "GITHUB_API_URL": "https://api.github.test"}
     reason = "DELETE .*the answer is not valid JSON: " if garbled else "HTTP 403: no$"
     with pytest.raises(merge_train.RefusedError, match=f"^PR 1 labelled {REFRESH}: {reason}"):
         merge_train.toggle_refresh(env, pull(1, "CLEAN"))
@@ -15420,11 +15478,11 @@ def test_a_refused_landing_does_not_read_as_a_landing(tmp_path):
 def test_an_unreadable_answer_to_a_write_is_a_refusal(tmp_path, monkeypatch, name):
     """Such an answer refuses one repository; it must not end the sweep of all of them."""
     merge_train = load_train(tmp_path, monkeypatch)
-    monkeypatch.setattr(merge_train, "graphql", lambda *_args: json.loads("<html>"))
+    monkeypatch.setattr(merge_train.urllib.request, "build_opener", answered_with(b"<html>"))
     listed = pull(1, "CLEAN", autoMergeRequest={"enabledAt": OLD}, isInMergeQueue=True)
     before = json.dumps(listed)
     with pytest.raises(merge_train.RefusedError, match="the answer is not valid JSON"):
-        getattr(merge_train, name)({}, listed)
+        getattr(merge_train, name)(GRAPHQL_ENV, listed)
     assert json.dumps(listed) == before
 
 
@@ -22497,16 +22555,13 @@ def test_refused_pull_re_read_is_not_an_actions_refusal(tmp_path, monkeypatch):
     assert notes == {5: "cancelled 1 queued runs on the held draft"}
 
 
-CANCEL_ROUTE = "POST /repos/{owner}/{repo}/actions/runs/{id}/cancel"
-RE_READ_ROUTE = "GET /repos/{owner}/{repo}/pulls/{id}"
-RUN_READ_ROUTE = "GET /repos/{owner}/{repo}/actions/runs/{id}"
 QUEUED_RUN = (200, json.dumps({"id": 1, "status": "queued", "run_attempt": 1}).encode())
 CANCEL_ENDS = [
-    pytest.param(RE_READ_ROUTE, [403], "HTTP 403", id="re-read-refused"),
-    pytest.param(RE_READ_ROUTE, [(200, b"<html>")], "not valid JSON", id="re-read-html"),
-    pytest.param(RE_READ_ROUTE, [(200, b"[]")], "is not a pull request", id="re-read-list"),
-    pytest.param(RUN_READ_ROUTE, [(200, b"<html>")], "not valid JSON", id="run-html"),
-    pytest.param(RUN_READ_ROUTE, [(200, b"[]")], "is not a run", id="run-list"),
+    pytest.param(PULL_ROUTE, [403], "HTTP 403", id="re-read-refused"),
+    pytest.param(PULL_ROUTE, [(200, b"<html>")], "not valid JSON", id="re-read-html"),
+    pytest.param(PULL_ROUTE, [(200, b"[]")], "is not a pull request", id="re-read-list"),
+    pytest.param(RUN_ROUTE, [(200, b"<html>")], "not valid JSON", id="run-html"),
+    pytest.param(RUN_ROUTE, [(200, b"[]")], "is not a run", id="run-list"),
     pytest.param(CANCEL_ROUTE, [500, 500, 500], "HTTP 500", id="cancel-refused"),
     pytest.param(CANCEL_ROUTE, [(202, b"<html>")], "not valid JSON", id="cancel-html"),
 ]
@@ -22525,7 +22580,7 @@ def test_cancels_before_a_refusal_stay_in_the_report(tmp_path, route, end, reaso
         "head": {**source, "repo": {"full_name": "fleet/app"}},
     }
     good = (200, json.dumps(listed).encode())
-    before = {RE_READ_ROUTE: good, RUN_READ_ROUTE: QUEUED_RUN, CANCEL_ROUTE: (202, b"{}")}
+    before = {PULL_ROUTE: good, RUN_ROUTE: QUEUED_RUN, CANCEL_ROUTE: (202, b"{}")}
     forge.rest_faults[route] = [before[route]] * 2 + end
     done, summary = train(tmp_path, forge, session_authors="lusoris")
     assert done.returncode == 1, done.stdout + done.stderr
@@ -22534,6 +22589,182 @@ def test_cancels_before_a_refusal_stay_in_the_report(tmp_path, route, end, reaso
     kept = "hold kept: not proven that the train set the label"
     row = f"| #1 | BLOCKED | {kept}; cancelled 2 queued runs on the held draft |"
     assert row in summary, summary
+
+
+def rest_held(node, **changed):
+    """The REST answer for an update that the train holds as a draft."""
+    source = {"sha": node["headRefOid"], "ref": node["headRefName"]}
+    answer = {
+        **{"number": node["number"], "state": "open", "draft": True, "labels": [{"name": SESSION}]},
+        "head": {**source, "repo": {"full_name": "fleet/app"}},
+    }
+    return (200, json.dumps(answer | changed).encode())
+
+
+def two_held_forge():
+    """Two held updates, the first with two queued runs, and a session between them."""
+    one, two = (
+        pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        | {"headRefOid": str(n) * 40}
+        for n in (1, 3)
+    )
+    forge = Forge(repository(one, session_pair()[1], two, rules=LINEAR))
+    head = {"head_sha": one["headRefOid"], "head_branch": one["headRefName"], "run_attempt": 1}
+    forge.runs = [{"id": n, **head, "status": "queued"} for n in (201, 202, 203)]
+    forge.installations[0]["repos"] = ["app", "later"]
+    forge.reads["fleet/later"] = [repository(pull(1, "CLEAN", author={"login": "person"}))]
+    return forge, one
+
+
+ODD_ANSWERS = [
+    pytest.param(RUNS_ROUTE, b"[]", id="run-list-list"),
+    pytest.param(RUNS_ROUTE, b'"x"', id="run-list-text"),
+    pytest.param(RUNS_ROUTE, b'{"workflow_runs": [null]}', id="run-list-null-run"),
+    pytest.param(RUNS_ROUTE, b'{"workflow_runs": {"a": 1}}', id="run-list-object"),
+    pytest.param(PULL_ROUTE, {"labels": [None]}, id="null-label"),
+    pytest.param(PULL_ROUTE, {"labels": "x"}, id="labels-text"),
+    pytest.param(PULL_ROUTE, {"head": "x"}, id="head-text"),
+]
+
+
+@pytest.mark.parametrize(("route", "odd"), ODD_ANSWERS)
+def test_an_answer_of_another_shape_keeps_the_report_and_the_sweep(tmp_path, route, odd):
+    """The repository is refused, its cancels stay in the table and the next one is served."""
+    forge, one = two_held_forge()
+    cancelled = 2
+    if route == PULL_ROUTE:
+        forge.rest_faults[route] = [rest_held(one)] * 2 + [rest_held(one, **odd)]
+    else:
+        cancelled = 3
+        runs = {"total_count": 3, "workflow_runs": forge.runs}
+        forge.rest_faults[route] = [(200, json.dumps(runs).encode()), (200, odd)]
+        forge.rest_faults[PULL_ROUTE] = [rest_held(one)] * 3
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "Traceback" not in done.stderr, done.stderr
+    assert "fleet/app: an answer the train cannot use: " in summary, summary
+    note = f"draft; cancelled {cancelled} queued runs on the held draft"
+    assert f"| #1 | BLOCKED | {note} |" in summary, summary
+    assert "### fleet/later: " in summary, summary
+
+
+def test_the_request_to_the_update_bot_does_not_count_as_updated(tmp_path):
+    """The bot does the work later, so the row of the account shows no update."""
+    forge = Forge(repository(unsigned_dep_pull(1, "CLEAN")))
+    forge.commits[1] = [("chore(deps): update foo to v2", 1)]
+    done, summary = train(tmp_path, forge, min_age_days="0")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes, summary
+    assert "| fleet | 1 | 0 | 0 | 0 |" in summary, summary
+
+
+def test_a_garbled_branch_update_keeps_the_report_of_the_arm(tmp_path):
+    """The write before it stays in the table, and the refusal names the update."""
+    forge = Forge(repository(pull(1, "BEHIND", author={"login": "person"}), rules=()))
+    forge.rest_faults["PUT /repos/{owner}/{repo}/pulls/{id}/update-branch"] = [(202, b"<html>")]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "Traceback" not in done.stderr, done.stderr
+    assert "/pulls/1/update-branch: the answer is not valid JSON" in summary, summary
+    assert "| #1 | BEHIND | armed" in summary, summary
+
+
+@pytest.mark.parametrize(
+    ("route", "answer", "text"),
+    [
+        pytest.param(
+            MINT_ROUTE,
+            (201, b"[]"),
+            "fleet: the answer to a token request: TypeError",
+            id="token",
+        ),
+        pytest.param(
+            "GET /users/{login}",
+            (200, b"[]"),
+            "fleet: an answer the train cannot use: TypeError",
+            id="identity",
+        ),
+    ],
+)
+def test_an_odd_answer_before_the_first_repository_keeps_the_report(tmp_path, route, answer, text):
+    """The account is refused with a reason; the sweep ends with its table, not a traceback."""
+    forge = Forge(repository(pull(1, "CLEAN", author={"login": "person"}), rules=LINEAR))
+    forge.rest_faults[route] = [answer]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "Traceback" not in done.stderr, done.stderr
+    assert text in summary, summary
+    assert "| fleet | refused" in summary, summary
+    assert not forge.writes, forge.writes
+
+
+def test_an_unreadable_revocation_is_a_warning_only(tmp_path):
+    """Every write is reported and the next repository is served, whatever the revocation says."""
+    forge = Forge(repository(pull(1, "CLEAN", author={"login": "person"}), rules=LINEAR))
+    forge.installations[0]["repos"] = ["app", "later"]
+    second = pull(2, "CLEAN", author={"login": "person"})
+    forge.reads["fleet/later"] = [repository(second, rules=LINEAR)]
+    forge.rest_faults[REVOKE_ROUTE] = [(200, b"<html>")] * 3
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not forge.rest_faults[REVOKE_ROUTE], forge.rest_faults
+    assert done.stdout.count("token not revoked") == 3, done.stdout
+    assert [name for name, _ in forge.where] == ["fleet/app", "fleet/later"]
+    assert "### fleet/app: " in summary, summary
+    assert "### fleet/later: " in summary, summary
+
+
+def test_odd_rights_of_one_account_leave_the_report_of_the_other(tmp_path):
+    """The rights are read before the token request, and they too refuse one repository only."""
+    forge = Forge(repository(pull(1, "CLEAN", author={"login": "person"}), rules=LINEAR))
+    forge.install(9, "other", b=[repository(pull(2, "CLEAN"))])
+    forge.installations[1]["permissions"] = "x"
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "Traceback" not in done.stderr, done.stderr
+    assert forge.where == [("fleet/app", landed(1))]
+    assert "### fleet/app: " in summary, summary
+    text = r"other/b: an answer the train cannot use: AttributeError: .*\(repository_rights, "
+    assert re.search(text, summary), summary
+
+
+def test_a_pull_page_without_a_release_field_keeps_the_report(tmp_path):
+    """The field is read after the writes, so the landing before it has to stay in the table."""
+    odd = repository(pull(1, "CLEAN", author={"login": "person"}), rules=LINEAR)
+    del odd["releaseConfig"]
+    forge = Forge(odd)
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "Traceback" not in done.stderr, done.stderr
+    assert forge.where == [("fleet/app", landed(1))]
+    assert "an answer the train cannot use: KeyError: 'releaseConfig' (one, " in summary, summary
+    assert "### fleet/app: refused before the end" in summary, summary
+    assert "| #1 | CLEAN |" in summary, summary
+
+
+def test_a_refusal_names_the_code_that_called_the_library(tmp_path, monkeypatch):
+    """The last frame can be in the library, which says nothing about the answer that was read."""
+    mod = load_train(tmp_path, monkeypatch)
+    place = r"^here: TypeError: .* \(test_a_refusal_names_\w+, test_merge_train\.py line \d+\)$"
+    with pytest.raises(mod.RefusedError, match=place), mod.refuse_unusable("here"):
+        re.sub("a", "b", None)
+
+
+@pytest.mark.parametrize(
+    "error", [AttributeError, KeyError, IndexError, RecursionError, TypeError, ValueError]
+)
+def test_an_unusable_answer_names_the_place_that_read_it(tmp_path, monkeypatch, error):
+    """The refusal carries the error, the function and the line; a refusal passes unchanged."""
+    mod = load_train(tmp_path, monkeypatch)
+
+    def reader():
+        raise error("odd")
+
+    place = rf"here: {error.__name__}: .*reader, test_merge_train\.py line \d+"
+    with pytest.raises(mod.RefusedError, match=place), mod.refuse_unusable("here"):
+        reader()
+    with pytest.raises(mod.UnreadError, match="^kept$"), mod.refuse_unusable("here"):
+        raise mod.UnreadError("kept")
 
 
 def test_refused_run_list_is_noted_on_its_own_head_only(tmp_path, monkeypatch):
@@ -22755,11 +22986,13 @@ def test_dispatch_pressure_read_error(tmp_path, monkeypatch, failure):
     monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": [stale_run()]})
 
     def fail(*_args):
-        if isinstance(failure, bytes):
-            return json.loads(failure.decode())
         raise mod.RefusedError(failure)
 
-    monkeypatch.setattr(mod, "read_job_page", fail)
+    if isinstance(failure, bytes):
+        monkeypatch.setitem(CANCEL_ENV, "GITHUB_API_URL", READER_API)
+        monkeypatch.setattr(mod.urllib.request, "build_opener", answered_with(failure))
+    else:
+        monkeypatch.setattr(mod, "read_job_page", fail)
     count, wait, [note] = first_release(mod)
     assert (count, wait) == (1, "release waits: ready batch full (0 of 1, 1 runs queued)")
     assert note.startswith("stale queued run 601 (workflow_dispatch) still counts, not verified: ")
@@ -23176,11 +23409,13 @@ def test_unread_dispatch_keeps_its_slot(tmp_path, monkeypatch, failure):
     monkeypatch.setattr(mod, "read_job_page", lambda *_: {"total_count": 0, "jobs": []})
 
     def fail(*_args, **_kwargs):
-        if isinstance(failure, bytes):
-            return json.loads(failure.decode())
         raise mod.RefusedError(failure)
 
-    monkeypatch.setattr(mod, "call", fail)
+    if isinstance(failure, bytes):
+        monkeypatch.setitem(CANCEL_ENV, "GITHUB_API_URL", READER_API)
+        monkeypatch.setattr(mod.urllib.request, "build_opener", answered_with(failure))
+    else:
+        monkeypatch.setattr(mod, "call", fail)
     count, wait, [note] = first_release(mod)
     assert (count, bool(wait)) == (1, True)
     assert note.startswith("stale queued run 601 (workflow_dispatch) still counts, not verified: ")
