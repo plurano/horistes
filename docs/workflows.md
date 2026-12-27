@@ -257,6 +257,9 @@ cover both sides.
 
 Review settling and the dependency exemption live in `tools/review_state.py`;
 the generated rules import them to keep the workflow step below its script cap.
+The rules that tell a hold of the train from a hold of a person live in
+`tools/train_holds.py` for the same reason
+([ADR-0148](adr/0148-the-train-lifts-only-holds-it-set.md)).
 Every workflow run step has a conservative 4000-field guard
 ([ADR-0094](adr/0094-the-review-settle-rule-leaves-the-rules-step.md)).
 

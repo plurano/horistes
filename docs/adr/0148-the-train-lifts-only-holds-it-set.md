@@ -32,9 +32,15 @@ The train removes a managed label, or makes a labelled update a draft again,
 only when the label is its own. It marks a draft ready only when, beside that,
 it made the draft itself. Both checks read the events of the pull request
 through one helper, `own_hold` in
-[merge-train.yml](../../.github/workflows/merge-train.yml), imported by
-[merge_train.py](../../tools/merge_train.py). An error in that helper can
+[train_holds.py](../../tools/train_holds.py). An error in that helper can
 therefore affect both.
+
+The module holds every rule that reads these events. It is checked out beside
+the train, because with them the step that writes the train rules would pass the
+limit of fields for one run script
+([ADR-0094](0094-the-review-settle-rule-leaves-the-rules-step.md)). The rules of
+the step and [merge_train.py](../../tools/merge_train.py) import it; it imports
+neither.
 
 - **Label ownership barrier**: The pull query selects a `managed` timeline
   connection of recent `LABELED_EVENT` and `CONVERT_TO_DRAFT_EVENT` items with
@@ -65,7 +71,7 @@ therefore affect both.
   `hold kept: not proven that the train made this a draft`.
 
 The train sets a hold by the same rule it lifts one: `dependency_hold_target`
-uses the check of branch and repository (`_own_target`) that `own_hold` uses.
+uses the check of branch and repository (`own_target`) that `own_hold` uses.
 The account that opened the update does not count: an update bot that runs with
 a personal token opens its pull requests as a person. The two events prove whose
 hold it is.

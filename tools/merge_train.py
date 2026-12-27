@@ -39,12 +39,18 @@ sys.path.insert(0, os.environ["RUNNER_TEMP"])
 from cargo_release_age import git_blob_id, newest_publication, published
 from release_workflows import MAX_RELEASES, check_hold_labels
 from review_state import is_bot_dependency, review_evidence, review_incomplete
+from train_holds import (
+    SECURITY_HOLD_LABEL,
+    SESSION_HOLD_LABEL,
+    label_names,
+    newest_event,
+    older_events_wanted,
+    own_hold,
+)
 from train_rules import (
     RED,
     REFRESH_LABEL,
     REGENERATE_HEADLINE,
-    SECURITY_HOLD_LABEL,
-    SESSION_HOLD_LABEL,
     NoSignOffError,
     check_release_off,
     check_required_status,
@@ -56,13 +62,9 @@ from train_rules import (
     is_red,
     is_security,
     issues_to_close,
-    label_names,
     lease_until,
     needs_publication,
-    newest_event,
     newest_suites,
-    older_events_wanted,
-    own_hold,
     pull_query,
     refresh,
     required_status_hold,

@@ -54,6 +54,7 @@ from conftest import ROOT, measured
 
 sys.path.insert(0, str(ROOT / "tools"))
 import ciwf
+import train_holds
 
 try:
     import fcntl
@@ -2358,6 +2359,7 @@ def train(
         shutil.copyfile(ROOT / "tools/cargo_release_age.py", tmp_path / "cargo_release_age.py")
         shutil.copyfile(ROOT / "tools/review_state.py", tmp_path / "review_state.py")
         shutil.copyfile(ROOT / "tools/release_workflows.py", tmp_path / "release_workflows.py")
+        shutil.copyfile(ROOT / "tools/train_holds.py", tmp_path / "train_holds.py")
         command = [sys.executable, *flags, str(path)]
     with train_environment(tmp_path, forge, settings) as env:
         Path(env["GITHUB_OUTPUT"]).unlink(missing_ok=True)  # Each sweep starts a new step.
@@ -2411,7 +2413,7 @@ CHECKOUT = {
     "persist-credentials": False,
     "sparse-checkout": (
         "tools/merge_train.py\ntools/cargo_release_age.py\ntools/review_state.py\ntools/release_workflows.py\n"
-        "tools/release_labels.py\ntools/release_plan.py\n"
+        "tools/release_labels.py\ntools/release_plan.py\ntools/train_holds.py\n"
     ),
 }
 
@@ -18999,9 +19001,8 @@ def buried_hold(count, *, labelled=TRAIN_ACTOR, drafted=TRAIN_ACTOR):
     return forge
 
 
-def test_a_page_with_the_whole_history_asks_for_no_older_event(tmp_path):
+def test_a_page_with_the_whole_history_asks_for_no_older_event():
     """Only a full page can hide an older event; a short one costs no second read."""
-    rules = load_rules(tmp_path)
     for count, wanted in ((47, []), (60, [HOLD, None])):
         forge = buried_hold(count)
         held = forge.reads["fleet/app"][0]["pullRequests"]["nodes"][0]
@@ -19011,7 +19012,7 @@ def test_a_page_with_the_whole_history_asks_for_no_older_event(tmp_path):
             if event["__typename"] == "LabeledEvent" and event["label"] != {"name": HOLD}
         ]
         assert len(held["managed"]["nodes"]) == min(count, 50)
-        assert rules.older_events_wanted(held, OWN_CONF) == wanted, count
+        assert train_holds.older_events_wanted(held, OWN_CONF) == wanted, count
 
 
 RECREATE_LABEL_CASE = f"{ADD_LABEL_ROUTE} [_ask_update_bot_recreate]"
@@ -23885,15 +23886,14 @@ def test_a_failed_read_is_noted_when_only_the_draft_event_is_missing(tmp_path):
 @pytest.mark.parametrize(
     "other", [{"isCrossRepository": True}, {"headRefName": "feat/own"}], ids=["fork", "own-branch"]
 )
-def test_no_older_event_is_read_for_a_pull_request_the_train_cannot_hold(tmp_path, other):
+def test_no_older_event_is_read_for_a_pull_request_the_train_cannot_hold(other):
     """The reads are few; a pull request the train never releases must not use them up."""
-    rules = load_rules(tmp_path)
     (held,) = buried_hold(60).reads["fleet/app"][0]["pullRequests"]["nodes"]
     held["managed"]["nodes"] = [
         e for e in held["managed"]["nodes"] if e.get("label") != {"name": HOLD}
     ]
-    assert rules.older_events_wanted(held, OWN_CONF) == [HOLD, None]
-    assert rules.older_events_wanted({**held, **other}, OWN_CONF) == []
+    assert train_holds.older_events_wanted(held, OWN_CONF) == [HOLD, None]
+    assert train_holds.older_events_wanted({**held, **other}, OWN_CONF) == []
 
 
 def test_older_hold_events_are_not_read_after_the_sweep_time(tmp_path, monkeypatch):
@@ -23942,11 +23942,8 @@ def test_unreadable_hold_events_keep_hold_without_exception(tmp_path, shape):
         ({"headRefName": None}, OWN_CONF),
     ],
 )
-def test_own_hold_rejects_unknown_identity_and_ineligible_pull_shapes(
-    tmp_path, pull_patch, conf_patch
-):
+def test_own_hold_rejects_unknown_identity_and_ineligible_pull_shapes(pull_patch, conf_patch):
     """Unknown bot identity or ineligible pull fields return False without raising."""
-    rules = load_rules(tmp_path)
     held = train_held(
         pull(1, "BLOCKED", headRefName="renovate/go-snaps", isDraft=True, labels=(SESSION,))
     )
@@ -23956,8 +23953,8 @@ def test_own_hold_rejects_unknown_identity_and_ineligible_pull_shapes(
         if conf_patch != {}
         else {"dependency": ("renovate/",)}
     )
-    assert rules.own_hold(held, conf, SESSION) is False
-    assert rules.own_hold(held, conf) is False
+    assert train_holds.own_hold(held, conf, SESSION) is False
+    assert train_holds.own_hold(held, conf) is False
 
 
 @pytest.mark.parametrize("label", [SESSION, HOLD], ids=["session", "security"])
@@ -24068,8 +24065,8 @@ def test_hold_query_selects_managed_timeline_events_with_actor(tmp_path):
     """Both pull queries select managed LabeledEvent and ConvertToDraftEvent with actor."""
     rules = load_rules(tmp_path)
     selection = (
-        "managed: timelineItems("
-        f"itemTypes: [LABELED_EVENT, CONVERT_TO_DRAFT_EVENT], last: {rules.MANAGED_EVENT_PAGE})"
+        "managed: timelineItems(itemTypes: [LABELED_EVENT, CONVERT_TO_DRAFT_EVENT], "
+        f"last: {train_holds.MANAGED_EVENT_PAGE})"
     )
     for query in (rules.QUERY, rules.STATUS_QUERY):
         assert selection in query, query
