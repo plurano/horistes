@@ -20,6 +20,33 @@ CALL_USES = re.compile(r"^    uses: (\S+)(?: # \S+)?$")
 REQUIRED_LINE = re.compile(r"^      required: ")
 FOLDED_INDENT = " " * 8
 RULESET = ROOT / ".github/rulesets/main.json"
+
+
+def _ruleset_required_contexts() -> set[str]:
+    data = json.loads(RULESET.read_text(encoding="utf-8"))
+    for rule in data.get("rules", []):
+        if rule.get("type") != "required_status_checks":
+            continue
+        params = rule.get("parameters") or {}
+        checks = params.get("required_status_checks") or []
+        return {
+            str(item["context"]) for item in checks if isinstance(item, dict) and "context" in item
+        }
+    raise AssertionError("ruleset has no required_status_checks rule")
+
+
+def _judge_callers() -> list[tuple[str, str]]:
+    """Every job of a workflow here that calls the tail or the sweep, as (file, job)."""
+    found = []
+    for path in sorted((ROOT / ".github/workflows").glob("*.yml")):
+        jobs = yaml.safe_load(path.read_text(encoding="utf-8")).get("jobs") or {}
+        for name, job in jobs.items():
+            called = str(job.get("uses", "")).split("@", 1)[0]
+            if called.endswith(("/required-checks.yml", "/required-checks-sweep.yml")):
+                found.append((path.name, name))
+    return found
+
+
 OWN_CONTEXT = {
     **render.SAMPLE,
     "Licence": {
@@ -27,10 +54,7 @@ OWN_CONTEXT = {
         "Identifier": "EUPL-1.2",
     },
     "RequiredChecks": {
-        "Required": (
-            '["Python 3.12 floor", "Fuzz the result reader", "Verification gate", '
-            '"CodeQL", "Licence", "Action pins", "Sign-off"]'
-        ),
+        "Required": json.dumps(sorted(_ruleset_required_contexts())),
         "NotOwed": "[]",
         "Apps": "{}",
     },
@@ -154,29 +178,21 @@ def test_own_caller_equals_rendered_template(template_path: str, own_path: str) 
     assert own_lines == rendered_lines, f"caller and rendered template differ:\n{diff}"
 
 
-def _ruleset_required_contexts() -> set[str]:
-    data = json.loads(RULESET.read_text(encoding="utf-8"))
-    for rule in data.get("rules", []):
-        if rule.get("type") != "required_status_checks":
-            continue
-        params = rule.get("parameters") or {}
-        checks = params.get("required_status_checks") or []
-        return {
-            str(item["context"]) for item in checks if isinstance(item, dict) and "context" in item
-        }
-    raise AssertionError("ruleset has no required_status_checks rule")
+@pytest.mark.parametrize(("caller", "job"), _judge_callers())
+def test_own_judge_caller_requires_the_ruleset_contexts(caller: str, job: str) -> None:
+    """Every caller of the judge, tail or sweep, lists exactly the ruleset required contexts."""
+    doc = yaml.safe_load((ROOT / ".github/workflows" / caller).read_text(encoding="utf-8"))
+    listed = json.loads(doc["jobs"][job]["with"]["required"])
+    assert sorted(listed) == sorted(_ruleset_required_contexts())
 
 
-@pytest.mark.parametrize(
-    "own_path",
-    [".github/workflows/licence-check.yml", ".github/workflows/sign-off-check.yml"],
-)
-def test_own_tail_required_matches_ruleset(own_path: str) -> None:
-    """Each own required-checks tail lists exactly the ruleset required contexts."""
-    doc = yaml.safe_load((ROOT / own_path).read_text(encoding="utf-8"))
-    tail = doc["jobs"]["required-checks"]
-    listed = set(json.loads(tail["with"]["required"]))
-    assert listed == _ruleset_required_contexts()
+def test_the_judge_callers_are_found() -> None:
+    """The search above finds the two tails and the sweep, so none is left unchecked."""
+    assert {
+        "licence-check.yml",
+        "sign-off-check.yml",
+        "required-checks-caller.yml",
+    } <= {caller for caller, _ in _judge_callers()}
 
 
 @pytest.mark.parametrize(

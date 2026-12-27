@@ -960,11 +960,12 @@ def test_foreign_app_logging_caps_at_twenty() -> None:
         ),
         (
             "merge_group",
-            "refs/gh-readonly-queue/main/pr-5",
+            "refs/heads/gh-readonly-queue/main/pr-5",
             [
                 wf_run(1, "merge_group", suite_id=10, head_branch="gh-readonly-queue/main/pr-5"),
                 wf_run(2, "pull_request", suite_id=20, head_branch="feat"),
                 wf_run(3, "schedule", suite_id=30, head_branch="main"),
+                wf_run(4, "merge_group", suite_id=40, head_branch="gh-readonly-queue/main/pr-6"),
             ],
             {10},
         ),
