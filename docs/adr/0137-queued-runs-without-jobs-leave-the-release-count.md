@@ -8,6 +8,7 @@ SPDX-License-Identifier: EUPL-1.2
 - **Status**: Accepted (amends [ADR-0106](0106-the-train-cancels-queued-runs-on-a-held-draft.md))
 - **Date**: 2026-12-23
 - **Authors**: Lusoris
+- Amended by [ADR-0138](0138-a-review-section-without-a-thread-holds-the-train.md): a read ends at its deadline in every part of the answer, so a slow part no longer overruns it.
 
 ## Context
 

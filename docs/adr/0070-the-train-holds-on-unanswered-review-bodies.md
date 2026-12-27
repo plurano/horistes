@@ -8,6 +8,7 @@ SPDX-License-Identifier: EUPL-1.2
 - **Status**: Accepted (amends [ADR-0067](0067-the-train-settles-reviews-before-landing.md))
 - **Date**: 2026-11-09
 - **Authors**: Lusoris
+- Amended by [ADR-0138](0138-a-review-section-without-a-thread-holds-the-train.md): which sections are findings, and which pull requests one run reads.
 
 ## Context
 
