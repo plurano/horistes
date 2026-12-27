@@ -13,7 +13,9 @@ on:
 permissions: {}
 
 # Only a push to main starts this file, so no run of another branch can wait in this queue
-# or push a run of main out of it. To publish again, re-run the newest run of main.
+# or push a run of main out of it. Each run builds what main holds when it builds, not the
+# commit that started it, so a later run never publishes an older state. To publish again,
+# re-run all jobs of any run.
 concurrency:
   group: pages
   cancel-in-progress: false
@@ -29,6 +31,7 @@ jobs:
       - name: Check out
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          ref: main
           persist-credentials: false
 
       - name: Set up Python
@@ -45,6 +48,9 @@ jobs:
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@184611a949513b20f61dfa428290541c8711cfdf # v5.0.1
         with:
+          # Named by attempt: "Re-run failed jobs" would else publish the site an earlier
+          # attempt built, and the deploy action refuses two artifacts of one name.
+          name: github-pages-${{ github.run_attempt }}
           path: site
 
   deploy:
@@ -62,3 +68,5 @@ jobs:
       - name: Deploy Pages
         id: deployment
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
+        with:
+          artifact_name: github-pages-${{ github.run_attempt }}

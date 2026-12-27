@@ -96,10 +96,14 @@ make no runtime requests to outside font, script, image or style hosts.
   filter, a `pull_request` trigger or `actions/configure-pages`. It has no start
   by hand: the forge ignores case when it compares a branch name in an
   expression or the name of a queue, so a branch `Main` would pass a condition
-  on `main` and share its queue. To publish again, re-run the newest run of
-  `main`. As a second barrier, the `github-pages` environment accepts
-  deployments from `main` only; that is a setting of the repository. Outside
-  actions and PyPI tool hosts are declared in [`hosts.toml`](../../hosts.toml).
+  on `main` and share its queue. A run builds the state `main` has when the
+  build starts, not the commit that started the run, and the runs go one after
+  the other. A repeated older run therefore publishes the current pages. The
+  uploaded site carries the number of the attempt that built it, and the deploy
+  job takes only that of its own attempt, so a repeat of the failed jobs alone
+  finds no site and stops. To publish again, re-run all jobs of any run. As a
+  second barrier, the `github-pages` environment accepts deployments from `main`
+  only; that is a setting of the repository. Outside actions and PyPI tool hosts are declared in [`hosts.toml`](../../hosts.toml).
 - The wrapper builds only into a new or empty folder, because MkDocs empties the
   output folder first. It takes at most 4096 source files, and the check accepts
   up to 8192 files of a finished site.
@@ -153,6 +157,8 @@ make no runtime requests to outside font, script, image or style hosts.
   (`Development` last), relative targets in [`docs/index.md`](../index.md), and
   equality between the hero render snippet and its source in
   [`docs/adoption.md`](../adoption.md).
+- The same tests hold the Pages workflow to a build of the current `main` and to
+  a site of its own attempt.
 - `make check-hosts`, `make verify-reuse`, `make check-links` and
   `make check-examples` verify workflow host declarations, font licence
   metadata and Markdown links and fenced examples.

@@ -386,6 +386,17 @@ def test_every_local_link_of_the_built_site_has_a_target(built_site: Path) -> No
         ('<video poster="gone.png"></video>', ["index.html: gone.png"]),
         ('<area href="gone/">', ["index.html: gone/"]),
         ('<img srcset="page/index.html 1x, gone.png 2x">', ["index.html: gone.png"]),
+        ('<img srcset="a,b.png">', []),
+        ('<img srcset="a,b.png, page/index.html 2x">', []),
+        ('<img srcset="a,b.png 1x,gone.png 2x">', ["index.html: gone.png"]),
+        ('<img srcset="gone,b.png 1x (a, b), a,b.png">', ["index.html: gone,b.png"]),
+        ('<img srcset=" ,gone.png,, a,b.png 2x,">', ["index.html: gone.png"]),
+        ('<a href="https:gone.html">same scheme</a>', ["index.html: https:gone.html"]),
+        ('<a href="HTTPS:page/#gone">same scheme</a>', ["index.html: HTTPS:page/#gone"]),
+        ('<a href="https:/gone.html">same scheme</a>', ["index.html: https:/gone.html"]),
+        ('<a href="https:page/#here">p</a><a href="https:/horistes/page/">p</a>', []),
+        ('<a href="http:gone.html">host</a><a href="https:///gone.example/">host</a>', []),
+        ('<a href="https:\\\\gone.example/">host</a><a href="page\\index.html">p</a>', []),
         ('<svg><use xlink:href="#gone"/></svg>', ["index.html: #gone"]),
         ('<a href="../beside.html">beside</a>', ["index.html: ../beside.html"]),
         ('<a href="%2e%2e/beside.html">beside</a>', ["index.html: %2e%2e/beside.html"]),
@@ -402,6 +413,7 @@ def test_planted_dead_local_link_detected(tmp_path: Path, planted: str, dead: li
     tmp_path /= "site"
     tmp_path.mkdir()
     (tmp_path / "page").mkdir()
+    (tmp_path / "a,b.png").touch()
     (tmp_path / "page/index.html").write_text('<h2 id="here">Here</h2>', encoding="utf-8")
     (tmp_path / "index.html").write_text(f'<p id="top">{planted}</p>', encoding="utf-8")
     assert site_check.dead_local_links(tmp_path) == dead
@@ -433,6 +445,38 @@ def test_planted_missing_font_detected(tmp_path: Path) -> None:
     ]
 
 
+@pytest.mark.parametrize(
+    ("css", "target"),
+    [
+        (r"p{src:url(here.woff2\29 gone.woff2)}", "here.woff2)gone.woff2"),
+        (r"p{src:url(here.woff2\)gone.woff2)}", "here.woff2)gone.woff2"),
+        (r"p{src:url('here.woff2\27 )gone')}", "here.woff2')gone"),
+        (r'p{src:url("here.woff2\22 )gone")}', 'here.woff2")gone'),
+        (r"p{src:url(here.woff2\20 gone)}", "here.woff2 gone"),
+        (r"p{src:url(here.woff2\a gone)}", "here.woff2\ngone"),
+        (r"p{src:url(here.woff2\5c gone)}", "here.woff2\\gone"),
+        (r"@import 'here.woff2\27 gone';", "here.woff2'gone"),
+        (r"p{src:\75 rl(g\6fne.woff2)}", "gone.woff2"),
+        (r"p{src:url(g\6f\6e e.woff2)}", "gone.woff2"),
+    ],
+)
+def test_an_escape_ends_no_address_of_a_stylesheet(tmp_path: Path, css: str, target: str) -> None:
+    """An escaped bracket, quote or space is part of the name a browser asks for."""
+    assert site_check.css_urls(site_check.active_css(css)) == [target]
+    (tmp_path / "here.woff2").touch()
+    (tmp_path / "site.css").write_text(css, encoding="utf-8")
+    (tmp_path / "index.html").touch()
+    assert site_check.missing_css_files(tmp_path) == [f"site.css: {target}"]
+
+
+@pytest.mark.parametrize("value", ["," * 200_000, "a 1x" + "," * 200_000, "a (" * 100_000])
+def test_a_long_srcset_is_read_in_linear_time(value: str) -> None:
+    """A run of commas or of open brackets is read once, not once per character."""
+    start = time.monotonic()
+    assert len(site_check.srcset_urls(value)) <= 1
+    assert time.monotonic() - start < 10
+
+
 def test_pages_workflow_starts_from_main_and_uploads_only_the_built_site() -> None:
     """Only a push to main starts it, and it uploads the folder the build step filled.
 
@@ -450,13 +494,37 @@ def test_pages_workflow_starts_from_main_and_uploads_only_the_built_site() -> No
         for step in steps
         if step.get("uses", "").startswith("actions/upload-pages-artifact@")
     ]
-    assert uploads == [{"path": "site"}]
+    assert [upload["path"] for upload in uploads] == ["site"]
 
 
 def test_pages_workflow_queues_its_runs_and_cancels_none() -> None:
     """One queue for the runs of main, and no waiting run is cancelled by a running one."""
     workflow = yaml.safe_load((ROOT / ".github/workflows/pages.yml").read_text(encoding="utf-8"))
     assert workflow["concurrency"] == {"group": "pages", "cancel-in-progress": False}
+
+
+def test_pages_workflow_builds_what_main_holds_now() -> None:
+    """A repeated older run builds the current pages, not those of its own commit."""
+    workflow = yaml.safe_load((ROOT / ".github/workflows/pages.yml").read_text(encoding="utf-8"))
+    checkouts = [
+        step["with"]["ref"]
+        for job in workflow["jobs"].values()
+        for step in job["steps"]
+        if step.get("uses", "").startswith("actions/checkout@")
+    ]
+    assert checkouts == ["main"]
+
+
+def test_pages_workflow_publishes_only_the_site_of_its_own_attempt() -> None:
+    """A repeat of the failed jobs alone finds no site instead of publishing an older one."""
+    workflow = yaml.safe_load((ROOT / ".github/workflows/pages.yml").read_text(encoding="utf-8"))
+    name = "github-pages-${{ github.run_attempt }}"
+    upload = workflow["jobs"]["build"]["steps"][-1]
+    assert upload["uses"].startswith("actions/upload-pages-artifact@")
+    assert upload["with"]["name"] == name
+    (publish,) = workflow["jobs"]["deploy"]["steps"]
+    assert publish["uses"].startswith("actions/deploy-pages@")
+    assert publish["with"] == {"artifact_name": name}
 
 
 def test_pages_workflow_gives_each_job_only_its_own_rights() -> None:
@@ -720,6 +788,7 @@ OUTSIDE_CSS = {
     "import-layer": '@import "https://x.example/a.css" layer(a);',
     "escaped-letter": "p{background:url(\\68 ttps://x.example/a)}",
     "escaped-slash": "p{background:url(\\2f\\2fx.example/a)}",
+    "escaped-line-end-in-scheme": "p{background:url('ht\\a tps://x.example/a')}",
     "escaped-function": "p{background:u\\72l(https://x.example/a)}",
     "comment-in-string": 'p{content:"/*"}q{background:url(https://x.example/a)}r{content:"*/"}',
     "string-in-comment": "/* ' */p{background:url(https://x.example/a)}/* ' */",

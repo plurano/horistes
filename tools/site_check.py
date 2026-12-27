@@ -33,7 +33,7 @@ import sys
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import override
-from urllib.parse import unquote, urlsplit
+from urllib.parse import SplitResult, unquote, urlsplit
 
 # The path the site is served under; a link that starts with it stays inside the site.
 SITE_PREFIX = "/horistes/"
@@ -88,8 +88,24 @@ CSS_TOKEN = re.compile(
     rf"|{CSS_DOUBLE % ''}|{CSS_SINGLE % ''}|\\.|url\(\s*[^\"'\s)](?:[^)\\]|\\.)*(?:\)|\Z)",
     re.DOTALL | re.IGNORECASE,
 )
-CSS_URL = re.compile(r"""url\(\s*(?:'([^']*)'|"([^"]*)"|([^()'"\s]+))\s*\)""", re.IGNORECASE)
-CSS_IMPORT = re.compile(r"""@import\s+(?:'([^']+)'|"([^"]+)")""", re.IGNORECASE)
+# What active_css() leaves escaped, because plain it would end an address or start a new one.
+CSS_MARKS = frozenset("\"'()\\@ \t\n\r\f")
+CSS_LEFT = r"\\(?:[acd] |.)"
+CSS_IN_DOUBLE = rf'"((?:[^"\\]|{CSS_LEFT})*)"'
+CSS_IN_SINGLE = rf"'((?:[^'\\]|{CSS_LEFT})*)'"
+CSS_URL = re.compile(
+    rf"url\(\s*(?:{CSS_IN_SINGLE}|{CSS_IN_DOUBLE}|((?:[^()'\"\s\\]|{CSS_LEFT})+))\s*\)",
+    re.IGNORECASE | re.DOTALL,
+)
+CSS_IMPORT = re.compile(
+    rf"@import\s+(?:{CSS_IN_SINGLE}|{CSS_IN_DOUBLE})", re.IGNORECASE | re.DOTALL
+)
+# One address of a srcset: a comma inside it belongs to it, one at its end closes the entry,
+# and what else follows up to the next comma outside brackets is its size.
+SET_SPACE = r" \t\n\r\f"
+SET_ENTRY = re.compile(
+    rf"[{SET_SPACE},]*+([^{SET_SPACE}]*+)(?:(?<=,)|[^,(]*+(?:\([^)]*+\)?+[^,(]*+)*+)"
+)
 
 
 def _plain(text: str) -> str:
@@ -105,19 +121,28 @@ def _unescaped(match: re.Match[str]) -> str:
     return chr(code) if 0 < code <= sys.maxunicode else "\ufffd"
 
 
-def active_css(css_text: str) -> str:
-    """Return CSS without comments and embedded pictures, with every escape resolved.
+def _settled(match: re.Match[str]) -> str:
+    """Resolve one CSS escape, but keep a character escaped that would change what is read."""
+    char = _unescaped(match)
+    if char not in CSS_MARKS:
+        return char
+    return f"\\{ord(char):x} " if char in "\n\r\f" else f"\\{char}"
 
-    A picture in a data: address may name hosts, but a browser loads nothing for it.
+
+def active_css(css_text: str) -> str:
+    """Return CSS without comments and embedded pictures, with the escapes of names resolved.
+
+    A picture in a data: address may name hosts, but a browser loads nothing for it. An
+    escaped quote, bracket or space stays escaped: it is part of an address and ends none.
     """
     kept = CSS_TOKEN.sub(lambda match: " " if match["drop"] else match[0], css_text)
-    return CSS_ESCAPE.sub(_unescaped, kept)
+    return CSS_ESCAPE.sub(_settled, kept)
 
 
 def css_urls(css_text: str) -> list[str]:
     """Extract every url(...) and @import target from CSS that active_css() returned."""
     return [
-        target
+        CSS_ESCAPE.sub(_unescaped, target)
         for pattern in (CSS_URL, CSS_IMPORT)
         for match in pattern.finditer(css_text)
         for target in match.groups()
@@ -127,8 +152,26 @@ def css_urls(css_text: str) -> list[str]:
 
 def css_outside(css_text: str) -> list[str]:
     """Return each place where active CSS names another host, in any function or string."""
-    text = _plain(css_text)
+    text = _plain(CSS_ESCAPE.sub(_unescaped, css_text))
     return [text[match.start() : match.end() + 60] for match in OUTSIDE.finditer(text)]
+
+
+def srcset_urls(value: str) -> list[str]:
+    """Return the addresses of a srcset, split where a browser splits them."""
+    return [url for match in SET_ENTRY.finditer(value) if (url := match[1].rstrip(","))]
+
+
+def own_address(target: str) -> SplitResult | None:
+    """Return a target that stays on the site split into its parts, or None for any other.
+
+    The site is served over https, so a browser reads "https:page/" like "page/". The same
+    form with another scheme names a host.
+    """
+    url = urlsplit(_plain(target))
+    if url.scheme == "https" and not url.netloc:
+        rest = _plain(target).split(":", 1)[1]
+        return None if rest.startswith("//") else urlsplit(rest)
+    return None if url.scheme or url.netloc else url
 
 
 class PageParser(HTMLParser):
@@ -166,7 +209,7 @@ class PageParser(HTMLParser):
             self.styles.append(active_css(value))
             return
         if key in SET_ATTRIBUTES:
-            parts = [item.split()[0] for item in value.split(",") if item.strip()]
+            parts = srcset_urls(value)
         else:
             parts = [value.strip()] if key in URL_ATTRIBUTES else []
         self.urls.extend((f"{tag}[{key}]", part) for part in parts)
@@ -293,8 +336,8 @@ def dead_local_links(site_dir: Path) -> list[str]:
     dead: list[str] = []
     for path, page in pages.items():
         for _, target in page.urls:
-            url = urlsplit(target)
-            if url.scheme or url.netloc:
+            url = own_address(target)
+            if url is None:
                 continue
             found = local_file(site_dir, path, url.path)
             anchor = unquote(url.fragment)
@@ -310,8 +353,8 @@ def missing_css_files(site_dir: Path) -> list[str]:
     missing: list[str] = []
     for path, css in styles:
         for target in css_urls(css):
-            url = urlsplit(target)
-            if url.scheme or url.netloc:
+            url = own_address(target)
+            if url is None:
                 continue
             if local_file(site_dir, path, url.path) is None:
                 missing.append(f"{path.relative_to(site_dir)}: {target}")
