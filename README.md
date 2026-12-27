@@ -13,7 +13,7 @@ only `contents: read` and no secrets. A check rooted at `.` covers the whole
 repository.
 
 1. Choose a [caller template](templates/callers) and prepare its [context file](docs/adoption.md#caller-templates).
-2. Pin `plurano/horistes` to a full commit on `main` until the [first release](#status).
+2. Pin `plurano/horistes` to the full commit of a [release](https://github.com/plurano/horistes/releases). If none is listed, pin a full commit on `main`.
 3. Run `make tools` in the Horistes checkout, then render the caller. Save the output in the consumer’s `.github/workflows/` directory.
 
 ```sh
@@ -22,6 +22,8 @@ repository.
 
 Run the new check alongside the existing one. [Compare their verdicts](docs/adoption.md#switching-a-consumer)
 on a passing change and a planted failure before retiring the old job.
+
+To move a caller to a newer version, follow [Upgrading a pinned caller](docs/adoption.md#upgrading-a-pinned-caller).
 
 ## Workflows
 
@@ -33,7 +35,7 @@ secret scanning, dependency scans, releases and the merge train.
 
 | File | Purpose | Inputs | Check | Hosts beyond the forge |
 | :--- | :--- | :--- | :--- | :--- |
-| `.github/workflows/licence.yml` | every file carries its licence information (`reuse lint`) | `runner` (Linux label, default `ubuntu-26.04`, the newest working image; the lint step is a container action and fails on a non-Linux runner); `root` (directory checked as the project root, default `.`) | `<calling job> / REUSE lint`; with another `root`, `<calling job> / REUSE lint (<root>)` ([ADR-0027](docs/adr/0027-a-narrowed-licence-run-is-named-for-its-folder.md)) | `docker.io` until 2026-12-31 ([ADR-0005](docs/adr/0005-host-exception-with-an-end.md)); the image is named by digest ([ADR-0008](docs/adr/0008-licence-tool-image-by-digest.md)) |
+| `.github/workflows/licence.yml` | every file carries its licence information (`reuse lint`) | `runner` (Linux label, default `ubuntu-26.04`, the newest working image; the lint step is a container action and fails on a non-Linux runner); `root` (directory checked as the project root, default `.`) | `<calling job> / REUSE lint`; with another `root`, `<calling job> / REUSE lint (<root>)` ([ADR-0027](docs/adr/0027-a-narrowed-licence-run-is-named-for-its-folder.md)) | `docker.io` until 2027-01-31 ([ADR-0005](docs/adr/0005-host-exception-with-an-end.md)); the image is named by digest ([ADR-0008](docs/adr/0008-licence-tool-image-by-digest.md)) |
 | `.github/workflows/secret-scan.yml` | scan of the caller's full history with Gitleaks on fingerprint-scoped exceptions that expire (`.gitleaksignore`), self-tested on planted keys first ([ADR-0055](docs/adr/0055-a-shared-secret-scan-keeps-dated-exceptions.md)) | `runner` (label, default `ubuntu-26.04`, the newest working image) | `<calling job> / Secret scan` | none |
 | `.github/workflows/osv-scan.yml` | offline scan of pinned Python requirements only. Other lock formats are outside the scan ([ADR-0118](docs/adr/0118-a-shared-osv-scan-reads-lock-files-offline-with-dated-exceptions.md)) | `lockfiles` (required JSON array of paths, with `requirements.txt:` as the only parser prefix), `config` (default `osv-scanner.toml`), `outside_hosts` (boolean, default false, which fails the run), `runner` (Linux amd64 label, default `ubuntu-26.04`) | `<calling job> / OSV scan` | with `outside_hosts`, `osv-vulnerabilities.storage.googleapis.com` |
 | `.github/workflows/sign-off.yml` | checks each pull-request commit for tool credit and matches sign-offs to the author's name and email. Bot and clean merge exemptions apply only to sign-offs ([ADR-0095](docs/adr/0095-pull-requests-check-the-full-sign-off-ident.md), [ADR-0129](docs/adr/0129-the-pull-request-range-judges-credit.md)) | `runner` (label, default `ubuntu-26.04`) | `<calling job> / Sign-off` | none |
@@ -98,9 +100,12 @@ when a central service manages the repository settings.
 
 ## Status
 
-Until the first release, consumers pin a full commit from the public default
-branch. [ADR-0069](docs/adr/0069-the-first-release-is-0-1-0-from-release-please.md)
-describes the release process for [0.1.0](https://github.com/plurano/horistes/milestone/1).
+Horistes is below version 1.0, so a minor version can break a caller. The
+[notes for 0.1.0](docs/releases/0.1.0.md) describe the first version and its
+known gaps. The [releases page](https://github.com/plurano/horistes/releases)
+lists what is published.
+[ADR-0069](docs/adr/0069-the-first-release-is-0-1-0-from-release-please.md)
+describes the release process.
 
 ## Name
 

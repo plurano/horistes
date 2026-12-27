@@ -48,7 +48,7 @@ and keys read. Neither target is part of `make verify-all`, which asks no
 host.
 
 For this repository the check runs by itself: `.github/workflows/pins.yml`
-starts it on every pull request, once a week, and by hand
+starts it on every pull request, for a merge queue, once a week, and by hand
 ([ADR-0017](adr/0017-pin-check-as-its-own-job-outside-the-gate.md),
 [ADR-0047](adr/0047-the-pin-check-is-required-on-every-pull-request.md)).
 It is a required check of `main`. The summary of each run names the forge requests the

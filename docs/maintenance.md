@@ -50,7 +50,10 @@ hashes.
   It applies the same credit rules as the hook and gate to every commit the
   pull request adds ([ADR-0129](adr/0129-the-pull-request-range-judges-credit.md)).
 - The tests read the message of every commit between the base of the change
-  and `HEAD` (`tests/test_commit_messages.py`), on every run of the gate. A
+  and `HEAD` (`tests/test_commit_messages.py`), on every run of the gate except
+  a merge queue or push run, whose commits the `Sign-off` check has judged on the
+  pull request
+  ([ADR-0107](adr/0107-public-organisation-repositories-land-through-the-merge-queue.md)). A
   message fails without a `Signed-off-by` trailer, and when it credits
   a tool or a model: a trailer whose key is not `Signed-off-by` or `Migration`,
   a co-author line, or a line that opens with "generated with". The engine's
@@ -59,9 +62,9 @@ hashes.
   when it is written (`make check-message`, `tools/commit_message.py`), and the
   squash helper runs that hook on the squash message before it sends it
   ([ADR-0072](adr/0072-the-commit-msg-hook-judges-each-message.md),
-  [ADR-0074](adr/0074-the-commit-message-judge-runs-on-the-host-python.md)). A
-  squash message written on the forge by hand is read only afterwards, on the
-  run of `main`.
+  [ADR-0074](adr/0074-the-commit-message-judge-runs-on-the-host-python.md)). No
+  test reads a squash message when it lands, neither one the forge writes for
+  the queue nor one written there by hand.
 - No tracked file holds the address this repository had under its working name
   (`tests/test_name.py`): the forge does not redirect a call to it. Two
   accepted records keep it and are named in the test

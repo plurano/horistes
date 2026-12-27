@@ -21,7 +21,7 @@ exceptions:
     expires: "2027-04-03"
   - rule: MD013
     path: CLAUDE.md
-    issue: cordanaLLM/praetor#1878
+    issue: tekmora/praetor#1878
     category: D
     entered: "2026-12-04"
     expires: "2027-04-03"
@@ -32,7 +32,7 @@ exceptions:
       produces a compliant file.
   - rule: MD025
     path: CLAUDE.md
-    issue: cordanaLLM/praetor#1878
+    issue: tekmora/praetor#1878
     category: D
     entered: "2026-12-04"
     expires: "2027-04-03"
@@ -43,7 +43,7 @@ exceptions:
       produces a compliant file.
   - rule: MD013
     path: .codex/rules.md
-    issue: cordanaLLM/praetor#1878
+    issue: tekmora/praetor#1878
     category: D
     entered: "2026-12-04"
     expires: "2027-04-03"
@@ -54,7 +54,7 @@ exceptions:
       produces a compliant file.
   - rule: MD025
     path: .codex/rules.md
-    issue: cordanaLLM/praetor#1878
+    issue: tekmora/praetor#1878
     category: D
     entered: "2026-12-04"
     expires: "2027-04-03"
@@ -65,7 +65,7 @@ exceptions:
       produces a compliant file.
   - rule: MD013
     path: .gemini/GEMINI.md
-    issue: cordanaLLM/praetor#1878
+    issue: tekmora/praetor#1878
     category: D
     entered: "2026-12-04"
     expires: "2027-04-03"
@@ -76,7 +76,7 @@ exceptions:
       produces a compliant file.
   - rule: MD025
     path: .gemini/GEMINI.md
-    issue: cordanaLLM/praetor#1878
+    issue: tekmora/praetor#1878
     category: D
     entered: "2026-12-04"
     expires: "2027-04-03"
@@ -87,7 +87,7 @@ exceptions:
       produces a compliant file.
   - rule: MD013
     path: AGENTS.md
-    issue: cordanaLLM/praetor#1878
+    issue: tekmora/praetor#1878
     category: D
     entered: "2026-12-04"
     expires: "2027-04-03"
@@ -98,7 +98,7 @@ exceptions:
       produces a compliant file.
   - rule: MD025
     path: AGENTS.md
-    issue: cordanaLLM/praetor#1878
+    issue: tekmora/praetor#1878
     category: D
     entered: "2026-12-04"
     expires: "2027-04-03"
@@ -109,7 +109,7 @@ exceptions:
       produces a compliant file.
   - rule: MD013
     path: AGENTS.readonly.md
-    issue: cordanaLLM/praetor#1878
+    issue: tekmora/praetor#1878
     category: D
     entered: "2026-12-04"
     expires: "2027-04-03"
@@ -120,7 +120,7 @@ exceptions:
       produces a compliant file.
   - rule: MD025
     path: AGENTS.readonly.md
-    issue: cordanaLLM/praetor#1878
+    issue: tekmora/praetor#1878
     category: D
     entered: "2026-12-04"
     expires: "2027-04-03"
@@ -131,7 +131,7 @@ exceptions:
       produces a compliant file.
   - rule: BLE001
     path: .config/lefthook/scripts/checkpoint.py
-    issue: cordanaLLM/praetor#1878
+    issue: tekmora/praetor#1878
     category: D
     entered: "2026-12-04"
     expires: "2027-04-03"

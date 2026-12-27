@@ -44,7 +44,10 @@ goes on:
 ## Consequences
 
 The note on the pull request names the reason, also when the same sweep then
-lands or updates it. A forge that lists artifact downloads on an origin other
-than its API gets its lists refused. The
-[train tests](../../tests/test_merge_train.py) cover each case and check that
-the next repository is still processed.
+lands or updates it. A download refusal names the artifact id and no address: a
+storage address is signed, and a long address would push the reason out of the
+note.
+
+A forge that lists artifact downloads on an origin other than its API gets its
+lists refused. The [train tests](../../tests/test_merge_train.py) cover each
+case and check that the next repository is still processed.

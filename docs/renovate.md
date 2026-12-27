@@ -16,8 +16,10 @@ from `renovate.json` and the preset it extends, `default.json`
 [ADR-0036](adr/0036-the-update-bot-moves-pinned-release-tools-and-checksums.md)).
 A proposal waits three days after the release, with exceptions for known
 vulnerability fixes, own releases and container image digest updates; forks of
-outside projects keep three days. It is never merged by the bot and has to pass
-the gate like any other pull request.
+outside projects keep three days. The bot merges minor and patch
+updates, and pins and digests of own releases, once the waiting time is over
+and every check is green
+([ADR-0140](adr/0140-the-bot-merges-non-major-updates-after-their-age.md)).
 
 | Read by the bot | Where | How it finds the release |
 | :--- | :--- | :--- |
@@ -25,12 +27,16 @@ the gate like any other pull request.
 | tools of the gate | `requirements/tools.txt` | the compile command in the header of the file, which it reruns |
 | the licence tool's image | `.github/workflows/licence.yml` | the comment `# release X.Y.Z` on the line above `uses:` and the digest in it |
 | actionlint and gitleaks | `.github/workflows/ci.yml` and `Makefile` | the release tag in `*_VERSION`, and the checksum from the release's checksum file into `*_SHA256` |
+| the Praetor engine | `.github/workflows/ci.yml` | the newest commit of the engine's `main` branch into `PRAETOR_REF` |
 | OSV-Scanner | `.github/workflows/osv-scan.yml` | the release tag in `OSV_SCANNER_VERSION` and the amd64 binary's checksum in `OSV_SCANNER_SHA256` |
 
 Not read: the files the Praetor engine writes (`.devcontainer/` among them)
 and the machine of a job.
 
 `make requirements` recompiles the tool pins by hand with the same command.
+An OSV-Scanner update fails `tests/test_osv_claims.py` until the upstream files
+that `tools/osv_*.py` cites are read again
+([ADR-0136](adr/0136-a-scanner-update-waits-for-the-cited-facts.md)).
 Keep the header and the comment above the image line: `tests/test_update_bot.py`
 fails when the bot could no longer read one of them.
 `.github/workflows/image-age.yml` bounds the licence tool's image age weekly
@@ -47,12 +53,16 @@ and reports to the forge's code scanning ([ADR-0043](adr/0043-codeql-reports-to-
 | :--- | :--- |
 | base | `config:recommended` |
 | commits of the bot | carry the sign-off line (`:gitSignOff`) |
-| waiting time after a release | three days; none for a fix of a known vulnerability, own releases, the Praetor engine pin or container image digest updates; forks of outside projects keep three days |
-| update batching | non-major updates (including pin updates) share one batch per manager and are proposed at any time; a repository rule that names its own group keeps its own branch; a rule with a templated group name such as `{{manager}} tooling` sets its own `groupSlug`. A major update and an own release stay their own proposals; a vulnerability fix stays its own proposal (`batch_problems`, `schedule_problems`, `consumer_group_problems`, `templated_group_slug_problems`, `test_planted_batch_f_vulnerability_group_is_refused`, and `test_a_vulnerability_fix_skips_the_waiting_time` in `tests/test_update_bot.py`; [ADR-0099](adr/0099-non-major-updates-wait-for-a-weekly-batch-per-manager.md), [ADR-0127](adr/0127-non-major-batches-carry-no-schedule.md)). |
-| merge by the bot | never |
+| waiting time after a release | three days; none for a fix of a known vulnerability, own releases ([except where pnpm or Yarn holds them](#own-npm-packages-with-pnpm-or-yarn)), the Praetor engine pin or container image digest updates; forks of outside projects keep three days |
+| lock file maintenance | Renovate passes the three-day cutoff to supported package managers. It clears the wait only when the manager enforces the cutoff. |
+| update batching | non-major updates share one batch per manager and are proposed at any time; pin and digest updates have a batch of their own per manager, and so do digests of outside container images; a repository rule that names its own group keeps its own branch; a rule with a templated group name such as `{{manager}} tooling` sets its own `groupSlug`. A major update and an own release stay their own proposals; a vulnerability fix stays its own proposal (`batch_problems`, `schedule_problems`, `consumer_group_problems`, `templated_group_slug_problems`, `test_planted_batch_f_vulnerability_group_is_refused`, and `test_a_vulnerability_fix_skips_the_waiting_time` in `tests/test_update_bot.py`; [ADR-0099](adr/0099-non-major-updates-wait-for-a-weekly-batch-per-manager.md), [ADR-0127](adr/0127-non-major-batches-carry-no-schedule.md)). |
+| merge by the bot | minor and patch updates, and pin and digest updates of own releases, once no check or status on the branch is pending or failed. Major updates, lock file refreshes, the Praetor engine pin, and all other pin and digest updates stay proposals; most of the latter carry no release date, so their waiting time never counts as over. The same holds for a version update without a known release date, such as an outside image on GHCR or Quay (`merge_problems` in `tests/test_update_bot.py`; [ADR-0140](adr/0140-the-bot-merges-non-major-updates-after-their-age.md)). |
 | after a Go module update | `go mod tidy` (`gomodTidy`) |
 | pull request body | Shared preset: `prHeader` adds a neutral description and checklist that names no command (`neutral_header_problems` in `tests/test_update_bot.py`; [ADR-0121](adr/0121-the-shared-update-header-names-no-command.md)). This repository sets its own `prHeader` in `renovate.json` so the header matches `.github/pull_request_template.md` (`pr_header_problems`). Every box stays unticked; every heading carries text beyond blanks and HTML comments. |
+| Praetor engine pin | `PRAETOR_REF` or `PRAETOR_COMMIT` in `.github/workflows/` follows the engine's `main` branch as its own proposal, which the bot does not merge ([below](#the-praetor-engine-pin)) |
+| other engine packages, and `.devcontainer/devcontainer.json` and `.devcontainer/Dockerfile.praetor` | not proposed; the engine ships them |
 | the machine a job runs on | not proposed |
+| images under a registry name reserved for examples, such as `registry.example.com` | not looked up |
 
 Own releases skip the waiting time; forks of outside projects keep three days
 ([ADR-0054](adr/0054-own-releases-skip-the-waiting-time.md)). The Praetor
@@ -67,9 +77,17 @@ package rule keeps fork image digests at three days
 Version updates of outside images on GHCR, Quay, ECR, or other registries
 other than Docker Hub carry no release timestamp in Renovate; they stay pending
 under the default `timestamp-required` behaviour until a person requests them
-on the Dependency Dashboard ([ADR-0117](adr/0117-undated-images-outside-docker-hub-keep-the-waiting-time.md)).
+on the Dependency Dashboard. The request opens the pull request, but its waiting
+time never counts as over, so the bot does not merge it
+([ADR-0117](adr/0117-undated-images-outside-docker-hub-keep-the-waiting-time.md)).
 Fork image digests still keep three days through the last package rule.
 The digest rule adds a `prBodyNotes` explanation to the proposal.
+
+The weekly refresh of this repository's own lock file skips Renovate's waiting
+time, because its `uv` command already leaves out releases younger than three
+days. A test fails when the command loses that cutoff or shortens it
+([ADR-0139](adr/0139-the-lock-refresh-waits-by-its-own-command.md)). The rule is
+in `renovate.json`, not in the shared preset.
 
 #### Vulnerability fixes
 
@@ -96,6 +114,105 @@ first.
 After a Go module update Renovate runs `go mod tidy` (`postUpdateOptions`,
 [ADR-0051](adr/0051-a-go-module-update-is-tidied.md)), so the proposal
 carries every module hash the build needs.
+
+#### Own npm packages with pnpm or Yarn
+
+With `minimumReleaseAgePackageManagerSync`, Renovate passes the three-day age to
+pnpm. From version 11.1.3 on, pnpm also checks every package that
+`pnpm-lock.yaml` already holds. An own release merged before it
+was three days old is still too young when the next update runs, so that update
+fails with
+`ERR_PNPM_MINIMUM_RELEASE_AGE_VIOLATION` until the release is three days old.
+
+pnpm 11 also has an age of its own, one day by default. The preset cannot turn it
+off, so an own release can wait that day before Renovate proposes it.
+
+A repository that locks own packages lists them by scope in
+`pnpm-workspace.yaml`, which lifts both. Scope patterns need pnpm 10.17 or later:
+
+```yaml
+minimumReleaseAgeExclude:
+  - '@plurano/*'
+```
+
+Use the scopes that the repository installs. Every other package keeps the
+three-day age. A fix of a known vulnerability that was merged early can fail the
+next update in the same way. Add that one version to the list, such as
+`semver@7.7.3`, and remove it after three days.
+
+Yarn 4.15 and later also have an age of one day by default, and Renovate applies
+it when it looks up updates. An own release therefore waits that day in a Yarn
+repository too. To lift it, list the scopes under `npmPreapprovedPackages` in
+`.yarnrc.yml`. The price is that Renovate then waits for release dates again when
+it refreshes the whole `yarn.lock`, so that refresh can stay pending.
+
+An age that a repository sets in its own package manager also counts: Renovate
+takes the larger value.
+
+Renovate describes the check in
+[Minimum Release Age](https://docs.renovatebot.com/key-concepts/minimum-release-age/#pnpm)
+and for [Yarn](https://docs.renovatebot.com/key-concepts/minimum-release-age/#yarn),
+pnpm the list in
+[minimumReleaseAgeExclude](https://pnpm.io/settings/dependency-resolution#minimumreleaseageexclude)
+and the check of locked packages in its
+[11.1.3 release notes](https://github.com/pnpm/pnpm/releases/tag/v11.1.3).
+
+#### Stop a merge by the bot
+
+Before a merge the bot looks at the checks of its pull request, not at the hold
+labels of the merge train. A label such as `do-not-merge` holds the train, but
+not the bot.
+
+- To stop one update, turn its pull request into a draft or give it the label
+  `stop-updating`. With that label the bot leaves the pull request alone, unless
+  you tick its rebase box or select that update on the Dependency Dashboard
+  ([stopUpdatingLabel](https://docs.renovatebot.com/configuration-options/#stopupdatinglabel)).
+- To make the bot wait for an approval or another status, require that status in
+  the branch rules of the repository. The `required_status` input of the merge
+  train binds only the train.
+- To leave all merges to the train or a person, set `automerge` to `false` in a
+  last package rule of your `renovate.json` (for a single package see
+  [Merges by the bot](#merges-by-the-bot)):
+
+```json
+{
+  "packageRules": [{ "matchPackageNames": ["*"], "automerge": false }]
+}
+```
+
+#### The Praetor engine pin
+
+A workflow that pins the Praetor engine by commit needs no manager of its own
+([ADR-0142](adr/0142-the-preset-reads-the-engine-pin.md)). The preset reads
+these two forms, with or without quotes and with a comment behind them:
+
+```yaml
+env:
+  PRAETOR_REF: "0123456789abcdef0123456789abcdef01234567"
+  PRAETOR_COMMIT: 0123456789abcdef0123456789abcdef01234567
+```
+
+`PRAETOR_COMMIT` needs all 40 hex digits, `PRAETOR_REF` 7 to 40. Letters in
+`PRAETOR_COMMIT` must be lowercase: the bot does not read one with uppercase
+letters.
+
+The bot does not merge this update. Run the engine's adoption with the new
+commit before you merge it: the pin alone does not renew the files the engine
+writes, and green checks do not always show the difference.
+
+- Remove a manager of your own that reads the same line. Under another name it
+  leads to a second proposal for that line.
+- If your repository restricts `enabledManagers`, include `custom.regex`.
+- If you maintain `.devcontainer/devcontainer.json` yourself, turn its
+  proposals on again in your `renovate.json`:
+
+```json
+{
+  "packageRules": [
+    { "matchFileNames": [".devcontainer/devcontainer.json"], "enabled": true }
+  ]
+}
+```
 
 #### Archive pins
 
@@ -137,6 +254,17 @@ If you set `enabledManagers`, include `custom.regex`. Renovate appends your
 `customManagers` to the preset's list, so remove any local manager that
 reads the same line. Keep managers for other formats, such as the
 `v`-prefixed tags in this repository's workflows.
+
+#### Merges by the bot
+
+Keep `platformAutomerge` at the preset's `false`. With `true` the forge merges
+as soon as the required checks pass, and the waiting time is not one of them:
+an update that a person requests on the dashboard before its three days are over
+can then merge at that moment.
+
+To keep an update as a proposal, set `"automerge": false` in a package rule of
+your own. Renovate merges a batch only when every update in it may merge, so
+give that rule its own `groupName` as well.
 
 #### Extending the preset
 

@@ -5,7 +5,7 @@ SPDX-License-Identifier: EUPL-1.2
 
 # ADR-0019: Updates are proposed by Renovate from a configuration in this repository
 
-- **Status**: Accepted
+- **Status**: Accepted. Superseded in part by [ADR-0140](0140-the-bot-merges-non-major-updates-after-their-age.md) for merges by the bot.
 - **Date**: 2026-10-11
 - **Authors**: Lusoris
 

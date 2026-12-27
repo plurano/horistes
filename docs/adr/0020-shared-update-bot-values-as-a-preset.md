@@ -5,7 +5,7 @@ SPDX-License-Identifier: EUPL-1.2
 
 # ADR-0020: The update bot's shared values are a preset file here, and this repository extends it
 
-- **Status**: Accepted
+- **Status**: Accepted. Superseded in part by [ADR-0140](0140-the-bot-merges-non-major-updates-after-their-age.md) for merges by the bot.
 - **Date**: 2026-10-12
 - **Authors**: Lusoris
 
