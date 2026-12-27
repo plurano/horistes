@@ -92,11 +92,17 @@ make no runtime requests to outside font, script, image or style hosts.
   script, or what a worker script of the site itself asks for. The search
   refuses the markup forms of these when they are written in the usual way.
 - [`.github/workflows/pages.yml`](../../.github/workflows/pages.yml) builds and
-  deploys the site to GitHub Pages on pushes to `main` (without a path filter)
-  and on `workflow_dispatch`, without `pull_request` triggers or
-  `actions/configure-pages`. Each branch has its own queue, so a build started
-  by hand on another branch cannot replace a waiting run of `main`. Its outside actions and PyPI tool hosts are
-  declared in [`hosts.toml`](../../hosts.toml).
+  deploys the site to GitHub Pages on pushes to `main` only, without a path
+  filter, a `pull_request` trigger or `actions/configure-pages`. It has no start
+  by hand: the forge ignores case when it compares a branch name in an
+  expression or the name of a queue, so a branch `Main` would pass a condition
+  on `main` and share its queue. To publish again, re-run the newest run of
+  `main`. As a second barrier, the `github-pages` environment accepts
+  deployments from `main` only; that is a setting of the repository. Outside
+  actions and PyPI tool hosts are declared in [`hosts.toml`](../../hosts.toml).
+- The wrapper builds only into a new or empty folder, because MkDocs empties the
+  output folder first. It takes at most 4096 source files, and the check accepts
+  up to 8192 files of a finished site.
 
 ### Alternatives
 

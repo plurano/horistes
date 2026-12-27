@@ -52,7 +52,7 @@ done
 symlink=$(find "$root/docs" -type l -print -quit)
 [[ -z "$symlink" ]] || die "symlink input refused: $symlink"
 doc_count=$(find "$root/docs" -type f -print | wc -l | tr -d ' ')
-((doc_count >= 1 && doc_count <= 8192)) || die 'documentation count must be in 1..8192'
+((doc_count >= 1 && doc_count <= 4096)) || die 'documentation count must be in 1..4096'
 venv=${venv:-$root/.venv}
 [[ "$venv" = /* ]] || venv="$PWD/$venv"
 [[ -x "$venv/bin/mkdocs" ]] || die "missing $venv/bin/mkdocs; run make tools"
@@ -74,6 +74,11 @@ plain_path "$site_dir"
 if [[ -d "$site_dir" ]]; then
 	symlink=$(find "$site_dir" -type l -print -quit)
 	[[ -z "$symlink" ]] || die "symlink output refused: $symlink"
+	# MkDocs empties the output folder before it builds, whatever the folder holds.
+	entry=$(find "$site_dir" -mindepth 1 -print -quit)
+	[[ -z "$entry" ]] || die "output folder is not empty: $site_dir"
+elif [[ -e "$site_dir" ]]; then
+	die "output is not a folder: $site_dir"
 fi
 
 "$venv/bin/mkdocs" build --strict --config-file "$root/mkdocs.yml" --site-dir "$site_dir"

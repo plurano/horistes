@@ -47,10 +47,13 @@ def _in_docs_target(target: str, url_path: str, source: Path, docs: Path, resolv
 
 def _destination(target: str, source: Path, root: Path, docs: Path) -> str:
     """Resolve relative targets against their source, then choose docs or forge URLs."""
-    url = urlsplit(target)
-    if url.scheme or url.netloc or not url.path or url.path.startswith("/"):
-        return target
-    resolved = (source.parent / unquote(url.path)).resolve()
+    try:
+        url = urlsplit(target)
+        if url.scheme or url.netloc or not url.path or url.path.startswith("/"):
+            return target
+        resolved = (source.parent / unquote(url.path)).resolve()
+    except ValueError as err:
+        raise ValueError(f"{source}: link target cannot be read: {target}: {err}") from err
     if resolved.is_relative_to(docs):
         return _in_docs_target(target, url.path, source, docs, resolved)
     if not resolved.is_relative_to(root):

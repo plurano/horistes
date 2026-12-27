@@ -323,6 +323,13 @@ def test_planted_missing_repository_target_refused(site: MkDocsConfig, markdown:
         render(markdown, site)
 
 
+@pytest.mark.parametrize("target", ["http://[bad", "a%00b.md"])
+def test_planted_unreadable_link_names_its_page(site: MkDocsConfig, target: str) -> None:
+    """A link no parser accepts stops the build with the page and the link in the message."""
+    with pytest.raises(ValueError, match=r"index\.md: link target .*" + re.escape(target)):
+        render(f"[x]({target})\n", site)
+
+
 def test_planted_escaping_page_source_refused(site: MkDocsConfig) -> None:
     """A page src_uri that escapes docs_dir is refused before reading links."""
     with pytest.raises(ValueError, match="page source escapes docs_dir"):
@@ -334,7 +341,8 @@ def built_site(tmp_path_factory: pytest.TempPathFactory) -> Path:
     """Build the real documentation site once in strict mode and return the output directory."""
     output = tmp_path_factory.mktemp("horistes-site") / "site"
     done = subprocess.run(
-        ["bash", str(ROOT / "scripts/ci/mkdocs-build.sh"), "--site-dir", str(output)],
+        ["bash", str(ROOT / "scripts/ci/mkdocs-build.sh"), "--site-dir", str(output)]
+        + ["--venv", sys.prefix],
         cwd=ROOT,
         capture_output=True,
         text=True,
@@ -425,24 +433,15 @@ def test_planted_missing_font_detected(tmp_path: Path) -> None:
     ]
 
 
-def test_pages_workflow_publishes_only_the_default_branch() -> None:
-    """A run started by hand on another branch neither uploads nor deploys the site."""
-    workflow = yaml.safe_load((ROOT / ".github/workflows/pages.yml").read_text(encoding="utf-8"))
-    guard = "github.ref == 'refs/heads/main'"
-    uploads = [
-        step
-        for step in workflow["jobs"]["build"]["steps"]
-        if step.get("uses", "").startswith("actions/upload-pages-artifact@")
-    ]
-    assert [step.get("if") for step in uploads] == [guard]
-    assert workflow["jobs"]["deploy"].get("if") == guard
-
-
 def test_pages_workflow_starts_from_main_and_uploads_only_the_built_site() -> None:
-    """No pull request starts it, and the uploaded folder is the one the build step filled."""
+    """Only a push to main starts it, and it uploads the folder the build step filled.
+
+    A start by hand on a branch "Main" would pass a condition on main, because the forge
+    ignores case in expressions, so there is no such start.
+    """
     workflow = yaml.safe_load((ROOT / ".github/workflows/pages.yml").read_text(encoding="utf-8"))
     # YAML 1.1 reads the bare key `on` as true.
-    assert workflow[True] == {"push": {"branches": ["main"]}, "workflow_dispatch": None}
+    assert workflow[True] == {"push": {"branches": ["main"]}}
     steps = workflow["jobs"]["build"]["steps"]
     builds = [step["run"] for step in steps if "mkdocs-build.sh" in step.get("run", "")]
     assert builds == ["bash scripts/ci/mkdocs-build.sh --site-dir site"]
@@ -454,13 +453,10 @@ def test_pages_workflow_starts_from_main_and_uploads_only_the_built_site() -> No
     assert uploads == [{"path": "site"}]
 
 
-def test_pages_workflow_keeps_branch_builds_out_of_the_queue_of_main() -> None:
-    """Each branch has its own queue, and no waiting run is cancelled by a running one."""
+def test_pages_workflow_queues_its_runs_and_cancels_none() -> None:
+    """One queue for the runs of main, and no waiting run is cancelled by a running one."""
     workflow = yaml.safe_load((ROOT / ".github/workflows/pages.yml").read_text(encoding="utf-8"))
-    assert workflow["concurrency"] == {
-        "group": "pages-${{ github.ref }}",
-        "cancel-in-progress": False,
-    }
+    assert workflow["concurrency"] == {"group": "pages", "cancel-in-progress": False}
 
 
 def test_pages_workflow_gives_each_job_only_its_own_rights() -> None:
@@ -1034,6 +1030,50 @@ def test_planted_symlink_root_refused(builder: Path, tail: str) -> None:
     assert not (builder / "build-path").exists()
 
 
+@pytest.mark.parametrize("name", ["tools", "hidden", "file"])
+def test_planted_output_in_use_refused(builder: Path, name: str) -> None:
+    """MkDocs empties its output folder, so a folder with files and a plain file are refused."""
+    (builder / "hidden").mkdir()
+    (builder / "hidden/.keep").write_text("kept", encoding="utf-8")
+    (builder / "file").write_text("kept", encoding="utf-8")
+    before = {path: path.read_bytes() for path in builder.rglob("*") if path.is_file()}
+    done = build_fixture(builder, "--site-dir", str(builder / name))
+    assert done.returncode == 1
+    reason = "output is not a folder" if name == "file" else "output folder is not empty"
+    assert f"{reason}: {builder / name}" in done.stderr
+    assert {path: path.read_bytes() for path in builder.rglob("*") if path.is_file()} == before
+
+
+def test_wrapper_accepts_an_empty_output_folder(builder: Path) -> None:
+    """A folder the caller made for the site is fine as long as it holds nothing."""
+    (builder / "site").mkdir()
+    done = build_fixture(builder, "--site-dir", str(builder / "site"))
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (builder / "site/index.html").is_file()
+
+
+def test_site_limit_leaves_room_above_the_source_limit() -> None:
+    """The largest set of sources the wrapper takes must fit the check of the finished site."""
+    script = (ROOT / "scripts/ci/mkdocs-build.sh").read_text(encoding="utf-8")
+    limits = [int(number) for number in re.findall(r"doc_count <= (\d+)", script)]
+    assert len(limits) == 1
+    assert 2 * limits[0] <= site_check.MAX_SITE_FILES
+
+
+def test_site_limit_counts_files_and_not_folders(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Each page has a folder of its own, which must not use up the limit."""
+    monkeypatch.setattr(site_check, "MAX_SITE_FILES", 2)
+    for name in ("a", "b"):
+        (tmp_path / name).mkdir()
+        (tmp_path / name / "index.html").touch()
+    assert site_check.unknown_files(tmp_path) == []
+    (tmp_path / "c.html").touch()
+    with pytest.raises(ValueError, match="expected 1 to 2"):
+        site_check.unknown_files(tmp_path)
+
+
 def test_planted_nested_symlink_output_refused(builder: Path) -> None:
     """A pre-existing output tree may not contain symlinks either."""
     output = builder / "output"
@@ -1044,7 +1084,7 @@ def test_planted_nested_symlink_output_refused(builder: Path) -> None:
     assert "symlink output refused" in done.stderr
 
 
-@pytest.mark.parametrize("count", [0, 8192, 8193])
+@pytest.mark.parametrize("count", [0, 4096, 4097])
 @pytest.mark.parametrize("suffix", ["md", "svg"])
 def test_document_count_boundaries(builder: Path, count: int, suffix: str) -> None:
     """Count all inputs, including mixed Markdown and assets, at both size boundaries."""
@@ -1056,12 +1096,12 @@ def test_document_count_boundaries(builder: Path, count: int, suffix: str) -> No
     for index in range(1, count):
         (builder / f"docs/adr/{index}.{suffix}").write_text("# Fixture\n", encoding="utf-8")
     done = build_fixture(builder)
-    assert (done.returncode == 0) == (count == 8192), done.stdout + done.stderr
-    if count != 8192:
+    assert (done.returncode == 0) == (count == 4096), done.stdout + done.stderr
+    if count != 4096:
         if count == 0:
             assert "missing input" in done.stderr or "documentation count" in done.stderr
         else:
-            assert "documentation count must be in 1..8192" in done.stderr
+            assert "documentation count must be in 1..4096" in done.stderr
         assert not (builder / "build-path").exists()
 
 

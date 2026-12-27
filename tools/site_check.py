@@ -64,7 +64,9 @@ SITE_SUFFIXES = frozenset(
 # The theme script asks the forge API for star counts wherever it finds this mark.
 FORGE_FACTS_MARK = 'data-md-component="source"'
 MAX_SHOWN = 50
-MAX_SITE_FILES = 4096
+# The build wrapper takes at most 4096 source files, and each gives one file of the site at
+# most. The rest is room for the files of the theme and the pages MkDocs adds.
+MAX_SITE_FILES = 8192
 # An address that names a host, after _plain() took out what a browser ignores.
 OUTSIDE = re.compile(r"\b(?:https?|wss?|ftps?):|(?<![\w:/.])//+[^\s/]", re.IGNORECASE)
 NAMESPACES = frozenset({"http://www.w3.org/2000/svg", "http://www.w3.org/1999/xlink"})
@@ -210,7 +212,7 @@ class PageParser(HTMLParser):
 
 def _site_files(site_dir: Path, pattern: str) -> list[Path]:
     """Return the files of one kind, at least one and at most MAX_SITE_FILES."""
-    files = sorted(site_dir.rglob(pattern))
+    files = sorted(path for path in site_dir.rglob(pattern) if path.is_file())
     if not files or len(files) > MAX_SITE_FILES:
         raise ValueError(f"expected 1 to {MAX_SITE_FILES} {pattern} files under {site_dir}")
     return files
@@ -268,9 +270,7 @@ def unknown_files(site_dir: Path) -> list[str]:
     """Return every file of a kind this check does not know."""
     files = _site_files(site_dir, "*")
     return [
-        path.relative_to(site_dir).as_posix()
-        for path in files
-        if path.is_file() and path.suffix not in SITE_SUFFIXES
+        path.relative_to(site_dir).as_posix() for path in files if path.suffix not in SITE_SUFFIXES
     ]
 
 
