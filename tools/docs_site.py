@@ -6,9 +6,8 @@ from __future__ import annotations
 
 import posixpath
 from pathlib import Path
-from typing import override
+from typing import TYPE_CHECKING, Protocol, Self, override
 from urllib.parse import quote, unquote, urlsplit, urlunsplit
-from xml.etree.ElementTree import Element
 
 from markdown import Markdown
 from markdown.extensions import Extension
@@ -17,6 +16,9 @@ from markdown.util import AMP_SUBSTITUTE
 from mkdocs.config.defaults import MkDocsConfig
 from mkdocs.structure.pages import Page
 from site_check import PAGE_START, POLICY_TAG
+
+if TYPE_CHECKING:
+    from collections.abc import Iterator
 
 REPOSITORY = "https://github.com/plurano/horistes"
 # The theme script asks the forge API for star counts wherever it finds this mark.
@@ -66,6 +68,21 @@ def _destination(target: str, source: Path, root: Path, docs: Path) -> str:
     return f"{REPOSITORY}/{kind}/main/{quote(path)}{suffix}"
 
 
+class _Element(Protocol):
+    """The part of an element of the parsed page the rewriter uses."""
+
+    tag: str
+
+    def iter(self) -> Iterator[Self]:
+        """Return this element and all below it."""
+
+    def get(self, key: str, default: str) -> str:
+        """Return the value of an attribute."""
+
+    def set(self, key: str, value: str) -> None:
+        """Replace the value of an attribute."""
+
+
 class _SourceLinkRewriter(Treeprocessor):
     """Replace the destination of each parsed link and image that leaves docs/."""
 
@@ -76,7 +93,7 @@ class _SourceLinkRewriter(Treeprocessor):
         self.root = root
         self.docs = docs
 
-    def run(self, root: Element) -> None:
+    def run(self, root: _Element) -> None:
         """Change real links only: code, comments and raw HTML are text to the parser."""
         for element in root.iter():
             attribute = DESTINATIONS.get(str(element.tag), "")

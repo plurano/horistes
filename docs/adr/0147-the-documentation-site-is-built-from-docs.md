@@ -150,15 +150,21 @@ make no runtime requests to outside font, script, image or style hosts.
   with `mkdocs build --strict` and then
   [`tools/site_check.py`](../../tools/site_check.py) on the result.
 - [`tests/test_docs_site.py`](../../tests/test_docs_site.py) checks relative
-  link rewriting, unchanged code, the target of every local link in the built
-  pages, wrapper symlink and boundary refusals, the strict build of
-  the real tree, the policy at the start of every page, absence of
-  outside hosts in built HTML and CSS (with a planted outside font refused), absence of the forge API mark on every page, navigation coverage and tab order
-  (`Development` last), relative targets in [`docs/index.md`](../index.md), and
-  equality between the hero render snippet and its source in
-  [`docs/adoption.md`](../adoption.md).
-- The same tests hold the Pages workflow to a build of the current `main` and to
-  a site of its own attempt.
+  link rewriting and unchanged code.
+- [`tests/test_site_check.py`](../../tests/test_site_check.py) checks the strict
+  build of the real tree, the target of every local link in the built pages,
+  the policy at the start of every page, absence of outside hosts in built HTML
+  and CSS (with a planted outside font refused) and absence of the forge API
+  mark on every page.
+- [`tests/test_mkdocs_build.py`](../../tests/test_mkdocs_build.py) checks the
+  symlink and boundary refusals of the build script.
+- [`tests/test_docs_navigation.py`](../../tests/test_docs_navigation.py) checks
+  navigation coverage and tab order (`Development` last), relative targets in
+  [`docs/index.md`](../index.md), and equality between the hero render snippet
+  and its source in [`docs/adoption.md`](../adoption.md).
+- [`tests/test_pages_workflow.py`](../../tests/test_pages_workflow.py) holds the
+  Pages workflow to a build of the current `main` and to a site of its own
+  attempt.
 - `make check-hosts`, `make verify-reuse`, `make check-links` and
   `make check-examples` verify workflow host declarations, font licence
   metadata and Markdown links and fenced examples.
