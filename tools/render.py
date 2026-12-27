@@ -42,6 +42,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import subprocess
 import sys
 import tomllib
 from pathlib import Path
@@ -58,7 +59,7 @@ TEMPLATES = "templates/callers"
 SUFFIX = ".tmpl"
 LEFT, RIGHT = "<%", "%>"
 SPACE = " \t\r\n"
-ENGINE_ISSUE = "cordanaLLM/praetor#1211"
+ENGINE_ISSUE = "tekmora/praetor#1211"
 REQUIRED_CHECK = "required-check-is-reported"
 FIELD = re.compile(r"\.[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 CALL = re.compile(
@@ -107,7 +108,9 @@ DRAFT_ECHO = re.compile(r'echo "::error title=[^"$`\\]+?::[^"$`\\]+"')
 GATING = {"pull_request", "pull_request_target", "merge_group"}
 LONGEST_MINUTES = 10
 DRAFT_IF = "github.event_name != 'pull_request' || github.event.pull_request.draft == false"
+DEFAULT_BRANCH = "main"
 SAMPLE = {
+    "DefaultBranch": DEFAULT_BRANCH,
     "RunnerTag": "ubuntu-26.04",
     "Shared": {
         "Repository": "owner/shared",
@@ -147,8 +150,31 @@ def _default_pull_request_only(fields: dict, where: str) -> str:
     return '["Sign-off"]' if "Sign-off" in names else "[]"
 
 
+def _default_branch_pattern(context: dict, where: str) -> str:
+    """Encode the consumer's literal Git branch as one Actions filter in a YAML flow list."""
+    branch = context.get("DefaultBranch", DEFAULT_BRANCH)
+    if not isinstance(branch, str) or not branch or "\x00" in branch or branch.startswith("-"):
+        raise ciwf.ReadError(f"{where}: DefaultBranch must be a Git branch name")
+    try:
+        checked = subprocess.run(
+            ["git", "check-ref-format", f"refs/heads/{branch}"],
+            capture_output=True,
+            check=False,
+            timeout=5,
+        )
+    except (OSError, subprocess.TimeoutExpired) as err:
+        raise ciwf.ReadError(f"{where}: cannot validate DefaultBranch with git: {err}") from err
+    if checked.returncode:
+        raise ciwf.ReadError(f"{where}: DefaultBranch is not a valid Git branch name")
+    # Git forbids the other Actions filter metacharacters in a ref.
+    pattern = branch.replace("!", r"\!").replace("+", r"\+")
+    return yaml.safe_dump(pattern, default_style='"', allow_unicode=False).rstrip("\n")
+
+
 def _value(name: str, context: dict, where: str) -> str:
     """The text of one field of the context, as the engine prints it."""
+    if name == ".DefaultBranchPattern":
+        return _default_branch_pattern(context, where)
     node: object = context
     for part in name[1:].split("."):
         if not isinstance(node, dict):

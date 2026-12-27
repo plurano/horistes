@@ -5,12 +5,14 @@
 # repository and uploads the findings to the forge's code scanning (decision
 # record 0043). Neither language is built, so the analysis asks no host
 # beyond the forge. The job is no part of the verification gate; it runs on
-# every pull request, on main, once a week and by hand (decision record 0063).
+# every pull request, on main, once a week and by hand (decision record 0063),
+# and for a merge queue, because its check is required (decision record 0107).
 name: Code scanning
 
 on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
+  merge_group:
   push:
     branches: [main]
   schedule:
@@ -51,10 +53,10 @@ jobs:
           persist-credentials: false
 
       - name: Set up CodeQL
-        uses: github/codeql-action/init@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
         with:
           languages: actions, python
           build-mode: none
 
       - name: Analyse and upload the findings
-        uses: github/codeql-action/analyze@1bd86f2fdb4b86187fa4059f16f31a3202acc9ea # v4.39.4
+        uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7

@@ -36,7 +36,7 @@ REAL = "templates/callers/licence.yml.tmpl"
 REAL_SCORECARD = "templates/callers/scorecard.yml.tmpl"
 TEMPLATE = "templates/callers/licence.yml.tmpl"
 CALLED = ".github/workflows/licence.yml"
-ISSUE = "cordanaLLM/praetor#1212"
+ISSUE = "tekmora/praetor#1212"
 GOOD = f"""\
 <%- /*
 Required check: the job `result` reports the calling job's name ({ISSUE}).
@@ -104,7 +104,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review, converted_to_draft]
   push:
-    branches: [main]
+    branches: ["main"]
   merge_group:
 
 permissions: {{}}
@@ -290,7 +290,42 @@ def test_refusal_names_the_line_and_the_engine_issue():
     with pytest.raises(ciwf.ReadError) as caught:
         render.render("a\nb\n<% hostedGateOn %>\n", CONTEXT, "t.tmpl")
     assert str(caught.value).startswith("t.tmpl:3: ")
-    assert "cordanaLLM/praetor#1211" in str(caught.value)
+    assert "tekmora/praetor#1211" in str(caught.value)
+
+
+def test_live_files_name_the_engine_under_its_present_address():
+    """The engine moved to tekmora; its former address must not come back in the files read here.
+
+    default.json names both owners on purpose, for consumers that still pin the former one; the
+    next test holds the two together. Dated records and planted old addresses in tests are not
+    live files.
+    """
+    templates = sorted((ROOT / "templates/callers").glob("*.yml.tmpl"))
+    workflows = sorted((ROOT / ".github/workflows").glob("*.yml"))
+    tools = sorted((ROOT / "tools").glob("*.py"))
+    assert templates
+    assert workflows
+    assert tools
+    files = [*templates, *workflows, *tools, ROOT / "exceptions.yaml"]
+    former = "cordanaLLM/praetor"
+    found = [
+        str(path.relative_to(ROOT)) for path in files if former in path.read_text(encoding="utf-8")
+    ]
+    assert found == []
+
+
+def test_the_preset_names_the_engine_under_both_addresses():
+    """A package rule that names the engine by one of its two addresses names the other as well."""
+    preset = json.loads((ROOT / "default.json").read_text(encoding="utf-8"))
+    former, present = "cordanaLLM/praetor", "tekmora/praetor"
+    listed = [rule.get("matchPackageNames", []) for rule in preset["packageRules"]]
+    rules = [names for names in listed if any(former in n or present in n for n in names)]
+    assert rules
+    for names in rules:
+        old = {name for name in names if former in name}
+        assert {name.replace(former, present) for name in old} == {
+            name for name in names if present in name
+        }
 
 
 def test_value_that_is_a_fraction_or_a_list_is_refused():
@@ -512,6 +547,23 @@ def test_tail_runner_input_requires_string(tree):
     done = tree.tool("render.py", "check")
     assert done.returncode == 1, done.stdout
     assert "passes `runner` as a non-string value" in done.stderr
+
+
+@pytest.mark.parametrize(
+    ("branch", "pattern"),
+    [("main", "main"), ("release/stable", "release/stable"), ("!ship+1,yes", r"\!ship\+1,yes")],
+)
+def test_licence_push_is_one_literal_default_branch(branch, pattern):
+    text = render.render((ROOT / REAL).read_text(), {**CONTEXT, "DefaultBranch": branch}, REAL)
+    doc = ciwf.loads(text, REAL)
+    assert ciwf.triggers(doc)["push"]["branches"] == [pattern]
+    assert doc["jobs"]["licence"]["name"] == doc["jobs"]["result"]["name"] == "Licence"
+
+
+@pytest.mark.parametrize("branch", ["", "release/**", "main\n  forged: true", True])
+def test_licence_refuses_invalid_branch(branch):
+    with pytest.raises(ciwf.ReadError, match="DefaultBranch"):
+        render.render((ROOT / REAL).read_text(), {**CONTEXT, "DefaultBranch": branch}, REAL)
 
 
 def test_scorecard_template_renders_into_the_recorded_caller():
@@ -1174,6 +1226,19 @@ def test_render_command_prints_the_caller(tree):
     done = run_render(tree, CONTEXT_FILE)
     assert done.returncode == 0, done.stderr
     assert done.stdout == RENDERED
+
+
+@pytest.mark.parametrize("codepoint", [0x80, 0x85, 0x2028, 0x1F600])
+def test_render_command_preserves_unicode_branch_in_workflow(tree, codepoint):
+    context = f'DefaultBranch = "release\\U{codepoint:08X}+stable"\n' + CONTEXT_FILE
+    done = run_render(tree, context)
+    assert done.returncode == 0, done.stderr
+    doc = ciwf.loads(done.stdout, REAL)
+    assert ciwf.triggers(doc)["push"]["branches"] == [f"release{chr(codepoint)}" + r"\+stable"]
+    name = CALLER_TEMPLATES[REAL]
+    tree.write({name: done.stdout})
+    lint = actionlint(tree, name, *ACTIONLINT_CONFIG)
+    assert lint.returncode == 0, lint.stdout + lint.stderr
 
 
 def test_render_command_fails_on_a_context_without_a_field(tree):

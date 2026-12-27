@@ -1,0 +1,43 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+# Caller job permissions: actions: write, pull-requests: read.
+---
+name: Release pull request CI
+description: Approve waiting runs on same-repository release pull request heads.
+inputs:
+  repository:
+    description: Repository in OWNER/REPO form.
+    default: ${{ github.repository }}
+  token:
+    description: Token with permission to read pull requests and approve runs.
+    default: ${{ github.token }}
+  expected:
+    description: Whether release-please reported a pull request.
+    default: 'false'
+  expected-branches:
+    description: Wait for all named release branches (up to 30 whitespace-separated names).
+    default: ''
+  tries:
+    description: Poll attempts for expected pull requests and runs (1 to 99).
+    default: '18'
+  wait:
+    description: Seconds between polls (0 to 999).
+    default: '10'
+  list-backoff:
+    description: Base delay in seconds for transient list errors (0 to 99).
+    default: '2'
+
+runs:
+  using: composite
+  steps:
+    - name: Approve waiting release checks
+      shell: bash
+      env:
+        REPOSITORY: ${{ inputs.repository }}
+        GH_TOKEN: ${{ inputs.token }}
+        RELEASE_PR_EXPECTED: ${{ inputs.expected }}
+        RELEASE_PR_EXPECTED_BRANCHES: ${{ inputs.expected-branches }}
+        RELEASE_PR_CI_TRIES: ${{ inputs.tries }}
+        RELEASE_PR_CI_WAIT: ${{ inputs.wait }}
+        RELEASE_PR_CI_LIST_BACKOFF: ${{ inputs.list-backoff }}
+      run: bash "$GITHUB_ACTION_PATH/release-pr-ci.sh" "$REPOSITORY"

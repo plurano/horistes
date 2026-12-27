@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 import pytest
+import yaml
 from conftest import ROOT, Tree, external, rooted
 
 CONFIG = ".github/zizmor.yml"
@@ -32,7 +33,7 @@ def _default_ruff_toml(tree):
     def write_and_track(files: dict[str, str]):
         orig_write(files)
         if files and (tree.root / ".git").exists():
-            tree.git("add", "--", *files.keys())
+            tree.git("--literal-pathspecs", "add", "--", *files.keys())
         return tree
 
     tree.write = write_and_track
@@ -375,7 +376,7 @@ def test_tree_git_add_ignores_inherited_git_index_file(tmp_path, monkeypatch):
     fresh = Tree(tmp_path / "fresh")
     fresh.git("init", "-b", "main")
     fresh.write({RUFF: '[lint]\nselect = ["E"]\n'})
-    fresh.git("add", "--", RUFF)
+    fresh.git("--literal-pathspecs", "add", "--", RUFF)
 
     assert (foreign.root / ".git" / "index").read_bytes() == index_bytes
     assert fresh.git("ls-files") == RUFF
@@ -498,17 +499,16 @@ def test_category_d_wrong_interval_refused(tree):
 
 
 def test_mutation_empty_category_days_fails_valid_category_c_entry(tree):
-    source = (ROOT / "tools" / "exceptions.py").read_text(encoding="utf-8")
+    tools = ROOT / "tools"
+    source = (tools / "mel.py").read_text(encoding="utf-8")
     mutated = source.replace('CATEGORY_DAYS = {"B": 3, "C": 10, "D": 120}', "CATEGORY_DAYS = {}")
     assert mutated != source
-    mutant = tree.root / "tools" / "mutant_exceptions.py"
-    mutant.parent.mkdir(parents=True, exist_ok=True)
-    mutant.write_text(mutated, encoding="utf-8")
-    for dep in ("ciwf.py",):
-        src = ROOT / "tools" / dep
-        if src.exists():
-            dst = tree.root / "tools" / dep
-            dst.write_text(src.read_text(encoding="utf-8"), encoding="utf-8")
+    mutant_tools = tree.root / "tools"
+    mutant_tools.mkdir()
+    mutant = mutant_tools / "exceptions.py"
+    shutil.copyfile(tools / "exceptions.py", mutant)
+    shutil.copyfile(tools / "ciwf.py", mutant_tools / "ciwf.py")
+    (mutant_tools / "mel.py").write_text(mutated, encoding="utf-8")
     files = {
         OWN: _with_category("C", "2026-10-11", "2026-10-21"),
         SUBJECT: "{}\n",
@@ -568,6 +568,42 @@ def test_actionlint_ignore_without_its_bounds_fails(tree, old, new, said):
     done = linted(tree, IGNORE.replace(old, new))
     assert done.returncode == 1
     assert said in done.stderr
+
+
+@pytest.mark.parametrize("late", [0, 1], ids=["first-ends-early", "last-ends-early"])
+def test_each_entry_is_judged_by_its_own_line(tree, late):
+    """Two files or two rules can ignore the same text and end on different days."""
+    days = ["2026-10-31", "2026-12-31"]
+    ends = days if late == 0 else days[::-1]
+    files = [".github/workflows/a.yml", ".github/workflows/b.yml"]
+    text = "---\npaths:\n" + "".join(
+        f"  {name}:\n    ignore:\n      - 'same' # expires {day} category D: linter lacks it\n"
+        for name, day in zip(files, ends, strict=True)
+    )
+    rules = "---\nrules:\n" + "".join(
+        f"  {rule}:\n    ignore:\n      - old.yml # expires {day} category D: another tool\n"
+        for rule, day in zip(["one-rule", "two-rule"], ends, strict=True)
+    )
+    tree.write({**dict.fromkeys(files, "---\n"), LINTED: text, CONFIG: rules})
+    done = tree.tool("exceptions.py", "check", "--today", "2026-11-01")
+    assert done.returncode == 1
+    assert done.stderr.count("expired on 2026-10-31") == 2
+    assert f"{files[late]}: 'same' expired" in done.stderr
+    assert f"{['one-rule', 'two-rule'][late]} for old.yml expired" in done.stderr
+
+
+def test_the_second_entry_of_a_file_is_judged_by_its_own_line(tree):
+    second = "      - 'other' # expires 2026-10-31 category D: linter lacks it\n"
+    done = linted(tree, IGNORE + second, "2026-11-01")
+    assert done.returncode == 1
+    assert "'other' expired on 2026-10-31" in done.stderr
+    assert done.stderr.count("expired") == 1
+
+
+def test_actionlint_entry_in_a_flow_list_has_no_directive(tree):
+    done = linted(tree, "---\npaths:\n  .github/workflows/train.yml:\n    ignore: ['x', 'x']\n")
+    assert done.returncode == 1
+    assert done.stderr.count("has no `# expires") == 2
 
 
 def test_actionlint_settings_without_paths_pass(tree):
@@ -817,35 +853,42 @@ def real_check(day: str) -> subprocess.CompletedProcess:
     return subprocess.run(command, capture_output=True, text=True, check=False, timeout=60)
 
 
-def test_real_repository_ruff_toml_passes_today_and_fails_after_expiry():
-    """The real repository check passes from 2026-11-23 to 2026-12-03 and fails after.
+def test_real_repository_passes_on_the_renewal_date():
+    """The day of the newest renewal: an entry may end at most 120 days after it."""
+    done = real_check("2026-12-24")
+    assert done.returncode == 0, done.stderr
+    assert "accepted finding(s)" in done.stdout
 
-    The first pass day is the newest entry date in `exceptions.yaml`: before it,
-    the entries end more than their category's 10 days ahead (`category_problem`
-    in `tools/exceptions.py`). 2026-12-03 is the last day of every category C
-    entry and of the `ruff.toml` ignore. Their old end, 2026-11-23, fails after
-    it.
-    """
-    done_early = real_check("2026-11-22")
-    assert done_early.returncode == 1
-    assert "exceptions.yaml: entry 1 ends on 2026-12-03, more than 10 days ahead" in (
-        done_early.stderr
+
+def test_release_and_engine_exceptions_cover_the_category_d_interval(tree):
+    """Exercise the renewed policy independently of entries whose expiry falls in March."""
+    manifest = yaml.safe_load((ROOT / OWN).read_text(encoding="utf-8"))
+    causes = {"plurano/horistes#116", "tekmora/praetor#1878"}
+    entries = [entry for entry in manifest["exceptions"] if entry["issue"] in causes]
+    assert len(entries) == 12
+    paths = {entry["path"]: "" for entry in entries if "path" in entry}
+    ruff_subject = ".config/agent/hooks/block_evasion.py"
+    tree.write(
+        {
+            **paths,
+            ruff_subject: "",
+            OWN: yaml.safe_dump({"exceptions": entries}),
+            RUFF: (ROOT / RUFF).read_text(encoding="utf-8"),
+        }
     )
-    done_pass = real_check("2026-11-23")
-    assert done_pass.returncode == 0, done_pass.stderr
-    assert "accepted finding(s)" in done_pass.stdout
-    done_mid = real_check("2026-11-28")
-    assert done_mid.returncode == 0, done_mid.stderr
-    done_last = real_check("2026-12-03")
-    assert done_last.returncode == 0, done_last.stderr
-    done_fail = real_check("2026-12-04")
-    assert done_fail.returncode == 1
-    assert (
-        "ruff.toml: .config/agent/hooks/block_evasion.py expired on 2026-12-03" in done_fail.stderr
-    )
-    assert "exceptions.yaml: entry 1 expired on 2026-12-03" in done_fail.stderr
-    assert "exceptions.yaml: entry 2 expired on 2026-12-03" in done_fail.stderr
-    assert "exceptions.yaml: entry 12 expired on 2026-12-03" in done_fail.stderr
+
+    early = tree.tool("exceptions.py", "check", "--today", "2026-12-03")
+    assert early.returncode == 1
+    assert "entry 1 ends on 2027-04-03, more than 120 days ahead" in early.stderr
+    for day in ("2026-12-04", "2027-01-15", "2027-04-03"):
+        valid = tree.tool("exceptions.py", "check", "--today", day)
+        assert valid.returncode == 0, valid.stderr
+
+    late = tree.tool("exceptions.py", "check", "--today", "2027-04-04")
+    assert late.returncode == 1
+    assert f"ruff.toml: {ruff_subject} expired on 2027-04-03" in late.stderr
+    for number in range(1, len(entries) + 1):
+        assert f"exceptions.yaml: entry {number} expired on 2027-04-03" in late.stderr
 
 
 def test_category_problem_3d():

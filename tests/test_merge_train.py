@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import ast
 import base64
+import contextlib
 import email.message
 import errno
 import functools
@@ -27,6 +28,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -36,13 +38,17 @@ import urllib.error
 import urllib.request
 import weakref
 import zipfile
+from collections import Counter
 from collections.abc import Iterator
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
+from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urldefrag, urljoin, urlsplit
 
 import pytest
+import yaml
 from conftest import ROOT, measured
 
 sys.path.insert(0, str(ROOT / "tools"))
@@ -85,15 +91,24 @@ NOT_MERGEABLE = {
 }
 # A queued REST fault that closes the connection without an answer (RemoteDisconnected).
 DROP = "drop"
+# Leave the refusal time to reach the second client, whose shortest timeout is 2 seconds.
+SERIAL_GRACE_SECONDS = 0.5
 CLIENT_ID = "Iv23planted"
 WRITE = {
     "metadata": "read",
-    "actions": "read",
+    "actions": "write",
     "contents": "write",
     "pull_requests": "write",
     "workflows": "write",
     "checks": "read",
 }
+WRITE_READ_ACTIONS = {**WRITE, "actions": "read"}
+WRITE_TOKEN_RIGHTS = (
+    WRITE,
+    WRITE_READ_ACTIONS,
+    {**WRITE, "statuses": "read"},
+    {**WRITE_READ_ACTIONS, "statuses": "read"},
+)
 READ = {"metadata": "read", "contents": "read", "pull_requests": "read", "checks": "read"}
 STATUSES = {"statuses": "read"}
 ISSUES = {"issues": "write"}
@@ -447,6 +462,34 @@ def repository(
     }
 
 
+# The train documents and their generated variants are checked against these tables below.
+GRAPHQL_MUTATIONS = {
+    "Arm": "enablePullRequestAutoMerge",
+    "CreateCommit": "createCommitOnBranch",
+    "Dequeue": "dequeuePullRequest",
+    "Disarm": "disablePullRequestAutoMerge",
+    "Draft": "convertPullRequestToDraft",
+    "Enqueue": "enqueuePullRequest",
+    "Merge": "mergePullRequest",
+    "Ready": "markPullRequestReadyForReview",
+}
+GRAPHQL_STATUS_SELECTION = dict.fromkeys(
+    (
+        *GRAPHQL_MUTATIONS,
+        "Commits",
+        "FileModes",
+        "LanderLease",
+        "Merged",
+        "MergeState",
+        "PullPage",
+        "RetryHistory",
+        "ReviewBodies",
+    ),
+    False,
+) | {"PullPageWithStatus": True}
+PULL_PAGE_OPERATIONS = {"PullPage", "PullPageWithStatus"}
+
+
 class Forge:
     """What the stand-in forge serves, and every write, token and revocation it saw.
 
@@ -465,6 +508,7 @@ class Forge:
         self.read_calls: list[tuple[str, dict]] = []
         self.pull_page_timeout_above: int | None = None
         self.read_statuses: dict[str, list[int]] = {}
+        self.read_error_bodies: dict[int, bytes] = {}
         self.mutation_statuses: dict[str, list[int]] = {}
         self.merge_state_statuses: list[int] = []
         # GraphQL answers to cut under their full length, per kind ("read" or a mutation name).
@@ -484,6 +528,7 @@ class Forge:
         self.workdir = Path()
         self.contents: dict[tuple[str, str, str], tuple[int, dict]] = {}
         self.artifacts: dict[tuple[str, str], list[dict]] = {}
+        self.artifact_runs: dict[tuple[str, int], dict] = {}
         self.storage: dict[int, bytes] = {}
         self.storage_cut: dict[int, int] = {}
         # Downloads of an artifact still to cut; absent, every download is cut.
@@ -498,10 +543,15 @@ class Forge:
         self.merged_pulls: dict[str, list[dict]] = {}
         self.issue_right = True
         self.ungranted: set[int] = set()
-        self.jobs: dict[int, list[dict]] = {}
-        self.jobs_calls: list[int] = []
-        # Faults the REST stand-in answers first, per kind ("jobs", "revoke"): a status or DROP.
-        self.rest_faults: dict[str, list[int | str]] = {}
+        self.ungranted_statuses: set[int] = set()
+        self._init_runs()
+        # Queued HTTP faults by REST route or GraphQL operation name.
+        self.rest_faults: dict[str | tuple[str, str, str], list[int | str | tuple[int, bytes]]] = {}
+        self.fault_requests: list[tuple[str, str]] = []
+        self.request_ledger: set[tuple[str, str, str]] = set()
+        self.request_refusals: list[str] = []
+        self.redirect_location: tuple[str, str, str | None, str] | None = None
+        self._init_admission()
         self.label_missing = False
         self.unlabel_status: int | None = None
         self.repository_moves: dict[str, str] = {}
@@ -509,6 +559,27 @@ class Forge:
         self.repository_bodies: dict[str, object] = {}
         self.repository_calls: list[tuple[int, str]] = []
         self.install(7, "fleet", app=list(reads))
+
+    def _init_runs(self) -> None:
+        """Initialize the workflow runs, their reads and the cancels the train sends."""
+        self.runs: list[dict] = []
+        self.runs_calls: list[tuple[str, str, str, int]] = []
+        self.pull_overrides: dict[int, dict] = {}
+        self.pull_reads: list[int] = []
+        self.issue_lists: list[str] = []
+        self.run_reads: list[int] = []
+        self.cancels: list[int] = []
+        self.cancel_statuses: dict[int, int] = {}
+        self.run_starts: dict[int, str] = {}
+        self.run_attempts: dict[int, int] = {}
+        self.jobs: dict[int, list[dict]] = {}
+        self.jobs_calls: list[int] = []
+
+    def _init_admission(self) -> None:
+        """Initialize the request serialization and response admission state."""
+        self.request_lock, self.response_lock = threading.Lock(), threading.Lock()
+        self.response_done = threading.Condition(self.response_lock)
+        self.pending_response: object | None = None
 
     def _init_pull_reads(self) -> None:
         self.commits: dict[int, list[tuple[str, int]]] = {}
@@ -518,7 +589,7 @@ class Forge:
         # One detail per number, or a list read in turn (the last repeats); None reads as
         # a pull request the forge no longer returns.
         self.review_details: dict[int, dict | list[dict | None] | None] = {}
-        self.review_refusals: dict[int, str] = {}
+        self.review_refusals: dict[int, str | dict] = {}
         self.review_body_calls: list[int] = []
         self.rights: dict[str, str] = {}
         self.right_refusals: dict[str, int] = {}
@@ -561,8 +632,15 @@ class Forge:
         created_at: str | None = None,
         workflow_run_id: int = 12345,
         html_url: str | None = None,
+        workflow_path: str = ".github/workflows/regenerate.yml",
     ) -> None:
+        """Store the artifact and its producer as separate forge responses."""
         self.storage[artifact_id] = zip_bytes
+        self.artifact_runs[repo, workflow_run_id] = {
+            "id": workflow_run_id,
+            "path": workflow_path,
+            "html_url": html_url or f"https://github.com/{repo}/actions/runs/{workflow_run_id}",
+        }
         art = {
             "id": artifact_id,
             "name": name,
@@ -574,14 +652,26 @@ class Forge:
                 "id": workflow_run_id,
                 "head_sha": head_sha,
                 "head_branch": head_branch,
-                "html_url": html_url or f"https://github.com/{repo}/actions/runs/{workflow_run_id}",
             },
         }
         self.artifacts.setdefault((repo, name), []).append(art)
 
-    def install(self, number: int, account: str, suspended: bool = False, **repos) -> None:
+    def install(
+        self,
+        number: int,
+        account: str,
+        suspended: bool = False,
+        permissions: dict | None = None,
+        **repos,
+    ) -> None:
         self.installations.append(
-            {"id": number, "account": account, "suspended": suspended, "repos": list(repos)}
+            {
+                "id": number,
+                "account": account,
+                "suspended": suspended,
+                "permissions": dict(WRITE if permissions is None else permissions),
+                "repos": list(repos),
+            }
         )
         for name, reads in repos.items():
             self.reads[f"{account}/{name}"] = list(reads)
@@ -619,24 +709,35 @@ class Forge:
         return ""
 
     def mint(self, number: int, body: dict) -> tuple[int, dict]:
+        """Record accepted and refused token requests so tests can count retries."""
         self.minted.append((number, body))
         (inst,) = [i for i in self.installations if i["id"] == number]
         names = body.get("repositories")
-        if names is None and body["permissions"] == {"metadata": "read"}:
+        permissions = body["permissions"]
+        if names is None and permissions == {"metadata": "read"}:
             token = f"list-token-{number}"
             self.tokens[token] = ("list", number, None)
-        elif names is not None and number in self.ungranted:
-            return 422, {
-                "message": "The permissions requested are not granted to this installation."
-            }
-        elif "issues" in body["permissions"] and not self.issue_right:
+        elif names is not None and (
+            number in self.ungranted
+            or (number in self.ungranted_statuses and "statuses" in permissions)
+            or (
+                permissions.get("actions") == "write"
+                and (inst.get("permissions") or {}).get("actions") != "write"
+            )
+        ):
+            # The forge reports unaccepted permissions as HTTP 422 (ADR-0059, ADR-0106).
+            message = "The permissions requested are not granted to this installation."
+            return 422, {"message": message}
+        elif "issues" in permissions and not self.issue_right:
             return 422, {"message": "The permissions requested are not granted."}
         elif names and len(names) == 1 and names[0] in inst["repos"]:
             full = f"{inst['account']}/{names[0]}"
             token = "planted-token" if full == "fleet/app" else f"token-{full}"
-            self.tokens[token] = ("repo", number, full, body["permissions"])
+            self.tokens[token] = ("repo", number, full, permissions)
         else:
             return 422, {"message": f"stand-in forge: token request {body} not expected"}
+        if token in self.revoked:
+            self.revoked.remove(token)
         return 201, {"token": token}
 
     def repo_of(self, header: str) -> tuple:
@@ -658,48 +759,53 @@ class Forge:
         return {"data": {"createCommitOnBranch": {"commit": {"oid": "c" * 40}}}}
 
     def _record_message(self, kind: str, query: str, variables: dict) -> None:
-        headline = variables.get("headline") if "commitHeadline: $headline" in query else None
-        body = variables.get("body") if "commitBody: $body" in query else None
+        """Record variables used as message arguments on the declared mutation field."""
+        args = graphql_mutation_arguments(query, GRAPHQL_MUTATIONS[kind.capitalize()])
+        headline = (
+            variables.get("headline")
+            if graphql_contains(args, "commitHeadline", ":", "$", "headline")
+            else None
+        )
+        body = (
+            variables.get("body")
+            if graphql_contains(args, "commitBody", ":", "$", "body")
+            else None
+        )
         self.messages.append((kind, variables["id"], headline, body))
 
-    def graphql(self, header: str, query: str, variables: dict) -> dict:
+    def graphql(self, header: str, operation: str, query: str, variables: dict) -> dict:
         """Serve one GraphQL call: a mutation needs write rights and is recorded."""
         full, rights = self.repo_of(header)
-        mutations = (
-            "mergePullRequest",
-            "enqueuePullRequest",
-            "dequeuePullRequest",
-            "enablePullRequestAutoMerge",
-            "disablePullRequestAutoMerge",
-            "createCommitOnBranch",
-            "convertPullRequestToDraft",
-            "markPullRequestReadyForReview",
-        )
-        if any(name in query for name in mutations):
-            assert rights in (WRITE, {**WRITE, **STATUSES}), rights
-        if "convertPullRequestToDraft" in query:
+        mutation = GRAPHQL_MUTATIONS.get(operation)
+        if mutation is not None:
+            assert rights in WRITE_TOKEN_RIGHTS, rights
+        if mutation == "convertPullRequestToDraft":
             self.write(full, ("draft", variables["id"]))
+            if not self.mutation_statuses.get("convertPullRequestToDraft"):
+                self._set_pull_draft(full, variables["id"], True)
             return {"data": {"convertPullRequestToDraft": {"pullRequest": {"isDraft": True}}}}
-        if "markPullRequestReadyForReview" in query:
+        if mutation == "markPullRequestReadyForReview":
             self.write(full, ("ready", variables["id"]))
+            if not self.mutation_statuses.get("markPullRequestReadyForReview"):
+                self._set_pull_draft(full, variables["id"], False)
             return {"data": {"markPullRequestReadyForReview": {"pullRequest": {"isDraft": False}}}}
-        if "disablePullRequestAutoMerge" in query:
+        if mutation == "disablePullRequestAutoMerge":
             self.write(full, ("disarm", variables["id"]))
             return {
                 "data": {"disablePullRequestAutoMerge": {"pullRequest": {"autoMergeRequest": None}}}
             }
-        if "dequeuePullRequest" in query:
+        if mutation == "dequeuePullRequest":
             self.write(full, ("dequeue", variables["id"]))
             return {
                 "data": {"dequeuePullRequest": {"mergeQueueEntry": {"id": f"MQ_{variables['id']}"}}}
             }
-        if "enqueuePullRequest" in query:
+        if mutation == "enqueuePullRequest":
             self.write(full, ("enqueue", variables["id"], variables["oid"]))
             if self.enqueue_errors:
                 return {"errors": self.enqueue_errors}
             entry = {"state": "QUEUED"} if self.merged else None
             return {"data": {"enqueuePullRequest": {"mergeQueueEntry": entry}}}
-        if "mergePullRequest" in query:
+        if mutation == "mergePullRequest":
             self._record_message("merge", query, variables)
             self.write(full, ("merge", variables["id"], variables["oid"], variables["method"]))
             if (self.active_reads.get(full) or {}).get("mergeQueue"):
@@ -709,44 +815,65 @@ class Forge:
             if self.refuse_merge or full in self.refuse_merge_in:
                 return {"errors": [{"message": self.refuse_merge or "refused here"}]}
             return {"data": {"mergePullRequest": {"pullRequest": {"merged": self.merged}}}}
-        if "enablePullRequestAutoMerge" in query:
+        if mutation == "enablePullRequestAutoMerge":
             self._record_message("arm", query, variables)
             self.write(full, ("arm", variables["id"], variables["oid"], variables["method"]))
             armed = {"autoMergeRequest": {"enabledAt": NOW.isoformat()}}
             return {"data": {"enablePullRequestAutoMerge": {"pullRequest": armed}}}
-        if "createCommitOnBranch" in query:
+        if mutation == "createCommitOnBranch":
             return self._handle_commit_mutation(full, variables)
-        return self._read_graphql(full, query, variables)
+        return self._read_graphql(full, operation, query, variables)
 
-    def _read_graphql(self, full: str, query: str, variables: dict) -> dict:
-        if 'label(name: "merge-train: lander lease")' in query and "pullRequests(" not in query:
+    def _read_graphql(self, full: str, operation: str, query: str, variables: dict) -> dict:
+        if operation == "LanderLease":
             self.lease_calls += 1
             default = {
                 "data": {"repository": {"landerLease": self.active_reads[full]["landerLease"]}}
             }
             return self.lease_read or default
-        if "fragment M on Commit" in query:
+        if operation == "FileModes":
             return self.pull_modes(query, variables)
-        if "HEAD_REF_FORCE_PUSHED_EVENT" in query:
+        if operation == "RetryHistory":
             return self.pull_retry_history(full, variables)
-        if "mergeStateStatus" in query and "pullRequest(" in query:
+        if operation == "MergeState":
             return self.pull_merge_state(full, variables)
-        if "reviews(first: 100)" in query:
+        if operation == "ReviewBodies":
             return self.pull_review_bodies(full, variables)
-        if "pullRequest(" in query:
+        if operation == "Commits":
             return self.pull_commits(full, variables)
-        if "states: MERGED" in query:
+        if operation == "Merged":
             nodes = self.merged_pulls.get(full, [])
             return {"data": {"repository": {"pullRequests": {"nodes": nodes}}}}
-        return self.pull_page(full, query, variables)
+        assert operation in PULL_PAGE_OPERATIONS, operation
+        return self.pull_page(full, operation, query, variables)
 
     def pull_modes(self, query: str, variables: dict) -> dict:
-        paths = [value for key, value in variables.items() if re.fullmatch(r"p\d+", key)]
+        paths = [
+            value
+            for key, value in variables.items()
+            if key.startswith("p") and ascii_digits(key[1:])
+        ]
         self.mode_calls.append(paths)
+        tokens = tuple(graphql_tokens(query))
         for index, path in enumerate(paths):
-            assert f"$p{index}: String!" in query
-            assert f"f{index}: file(path: $p{index}) {{ mode }}" in query
-            assert path not in query
+            variable = f"p{index}"
+            assert graphql_contains(tokens, "$", variable, ":", "String", "!")
+            assert graphql_contains(
+                tokens,
+                f"f{index}",
+                ":",
+                "file",
+                "(",
+                "path",
+                ":",
+                "$",
+                variable,
+                ")",
+                "{",
+                "mode",
+                "}",
+            )
+            assert all(path not in token for token in tokens)
         if self.mode_error:
             return {"errors": [{"message": self.mode_error}]}
         return {"data": {"repository": retry_modes(variables, self.modes)}}
@@ -776,7 +903,8 @@ class Forge:
         assert variables == {"owner": owner, "name": name, "number": number}, variables
         self.review_body_calls.append(number)
         if number in self.review_refusals:
-            return {"errors": [{"message": self.review_refusals[number]}]}
+            refusal = self.review_refusals[number]
+            return refusal if isinstance(refusal, dict) else {"errors": [{"message": refusal}]}
         empty = {"totalCount": 0, "nodes": []}
         detail = self.review_details.get(number, {})
         if isinstance(detail, list):
@@ -845,10 +973,10 @@ class Forge:
         return None
 
     def _extract_page_nodes(
-        self, nodes: list[dict], start: int, size: int, query: str, variables: dict
+        self, nodes: list[dict], start: int, size: int, operation: str, variables: dict
     ) -> list[dict]:
         """One page of pull requests, the head status resolved by name where the query asks."""
-        selects_status = bool(re.search(r"\bstatus\s*\{", query))
+        selects_status = GRAPHQL_STATUS_SELECTION[operation]
         status_name = variables.get("status")
         page_nodes = []
         for p in nodes[start : min(start + size, len(nodes))]:
@@ -871,7 +999,7 @@ class Forge:
             page_nodes.append(p_copy)
         return page_nodes
 
-    def pull_page(self, full: str, query: str, variables: dict) -> dict:
+    def pull_page(self, full: str, operation: str, query: str, variables: dict) -> dict:
         """Answer the open pull request query: check its variables, return the asked page."""
         owner, name = full.split("/")
         after, size = variables["after"], variables["first"]
@@ -879,7 +1007,11 @@ class Forge:
         if "status" in variables:
             expected["status"] = variables["status"]
         assert variables == expected, variables
-        assert "$first: Int!" in query and "pullRequests(states: OPEN, first: $first," in query
+        tokens = tuple(graphql_tokens(query))
+        assert graphql_contains(tokens, "$", "first", ":", "Int", "!")
+        assert graphql_contains(
+            tokens, "pullRequests", "(", "states", ":", "OPEN", "first", ":", "$", "first"
+        )
         if after is None:
             reads = self.reads[full]
             self.active_reads[full] = reads.pop(0) if len(reads) > 1 else reads[0]
@@ -887,39 +1019,43 @@ class Forge:
         start = int(after.removeprefix("cursor-")) if after else 0
         nodes = read["pullRequests"]["nodes"]
         end = min(start + size, len(nodes))
-        page_nodes = self._extract_page_nodes(nodes, start, size, query, variables)
+        page_nodes = self._extract_page_nodes(nodes, start, size, operation, variables)
         page = {
             "nodes": page_nodes,
             "pageInfo": {"hasNextPage": end < len(nodes), "endCursor": f"cursor-{end}"},
         }
         return {"data": {"repository": {**read, "pullRequests": page}}}
 
-    def graphql_response(self, header: str, query: str, variables: dict) -> tuple[int, dict]:
+    def graphql_response(
+        self, header: str, query: str, variables: dict
+    ) -> tuple[int, dict | bytes]:
         """HTTP status and body of one GraphQL call; a status read without the right fails."""
-        if not re.match(r"\s*(?:query|mutation)\s+[_A-Za-z]\w*\s*[(\{]", query):
+        operation = graphql_operation(query)
+        if operation is None:
             return 400, {"message": "stand-in forge: anonymous operation"}
         full, rights = self.repo_of(header)
         self.queries.append(query)
-        if re.search(r"\bstatus\s*\{", query) and rights.get("statuses") != "read":
+        if GRAPHQL_STATUS_SELECTION[operation] and rights.get("statuses") != "read":
             return 200, {
                 "errors": [
                     {"type": "FORBIDDEN", "message": "Resource not accessible by integration"}
                 ]
             }
-        if query.lstrip().startswith("mutation"):
-            body = self.graphql(header, query, variables)
-            operation = re.search(r"\b(\w+)\(\s*input:", query)[1]
-            statuses = self.mutation_statuses.get(operation, [])
-        elif "pullRequests(" in query and "states: MERGED" not in query:
+        if mutation := GRAPHQL_MUTATIONS.get(operation):
+            body = self.graphql(header, operation, query, variables)
+            statuses = self.mutation_statuses.get(mutation, [])
+        elif operation in PULL_PAGE_OPERATIONS:
             self.read_calls.append((full, dict(variables)))
             size = variables["first"]
             if size > 25:
                 return 502, {"message": "stand-in forge: read page size exceeds 25"}
             if self.pull_page_timeout_above is not None and size > self.pull_page_timeout_above:
-                return 504, {"message": "stand-in forge: pull page timed out"}
+                return 504, self.read_error_bodies.get(
+                    504, {"message": "stand-in forge: pull page timed out"}
+                )
             statuses = self.read_statuses.get(full, [])
             body = None
-        elif "mergeStateStatus" in query and "pullRequest(" in query:
+        elif operation == "MergeState":
             statuses = self.merge_state_statuses
             body = None
         else:
@@ -927,13 +1063,14 @@ class Forge:
             body = None
         status = statuses.pop(0) if statuses else 200
         if status != 200:
+            if statuses is self.read_statuses.get(full) and status in self.read_error_bodies:
+                return status, self.read_error_bodies[status]
             return status, {"message": f"stand-in forge: queued HTTP {status}"}
-        return status, body or self.graphql(header, query, variables)
+        return status, body or self.graphql(header, operation, query, variables)
 
     def graphql_cut(self, query: str) -> bool:
         """Whether this GraphQL answer is cut: a cut of its kind is still queued."""
-        match = re.search(r"\b(\w+)\(\s*input:", query)
-        kind = match[1] if query.lstrip().startswith("mutation") and match else "read"
+        kind = GRAPHQL_MUTATIONS.get(graphql_operation(query), "read")
         if self.graphql_cuts.get(kind, 0) <= 0:
             return False
         self.graphql_cuts[kind] -= 1
@@ -944,10 +1081,16 @@ class Forge:
         if full == "fleet/app":
             self.writes.append(write)
 
+    def _set_pull_draft(self, full: str, pull_id: str, is_draft: bool) -> None:
+        nodes = (self.active_reads.get(full) or {}).get("pullRequests", {}).get("nodes", [])
+        for node in nodes:
+            if node.get("id") == pull_id:
+                node["isDraft"] = is_draft
+
     def update(self, header: str, full: str, number: int, body: dict) -> tuple[int, dict]:
         """Record a branch update made with write rights; answer as queued, else accepted."""
         token_repo, rights = self.repo_of(header)
-        assert token_repo == full and rights in (WRITE, {**WRITE, **STATUSES}), (
+        assert token_repo == full and rights in WRITE_TOKEN_RIGHTS, (
             token_repo,
             rights,
             full,
@@ -959,18 +1102,125 @@ class Forge:
     def run_jobs(self, header: str, full: str, run_id: int) -> tuple[int, dict]:
         """Record a jobs read made with write rights; return the jobs queued for that run."""
         token_repo, rights = self.repo_of(header)
-        assert token_repo == full and rights in (WRITE, {**WRITE, **STATUSES}), (
+        assert token_repo == full and rights in WRITE_TOKEN_RIGHTS, (
             token_repo,
             rights,
             full,
         )
         self.jobs_calls.append(run_id)
-        return 200, {"jobs": self.jobs.get(run_id, [])}
+        jobs = self.jobs.get(run_id, [])
+        return 200, {"jobs": jobs, "total_count": len(jobs)}
+
+    def action_runs(self, header: str, full: str, query: dict[str, list[str]]) -> tuple[int, dict]:
+        """List one page of workflow runs in full filtered by status or head, recording it."""
+        status = query.get("status", [""])[0]
+        head_sha = query.get("head_sha", [""])[0]
+        per_page = int(query.get("per_page", ["30"])[0])
+        page = int(query.get("page", ["1"])[0])
+        token_repo, rights = self.repo_of(header)
+        assert token_repo == full and rights.get("actions") in ("read", "write"), (
+            token_repo,
+            rights,
+            full,
+        )
+        assert per_page == 100, per_page
+        self.runs_calls.append((full, status, head_sha, page))
+        matching = [
+            run
+            for run in self.runs
+            if run.get("repo", "fleet/app") == full
+            and (not status or run.get("status") == status)
+            and (not head_sha or run.get("head_sha") == head_sha)
+        ]
+        start = (page - 1) * per_page
+        return 200, {
+            "total_count": len(matching),
+            "workflow_runs": [
+                {"run_attempt": 1, **run} for run in matching[start : start + per_page]
+            ],
+        }
+
+    def action_run(self, header: str, full: str, run_id: int) -> tuple[int, dict]:
+        """Read an artifact producer or a queued run's status, recording the read."""
+        token_repo, rights = self.repo_of(header)
+        assert token_repo == full and rights.get("actions") in ("read", "write"), (
+            token_repo,
+            rights,
+            full,
+        )
+        self.run_reads.append(run_id)
+        if (full, run_id) in self.artifact_runs:
+            return 200, self.artifact_runs[full, run_id]
+        for run in self.runs:
+            if run.get("repo", "fleet/app") == full and run.get("id") == run_id:
+                attempt = self.run_attempts.get(run_id, run.get("run_attempt", 1))
+                status = self.run_starts.get(run_id, run["status"])
+                return 200, {**run, "id": run_id, "status": status, "run_attempt": attempt}
+        return 404, {"message": "Not Found"}
+
+    def _open_nodes(self, full: str) -> list[dict]:
+        return (self.active_reads.get(full) or {}).get("pullRequests", {}).get("nodes", [])
+
+    def pull_rest(self, header: str, full: str, number: int) -> tuple[int, dict]:
+        """Read one pull request as REST shows it, with any planted override, recording it."""
+        token_repo, _ = self.repo_of(header)
+        assert token_repo == full, (token_repo, full)
+        self.pull_reads.append(number)
+        for node in self._open_nodes(full):
+            if node.get("number") == number:
+                labels = [item["name"] for item in node.get("labels", {}).get("nodes", [])]
+                body = {
+                    "number": number,
+                    "state": "open",
+                    "draft": node["isDraft"],
+                    "head": {
+                        "sha": node["headRefOid"],
+                        "ref": node["headRefName"],
+                        "repo": {
+                            "full_name": "fork/app" if node.get("isCrossRepository") else full
+                        },
+                    },
+                    "labels": [{"name": name} for name in labels],
+                }
+                return 200, {**body, **self.pull_overrides.get(number, {})}
+        return 404, {"message": "Not Found"}
+
+    def issue_list(self, header: str, full: str, query: dict[str, list[str]]) -> tuple[int, list]:
+        """List open pull requests carrying every label asked for, as the issues list does."""
+        token_repo, _ = self.repo_of(header)
+        assert token_repo == full, (token_repo, full)
+        assert query.get("state") == ["open"] and query.get("per_page") == ["100"], query
+        wanted = query["labels"][0]
+        self.issue_lists.append(wanted)
+        items = []
+        for node in self._open_nodes(full):
+            labels = {item["name"] for item in node.get("labels", {}).get("nodes", [])}
+            if set(wanted.split(",")) <= labels:
+                items.append({"number": node["number"], "pull_request": {}})
+        return 200, items[:100]
+
+    def cancel_run(self, header: str, full: str, run_id: int) -> tuple[int, dict]:
+        """Cancel one workflow run with actions: write; record the cancel and update state."""
+        token_repo, rights = self.repo_of(header)
+        assert token_repo == full and rights.get("actions") == "write", (
+            token_repo,
+            rights,
+            full,
+        )
+        self.cancels.append(run_id)
+        self.write(full, ("cancel", run_id))
+        if run_id in self.cancel_statuses:
+            code = self.cancel_statuses[run_id]
+            return code, {"message": f"stand-in forge: cancel HTTP {code}"}
+        for run in self.runs:
+            if run.get("repo", "fleet/app") == full and run.get("id") == run_id:
+                run["status"] = "cancelled"
+        return 202, {}
 
     def label_write(self, header: str, full: str, write: tuple) -> tuple[int, dict]:
         """Record a label write made with write rights; removing a missing label is a 404."""
         token_repo, rights = self.repo_of(header)
-        assert token_repo == full and rights in (WRITE, {**WRITE, **STATUSES}), (
+        assert token_repo == full and rights in WRITE_TOKEN_RIGHTS, (
             token_repo,
             rights,
             full,
@@ -980,6 +1230,17 @@ class Forge:
         if write[0] == "unlabel" and self.unlabel_status:
             return self.unlabel_status, {"message": "stand-in forge: label removal failed"}
         self.write(full, write)
+        nodes = (self.active_reads.get(full) or {}).get("pullRequests", {}).get("nodes", [])
+        for node in nodes:
+            if node.get("number") == write[1]:
+                current = [item["name"] for item in node.get("labels", {}).get("nodes", [])]
+                if write[0] == "label":
+                    for added in write[2:]:
+                        if added not in current:
+                            current.append(added)
+                elif write[0] == "unlabel":
+                    current = [name for name in current if name != write[2]]
+                node["labels"] = {"nodes": [{"name": name} for name in current]}
         return 200, {}
 
     def issue_write(self, header: str, full: str, write: tuple) -> tuple[int, dict]:
@@ -988,20 +1249,28 @@ class Forge:
         self.write(full, write)
         return 200, {}
 
-    def installation_list(self) -> list[dict]:
-        return [
+    def installation_list(self, query: dict[str, list[str]]) -> list[dict]:
+        """Page the listing independently of the unique installations that mint tokens."""
+        listing = [
             {
                 "id": i["id"],
                 "account": {"login": i["account"]},
                 "suspended_at": OLD if i["suspended"] else None,
+                "permissions": i["permissions"],
             }
             for i in self.installations
         ]
+        repeats = [i for i, inst in enumerate(self.installations) if inst.get("repeat")]
+        return listing_page(listing, repeats, query)
 
-    def repositories(self, header: str) -> dict:
+    def repositories(self, header: str, query: dict[str, list[str]]) -> tuple[int, dict]:
+        """Serve one installation page, including any repeated entries in the listing."""
         kind = self.tokens[header.removeprefix("Bearer ")]
         assert kind[0] == "list", kind
         (inst,) = [i for i in self.installations if i["id"] == kind[1]]
+        inst["listing_reads"] = inst.get("listing_reads", 0) + 1
+        if status := inst.get("listing_status"):
+            return status, {"message": "stand-in forge: repository listing unavailable"}
         repos = [
             {
                 "id": inst["id"] * 1000 + index,
@@ -1012,7 +1281,8 @@ class Forge:
             }
             for index, name in enumerate(inst["repos"])
         ]
-        return {"total_count": len(repos), "repositories": repos}
+        page = listing_page(repos, inst.get("repeat_indices", []), query)
+        return 200, {"total_count": len(repos), "repositories": page}
 
     def repository_read(self, header: str, path: str) -> tuple[int, object]:
         """Metadata lookups use the live list token, including a moved repository's new path."""
@@ -1035,19 +1305,287 @@ class Forge:
         return 404, {"message": "Not Found"}
 
 
+def listing_page(items, repeats, query):
+    """Append repeated entries before slicing the requested forge page."""
+    listing = items + [items[i] for i in repeats]
+    size = int(query["per_page"][0])
+    start = (int(query["page"][0]) - 1) * size
+    return listing[start : start + size]
+
+
+ARTIFACTS_ROUTE = "GET /repos/{owner}/{repo}/actions/artifacts"
+JOBS_ROUTE = "GET /repos/{owner}/{repo}/actions/runs/{id}/jobs"
+RUN_ROUTE = "GET /repos/{owner}/{repo}/actions/runs/{id}"
+PULL_ROUTE = "GET /repos/{owner}/{repo}/pulls/{id}"
+ISSUES_ROUTE = "GET /repos/{owner}/{repo}/issues"
+INSTALLATION_REPOSITORIES_ROUTE = "GET /installation/repositories"
+REVOKE_ROUTE = "DELETE /installation/token"
+
+
+def ascii_digits(value):
+    """Match decimal IDs and variable suffixes without parsing them as expressions."""
+    return value.isascii() and value.isdecimal()
+
+
+def repository_route(parts, field, number, *, source):
+    """Normalize the repository suffix, preserving fixed source paths."""
+    match parts:
+        case ["contents", *tail] if (
+            tail and tail != [".github", "generated-files"] and (not source or tail == ["~"])
+        ):
+            return ["contents", "{path}"]
+        case ["compare", refs]:
+            base, sep, head = refs.partition("...")
+            if sep and field(base) and field(head):
+                return ["compare", "{base}...{head}"]
+        case ["collaborators", login, "permission"] if field(login):
+            return ["collaborators", "{login}", "permission"]
+        case ["issues", ident, "labels", label] if number(ident) and field(label):
+            return ["issues", "{id}", "labels", "{label}"]
+        case ["issues" | "pulls", ident, *tail] if number(ident):
+            return [parts[0], "{id}", *tail]
+        case ["actions", "artifacts", ident, "zip"] if number(ident):
+            return ["actions", "artifacts", "{id}", "zip"]
+        case ["actions", "runs", ident, "jobs"] if number(ident):
+            return ["actions", "runs", "{id}", "jobs"]
+        case ["actions", "runs", ident, "cancel"] if number(ident):
+            return ["actions", "runs", "{id}", parts[-1]]
+        case ["actions", "runs", ident] if number(ident):
+            return ["actions", "runs", "{id}"]
+    return parts
+
+
+def rest_route(method, url, *, source=False):
+    """Normalize route fields while keeping literal source paths distinct."""
+    path = urlsplit(url).path
+    assert path.startswith("/"), f"unresolved REST URL: {url}"
+    parts = path[1:].split("/")
+
+    def field(value):
+        """Accept a source placeholder or a nonempty runtime field."""
+        return value == "~" if source else bool(value)
+
+    def number(value):
+        """Accept a source placeholder or a decimal runtime identifier."""
+        return field(value) if source else ascii_digits(value)
+
+    match parts:
+        case ["repos", owner, repo, *tail] if field(owner) and field(repo):
+            parts = [
+                "repos",
+                "{owner}",
+                "{repo}",
+                *repository_route(tail, field, number, source=source),
+            ]
+        case ["users", login] if field(login.removesuffix("[bot]") if source else login):
+            parts = ["users", "{login}"]
+        case ["app", "installations", ident, "access_tokens"] if number(ident):
+            parts = ["app", "installations", "{id}", "access_tokens"]
+        case ["repositories" | "storage", ident] if number(ident):
+            parts = [parts[0], "{id}"]
+    path = "/" + "/".join(parts)
+    assert not source or "~" not in path, f"unknown REST route shape: {method} {url}"
+    return f"{method} {path}"
+
+
+GRAPHQL_NAME = re.compile(r"[_A-Za-z][_0-9A-Za-z]*")
+GRAPHQL_LEXEME = re.compile(
+    r"(?P<ignored>[ \t\r\n,\ufeff]+|#[^\r\n]*)"
+    r'|(?P<token>"""(?:\\"""|(?!""")[\s\S])*"""|"(?:\\[^\r\n]|[^"\\\r\n])*"'
+    r"|[_A-Za-z][_0-9A-Za-z]*|-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?"
+    r"|\.\.\.|[!$():=@\[\]{|}&])"
+    r"|(?P<invalid>.)"
+)
+
+
+def graphql_tokens(query):
+    """Yield GraphQL tokens, skipping comments and keeping strings opaque."""
+    for match in GRAPHQL_LEXEME.finditer(query):
+        if token := match["token"]:
+            yield token
+        elif invalid := match["invalid"]:
+            raise AssertionError(f"invalid stand-in GraphQL token: {invalid!r}")
+
+
+def graphql_operation(query):
+    """Read the declared operation name without matching the document body."""
+    tokens = graphql_tokens(query)
+    kind, name = next(tokens, ""), next(tokens, "")
+    if kind in {"query", "mutation"} and GRAPHQL_NAME.fullmatch(name):
+        return name
+    return None
+
+
+def graphql_level(tokens):
+    """Yield one level of tokens, keeping nested values outside the sequence."""
+    depth = 0
+    for token in tokens:
+        if token in (")", "]", "}"):
+            if not depth:
+                return
+            depth -= 1
+        elif not depth:
+            yield token
+        if token in ("(", "[", "{"):
+            depth += 1
+
+
+def graphql_mutation_arguments(query, mutation):
+    """Read the arguments of the declared mutation's outer field."""
+    tokens = graphql_tokens(query)
+    assert next(tokens, None) == "mutation", mutation
+    assert "{" in graphql_level(tokens), mutation
+    field, following = next(tokens, ""), next(tokens, "")
+    if following == ":":
+        field, following = next(tokens, ""), next(tokens, "")
+    assert field == mutation, (field, mutation)
+    return graphql_input_fields(tokens) if following == "(" else ()
+
+
+def graphql_input_fields(tokens):
+    """Read only the immediate fields of the mutation's input argument."""
+    recent: tuple[str, ...] = ()
+    for token in graphql_level(tokens):
+        recent = (*recent[-2:], token)
+        if recent == ("input", ":", "{"):
+            return tuple(graphql_level(tokens))
+    return ()
+
+
+def graphql_contains(tokens, *pattern):
+    """Match a contiguous token sequence."""
+    return any(tokens[index : index + len(pattern)] == pattern for index in range(len(tokens)))
+
+
+class ForgeRequestRefusalError(AssertionError):
+    """A named request refusal to report on the test thread."""
+
+
+def diagnostic_text(value: str) -> str:
+    """Keep printable text verbatim and escape non-printable text with ascii()."""
+    if not value.isprintable():
+        return ascii(value)
+    return value
+
+
 class Handler(BaseHTTPRequestHandler):
     """The stand-in forge's HTTP side; what it serves is the Forge on its server."""
+
+    response_location: str | None = None
 
     def log_message(self, *args) -> None:
         pass
 
-    def answer(self, code: int, body: dict | list | None) -> None:
-        data = b"" if body is None else json.dumps(body).encode()
+    def request_url(self) -> str:
+        """Return the exact URL used to match this request against issued redirects."""
+        return urldefrag(f"http://{self.headers['Host']}{self.path}").url
+
+    def send_header(self, keyword, value) -> None:
+        """Refuse a second Location before sending the response headers."""
+        if keyword.lower() == "location":
+            if self.response_location is not None:
+                raise ForgeRequestRefusalError(
+                    f"{self.command} {self.path}: second Location {value!r} "
+                    f"after {self.response_location!r}"
+                )
+            self.response_location = value
+        super().send_header(keyword, value)
+
+    def end_headers(self) -> None:
+        """Stage the single Location once the response headers have been sent."""
+        super().end_headers()
+        value, self.response_location = self.response_location, None
+        if value is not None:
+            try:
+                location, _ = urldefrag(urljoin(self.request_url(), value))
+            except ValueError:
+                return  # Nobody can follow an address that does not parse.
+            self.server.forge.redirect_location = (
+                self.command,
+                location,
+                self.headers.get("Authorization"),
+                self.route,
+            )
+
+    def normalized_route(self, pending) -> tuple[str, str | None]:
+        """Validate the raw target, then return its route key and any canonical storage ID."""
+        try:
+            for index, character in enumerate(self.path):
+                if not character.isprintable() or character == " ":
+                    escaped = r"'\x20'" if character == " " else ascii(character)
+                    raise ForgeRequestRefusalError(
+                        f"{self.command} request target has invalid character at position "
+                        f"{index}: {escaped}"
+                    )
+            path = urlsplit(self.path).path
+            if path.startswith("/storage/"):
+                if (ident := self.storage_route_id(path)) is not None:
+                    return STORAGE_ROUTE, ident
+                # fault_request_key splits on " [" before extracting the path key.
+                return f"{self.command} {path} [noncanonical storage]", None
+            return rest_route(self.command, self.path), None
+        except (AssertionError, ValueError) as error:
+            if pending is None:
+                raise
+            _, location, _, issuer = pending
+            # A refused target keeps its earlier ascii() form; any other target passed the check.
+            target = (
+                ascii(self.path)
+                if isinstance(error, ForgeRequestRefusalError)
+                else diagnostic_text(self.path)
+            )
+            location = diagnostic_text(location)
+            reason = str(error).partition("\n")[0]
+            raise ForgeRequestRefusalError(
+                f"{self.command} {target}: pending redirect from {issuer} to {location} "
+                f"refused: {reason}"
+            ) from error
+
+    def storage_route_id(self, path: str) -> str | None:
+        """Return the canonical decimal ID (ASCII, no leading zero) of a storage GET."""
+        ident = path.removeprefix("/storage/")
+        canonical = ascii_digits(ident) and (ident == "0" or not ident.startswith("0"))
+        return ident if self.command == "GET" and canonical else None
+
+    def request_stage(self, pending) -> str:
+        """Match the next request to its issuer's method, Location and authorization policy."""
+        if pending is None:
+            return "direct"
+        method, location, authorization, issuer = pending
+        storage = issuer == ARCHIVE_ROUTE and self.storage_id is not None
+        followed = (self.command, self.request_url()) == (method, location) and (
+            storage or self.headers.get("Authorization") == authorization
+        )
+        return "redirect" if followed else "direct"
+
+    def send_final(self, write, *args) -> None:
+        """Clear the slot under the admission lock to mark a response sent after writing its
+        last byte or bodyless ``Content-Length: 0`` header block outside the lock (at socket
+        close for cuts and drops), waking admissions that wait up to ``SERIAL_GRACE_SECONDS``
+        for a held slot to clear before refusing by name.
+        """
+        forge = self.server.forge
+        write(*args)
+        with forge.response_lock:
+            forge.pending_response = None
+            forge.response_done.notify_all()
+
+    def send_body(self, data: bytes) -> None:
+        """Complete a length-delimited response at the last body byte or empty header block."""
+        if data:
+            self.end_headers()
+            self.send_final(self.wfile.write, data)
+        else:
+            self.send_final(self.end_headers)
+
+    def answer(self, code: int, body: dict | list | bytes | None) -> None:
+        data = body
+        if not isinstance(body, bytes):
+            data = b"" if body is None else json.dumps(body).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
-        self.wfile.write(data)
+        self.send_body(data)
 
     def cut_answer(self, code: int, body: dict) -> None:
         """Answer under the full Content-Length with half the body, then close."""
@@ -1062,17 +1600,79 @@ class Handler(BaseHTTPRequestHandler):
     def body(self) -> dict:
         return json.loads(self.rfile.read(int(self.headers["Content-Length"])))
 
-    def fault(self, kind: str) -> bool:
-        """Answer the next queued fault of kind: a status, or DROP closes without an answer."""
-        queued = self.server.forge.rest_faults.get(kind, [])
+    def fault(self, key, legacy_key) -> bool:
+        """Serve the next queued fault, or close without an answer for DROP."""
+        faults = self.server.forge.rest_faults
+        queued = faults.get(key, faults.get(legacy_key, []) if key[2] == "direct" else [])
         if not queued:
             return False
+        self.server.forge.fault_requests.append((self.command, self.path))
         fault = queued.pop(0)
         if fault == DROP:
             self.close_connection = True
+        elif isinstance(fault, tuple):
+            self.answer(*fault)
         else:
             self.answer(int(fault), {"message": f"stand-in forge: queued HTTP {fault}"})
         return True
+
+    def dispatch(self, serve_rest) -> None:
+        """Wait up to ``SERIAL_GRACE_SECONDS`` for a held slot to clear before refusing by name,
+        counting a response as sent when its writer clears the slot under the admission lock
+        after writing its last byte or bodyless ``Content-Length: 0`` header block outside the
+        lock (at socket close for cuts and drops).
+        """
+        forge = self.server.forge
+        with forge.response_lock:
+            if not forge.response_done.wait_for(
+                lambda: forge.pending_response is None, timeout=SERIAL_GRACE_SECONDS
+            ):
+                raise ForgeRequestRefusalError(
+                    "concurrent stand-in forge request: "
+                    f"{self.command} {diagnostic_text(self.path)}"
+                )
+            forge.pending_response = getattr(self, "request", self)
+        with forge.request_lock:
+            pending, forge.redirect_location = forge.redirect_location, None
+            self.route, self.storage_id = self.normalized_route(pending)
+            stage = self.request_stage(pending)
+            request = self.body() if (self.command, self.path) == ("POST", "/graphql") else None
+            operation = graphql_operation(request["query"]) if request is not None else None
+            path = f"/graphql [{operation}]" if operation else self.route.split(" ", 1)[1]
+            key = (self.command, path, stage)
+            forge.request_ledger.add(key)
+            if (
+                self.storage_id is not None
+                and (auth := self.headers.get("Authorization")) is not None
+            ):
+                forge.storage_auth_seen.append(auth)
+                self.answer(400, {"message": "storage URL refuses Authorization header"})
+                return
+            if not self.fault(key, operation or self.route):
+                if request is None:
+                    serve_rest()
+                else:
+                    self._serve_graphql(request)
+
+    def do_GET(self) -> None:
+        """Dispatch a GET through the common fault check."""
+        self.dispatch(self._serve_get)
+
+    def do_POST(self) -> None:
+        """Dispatch a POST through the common fault check."""
+        self.dispatch(self._serve_post)
+
+    def do_PUT(self) -> None:
+        """Dispatch a PUT through the common fault check."""
+        self.dispatch(self._serve_put)
+
+    def do_PATCH(self) -> None:
+        """Dispatch a PATCH through the common fault check."""
+        self.dispatch(self._serve_patch)
+
+    def do_DELETE(self) -> None:
+        """Dispatch a DELETE through the common fault check."""
+        self.dispatch(self._serve_delete)
 
     def app_call(self) -> bool:
         """Refuse a call of the app whose JWT does not hold; True when refused."""
@@ -1096,16 +1696,18 @@ class Handler(BaseHTTPRequestHandler):
         full_repo = path.removeprefix("/repos/").removesuffix("/actions/artifacts")
         query = parse_qs(urlsplit(self.path).query)
         name = query.get("name", [""])[0]
+        assert query.get("per_page") == ["100"]
         arts = self.server.forge.artifacts.get((full_repo, name), [])
         host = self.headers.get("Host", "127.0.0.1")
         arts_copy = []
-        for art in arts:
+        for art in arts[:100]:
             item = dict(art)
-            item["archive_download_url"] = (
-                f"http://{host}/repos/{full_repo}/actions/artifacts/{art['id']}/zip"
-            )
+            url = item.get("archive_download_url")
+            if isinstance(url, str) and url.startswith("http://127.0.0.1/"):
+                tail = url.removeprefix("http://127.0.0.1/")
+                item["archive_download_url"] = f"http://{host}/{tail}"
             arts_copy.append(item)
-        self.answer(200, {"total_count": len(arts_copy), "artifacts": arts_copy})
+        self.answer(200, {"total_count": len(arts), "artifacts": arts_copy})
 
     def _get_artifact_zip(self, path: str) -> None:
         _, _, tail = path.removeprefix("/repos/").partition("/actions/artifacts/")
@@ -1115,14 +1717,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(302)
         if loc is not None:
             self.send_header("Location", loc)
-        self.end_headers()
+        self.send_header("Content-Length", "0")
+        self.send_final(self.end_headers)
 
-    def _get_storage(self, path: str) -> None:
-        if self.headers.get("Authorization"):
-            self.server.forge.storage_auth_seen.append(self.headers["Authorization"])
-            self.answer(400, {"message": "storage URL refuses Authorization header"})
-            return
-        art_id = int(path.removeprefix("/storage/"))
+    def _get_storage(self, ident: str) -> None:
+        art_id = int(ident)
         self.server.forge.storage_reads.append(art_id)
         data = self.server.forge.storage.get(art_id)
         if data is None:
@@ -1131,18 +1730,19 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", "application/zip")
         self.send_header("Content-Length", str(len(data)))
-        self.end_headers()
         cut = self.server.forge.storage_cut.get(art_id)
         left = self.server.forge.storage_cuts_left.get(art_id)
         if left is not None:
             self.server.forge.storage_cuts_left[art_id] = left - 1
         if cut is not None and (left is None or left > 0):
+            self.end_headers()
             self.wfile.write(data[:cut])
             self.close_connection = True
             return
-        self.wfile.write(data)
+        self.send_body(data)
 
     def _dispatch_app(self, path: str) -> bool:
+        """Serve app metadata, installations and repository pages."""
         if path == "/app":
             if not self.app_call():
                 self.answer(200, {"slug": "merge-train-app"})
@@ -1161,12 +1761,14 @@ class Handler(BaseHTTPRequestHandler):
             return True
         if path == "/app/installations":
             if not self.app_call():
-                self.answer(200, self.server.forge.installation_list())
+                query = parse_qs(urlsplit(self.path).query)
+                self.answer(200, self.server.forge.installation_list(query))
             return True
         if path == "/installation/repositories":
-            self.answer(200, self.server.forge.repositories(self.headers["Authorization"]))
+            query = parse_qs(urlsplit(self.path).query)
+            self.answer(*self.server.forge.repositories(self.headers["Authorization"], query))
             return True
-        if re.fullmatch(r"/(repos/[^/]+/[^/]+|repositories/\d+)", path):
+        if self.route in {RELEASE_NAME_ROUTE, RELEASE_ID_ROUTE}:
             self._get_repository(path)
             return True
         return False
@@ -1196,17 +1798,24 @@ class Handler(BaseHTTPRequestHandler):
             location = str(body).format(api=f"http://{host}:{port}", port=port)
             self.send_response(code)
             self.send_header("Location", location)
-            self.end_headers()
+            self.send_header("Content-Length", "0")
+            self.send_final(self.end_headers)
         elif isinstance(body, bytes):
             self.send_response(code)
             self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self.send_body(body)
         else:
             self.answer(code, body)
 
-    def do_GET(self) -> None:
+    def _serve_get(self) -> None:
+        """Dispatch a REST read after the common fault check."""
         path = urlsplit(self.path).path
+        if self.storage_id is not None:
+            self._get_storage(self.storage_id)
+            return
+        if path.startswith("/storage/"):
+            self.answer(404, {"message": f"Unknown storage route: {path}"})
+            return
         if self._dispatch_app(path):
             return
         if "/compare/" in path and path.startswith("/repos/"):
@@ -1214,7 +1823,7 @@ class Handler(BaseHTTPRequestHandler):
             assert self.headers["Accept"] == "application/vnd.github+json"
             self.answer(*self.server.forge.compare(self.headers["Authorization"], full, refs))
             return
-        if re.fullmatch(r"/repos/[^/]+/[^/]+/collaborators/[^/]+/permission", path):
+        if self.route == PERMISSION_ROUTE:
             self._get_collaborator(path)
         elif "/contents/" in path and path.startswith("/repos/"):
             self._get_contents(path)
@@ -1222,38 +1831,48 @@ class Handler(BaseHTTPRequestHandler):
             self._get_artifacts(path)
         elif "/actions/artifacts/" in path and path.endswith("/zip"):
             self._get_artifact_zip(path)
-        elif path.startswith("/storage/"):
-            self._get_storage(path)
-        elif re.fullmatch(r"/repos/[^/]+/[^/]+/actions/runs/\d+/jobs", path):
+        elif self.route == JOBS_ROUTE:
             full, _, tail = path.removeprefix("/repos/").partition("/actions/runs/")
             run_id = int(tail.removesuffix("/jobs"))
-            if self.fault("jobs"):
-                return
             self.answer(*self.server.forge.run_jobs(self.headers["Authorization"], full, run_id))
+        elif re.fullmatch(r"/repos/[^/]+/[^/]+/actions/runs", path):
+            full = path.removeprefix("/repos/").removesuffix("/actions/runs")
+            query = parse_qs(urlsplit(self.path).query)
+            self.answer(*self.server.forge.action_runs(self.headers["Authorization"], full, query))
+        elif self.route == RUN_ROUTE:
+            full, _, tail = path.removeprefix("/repos/").partition("/actions/runs/")
+            self.answer(
+                *self.server.forge.action_run(self.headers["Authorization"], full, int(tail))
+            )
+        elif self.route == PULL_ROUTE:
+            full, _, tail = path.removeprefix("/repos/").partition("/pulls/")
+            self.answer(
+                *self.server.forge.pull_rest(self.headers["Authorization"], full, int(tail))
+            )
+        elif self.route == ISSUES_ROUTE:
+            full = path.removeprefix("/repos/").removesuffix("/issues")
+            query = parse_qs(urlsplit(self.path).query)
+            self.answer(*self.server.forge.issue_list(self.headers["Authorization"], full, query))
         else:
             raise AssertionError(self.path)
 
-    def do_POST(self) -> None:
+    def _serve_post(self) -> None:
+        """Serve REST POST requests after the common fault check."""
+        if re.fullmatch(r"/repos/[^/]+/[^/]+/actions/runs/\d+/cancel", self.path):
+            full, _, tail = self.path.removeprefix("/repos/").partition("/actions/runs/")
+            run_id = int(tail.removesuffix("/cancel"))
+            self.answer(*self.server.forge.cancel_run(self.headers["Authorization"], full, run_id))
+            return
         if self.path.startswith("/repos/") and self.path.endswith("/comments"):
             full, _, tail = self.path.removeprefix("/repos/").partition("/issues/")
             number = int(tail.removesuffix("/comments"))
             write = ("comment", number, self.body()["body"])
             self.answer(*self.server.forge.issue_write(self.headers["Authorization"], full, write))
             return
-        if re.fullmatch(r"/repos/[^/]+/[^/]+/issues/\d+/labels", self.path):
+        if self.route == ADD_LABEL_ROUTE:
             full, _, tail = self.path.removeprefix("/repos/").partition("/issues/")
             write = ("label", int(tail.removesuffix("/labels")), *self.body()["labels"])
             self.answer(*self.server.forge.label_write(self.headers["Authorization"], full, write))
-            return
-        if self.path == "/graphql":
-            request = self.body()
-            forge = self.server.forge
-            header = self.headers["Authorization"]
-            code, body = forge.graphql_response(header, request["query"], request["variables"])
-            if forge.graphql_cut(request["query"]):
-                self.cut_answer(code, body)
-            else:
-                self.answer(code, body)
             return
         prefix, _, tail = self.path.partition("/app/installations/")
         number, _, action = tail.partition("/")
@@ -1261,7 +1880,19 @@ class Handler(BaseHTTPRequestHandler):
         if not self.app_call():
             self.answer(*self.server.forge.mint(int(number), self.body()))
 
-    def do_PUT(self) -> None:
+    def _serve_graphql(self, request) -> None:
+        """Serve a GraphQL request whose operation fault queue was already checked."""
+        forge = self.server.forge
+        query = request["query"]
+        header = self.headers["Authorization"]
+        code, body = forge.graphql_response(header, query, request["variables"])
+        if forge.graphql_cut(query):
+            self.cut_answer(code, body)
+        else:
+            self.answer(code, body)
+
+    def _serve_put(self) -> None:
+        """Serve a branch update after the common fault check."""
         prefix, _, tail = self.path.rpartition("/pulls/")
         number, _, action = tail.partition("/")
         assert prefix.startswith("/repos/") and action == "update-branch", self.path
@@ -1270,13 +1901,15 @@ class Handler(BaseHTTPRequestHandler):
             *self.server.forge.update(self.headers["Authorization"], full, int(number), self.body())
         )
 
-    def do_PATCH(self) -> None:
+    def _serve_patch(self) -> None:
+        """Serve an issue close after the common fault check."""
         full, _, number = self.path.removeprefix("/repos/").partition("/issues/")
         body = self.body()
         write = ("close", int(number), body["state"], body["state_reason"])
         self.answer(*self.server.forge.issue_write(self.headers["Authorization"], full, write))
 
-    def do_DELETE(self) -> None:
+    def _serve_delete(self) -> None:
+        """Serve a label removal or revocation after the common fault check."""
         if "/labels/" in self.path:
             full, _, tail = self.path.removeprefix("/repos/").partition("/issues/")
             number, _, name = tail.partition("/labels/")
@@ -1284,17 +1917,302 @@ class Handler(BaseHTTPRequestHandler):
             self.answer(*self.server.forge.label_write(self.headers["Authorization"], full, write))
             return
         assert self.path == "/installation/token", self.path
-        if self.fault("revoke"):
-            return
         self.server.forge.revoked.append(self.headers["Authorization"].removeprefix("Bearer "))
         self.answer(204, None)
 
 
-def serve(forge: Forge) -> ThreadingHTTPServer:
-    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-    server.forge = forge
+class ForgeServer(ThreadingHTTPServer):
+    """Report named HTTP worker refusals on the test thread."""
+
+    def __init__(self, forge: Forge) -> None:
+        """Attach the forge and bind to a loopback port."""
+        self.forge = forge
+        super().__init__(("127.0.0.1", 0), Handler)
+
+    def handle_error(self, request, client_address) -> None:
+        """Record named refusals on the HTTP worker error path."""
+        if isinstance(error := sys.exception(), ForgeRequestRefusalError):
+            self.forge.request_refusals.append(str(error))
+        else:
+            super().handle_error(request, client_address)
+
+    def shutdown_request(self, request) -> None:
+        """Complete cuts, drops and aborted answers when the socket signals EOF."""
+        with self.forge.response_lock:
+            super().shutdown_request(request)
+            if self.forge.pending_response is request:
+                self.forge.pending_response = None
+                self.forge.response_done.notify_all()
+
+    def server_close(self) -> None:
+        """Close the server and fail the test with any named request refusals."""
+        super().server_close()
+        if self.forge.request_refusals:
+            raise ForgeRequestRefusalError("\n".join(self.forge.request_refusals))
+
+
+def serve(forge: Forge) -> ForgeServer:
+    server = ForgeServer(forge)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     return server
+
+
+REPORT_FILES = ("GITHUB_STEP_SUMMARY", "GITHUB_OUTPUT", "TRAIN_RELEASE_FILE")
+REPORT_HEADINGS = {
+    "| Account | Repositories | Landed | Updated | Refused |",
+    "| Pull request | Merge state | Train |",
+}
+UNREAD_HEADING = "Not read, the next run reads them again:"
+REPORT_LINES = re.compile(
+    r"## Merge train sweep|### \S+: .*|review bots: .*|Refused:|"
+    r"Alert: the train landed nothing and could not read \d+ of \d+ entries\.|"
+    rf"{re.escape(UNREAD_HEADING)}|"
+    r"Bot pull requests without Signed-off-by, their producers sign them:|"
+    r"- .+|Not reached within .*|No release run, the job matrix holds .*|"
+    r"Release train off: .*|Release pull requests and releases next: .*|"
+    r"Only the 100 oldest open pull requests were read\.|"
+    r"Held drafts past the pull requests read:|"
+    r"Split open pull request page to .*|Closed issue #.*|note: .*"
+)
+REPORT_ANNOTATION = re.compile(r"::(?:error|warning|notice) title=(?:(?!::).)*::.*")
+TABLE_PIPE = re.compile(r"(?<!\\)\|")
+RECORD_CONTROLS = frozenset("\0\r\v\f\x1c\x1d\x1e\x85\u2028\u2029")
+# Leave headroom above measured fixture output while bounding each retained destination.
+LINE_SHAPE_MAX_BYTES = 64 * 1024
+LINE_SHAPE_PLANT_PYTEST = "line-shape plant pytest"
+LINE_SHAPE_EXCEPTIONS = {
+    (
+        None,
+        f"{LINE_SHAPE_PLANT_PYTEST} stdout",
+    ): "Nested pytest reports the planted teardown error.",
+    (
+        None,
+        f"{LINE_SHAPE_PLANT_PYTEST} stderr",
+    ): "Nested pytest may report its own diagnostics on stderr.",
+    (None, "ADR-92/93 pytest stdout"): "Nested pytest writes its own progress and failure report.",
+    (None, "ADR-92/93 pytest stderr"): "Nested pytest may report its own diagnostics on stderr.",
+    (
+        "test_planted_dependency_unsigned_note_without_value_error_refusal",
+        "train stderr",
+    ): "The test asserts the deliberately uncaught refusal and its Python traceback.",
+    (
+        "test_anonymous_retry_document_stops_the_run[document-error-RetryHistory]",
+        "train stderr",
+    ): "The test asserts the traceback from refusing a planted anonymous RetryHistory document.",
+    (
+        "test_anonymous_retry_document_stops_the_run[document-error-FileModes]",
+        "train stderr",
+    ): "The test asserts the traceback from refusing a planted anonymous FileModes document.",
+}
+
+
+class LineShapeError(AssertionError):
+    """A captured train destination contained a malformed record."""
+
+
+def compact_json(text):
+    """The release destinations use one compact JSON value."""
+    try:
+        return json.dumps(json.loads(text), separators=(",", ":"), allow_nan=False) == text
+    except (ValueError, RecursionError):
+        return False
+
+
+def table_cells(line):
+    """Count Markdown cells without treating escaped pipes as separators."""
+    if not line.endswith("|"):
+        return -1
+    return len(TABLE_PIPE.findall(line)) - 1
+
+
+def check_report_line(destination, number, line, columns):
+    """Validate a report record and carry the surrounding table's column count."""
+    where = f"{destination}:{number}"
+    if line.startswith("|"):
+        cells = table_cells(line)
+        if line in REPORT_HEADINGS:
+            return cells
+        if columns is None or cells != columns:
+            raise LineShapeError(f"{where}: expected {columns} table cells, got {cells}: {line!r}")
+        return columns
+    if line and not (REPORT_LINES.fullmatch(line) or REPORT_ANNOTATION.fullmatch(line)):
+        raise LineShapeError(f"{where}: unrecognized report record: {line!r}")
+    return None
+
+
+def check_line_shape(destination, text, *, allow_external=False):
+    """Check the physical separators and the record shapes for this destination.
+
+    The net checks each line per destination and cannot attribute individually valid
+    lines to one record. Record-level flattening is tested at write_records,
+    annotate and note_cell. Further harness forms are tracked in issue 269.
+    """
+    columns = None
+    release_records = 0
+    for number, line in enumerate(text.split("\n"), 1):
+        where = f"{destination}:{number}"
+        if RECORD_CONTROLS.intersection(line):
+            raise LineShapeError(f"{where}: forbidden record separator or NUL: {line!r}")
+        if allow_external or destination.startswith("TRAIN_RELEASE_FILE"):
+            continue
+        if destination.startswith("GITHUB_OUTPUT"):
+            if line and not (line.startswith("releases=") and compact_json(line[9:])):
+                raise LineShapeError(f"{where}: expected compact releases= JSON: {line!r}")
+            release_records += bool(line)
+            if release_records > 1:
+                raise LineShapeError(f"{where}: more than one releases= record")
+        elif destination.endswith(" stderr"):
+            if line:
+                raise LineShapeError(f"{where}: unexpected stderr record: {line!r}")
+        else:
+            columns = check_report_line(destination, number, line, columns)
+    if destination.startswith("TRAIN_RELEASE_FILE") and not compact_json(text):
+        raise LineShapeError(f"{destination}:1: expected one compact JSON document")
+
+
+class LineShapeCapture:
+    """Keep the outputs that capfd.readouterr and subprocess PIPEs would otherwise drain."""
+
+    def __init__(self, readouterr, caplog, test_name):
+        """Set up capture buffers and per-destination byte accounting for one test."""
+        self.readouterr = readouterr
+        self.caplog = caplog
+        self.test_name = test_name
+        self.fd_streams = {"fd stdout": [], "fd stderr": []}
+        self.process_streams = []
+        self.files = set()
+        self.sizes = Counter()
+        self.overflow = None
+        self.file_error = None
+
+    def reserve(self, destination, size, *, replace=False):
+        """Track current file sizes or accumulated stream bytes and defer overflow errors."""
+        self.sizes[destination] = size if replace else self.sizes[destination] + size
+        total = self.sizes[destination]
+        if total <= LINE_SHAPE_MAX_BYTES:
+            return True
+        if self.overflow is None:
+            self.overflow = LineShapeError(
+                f"{destination}:1: {total} bytes exceeds the "
+                f"{LINE_SHAPE_MAX_BYTES}-byte capture limit"
+            )
+        return False
+
+    def read_fd(self):
+        """Return captured descriptors to the caller and retain them for teardown."""
+        captured = self.readouterr()
+        for name, text in zip(self.fd_streams, captured, strict=True):
+            if self.reserve(name, len(text.encode("utf-8"))):
+                self.fd_streams[name].append(text)
+        return captured
+
+    def record_process(self, destination, raw):
+        """Retain a child pipe only when the full destination fits its byte allowance."""
+        text = raw.decode("utf-8")
+        if self.reserve(destination, len(raw)):
+            self.process_streams.append((destination, text))
+        return text
+
+    def watch_files(self, env):
+        """Register destinations from an in-process or child train environment."""
+        self.files.update((name, Path(env[name])) for name in REPORT_FILES if env.get(name))
+        return env
+
+    def snapshot_files(self, files):
+        """Validate bounded binary snapshots without keeping copies or translating newlines."""
+        for name, path in sorted(files):
+            if not path.exists():
+                continue
+            destination = f"{name} ({path})"
+            with path.open("rb") as handle:
+                raw = handle.read(LINE_SHAPE_MAX_BYTES + 1)
+                size = len(raw)
+                if size > LINE_SHAPE_MAX_BYTES:
+                    size = max(size, os.fstat(handle.fileno()).st_size)
+            if self.reserve(destination, size, replace=True):
+                try:
+                    check_line_shape(destination, raw.decode("utf-8"))
+                except LineShapeError as error:
+                    if self.file_error is None:
+                        self.file_error = LineShapeError(str(error))
+
+    def check(self):
+        """Check descriptors, process pipes, logs and registered files after the body.
+
+        The net checks each line per destination and cannot attribute individually valid
+        lines to one record. Record-level flattening is tested at write_records,
+        annotate and note_cell. Further harness forms are tracked in issue 269.
+        """
+        self.read_fd()
+        self.snapshot_files(self.files)
+        self.files.clear()
+        streams, self.process_streams = self.process_streams, []
+        descriptors = self.fd_streams
+        self.fd_streams = {"fd stdout": [], "fd stderr": []}
+        logs = self.caplog.get_records("call")
+        self.caplog.clear()
+        self.reserve(
+            "logging stderr", sum(len(record.getMessage().encode("utf-8")) for record in logs)
+        )
+        if self.overflow is not None:
+            raise self.overflow
+        for name, chunks in descriptors.items():
+            check_line_shape(name, "".join(chunks))
+        for name, text in streams:
+            external = (None, name) in LINE_SHAPE_EXCEPTIONS or (
+                self.test_name,
+                name,
+            ) in LINE_SHAPE_EXCEPTIONS
+            check_line_shape(name, text, allow_external=external)
+        if self.file_error is not None:
+            raise self.file_error
+        for number, record in enumerate(logs, 1):
+            if (RECORD_CONTROLS | {"\n"}).intersection(record.getMessage()):
+                raise LineShapeError(
+                    f"logging stderr:{number}: multiline log: {record.getMessage()!r}"
+                )
+
+
+ACTIVE_LINE_SHAPE: ContextVar[LineShapeCapture] = ContextVar("merge_train_line_shape")
+
+
+@pytest.fixture(autouse=True)
+def line_shape(capfd, caplog, request):
+    """Check every train test's fd streams, child pipes and named report destinations.
+
+    The net checks each line per destination and cannot attribute individually valid
+    lines to one record. Record-level flattening is tested at write_records,
+    annotate and note_cell. Further harness forms are tracked in issue 269.
+    """
+    capture = LineShapeCapture(capfd.readouterr, caplog, request.node.name)
+    token = ACTIVE_LINE_SHAPE.set(capture)
+    # Fixture plumbing is separate from patches tracked by the app-key build guard.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(capfd, "readouterr", capture.read_fd)
+        try:
+            yield capture
+        finally:
+            try:
+                capture.check()
+            finally:
+                ACTIVE_LINE_SHAPE.reset(token)
+
+
+def watch_report_files(env):
+    """Register the train's output paths before it can write to them."""
+    return ACTIVE_LINE_SHAPE.get().watch_files(env)
+
+
+def run_train_process(command, *, descriptor, env, timeout, cwd=None):
+    """Capture child output byte-for-byte and retain both pipes for the line-shape check."""
+    done = subprocess.run(
+        command, env=env, capture_output=True, timeout=timeout, check=False, cwd=cwd
+    )
+    capture = ACTIVE_LINE_SHAPE.get()
+    done.stdout = capture.record_process(f"{descriptor} stdout", done.stdout)
+    done.stderr = capture.record_process(f"{descriptor} stderr", done.stderr)
+    capture.snapshot_files((name, Path(env[name])) for name in REPORT_FILES if env.get(name))
+    return done
 
 
 # The step's environment apart from the forge address, the paths and the app key.
@@ -1308,6 +2226,9 @@ TRAIN_DEFAULTS = {
     "TRAIN_HOLD_LABELS": "hold,do-not-merge,planted",
     "TRAIN_DEPENDENCY_BRANCHES": "renovate/ dependabot/",
     "TRAIN_REGENERATE_LABEL": "rebase",
+    "TRAIN_REGENERATE_WORKFLOWS": (
+        ".github/workflows/regenerate.yml .github/workflows/generated-files.yml"
+    ),
     "TRAIN_ONBOARDING_BRANCHES": "renovate/configure",
     "TRAIN_PERSON_BRANCHES": "release-please--",
     "TRAIN_RELEASE_OFF": "",
@@ -1315,7 +2236,34 @@ TRAIN_DEFAULTS = {
     "TRAIN_REQUIRED_STATUS": "",
     "TRAIN_SESSION_AUTHORS": "",
     "TRAIN_SESSION_HOLD_HOURS": "4",
+    "TRAIN_READY_BATCH": "1",
 }
+
+
+@contextlib.contextmanager
+def train_environment(tmp_path, forge, settings):
+    """Yield the train step's environment with the stand-in forge running."""
+    forge.workdir = tmp_path
+    private = app_key()[0]
+    server = serve(forge)
+    url = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        env = measured(
+            TRAIN_DEFAULTS
+            | {
+                "GITHUB_API_URL": url,
+                "GITHUB_GRAPHQL_URL": f"{url}/graphql",
+                "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md"),
+                "GITHUB_OUTPUT": str(tmp_path / "output"),
+                "RUNNER_TEMP": str(tmp_path),
+                "TRAIN_APP_KEY": private,
+                **{f"TRAIN_{key.upper()}": value for key, value in settings.items()},
+            }
+        )
+        yield watch_report_files(env)
+    finally:
+        server.shutdown()
+        server.server_close()
 
 
 def train(
@@ -1338,37 +2286,14 @@ def train(
         source = source.replace("READ_BACKOFF_SECONDS = 5", "READ_BACKOFF_SECONDS = 0")
         path = tmp_path / "train.py"
         path.write_text(source, encoding="utf-8")
+        shutil.copyfile(ROOT / "tools/cargo_release_age.py", tmp_path / "cargo_release_age.py")
         shutil.copyfile(ROOT / "tools/review_state.py", tmp_path / "review_state.py")
         shutil.copyfile(ROOT / "tools/release_workflows.py", tmp_path / "release_workflows.py")
         command = [sys.executable, *flags, str(path)]
-    summary, output = tmp_path / "summary.md", tmp_path / "output"
-    forge.workdir = tmp_path
-    server = serve(forge)
-    url = f"http://127.0.0.1:{server.server_address[1]}"
-    env = measured(
-        TRAIN_DEFAULTS
-        | {
-            "GITHUB_API_URL": url,
-            "GITHUB_GRAPHQL_URL": f"{url}/graphql",
-            "GITHUB_STEP_SUMMARY": str(summary),
-            "GITHUB_OUTPUT": str(output),
-            "RUNNER_TEMP": str(tmp_path),
-            "TRAIN_APP_KEY": app_key()[0],
-            **{f"TRAIN_{key.upper()}": value for key, value in settings.items()},
-        }
-    )
-    try:
-        done = subprocess.run(
-            command,
-            capture_output=True,
-            text=True,
-            check=False,
-            env=env,
-            timeout=120,
-        )
-    finally:
-        server.shutdown()
-        server.server_close()
+    with train_environment(tmp_path, forge, settings) as env:
+        Path(env["GITHUB_OUTPUT"]).unlink(missing_ok=True)  # Each sweep starts a new step.
+        done = run_train_process(command, descriptor="train", env=env, timeout=120)
+    summary = tmp_path / "summary.md"
     written = summary.read_text(encoding="utf-8") if summary.exists() else ""
     return done, written
 
@@ -1416,7 +2341,7 @@ CHECKOUT = {
     "path": "merge-train-source",
     "persist-credentials": False,
     "sparse-checkout": (
-        "tools/merge_train.py\ntools/review_state.py\ntools/release_workflows.py\n"
+        "tools/merge_train.py\ntools/cargo_release_age.py\ntools/review_state.py\ntools/release_workflows.py\n"
         "tools/release_labels.py\ntools/release_plan.py\n"
     ),
 }
@@ -1450,6 +2375,52 @@ def _raising_opener(err: urllib.error.HTTPError):
             raise err
 
     return StubOpener()
+
+
+GRAPHQL_ENV = {"GITHUB_GRAPHQL_URL": "https://api.github.test/graphql", "TRAIN_TOKEN": "stand-in"}
+
+
+def _graphql_answer(tmp_path, monkeypatch, answer):
+    """The train's graphql() over one stand-in answer of the forge."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(merge_train, "call", lambda *args, **kwargs: answer)
+    return merge_train, partial(
+        merge_train.graphql, GRAPHQL_ENV, "query Probe { viewer { login } }", {}
+    )
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        pytest.param({"errors": [None]}, id="null-entry"),
+        pytest.param({"errors": ["refused"]}, id="text-entry"),
+        pytest.param({"errors": [1]}, id="number-entry"),
+        pytest.param({"errors": [MERGE_IN_PROGRESS, None]}, id="merge-in-progress-then-null"),
+        pytest.param({"errors": "refused"}, id="errors-text"),
+        pytest.param({"errors": 5}, id="errors-number"),
+        pytest.param({"errors": {"message": "refused"}}, id="errors-object"),
+        pytest.param([{"errors": []}], id="answer-list"),
+        pytest.param({"errors": [{"type": "FORBIDDEN"}]}, id="entry-without-message"),
+    ],
+)
+def test_planted_malformed_graphql_answer_is_refused(tmp_path, monkeypatch, answer):
+    """A malformed answer is a refused read, never a crash that ends the sweep (issue 299)."""
+    merge_train, read = _graphql_answer(tmp_path, monkeypatch, answer)
+    with pytest.raises(merge_train.RefusedError) as raised:
+        read()
+    assert type(raised.value) is merge_train.RefusedError
+    assert str(raised.value).startswith("graphql Probe: GraphQL: ")
+
+
+def test_graphql_answer_without_errors_returns_data(tmp_path, monkeypatch):
+    _, read = _graphql_answer(tmp_path, monkeypatch, {"errors": None, "data": {"ok": 1}})
+    assert read() == {"ok": 1}
+
+
+def test_graphql_merge_in_progress_keeps_its_error(tmp_path, monkeypatch):
+    merge_train, read = _graphql_answer(tmp_path, monkeypatch, {"errors": [MERGE_IN_PROGRESS]})
+    with pytest.raises(merge_train.MergeInProgressError):
+        read()
 
 
 def test_call_http_error_message_closed(tmp_path, monkeypatch):
@@ -1572,6 +2543,7 @@ def test_call_http_error_redirect_closed(tmp_path, monkeypatch):
     monkeypatch.setattr(merge_train.urllib.request, "build_opener", lambda *h: _raising_opener(err))
     res = merge_train.call("https://api.github.test/call", redirect=False)
     assert res == {"location": "https://api.github.test/redirected"}
+    assert isinstance(res, merge_train.Redirect)
     assert err.closed
 
 
@@ -1649,29 +2621,153 @@ def test_missing_queue_entry_fails(tmp_path):
     assert "no merge queue entry" in done.stdout
 
 
-def test_train_graphql_documents_have_unique_names(tmp_path, monkeypatch):
-    train_mod = load_train(tmp_path, monkeypatch)
-    rules = load_rules(tmp_path)
-    documents = [
+def file_modes_document(train_mod, monkeypatch):
+    """Capture the document generated for a retry diff with one surviving file."""
+    generated = []
+
+    def read_file_modes(_env, query, _variables):
+        """Capture the document and return equal file modes."""
+        generated.append(query)
+        commit = {"f0": {"mode": 33188}}
+        return {"repository": {"before": commit, "after": commit}}
+
+    with monkeypatch.context() as patch:
+        patch.setattr(train_mod, "own_diff", lambda *_: [("path", "patch", "modified")])
+        patch.setattr(train_mod, "read_graphql", read_file_modes)
+        assert train_mod.same_retry_change({"GITHUB_REPOSITORY": "fleet/app"}, "base", "old", "new")
+    (document,) = generated
+    return document
+
+
+def train_graphql_documents(train_mod, rules, generated):
+    """Collect the train's static, rules-module and generated GraphQL documents."""
+    constants = [
         doc
         for key, doc in vars(train_mod).items()
         if key.isupper() and isinstance(doc, str) and re.match(r"\s*(query\b|mutation\b|\{)", doc)
     ]
-    documents.extend([rules.QUERY, rules.STATUS_QUERY])
+    return [*constants, rules.QUERY, rules.STATUS_QUERY, generated]
+
+
+def test_train_graphql_documents_have_unique_names(tmp_path, monkeypatch):
+    train_mod = load_train(tmp_path, monkeypatch)
+    rules = load_rules(tmp_path)
+    generated = file_modes_document(train_mod, monkeypatch)
+    assert train_mod.graphql_name(generated) == "FileModes"
+    documents = functools.partial(train_graphql_documents, train_mod, rules, generated)
 
     def check(docs):
         names = []
         for doc in docs:
             match = re.match(r"\s*(?:query|mutation)\s+([A-Z][A-Za-z0-9]*)\s*[(\{]", doc)
             assert match, "missing PascalCase operation name"
+            assert graphql_operation(doc) == match[1]
             names.append(match[1])
         assert len(set(names)) == len(names), "duplicate operation name"
 
-    check(documents)
-    with pytest.raises(AssertionError, match="duplicate"):
-        check([*documents, rules.QUERY])
+    check(documents())
+    assert {
+        graphql_operation(doc): bool(re.search(r"\bstatus\s*\{", doc)) for doc in documents()
+    } == GRAPHQL_STATUS_SELECTION
+    assert {
+        graphql_operation(doc): doc.split(") {", 1)[1].split("(", 1)[0].strip()
+        for doc in documents()
+        if doc.lstrip().startswith("mutation")
+    } == GRAPHQL_MUTATIONS
     with pytest.raises(AssertionError, match="missing"):
-        check([*documents, "query { viewer { login } }"])
+        check([*documents(), "query { viewer { login } }"])
+    duplicate = train_mod.MERGE_STATE.replace("query MergeState(", "query FileModes(", 1)
+    monkeypatch.setattr(train_mod, "MERGE_STATE", duplicate)
+    with pytest.raises(AssertionError, match="duplicate"):
+        check(documents())
+
+
+def test_forge_operation_key_comes_from_tokens(monkeypatch):
+    """Read declaration tokens with whitespace and delimiters."""
+
+    def reject_match(*args, **kwargs):
+        """Fail if operation dispatch matches a declaration pattern."""
+        pytest.fail("operation dispatch attempted a declaration match")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(re, "match", reject_match)
+        assert graphql_operation(" \r\nquery   OpenPulls($limit: Int) { viewer { login } }") == (
+            "OpenPulls"
+        )
+        assert graphql_operation("mutation Land{ mergePullRequest { clientMutationId } }") == (
+            "Land"
+        )
+        assert graphql_operation("query { viewer { login } }") is None
+
+
+def post_forge_graphql(forge, query, variables):
+    """Send a GraphQL document through the real stand-in HTTP handler."""
+    server = serve(forge)
+    try:
+        host, port = server.server_address
+        with contextlib.closing(http.client.HTTPConnection(host, port, timeout=5)) as conn:
+            conn.request(
+                "POST",
+                "/graphql",
+                json.dumps({"query": query, "variables": variables}),
+                {"Authorization": "Bearer test-token"},
+            )
+            response = conn.getresponse()
+            body = json.load(response)
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    return response.status, body
+
+
+def test_forge_dispatch_uses_declared_operation_over_comment():
+    """A real POST keys the fault ledger and serves the selection after a misleading comment."""
+    forge = Forge(repository())
+    forge.tokens["test-token"] = ("repo", 7, "fleet/app", READ)
+    forge.merge_states[1] = "CLEAN"
+    query = (
+        "# query Other { status { state } }\nquery MergeState { pullRequest { mergeStateStatus } }"
+    )
+    variables = {"owner": "fleet", "name": "app", "number": 1}
+    status, body = post_forge_graphql(forge, query, variables)
+
+    assert forge.request_ledger == {("POST", "/graphql [MergeState]", "direct")}
+    assert status == 200, body
+    assert body == {"data": {"repository": {"pullRequest": {"mergeStateStatus": "CLEAN"}}}}
+
+
+@pytest.mark.parametrize("operation", ["Arm", "Merge"])
+@pytest.mark.parametrize("argument", ["body", "headline"])
+@pytest.mark.parametrize("shape", ["comment", "string", "block-string", "nested", "present"])
+def test_forge_records_only_mutation_message_arguments(operation, argument, shape):
+    """A real mutation POST recognizes only variable arguments on the top-level field."""
+    forge = Forge(repository())
+    forge.tokens["test-token"] = ("repo", 7, "fleet/app", WRITE)
+    name = f"commit{argument.capitalize()}"
+    binding = f"{name}: ${argument}"
+    planted = {
+        "comment": f"# {binding}\n",
+        "string": f'clientMutationId: "quoted \\" {binding}"',
+        "block-string": f'clientMutationId: """block \\""" {binding}\nignored"""',
+        "nested": f"extra: {{ {binding} }}",
+        "present": binding,
+    }[shape]
+    variables = {"id": "PR_1", "oid": "head", "method": "SQUASH", argument: "planted message"}
+    field = GRAPHQL_MUTATIONS[operation]
+    declaration = f", ${argument}: String" if shape in {"nested", "present"} else ""
+    query = (
+        f"mutation {operation}($id: ID!, $oid: GitObjectID!, "
+        f"$method: PullRequestMergeMethod!{declaration}) {{ "
+        f"{field}(input: {{pullRequestId: $id, expectedHeadOid: $oid, "
+        f"mergeMethod: $method, {planted}}}) "
+        "{ clientMutationId } }"
+    )
+    status, result = post_forge_graphql(forge, query, variables)
+    assert status == 200 and field in result["data"], result
+    value = variables[argument] if shape == "present" else None
+    headline, body = (value, None) if argument == "headline" else (None, value)
+    assert forge.messages == [(operation.lower(), "PR_1", headline, body)]
 
 
 def test_anonymous_graphql_document_raises_document_error(tmp_path, monkeypatch):
@@ -1714,9 +2810,9 @@ def test_oversized_pull_page_times_out(tmp_path, split):
     flow = None
     if not split:
         source = script()
-        split_guard = "\n                if not transient(err):"
+        split_guard = "if size <= PULL_PAGE_MIN or not transient(err):"
         assert source.count(split_guard) == 1
-        flow = source.replace(split_guard, "\n                if True:")
+        flow = source.replace(split_guard, "if True:")
         assert flow != source
     done, summary = train(tmp_path, forge, flow)
     sizes = [v["first"] for _, v in forge.read_calls]
@@ -1740,18 +2836,1163 @@ def test_oversized_pull_page_times_out(tmp_path, split):
         )
 
 
+MULTILINE_READ_ERROR = b"stand-in forge: first error line\r\nstand-in forge: second error line"
+FLATTENED_READ_ERROR = " ".join(MULTILINE_READ_ERROR.decode().splitlines())
+
+
+def unread_line(stdout, summary):
+    """Require one warning and the same single-line entry under the unread heading."""
+    prefix = "::warning title=Merge train not read::"
+    (warning,) = [line for line in stdout.splitlines() if line.startswith(prefix)]
+    entry = warning.removeprefix(prefix)
+    assert f"{UNREAD_HEADING}\n\n- {entry}\n" in summary
+    return entry
+
+
+def oversized_signatures(source):
+    """Name functions with more than eight parameters, counting every kind of argument."""
+    found = {}
+    for node in ast.walk(ast.parse(source)):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda)):
+            count = sum(isinstance(arg, ast.arg) for arg in ast.iter_child_nodes(node.args))
+            if count > 8:
+                found[getattr(node, "name", "<lambda>")] = count
+    return found
+
+
+def test_merge_train_functions_take_at_most_eight_parameters():
+    """Enforce the parameter limit across the entire train, including nested functions."""
+    assert oversized_signatures(script()) == {}
+
+
+def test_planted_ninth_summary_parameter_is_named():
+    """Exercise all argument kinds at the limit and one beyond it."""
+    source = script()
+    eight = "def summary(env, /, result, a, b, *args, c, d, **kwargs):"
+    boundary, changes = re.subn(r"^def summary\(.*\):$", eight, source, flags=re.MULTILINE)
+    assert changes == 1
+    assert oversized_signatures(boundary) == {}
+    planted = boundary.replace(eight, eight.replace("**kwargs", "ninth, **kwargs"))
+    assert oversized_signatures(planted) == {"summary": 9}
+
+
+def two_repository_forge():
+    """Serve two clean pulls in the same installation, in sweep order."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    forge.installations[0]["repos"].append("second")
+    forge.reads["fleet/second"] = [repository(pull(2, "CLEAN"))]
+    return forge
+
+
+def assert_unread_alert(stdout, summary, unread, attempted):
+    """Require one summary alert and exactly one matching error annotation."""
+    text = f"landed nothing and could not read {unread} of {attempted} entries"
+    alerts = [line for line in summary.splitlines() if line.startswith("Alert:")]
+    assert alerts == [f"Alert: the train {text}."]
+    prefix = "::error title=Merge train mostly not read::"
+    assert [line for line in stdout.splitlines() if line.startswith(prefix)] == [prefix + text]
+
+
+@pytest.mark.parametrize(
+    ("repositories", "unread", "expected"),
+    [
+        (0, [], None),
+        (3, ["other", "fleet/app"], None),
+        (
+            3,
+            ["other", "fleet/app", "fleet/second"],
+            "landed nothing and could not read 3 of 4 entries",
+        ),
+    ],
+    ids=["empty", "exact-half", "one-above-half"],
+)
+def test_mostly_unread_threshold(tmp_path, monkeypatch, repositories, unread, expected):
+    """Count each attempted repository and each unread account once."""
+    mod = load_train(tmp_path, monkeypatch)
+    accounts = {"paused": "suspended", "blocked": "refused"}
+    if repositories:
+        accounts["fleet"] = {"repositories": repositories, "landed": 0}
+        accounts["other"] = "not read"
+    result = mod.SweepResult(accounts, [], [], [], [], [], [], unread)
+    assert mod.mostly_unread(result) == expected
+
+
+@pytest.mark.parametrize("unread", [["fleet/app", "fleet/second"], ["other", "fleet/app"]])
+def test_mostly_unread_with_refusal(tmp_path, monkeypatch, unread):
+    """A refusal makes the landing count unreliable for either kind of unread entry."""
+    mod = load_train(tmp_path, monkeypatch)
+    accounts = {"fleet": {"repositories": 3, "landed": 0, "refused": 1}}
+    if "other" in unread:
+        accounts["fleet"]["repositories"] = 2
+        accounts["other"] = "not read"
+    result = mod.SweepResult(accounts, [], ["fleet/third: refused"], [], [], [], [], unread)
+    assert mod.mostly_unread(result) is None
+
+
+def assert_id_bearing_pages(source):
+    """Require a known ID-bearing path at every pages call, including keyword calls."""
+    allowed = {"/installation/repositories", "/app/installations"}
+    for _, _, ref, node in transport_calls(ast.parse(source)):
+        if ref == "pages":
+            path = call_argument(node, *TRANSPORT_URL[ref])
+            assert isinstance(path, ast.Constant) and path.value in allowed, (
+                f"{SCRIPT}:{node.lineno}: unverified pages endpoint: {ast.unparse(node)}"
+            )
+
+
+def test_pages_only_lists_id_bearing_endpoints():
+    """All paginated train listings must provide an ID for each entry."""
+    assert_id_bearing_pages(script())
+
+
+@pytest.mark.parametrize("argument", ['"/other"', 'path="/other"', "path=unknown"])
+def test_pages_rejects_unverified_endpoint(argument):
+    """Catch a new unlisted or dynamic endpoint alongside the allowed calls."""
+    planted = f"{script()}\npages(env, token, {argument})\n"
+    with pytest.raises(AssertionError, match="unverified pages endpoint"):
+        assert_id_bearing_pages(planted)
+
+
+def test_pages_keeps_first_entry_per_id_across_full_page(tmp_path, monkeypatch):
+    """A duplicate within 100 raw items must not hide the next page or replace an entry."""
+    mod = load_train(tmp_path, monkeypatch)
+    first = [{"id": i, "account": {"login": f"org-{i}"}} for i in reversed(range(1, 100))]
+    second = {"id": 100, "account": {"login": "org-100"}}
+    batches = {
+        "/app/installations?per_page=100&page=1": [*first, first[0] | {"later": True}],
+        "/app/installations?per_page=100&page=2": [first[-1] | {"later": True}, second],
+    }
+    monkeypatch.setattr(mod, "call", lambda url, token, method: batches.pop(url))
+    listed = mod.pages({"GITHUB_API_URL": ""}, "token", "/app/installations")
+    assert listed == [*first, second]
+
+
+INSTALLATIONS_PATH = "/app/installations"
+REPOSITORIES_PATH = "/installation/repositories"
+LISTING_PATHS = (INSTALLATIONS_PATH, REPOSITORIES_PATH)
+
+
+def listing_body(path, entries):
+    """Encode the bare installation list or the nested repository list."""
+    answer = entries if path == INSTALLATIONS_PATH else {"repositories": entries}
+    return json.dumps(answer).encode()
+
+
+def assert_listing_refused(tmp_path, path, reason, *bodies):
+    """Refuse the entire listing before any target token, pull read or write."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    forge.rest_faults[f"GET {path}"] = [(200, body) for body in bodies]
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "Traceback" not in done.stderr + done.stdout
+    assert not forge.where and not forge.read_calls
+    assert "::warning title=Merge train not read::" not in done.stdout
+    prefix = "::error title=Merge train refused::"
+    (line,) = [line for line in done.stdout.splitlines() if line.startswith(prefix)]
+    assert f"GET {path}:" in line and reason in line
+    if path == INSTALLATIONS_PATH:
+        assert done.stdout.splitlines() == [line]
+        assert not forge.minted and not summary
+    else:
+        assert forge.minted == [(7, {"permissions": {"metadata": "read"}})]
+        assert sorted(forge.revoked) == sorted(forge.tokens)
+        assert "| fleet | refused | | | |" in summary
+        assert f"Refused:\n\n- {line.removeprefix(prefix)}\n" in summary
+
+
+@pytest.mark.parametrize("path", LISTING_PATHS)
+@pytest.mark.parametrize("body", [b"", b"{}", b"null", b'"oops"', b'{"other": []}'])
+def test_listing_refuses_bad_response(tmp_path, path, body):
+    """An empty 200 or malformed top level cannot stand for an empty listing."""
+    assert_listing_refused(tmp_path, path, "list", body)
+
+
+@pytest.mark.parametrize("path", LISTING_PATHS)
+@pytest.mark.parametrize("body", [b"{", b"\xff"], ids=["json", "utf-8"])
+def test_listing_refuses_garbled_body(tmp_path, path, body):
+    """A complete body that is no JSON or no UTF-8 is a refusal, not a traceback."""
+    assert_listing_refused(tmp_path, path, "the answer is not valid JSON", body)
+
+
+@pytest.mark.parametrize("entries", [None, "oops", {}, {"id": 1}])
+def test_repository_listing_refuses_non_list_member(tmp_path, entries):
+    """The repositories key must hold a list even when the value is empty."""
+    body = listing_body(REPOSITORIES_PATH, entries)
+    assert_listing_refused(tmp_path, REPOSITORIES_PATH, "list", body)
+
+
+@pytest.mark.parametrize("path", LISTING_PATHS)
+def test_empty_listing_is_valid(tmp_path, path):
+    """A real empty list serves nothing successfully."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    forge.rest_faults[f"GET {path}"] = [(200, listing_body(path, []))]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not forge.where and not forge.read_calls
+    assert ("| fleet | 0 | 0 | 0 | 0 |" in summary) == (path == REPOSITORIES_PATH)
+
+
+@pytest.mark.parametrize("field", ["account", "account.login", "full_name", "name"])
+@pytest.mark.parametrize("value", [pytest.param(..., id="missing"), None, 42, ""])
+def test_listing_refuses_bad_field_after_valid_entry(tmp_path, field, value):
+    """Validate every row, including a repeated ID, before serving the first row."""
+    if field.startswith("account"):
+        path = INSTALLATIONS_PATH
+        first = {"id": 7, "account": {"login": "fleet"}}
+        entry = {"id": 7, "account": {"login": "fleet"}}
+    else:
+        path = REPOSITORIES_PATH
+        first = {"id": 7000, "name": "app", "full_name": "fleet/app"}
+        entry = first.copy()
+    parent = entry["account"] if field == "account.login" else entry
+    key = field.split(".")[-1]
+    if value is ...:
+        del parent[key]
+    else:
+        parent[key] = value
+    assert_listing_refused(tmp_path, path, field, listing_body(path, [first, entry]))
+
+
+@pytest.mark.parametrize("full_name", ["app", "/app", "fleet/", "fleet/app/extra"])
+def test_listing_requires_owner_and_repository(tmp_path, full_name):
+    """Require both GraphQL name components even before filtering archived rows."""
+    entry = {"id": 7000, "name": "app", "full_name": full_name, "archived": True}
+    body = listing_body(REPOSITORIES_PATH, [entry])
+    assert_listing_refused(tmp_path, REPOSITORIES_PATH, "full_name", body)
+
+
+@pytest.mark.parametrize("path", LISTING_PATHS)
+@pytest.mark.parametrize("upper", [False, True])
+def test_listing_refuses_duplicate_name_across_pages(tmp_path, path, upper):
+    """A later ID cannot claim the first name, even if the sweep would skip it."""
+    if path == INSTALLATIONS_PATH:
+        field = "account.login"
+        first = {"id": 7, "account": {"login": "fleet"}}
+        second = {"id": 8, "account": {"login": "FLEET" if upper else "fleet"}, "suspended_at": OLD}
+    else:
+        field = "full_name"
+        first = {"id": 7000, "name": "app", "full_name": "fleet/app"}
+        full_name = "FLEET/APP" if upper else "fleet/app"
+        second = {"id": 7001, "name": "app", "full_name": full_name, "archived": True}
+    assert_listing_refused(
+        tmp_path,
+        path,
+        f"duplicate {field}",
+        listing_body(path, [first] * 100),
+        listing_body(path, [second]),
+    )
+
+
+@pytest.mark.parametrize("across_pages", [False, True], ids=["same-page", "next-page"])
+@pytest.mark.parametrize("skipped_first", [True, False], ids=["skipped-first", "active-first"])
+@pytest.mark.parametrize(
+    "field", ["account.login", "full_name", "suspended_at", "archived", "disabled"]
+)
+def test_listing_refuses_conflicting_id(tmp_path, field, across_pages, skipped_first):
+    """Reject changed names or skip flags before serving even an active first row."""
+    if field in {"account.login", "suspended_at"}:
+        path = INSTALLATIONS_PATH
+        first = {"id": 7, "account": {"login": "fleet"}}
+        first["suspended_at"] = OLD if skipped_first else None
+        login = "other" if field == "account.login" else "fleet"
+        second = {"id": 7, "account": {"login": login}, "suspended_at": None}
+    else:
+        path = REPOSITORIES_PATH
+        flag = "disabled" if field == "disabled" else "archived"
+        first = {"id": 7000, "name": "app", "full_name": "fleet/app", flag: skipped_first}
+        full_name = "other/app" if field == "full_name" else "fleet/app"
+        second = {"id": 7000, "name": "app", "full_name": full_name, flag: False}
+    if not skipped_first and field in {"suspended_at", "archived", "disabled"}:
+        second[field] = OLD if field == "suspended_at" else True
+    batches = [[first] * 100, [second]] if across_pages else [[first, second]]
+    assert_listing_refused(tmp_path, path, field, *(listing_body(path, b) for b in batches))
+
+
+@pytest.mark.parametrize("path", LISTING_PATHS)
+@pytest.mark.parametrize("upper", [False, True])
+def test_listing_keeps_first_matching_id(tmp_path, monkeypatch, path, upper):
+    """Keep the first row when case or metadata changes but skip decisions agree."""
+    mod = load_train(tmp_path, monkeypatch)
+    if path == INSTALLATIONS_PATH:
+        first = {"id": 7, "account": {"login": "fleet"}, "permissions": {"actions": "write"}}
+        second = {"id": 7, "account": {"login": "FLEET" if upper else "fleet"}, "permissions": {}}
+        first["suspended_at"] = OLD
+        second["suspended_at"] = NOW.isoformat()
+        key = None
+    else:
+        first = {"id": 7000, "name": "app", "full_name": "fleet/app"}
+        second = {"id": 7000, "name": "APP", "full_name": "FLEET/APP" if upper else "fleet/app"}
+        second.update(archived=False, disabled=False)
+        key = "repositories"
+    answer = json.loads(listing_body(path, [first, second]))
+    monkeypatch.setattr(mod, "call", lambda url, token, method: answer)
+    assert mod.pages({"GITHUB_API_URL": ""}, "token", path, key) == [first]
+
+
+@pytest.mark.parametrize("prior", [0, 1, 100], ids=["single", "same-page", "next-page"])
+def test_listing_refuses_mismatched_repository_name(tmp_path, prior):
+    """Refuse the whole account before a mismatched name can be served or deduplicated."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    forge.install(8, "other", second=[repository(pull(2, "CLEAN"))])
+    first = {"id": 7000, "name": "app", "full_name": "fleet/app"}
+    rows = [first] * prior + [first | {"name": "other"}]
+    forge.rest_faults[INSTALLATION_REPOSITORIES_ROUTE] = [
+        (200, listing_body(REPOSITORIES_PATH, rows[start : start + 100]))
+        for start in range(0, len(rows), 100)
+    ]
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "| fleet | refused | | | |" in summary
+    assert re.search(r"Refused:\n\n- fleet: GET /installation/repositories: .*\bname\b", summary)
+    assert UNREAD_HEADING not in summary
+    assert "| other | 1 | 1 | 0 | 0 |" in summary
+    assert [body for account, body in forge.minted if account == 7] == [
+        {"permissions": {"metadata": "read"}}
+    ]
+    assert [repo for repo, _ in forge.read_calls] == ["other/second"]
+    assert forge.where == [("other/second", landed(2))]
+
+
+@pytest.mark.parametrize(
+    "body", [b'{"repositories": {}}', b"{", b"\xff"], ids=["not-a-list", "json", "utf-8"]
+)
+def test_refused_repository_listing_still_serves_next_installation(tmp_path, body):
+    """A bad repository page fails its account while the next account can still land."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    forge.install(8, "other", second=[repository(pull(2, "CLEAN"))])
+    forge.rest_faults[INSTALLATION_REPOSITORIES_ROUTE] = [(200, body)]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "| fleet | refused | | | |" in summary
+    assert "| other | 1 | 1 | 0 | 0 |" in summary
+    assert forge.where == [("other/second", landed(2))]
+
+
+@pytest.mark.parametrize("path", LISTING_PATHS)
+@pytest.mark.parametrize(
+    "entries",
+    [
+        pytest.param([{"id": None}, {"id": None}], id="two-null"),
+        pytest.param([{}], id="missing"),
+        pytest.param([{"id": 1}, {"id": True}], id="bool-collides"),
+        pytest.param([{"id": 1}, {"id": 1.0}], id="float-collides"),
+        pytest.param([{"id": "1"}], id="string"),
+        pytest.param([{"id": ""}], id="empty"),
+        pytest.param([{"id": 0}], id="zero"),
+        pytest.param([{"id": -1}], id="negative"),
+        pytest.param([None], id="non-object"),
+    ],
+)
+def test_listing_refuses_invalid_id_before_deduplication(tmp_path, path, entries):
+    """Reject invalid IDs before filtering suspended accounts or serving any repository."""
+    forge = two_repository_forge()
+    installations = path == "/app/installations"
+    listing = []
+    for index, entry in enumerate(entries):
+        name = forge.installations[0]["repos"][index]
+        if installations:
+            fields = {"account": {"login": name}, "suspended_at": OLD}
+        else:
+            fields = {"name": name, "full_name": f"fleet/{name}"}
+        listing.append(fields | entry if entry is not None else None)
+    answer = listing if installations else {"repositories": listing}
+    forge.rest_faults[f"GET {path}"] = [(200, json.dumps(answer).encode())]
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    reason = f"GET {path}: expected a positive integer id"
+    if installations:
+        assert summary == ""
+    else:
+        reason = f"fleet: {reason}"
+        assert "| fleet | refused | | | |" in summary
+        assert f"Refused:\n\n- {reason}\n" in summary
+    assert f"::error title=Merge train refused::{reason}" in done.stdout
+    assert "::warning title=Merge train not read::" not in done.stdout
+    assert not forge.read_calls
+
+
+def repeat_installation_on_second_page(forge):
+    """Fill page one with suspended accounts and repeat the fleet installation on page two."""
+    for index in range(len(forge.installations), 100):
+        forge.install(1000 + index, f"paused-{index}", suspended=True)
+    forge.installations[0]["repeat"] = True
+
+
+def test_duplicate_installation_page_entry_is_swept_once(tmp_path):
+    """One installation on two pages gets one repository listing and one account row."""
+    forge = Forge(repository())
+    repeat_installation_on_second_page(forge)
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.installations[0]["listing_reads"] == 1
+    assert summary.count("| fleet | 1 | 0 | 0 | 0 |") == 1
+
+
+def test_duplicate_unread_installation_counts_once(tmp_path):
+    """One unread listing and one readable repository leave exactly half unread."""
+    forge = Forge(repository())
+    forge.installations[0]["listing_status"] = 502
+    forge.install(8, "other", second=[repository()])
+    repeat_installation_on_second_page(forge)
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.installations[0]["listing_reads"] == 3
+    assert unread_line(done.stdout, summary).startswith("fleet: GET ")
+    assert "| other | 1 | 0 | 0 | 0 |" in summary
+    assert "Alert:" not in summary
+    assert "::error" not in done.stdout
+
+
+def test_duplicate_installation_keeps_its_landing(tmp_path):
+    """Revisiting the now-empty repository would erase the only landing from the tally."""
+    forge = Forge(repository(pull(1, "CLEAN")), repository())
+    forge.install(8, "other", second=[repository()], third=[repository()])
+    forge.read_statuses = {"other/second": [502] * 5, "other/third": [502] * 5}
+    repeat_installation_on_second_page(forge)
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.where == [("fleet/app", landed(1))]
+    assert "| fleet | 1 | 1 | 0 | 0 |" in summary
+    assert done.stdout.count("::warning title=Merge train not read::") == 2
+    assert "Alert:" not in summary
+    assert "::error" not in done.stdout
+
+
+def repeat_on_second_page(forge, name):
+    """Fill the first page with archived repositories and repeat one live ID on page two."""
+    installation = forge.installations[0]
+    names = installation["repos"]
+    for index in range(len(names), 100):
+        names.append(f"archived-{index}")
+        forge.archived.add(f"fleet/archived-{index}")
+    installation["repeat_indices"] = [names.index(name)]
+
+
+def test_duplicate_repository_page_entry_is_served_once(tmp_path):
+    """An ID on two installation pages gets one pull read and one table entry."""
+    forge = Forge(repository())
+    repeat_on_second_page(forge, "app")
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [(repo, v["after"]) for repo, v in forge.read_calls] == [("fleet/app", None)]
+    assert "| fleet | 1 | 0 | 0 | 0 |" in summary
+
+
+def test_duplicate_repository_does_not_hide_the_alert(tmp_path):
+    """Repeating the only readable repository cannot turn a majority into a tie."""
+    forge = two_repository_forge()
+    forge.read_statuses = {"fleet/app": [502] * 5, "fleet/second": [502] * 5}
+    forge.installations[0]["repos"].append("third")
+    forge.reads["fleet/third"] = [repository()]
+    repeat_on_second_page(forge, "third")
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "| fleet | 3 | 0 | 0 | 0 |" in summary
+    assert_unread_alert(done.stdout, summary, 2, 3)
+
+
+def test_mostly_unread_sweep_fails_with_alert(tmp_path):
+    """Two exhausted pull reads fail the sweep without a refusal."""
+    forge = two_repository_forge()
+    forge.read_statuses = {"fleet/app": [502] * 5, "fleet/second": [502] * 5}
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == []
+    assert_unread_alert(done.stdout, summary, 2, 2)
+    assert "| fleet | 2 | 0 | 0 | 0 |\n\nAlert: " in summary
+    assert "Refused:" not in summary
+    prefix = "::warning title=Merge train not read::"
+    entries = [
+        line.removeprefix(prefix) for line in done.stdout.splitlines() if line.startswith(prefix)
+    ]
+    for repo, entry in zip(("fleet/app", "fleet/second"), entries, strict=True):
+        assert entry.startswith(f"{repo}: graphql PullPage:") and "HTTP 502" in entry
+    assert f"{UNREAD_HEADING}\n\n- {entries[0]}\n- {entries[1]}\n" in summary
+
+
+def test_half_unread_sweep_stays_green(tmp_path):
+    """One unread and one empty repository leave the sweep green."""
+    forge = two_repository_forge()
+    forge.read_statuses["fleet/app"] = [502] * 5
+    forge.reads["fleet/second"] = [repository()]
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "| fleet | 2 | 0 | 0 | 0 |" in summary
+    assert unread_line(done.stdout, summary).startswith("fleet/app: graphql PullPage:")
+    assert "Alert:" not in summary
+    assert "::error" not in done.stdout
+
+
+def test_unread_majority_with_a_landing_stays_green(tmp_path):
+    """A landing in another account prevents the majority alert."""
+    forge = two_repository_forge()
+    forge.read_statuses = {"fleet/app": [502] * 5, "fleet/second": [502] * 5}
+    forge.install(8, "other", third=[repository(pull(3, "CLEAN"))])
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.where == [("other/third", landed(3))]
+    assert done.stdout.count("::warning title=Merge train not read::") == 2
+    assert "Alert:" not in summary
+    assert "::error" not in done.stdout
+
+
+def test_landing_then_refusal_with_unread_majority_shows_no_false_alert(tmp_path):
+    """An exhausted issue scan after a merge must not imply that nothing landed."""
+    forge = two_repository_forge()
+    forge.read_statuses = {"fleet/app": [502] * 5, "fleet/second": [502] * 5}
+    forge.install(8, "other", third=[repository(pull(3, "CLEAN"))])
+    forge.rest_faults["Merged"] = [504] * 4
+    done, summary = train(tmp_path, forge, switch="on")
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("other/third", landed(3))]
+    assert forge.rest_faults["Merged"] == [504]
+    assert done.stdout.count("::warning title=Merge train not read::") == 2
+    assert "Refused:\n\n- other/third: graphql Merged:" in summary
+    assert re.search(
+        r"::error title=Merge train refused::other/third: graphql Merged: .*HTTP 504", done.stdout
+    )
+    assert "Alert:" not in summary
+    assert "Merge train mostly not read" not in done.stdout
+
+
+def test_unread_account_counts_toward_alert(tmp_path):
+    """The lone unread listing counts as one attempt even without a repository tally."""
+    forge = Forge(repository())
+    forge.rest_faults[INSTALLATION_REPOSITORIES_ROUTE] = [502] * 3
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "| fleet | not read | | | |\n\nAlert: " in summary
+    assert_unread_alert(done.stdout, summary, 1, 1)
+    assert unread_line(done.stdout, summary).startswith("fleet: GET ")
+
+
+@pytest.mark.parametrize("fault", ["HTTP 502", "body cut:"])
+def test_planted_unread_repository_does_not_fail_the_fleet(tmp_path, fault):
+    """Exhaust both page splits and all three floor attempts, then land the next pull."""
+    forge = two_repository_forge()
+    if fault == "HTTP 502":
+        forge.read_statuses["fleet/app"] = [502] * 5
+    else:
+        forge.graphql_cuts["read"] = 5
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [v["first"] for repo, v in forge.read_calls if repo == "fleet/app"] == [25, 12, 6, 6, 6]
+    assert forge.where == [("fleet/second", landed(2))]
+    assert "| fleet | 2 | 1 | 0 | 0 |" in summary
+    entry = unread_line(done.stdout, summary)
+    assert entry.startswith("fleet/app: graphql PullPage: Split open pull request page to 6")
+    assert fault in entry.partition("page size 6, cursor start: ")[2]
+    assert "Refused:" not in summary
+    assert "::error" not in done.stdout
+
+
 @pytest.mark.parametrize("status", [502, 504])
 def test_exhausted_read_retries_fail_closed(tmp_path, status):
+    """Leave the gated repository untouched and unread while the plain repository lands."""
+    forge = two_repository_forge()
+    forge.read_error_bodies[status] = MULTILINE_READ_ERROR
+    forge.read_statuses["fleet/app"] = [status] * 6
+    done, summary = train(tmp_path, forge, required_status="fleet/app=lanes/booked")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.read_statuses["fleet/app"] == [status]
+    reads = [v for repo, v in forge.read_calls if repo == "fleet/app"]
+    assert [v["first"] for v in reads] == [25, 12, 6, 6, 6]
+    assert all(v.get("status") == "lanes/booked" for v in reads)
+    assert [v.get("status") for repo, v in forge.read_calls if repo == "fleet/second"] == [None]
+    assert forge.where == [("fleet/second", landed(2))]
+    assert "| fleet | 2 | 1 | 0 | 0 |" in summary
+    entry = unread_line(done.stdout, summary)
+    assert entry.startswith("fleet/app: graphql PullPageWithStatus:")
+    assert "page size 6, cursor start:" in entry
+    assert entry.endswith(f"HTTP {status} {FLATTENED_READ_ERROR}")
+    assert "Refused:" not in summary
+
+
+def break_gateway_responses(monkeypatch, fault):
+    """Turn queued 502s into malformed status lines, dropped connections or cut bodies."""
+
+    class BrokenResponseHandler(Handler):
+        """Break only the first target's queued gateway responses on the wire."""
+
+        def answer(self, code, body):
+            """Let the HTTP client classify each broken response."""
+            if code != 502:
+                super().answer(code, body)
+            elif fault == "body cut:":
+                self.cut_answer(200, body)
+            else:
+                if fault == "BadStatusLine":
+                    self.wfile.write(b"malformed status\r\n")
+                self.close_connection = True
+
+    monkeypatch.setattr(sys.modules[__name__], "Handler", BrokenResponseHandler)
+
+
+@pytest.mark.parametrize("listing", [False, True], ids=["pull-page", "account"])
+@pytest.mark.parametrize("fault", ["BadStatusLine", "RemoteDisconnected", "body cut:"])
+def test_transport_failure_then_next_repository_lands(tmp_path, monkeypatch, listing, fault):
+    """Break every response for one read and leave the next repository reachable."""
     forge = Forge(repository(pull(1, "CLEAN")))
+    forge.install(8, "other", second=[repository(pull(2, "CLEAN"))])
+    if listing:
+        forge.installations[0]["listing_status"] = 502
+    else:
+        forge.read_statuses["fleet/app"] = [502] * 5
+    break_gateway_responses(monkeypatch, fault)
+    done, summary = train(tmp_path, forge)
+
+    refused = fault == "BadStatusLine"
+    assert done.returncode == int(refused), done.stdout + done.stderr
+    assert forge.where == [("other/second", landed(2))]
+    if listing:
+        assert forge.installations[0]["listing_reads"] == (1 if refused else 3)
+        assert ("| fleet | refused | | | |" if refused else "| fleet | not read | | | |") in summary
+        prefix = "fleet: GET "
+    else:
+        sizes = [v["first"] for repo, v in forge.read_calls if repo == "fleet/app"]
+        assert sizes == ([25] if refused else [25, 12, 6, 6, 6])
+        assert f"| fleet | 1 | 0 | 0 | {int(refused)} |" in summary
+        prefix = "fleet/app: graphql PullPage:"
+    if refused:
+        assert f"Refused:\n\n- {prefix}" in summary
+        assert f"::error title=Merge train refused::{prefix}" in done.stdout
+        assert "BadStatusLine: malformed status line" in summary
+        assert UNREAD_HEADING not in summary
+    else:
+        entry = unread_line(done.stdout, summary)
+        assert entry.startswith(prefix) and fault in entry
+        assert "malformed status line" not in entry
+        assert "Refused:" not in summary
+
+
+def test_malformed_pull_page_is_refused_and_next_repository_lands(tmp_path):
+    """A malformed GraphQL error list refuses just the affected repository."""
+    forge = two_repository_forge()
+    forge.rest_faults["PullPage"] = [(200, b'{"errors":[null]}')]
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert "| fleet | 2 | 1 | 0 | 1 |" in summary
+    entry = (
+        "fleet/app: graphql PullPage: page size 25, cursor start: "
+        "GraphQL: malformed error list: [null]"
+    )
+    assert f"Refused:\n\n- {entry}\n" in summary
+    assert f"::error title=Merge train refused::{entry}" in done.stdout
+    assert UNREAD_HEADING not in summary
+    assert "::warning title=Merge train not read::" not in done.stdout
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("pullRequests", None),
+        ("nodes", None),
+        ("nodes", "bad"),
+        ("nodes", {}),
+        ("nodes[1]", 1),
+        ("nodes[1]", None),
+        ("nodes[1]", "bad"),
+        ("nodes[1]", []),
+        ("number", _ABSENT),
+        ("number", "1"),
+        ("number", True),
+        ("number", 0),
+        ("number", -1),
+        ("mergeStateStatus", _ABSENT),
+        ("mergeStateStatus", 1),
+        ("mergeStateStatus", ""),
+        ("isDraft", _ABSENT),
+        ("isDraft", 0),
+        ("pageInfo", None),
+        ("hasNextPage", _ABSENT),
+        ("hasNextPage", 0),
+    ],
+)
+def test_invalid_pull_page_refuses_only_its_repository(tmp_path, field, value):
+    """A malformed connection or later node must leave the next repository serviceable."""
+    forge = two_repository_forge()
+    node = pull(3, "CLEAN")
+    repo = repository(pull(1, "CLEAN"), node)
+    page = repo["pullRequests"]
+    if field == "nodes[1]":
+        page["nodes"][1] = value
+    else:
+        target = {"pullRequests": repo, "nodes": page, "pageInfo": page}
+        target["hasNextPage"] = page["pageInfo"]
+        parent = target.get(field, node)
+        if value is _ABSENT:
+            del parent[field]
+        else:
+            parent[field] = value
+    # The raw response bypasses Forge.pull_page, which normally records the underlying read.
+    forge.active_reads["fleet/app"] = forge.reads["fleet/app"][0]
+    body = json.dumps({"data": {"repository": repo}}).encode()
+    forge.rest_faults["PullPage"] = [(200, body)]
+    done, summary = train(tmp_path, forge)
+
+    assert "Traceback" not in done.stderr + done.stdout
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert "| fleet | 2 | 1 | 0 | 1 |" in summary
+    assert UNREAD_HEADING not in summary
+    assert "::warning title=Merge train not read::" not in done.stdout
+    entry = pull_refusal_line(done.stdout, summary)
+    assert entry.startswith("fleet/app: graphql PullPage: page size 25, cursor start: ")
+    assert field in entry
+
+
+@pytest.mark.parametrize("splits", [0, 2], ids=["first-size", "smallest-size"])
+@pytest.mark.parametrize(
+    ("body", "message"),
+    [
+        pytest.param(b"{", "the answer is not valid JSON", id="json"),
+        pytest.param(b"\xff", "the answer is not valid JSON", id="utf-8"),
+        pytest.param(b'{"data": null}', "data must be an object", id="data-null"),
+        pytest.param(b'{"data": []}', "data must be an object", id="data-list"),
+        pytest.param(b'{"data": {}}', "pullRequests must be an object", id="no-repository"),
+    ],
+)
+def test_garbled_pull_answer_refuses_only_its_repository(tmp_path, body, message, splits):
+    """An answer without a readable repository is refused by name at every page size."""
+    forge = two_repository_forge()
+    forge.active_reads["fleet/app"] = forge.reads["fleet/app"][0]
+    forge.rest_faults["PullPage"] = [502] * splits + [(200, body)]
+    done, summary = train(tmp_path, forge)
+
+    assert "Traceback" not in done.stderr + done.stdout
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert UNREAD_HEADING not in summary
+    entry = pull_refusal_line(done.stdout, summary)
+    assert message in entry
+    assert f"page size {6 if splits else 25}, cursor start" in entry
+
+
+@pytest.mark.parametrize("cursor", [1, True, [], {}], ids=["integer", "boolean", "list", "object"])
+def test_invalid_cursor_refused_before_next_page_outage(tmp_path, cursor):
+    """A bad cursor must fail on its own page even if every subsequent read would fail."""
+    forge = two_repository_forge()
+    repo = repository(pull(1, "CLEAN"))
+    repo["pullRequests"]["pageInfo"] = {"hasNextPage": True, "endCursor": cursor}
+    body = json.dumps({"data": {"repository": repo}}).encode()
+    # The raw first page bypasses read_calls and the queued failures for the next page.
+    forge.rest_faults["PullPage"] = [(200, body)]
+    forge.read_statuses["fleet/app"] = [502] * 5
+    done, summary = train(tmp_path, forge)
+
+    assert [repo for repo, _ in forge.read_calls] == ["fleet/second"]
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert "| fleet | 2 | 1 | 0 | 1 |" in summary
+    assert UNREAD_HEADING not in summary
+    assert "::warning title=Merge train not read::" not in done.stdout
+    entry = pull_refusal_line(done.stdout, summary)
+    assert "cursor start: fleet/app.pullRequests.pageInfo.endCursor" in entry
+
+
+@pytest.mark.parametrize(
+    ("counts", "cursors", "message"),
+    [
+        pytest.param([1, 1, 1], ["A", "B", "A"], "endCursor must be new", id="cursor-cycle"),
+        pytest.param([26], ["A"], "26 rows, more than requested", id="oversized"),
+    ],
+)
+def test_inconsistent_page_refused_before_outage(tmp_path, counts, cursors, message):
+    """Refuse a page that contradicts the request, even if every later read would fail."""
+    forge = two_repository_forge()
+    numbers = iter(range(1, 100))
+    for count, cursor in zip(counts, cursors, strict=True):
+        repo = repository(*(pull(next(numbers), "DIRTY") for _ in range(count)))
+        repo["pullRequests"]["pageInfo"] = {"hasNextPage": True, "endCursor": cursor}
+        body = json.dumps({"data": {"repository": repo}}).encode()
+        forge.rest_faults.setdefault("PullPage", []).append((200, body))
+    forge.read_statuses["fleet/app"] = [502] * 5
+    done, summary = train(tmp_path, forge)
+
+    assert [repo for repo, _ in forge.read_calls] == ["fleet/second"]
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert UNREAD_HEADING not in summary
+    assert message in pull_refusal_line(done.stdout, summary)
+
+
+@pytest.mark.parametrize(
+    ("count", "state"),
+    [(1, "CLEAN"), (True, "CLEAN"), (1, "BEHIND")],
+    ids=["equal", "equal-in-python", "different"],
+)
+def test_pull_met_on_two_pages_keeps_both_rows(tmp_path, monkeypatch, count, state):
+    """A list that shifts between two reads repeats a pull; no row is judged a copy."""
+    mod = load_train(tmp_path, monkeypatch)
+    again = pull(2, state) | {"authors": {"totalCount": count}}
+    pages = [
+        repository(pull(1, "BEHIND"), pull(2, "CLEAN") | {"authors": {"totalCount": 1}}),
+        repository(again, pull(3, "CLEAN")),
+    ]
+    pages[0]["pullRequests"]["pageInfo"] = {"hasNextPage": True, "endCursor": "A"}
+    rows = [node for page in pages for node in page["pullRequests"]["nodes"]]
+    answers = iter(pages)
+    monkeypatch.setattr(mod, "graphql", lambda *_: {"repository": next(answers)})
+    reader = mod.PullPageReader(mod.time.monotonic())
+    fetched = mod.fetch({"GITHUB_REPOSITORY": "fleet/app"}, {}, reader)
+    assert repr(fetched["pullRequests"]["nodes"]) == repr(rows)
+
+
+@pytest.mark.parametrize("held_first", [True, False], ids=["hold-first", "hold-last"])
+@pytest.mark.parametrize("body", [_ABSENT, None, ""], ids=["absent", "null", "empty"])
+def test_hold_on_one_of_two_rows_keeps_the_pull_open(tmp_path, held_first, body):
+    """A pull met on two pages stays held when only one of its rows names the successor."""
+    forge = two_repository_forge()
+    other = pull(1, "CLEAN") | {"body": body}
+    if body is _ABSENT:
+        del other["body"]
+    rows = [pull(1, "CLEAN") | {"body": "Superseded by #9."}, other]
+    pages = [repository(row) for row in (rows if held_first else rows[::-1])]
+    pages[0]["pullRequests"]["pageInfo"] = {"hasNextPage": True, "endCursor": "A"}
+    forge.active_reads["fleet/app"] = forge.reads["fleet/app"][0]
+    forge.rest_faults["PullPage"] = [
+        (200, json.dumps({"data": {"repository": page}}).encode()) for page in pages
+    ]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert UNREAD_HEADING not in summary
+
+
+def test_pull_twice_on_one_page_is_refused(tmp_path):
+    """Two rows for one pull on a page contradict each other: a hold in one must not vanish."""
+    forge = two_repository_forge()
+    held = pull(1, "CLEAN") | {"body": "Superseded by #9."}
+    repo = repository(held, pull(1, "CLEAN"))
+    forge.active_reads["fleet/app"] = forge.reads["fleet/app"][0]
+    body = json.dumps({"data": {"repository": repo}}).encode()
+    forge.rest_faults["PullPage"] = [(200, body)]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert "names one pull request twice" in pull_refusal_line(done.stdout, summary)
+
+
+def test_repeated_pull_causes_no_further_page(tmp_path, monkeypatch):
+    """A pull met on two pages uses up its rows: the read stops at PULL_LIMIT rows."""
+    mod = load_train(tmp_path, monkeypatch)
+    numbers = [*range(1, 26), *range(25, 50), *range(50, 75), *range(75, 100)]
+    sizes = []
+
+    def page(_env, _query, variables):
+        """Serve the next rows and always announce one more page."""
+        start, size = sum(sizes), variables["first"]
+        sizes.append(size)
+        repo = repository(*(pull(n, "DIRTY") for n in numbers[start : start + size]))
+        repo["pullRequests"]["pageInfo"] = {"hasNextPage": True, "endCursor": f"after-{start}"}
+        return {"repository": repo}
+
+    monkeypatch.setattr(mod, "graphql", page)
+    reader = mod.PullPageReader(mod.time.monotonic())
+    fetched = mod.fetch({"GITHUB_REPOSITORY": "fleet/app"}, {}, reader)
+    assert sizes == [25, 25, 25, 25]
+    assert [n["number"] for n in fetched["pullRequests"]["nodes"]] == numbers
+
+
+@pytest.mark.parametrize(
+    ("states", "cursor"),
+    [
+        pytest.param(["DIRTY"] * 26, "cursor-25", id="later-page"),
+        pytest.param(["UNKNOWN"], "start", id="settle-read"),
+    ],
+)
+def test_outage_after_the_first_answer_is_refused(tmp_path, states, cursor):
+    """Once a page was served, an outage keeps the run red as before record 0126."""
+    forge = two_repository_forge()
+    nodes = [pull(n, state) for n, state in enumerate(states, 1)]
+    forge.reads["fleet/app"] = [repository(*nodes)]
+    forge.read_statuses["fleet/app"] = [200] + [502] * 5
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert UNREAD_HEADING not in summary
+    assert "::warning title=Merge train not read::" not in done.stdout
+    assert f"page size 6, cursor {cursor}: " in pull_refusal_line(done.stdout, summary)
+
+
+@pytest.mark.parametrize("later", [False, True], ids=["first-page", "later-page"])
+def test_listing_outage_is_not_read_only_on_the_first_page(tmp_path, later):
+    """An account whose listing was served in part is refused; the next account still lands."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    forge.install(8, "other", second=[repository(pull(2, "CLEAN"))])
+    rows = [{"id": n, "name": f"r{n}", "full_name": f"fleet/r{n}"} for n in range(1, 101)]
+    full_page = (200, listing_body(REPOSITORIES_PATH, rows))
+    forge.rest_faults[INSTALLATION_REPOSITORIES_ROUTE] = [full_page] * later + [502] * 3
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == int(later), done.stdout + done.stderr
+    assert forge.where == [("other/second", landed(2))]
+    assert f"| fleet | {'refused' if later else 'not read'} | | | |" in summary
+    assert (UNREAD_HEADING in summary) is not later
+    assert ("Refused:\n\n- fleet: GET " in summary) is later
+
+
+@pytest.mark.parametrize("cursor", [None, 1])
+def test_last_pull_page_ignores_cursor(tmp_path, monkeypatch, cursor):
+    """A final page needs no usable cursor."""
+    mod = load_train(tmp_path, monkeypatch)
+    repo = repository(pull(1, "CLEAN"))
+    repo["pullRequests"]["pageInfo"]["endCursor"] = cursor
+    monkeypatch.setattr(mod, "graphql", lambda *_: {"repository": repo})
+    reader = mod.PullPageReader(mod.time.monotonic())
+    fetched = mod.fetch({"GITHUB_REPOSITORY": "fleet/app"}, {}, reader)
+    assert [node["number"] for node in fetched["pullRequests"]["nodes"]] == [1]
+
+
+def test_unknown_merge_state_name_is_served(tmp_path, monkeypatch):
+    """A state name the forge may add later passes the page check."""
+    mod = load_train(tmp_path, monkeypatch)
+    repo = repository(pull(1, "NEW_STATE"))
+    monkeypatch.setattr(mod, "graphql", lambda *_: {"repository": repo})
+    reader = mod.PullPageReader(mod.time.monotonic())
+    fetched = mod.fetch({"GITHUB_REPOSITORY": "fleet/app"}, {}, reader)
+    assert [node["number"] for node in fetched["pullRequests"]["nodes"]] == [1]
+
+
+@pytest.mark.parametrize(
+    ("bad_index", "field", "value"),
+    [
+        pytest.param(0, "isDraft", None, id="draft-before-outage"),
+        pytest.param(0, "mergeStateStatus", "", id="state-before-outage"),
+        pytest.param(25, "isDraft", None, id="second-page"),
+    ],
+)
+def test_invalid_pull_refused_on_its_own_page(tmp_path, bad_index, field, value):
+    """Refuse before a later outage can hide the bad node, naming its actual page."""
+    forge = two_repository_forge()
+    nodes = [pull(n, "DIRTY") for n in range(1, 27)]
+    nodes[bad_index][field] = value
+    forge.reads["fleet/app"] = [repository(*nodes)]
+    if bad_index == 0:
+        forge.read_statuses["fleet/app"] = [200] + [502] * 5
+    done, summary = train(tmp_path, forge)
+
+    cursors = [v["after"] for repo, v in forge.read_calls if repo == "fleet/app"]
+    assert cursors == ([None] if bad_index == 0 else [None, "cursor-25"])
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert UNREAD_HEADING not in summary
+    entry = pull_refusal_line(done.stdout, summary)
+    cursor = cursors[-1] or "start"
+    assert entry.startswith(f"fleet/app: graphql PullPage: page size 25, cursor {cursor}: ")
+    assert field in entry
+
+
+def test_unread_and_refused_repository_still_fails(tmp_path):
+    """A permanent failure still fails the sweep alongside an unread repository."""
+    forge = two_repository_forge()
+    forge.read_statuses = {"fleet/app": [502] * 5, "fleet/second": [500]}
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == []
+    assert "| fleet | 2 | 0 | 0 | 1 |" in summary
+    assert "Refused:\n\n- fleet/second: graphql PullPage:" in summary
+    assert "::error title=Merge train refused::fleet/second: graphql PullPage:" in done.stdout
+    assert unread_line(done.stdout, summary).startswith("fleet/app: graphql PullPage:")
+    assert summary.index("Refused:") < summary.index(UNREAD_HEADING)
+
+
+def test_exhausted_repositories_read_names_account_as_not_read(tmp_path):
+    """Keep the unread account and its flattened warning alongside the alert."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    failure = (504, MULTILINE_READ_ERROR)
+    forge.rest_faults[INSTALLATION_REPOSITORIES_ROUTE] = [failure] * 4
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert_unread_alert(done.stdout, summary, 1, 1)
+    assert forge.rest_faults[INSTALLATION_REPOSITORIES_ROUTE] == [failure]
+    assert forge.where == []
+    assert "| fleet | not read | | | |" in summary
+    entry = unread_line(done.stdout, summary)
+    assert re.fullmatch(
+        r"fleet: GET \S+/installation/repositories\?\S+: HTTP 504 "
+        + re.escape(FLATTENED_READ_ERROR),
+        entry,
+    )
+    assert "Refused:" not in summary
+    assert "::error title=Merge train refused::" not in done.stdout
+
+
+def test_exhausted_identity_read_still_fails(tmp_path):
+    """A missing app identity blocks every account that needs it."""
+    forge = pull_fault_forge()
+    forge.rest_faults["GET /app"] = [502] * 4
+    done, summary = train(tmp_path, forge)
+
+    assert forge.rest_faults["GET /app"] == [502]
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "| fleet | refused | | | |" in summary
+    assert "Refused:\n\n- fleet: GET " in summary
+    assert re.search(
+        r"::error title=Merge train refused::fleet: GET \S+/app: HTTP 502", done.stdout
+    )
+    assert "| fleet | not read |" not in summary
+    assert UNREAD_HEADING not in summary
+
+
+def test_exhausted_close_issues_read_after_landing_still_fails(tmp_path):
+    """A failed issue scan can follow a successful merge in the same repository."""
+    forge = pull_fault_forge()
+    forge.rest_faults["Merged"] = [504] * 4
+    done, summary = train(tmp_path, forge, switch="on")
+
+    assert forge.where == [("fleet/app", landed(1))]
+    assert forge.rest_faults["Merged"] == [504]
+    assert done.returncode == 1, done.stdout + done.stderr
+    entry = pull_refusal_line(done.stdout, summary)
+    assert re.search(r"fleet/app: graphql Merged: .*HTTP 504", entry)
+    assert UNREAD_HEADING not in summary
+    assert "::warning title=Merge train not read::" not in done.stdout
+
+
+def test_exhausted_read_inside_run_stays_a_refusal(tmp_path):
+    """A commit read during landing keeps the earlier pull-page split in its refusal."""
+    forge = pull_fault_forge()
+    forge.read_statuses["fleet/app"] = [504]
+    forge.rest_faults["Commits"] = [502] * 4
+    done, summary = train(tmp_path, forge)
+
+    assert forge.rest_faults["Commits"] == [502]
+    assert done.returncode == 1, done.stdout + done.stderr
+    entry = pull_refusal_line(done.stdout, summary)
+    assert entry.startswith("fleet/app: graphql Commits: Split open pull request page to 12")
+    assert "HTTP 502" in entry
+    assert UNREAD_HEADING not in summary
+
+
+@pytest.mark.parametrize("wrapped", [False, True], ids=["direct", "url-error"])
+@pytest.mark.parametrize(
+    ("failure", "retry"),
+    [
+        (ConnectionError(), True),
+        (TimeoutError(), True),
+        (http.client.RemoteDisconnected(), True),
+        (http.client.IncompleteRead(b""), True),
+        (http.client.BadStatusLine("malformed"), False),
+        (http.client.LineTooLong("header"), False),
+        (http.client.HTTPException(), False),
+    ],
+)
+def test_transient_transport_causes(tmp_path, monkeypatch, wrapped, failure, retry):
+    """Apply the same retry boundary to direct failures and URLError reasons."""
+    mod = load_train(tmp_path, monkeypatch)
+    refusal = mod.RefusedError("read failed")
+    refusal.__cause__ = urllib.error.URLError(failure) if wrapped else failure
+    assert mod.transient(refusal) is retry
+
+
+@pytest.mark.parametrize("line", ["HTTP 403 Forbidden", "HTTP 404 Not Found"])
+def test_malformed_status_line_is_no_missing_right(tmp_path, monkeypatch, line):
+    """A garbled line that reads like a status must not release a draft without a queue count."""
+    mod = load_train(tmp_path, monkeypatch)
+
+    class Opener:
+        """Fail every request the way the HTTP client does on such a line."""
+
+        def open(self, *_args, **_kwargs):
+            raise http.client.BadStatusLine(line)
+
+    monkeypatch.setattr(mod.urllib.request, "build_opener", lambda *_: Opener())
+    env = {
+        "GITHUB_API_URL": "https://api.github.test",
+        "GITHUB_REPOSITORY": "fleet/app",
+        "TRAIN_TOKEN": "t",
+    }
+    with pytest.raises(mod.RefusedError, match="BadStatusLine: malformed status line$") as caught:
+        mod.read_release_queue(env, None)
+    assert line[:8] not in str(caught.value)
+
+
+@pytest.mark.parametrize("graphql", [False, True], ids=["get", "graphql"])
+@pytest.mark.parametrize("status", [502, 500])
+def test_unread_error_keeps_transient_cause(tmp_path, monkeypatch, graphql, status):
+    """Both read wrappers preserve the last transport cause and distinguish a 500."""
+    mod = load_train(tmp_path, monkeypatch)
+    url = "https://api.github.test/call"
+    errors = []
+
+    def failing_opener(*args):
+        """Plant a distinct transport error for each attempt."""
+        error = urllib.error.HTTPError(url, status, "failure", {}, None)
+        errors.append(error)
+        return _raising_opener(error)
+
+    monkeypatch.setattr(mod.urllib.request, "build_opener", failing_opener)
+    monkeypatch.setattr(mod, "READ_BACKOFF_SECONDS", 0)
+    with pytest.raises(mod.RefusedError) as caught:
+        if graphql:
+            env = {"GITHUB_GRAPHQL_URL": url, "TRAIN_TOKEN": "test"}
+            mod.read_graphql(env, "query Example { viewer { login } }", {})
+        else:
+            mod.call(url, method="GET")
+    assert len(errors) == (3 if status == 502 else 1)
+    assert caught.value.__cause__ is errors[-1]
+    assert mod.transient(caught.value) is (status == 502)
+    assert caught.type is (mod.UnreadError if status == 502 else mod.RefusedError)
+
+
+def test_refuse_unread_preserves_message_and_transport_cause(tmp_path, monkeypatch):
+    """Converting an exhausted read must leave the transport failure directly accessible."""
+    mod = load_train(tmp_path, monkeypatch)
+    cause = ConnectionResetError("disconnected")
+    with pytest.raises(mod.RefusedError) as caught, mod.refuse_unread():
+        raise mod.UnreadError("failed read") from cause
+    assert caught.type is mod.RefusedError
+    assert str(caught.value) == "failed read"
+    assert caught.value.__cause__ is cause
+
+
+def pull_refusal_line(stdout, summary):
+    """Read the pull refusal and require its summary and annotation copies to match."""
+    prefix = "::error title=Merge train refused::"
+    annotations = [
+        line.removeprefix(prefix) for line in stdout.splitlines() if line.startswith(prefix)
+    ]
+    assert len(annotations) == 1
+    assert [line for line in summary.splitlines() if line.startswith("- fleet/app: ")] == [
+        f"- {annotations[0]}"
+    ]
+    return annotations[0]
+
+
+@pytest.mark.parametrize("status", [502, 504])
+def test_exhausted_read_retries_leave_the_repository_unread(tmp_path, status):
+    """Keep the last page and the flattened gateway response in the warning."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    forge.read_error_bodies[status] = MULTILINE_READ_ERROR
     if status == 504:
         forge.pull_page_timeout_above = 0
     else:
         forge.read_statuses["fleet/app"] = [status] * 6
     done, summary = train(tmp_path, forge)
     assert done.returncode == 1, done.stdout + done.stderr
-    refusal = rf"fleet/app: graphql PullPage: .*HTTP {status} .*page size 6, cursor start"
-    assert re.search(r"::error title=Merge train refused::" + refusal, done.stdout)
-    assert re.search(refusal, summary)
+    assert_unread_alert(done.stdout, summary, 1, 1)
+    entry = unread_line(done.stdout, summary)
+    assert re.match(r"fleet/app: graphql PullPage: .*page size 6, cursor start:", entry)
+    assert entry.endswith(f"HTTP {status} {FLATTENED_READ_ERROR}")
     assert forge.writes == []
     assert [v["first"] for _, v in forge.read_calls] == [25, 12, 6, 6, 6]
     if status == 502:
@@ -1759,39 +4000,69 @@ def test_exhausted_read_retries_fail_closed(tmp_path, status):
 
 
 def test_short_final_page_refusal_names_cursor(tmp_path):
+    """A permanent status-page error refuses that repository even after a transient split."""
+    forge = two_repository_forge()
+    forge.reads["fleet/app"] = [repository(*(pull(n, "DIRTY") for n in range(1, 101)))]
+    forge.read_statuses["fleet/app"] = [504] + [200] * 8 + [500]
+    done, summary = train(tmp_path, forge, required_status="fleet/app=lanes/booked")
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("fleet/second", landed(2))]
+    assert UNREAD_HEADING not in summary
+    assert re.search(
+        r"fleet/app: graphql PullPageWithStatus: .*page size 4, cursor cursor-96: .*HTTP 500",
+        pull_refusal_line(done.stdout, summary),
+    )
+
+
+def test_short_final_page_outage_names_cursor(tmp_path):
+    """The last four pulls use the same retry limit as a page of six."""
     forge = Forge(repository(*(pull(n, "DIRTY") for n in range(1, 101))))
     forge.pull_page_timeout_above = 12
     forge.read_statuses["fleet/app"] = [200] * 8 + [504] * 3
     done, summary = train(tmp_path, forge, required_status="lanes/booked")
     assert done.returncode == 1, done.stdout + done.stderr
+    assert UNREAD_HEADING not in summary
     assert re.search(
-        r"fleet/app: graphql PullPageWithStatus: .*HTTP 504 .*page size 4, cursor cursor-96",
-        summary,
+        r"fleet/app: graphql PullPageWithStatus: .*page size 4, cursor cursor-96: .*HTTP 504",
+        pull_refusal_line(done.stdout, summary),
     )
     assert [(v["after"], v["first"]) for _, v in forge.read_calls[-3:]] == [("cursor-96", 4)] * 3
     assert forge.writes == []
 
 
-@pytest.mark.parametrize("empty", [True, False], ids=["empty-nodes", "missing-cursor"])
-def test_nonadvancing_pull_page_refuses(tmp_path, monkeypatch, empty):
+@pytest.mark.parametrize(
+    ("empty", "cursor", "expected_calls"),
+    [
+        pytest.param(True, "cursor-1", [25], id="empty-nodes"),
+        pytest.param(False, None, [25], id="null-cursor"),
+        pytest.param(False, _ABSENT, [25], id="absent-cursor"),
+        pytest.param(False, "", [25], id="empty-cursor"),
+        pytest.param(False, "cursor-1", [25, 25], id="repeated-cursor"),
+    ],
+)
+def test_nonadvancing_pull_page_refuses(tmp_path, monkeypatch, empty, cursor, expected_calls):
+    """A nonfinal page needs a row and a cursor that this pass has not used."""
     train_mod = load_train(tmp_path, monkeypatch)
     calls = []
 
     def broken_page(_env, _query, variables):
+        """Return the same cursor on every request."""
         calls.append(variables["first"])
         page = {
             "nodes": [] if empty else [pull(1, "CLEAN")],
-            "pageInfo": {"hasNextPage": True, "endCursor": "cursor-1" if empty else None},
+            "pageInfo": {"hasNextPage": True, "endCursor": cursor},
         }
+        if cursor is _ABSENT:
+            del page["pageInfo"]["endCursor"]
         return {"repository": {"pullRequests": page}}
 
     monkeypatch.setattr(train_mod, "graphql", broken_page)
-    with pytest.raises(
-        train_mod.RefusedError, match="graphql PullPage: open pull request page did not advance"
-    ):
+    reason = "nodes is empty" if empty else "pageInfo.endCursor must be new nonempty text"
+    with pytest.raises(train_mod.RefusedError, match=rf"graphql PullPage: .*{reason}"):
         reader = train_mod.PullPageReader(train_mod.time.monotonic())
         train_mod.fetch({"GITHUB_REPOSITORY": "fleet/app"}, {}, reader)
-    assert calls == [25]
+    assert calls == expected_calls
 
 
 def test_spent_sweep_budget_refuses_before_the_first_pull_page(tmp_path, monkeypatch):
@@ -1843,9 +4114,13 @@ def test_split_within_sweep_budget_finishes_and_next_page_refuses(tmp_path, monk
 def test_minimum_pull_page_does_not_retry_past_sweep_budget(tmp_path, guard):
     forge = Forge(repository(*(pull(n, "CLEAN" if n == 26 else "DIRTY") for n in range(1, 27))))
     forge.read_statuses["fleet/app"] = [200, 504, 504, 504]
+    forge.read_error_bodies[504] = MULTILINE_READ_ERROR
     setup = """
+from types import SimpleNamespace
+
 tick = 0.0
 request = graphql
+READ_BACKOFF_SECONDS = 2
 
 def timed_graphql(env, query, variables):
     global tick
@@ -1854,10 +4129,14 @@ def timed_graphql(env, query, variables):
     finally:
         if variables.get("first") == PULL_PAGE // 2:
             tick = SWEEP_SECONDS - 1
-        elif variables.get("first") == PULL_PAGE_MIN:
-            tick = SWEEP_SECONDS + 1
 
-time.monotonic = lambda: tick
+def advance_backoff(seconds):
+    global tick
+    assert seconds == READ_BACKOFF_SECONDS
+    assert tick == SWEEP_SECONDS - 1
+    tick += seconds
+
+time = SimpleNamespace(time=time.time, monotonic=lambda: tick, sleep=advance_backoff)
 graphql = timed_graphql
 """
     entry = 'if __name__ == "__main__":'
@@ -1873,12 +4152,13 @@ graphql = timed_graphql
         assert done.returncode == 1, done.stdout + done.stderr
         assert calls == before_retry
         assert forge.writes == []
-        refusal = (
-            r"fleet/app: graphql PullPage: sweep budget of 1500 s spent "
-            r".*HTTP 504 .*page size 6, cursor cursor-25"
+        refusal = pull_refusal_line(done.stdout, summary)
+        assert re.match(
+            r"fleet/app: graphql PullPage: .*page size 6, cursor cursor-25: "
+            r"sweep budget of 1500 s spent before the read after graphql PullPage: .*HTTP 504",
+            refusal,
         )
-        assert re.search(r"::error title=Merge train refused::" + refusal, done.stdout)
-        assert re.search(refusal, summary)
+        assert refusal.endswith(f"HTTP 504 {FLATTENED_READ_ERROR}")
     else:
         assert done.returncode == 0, done.stdout + done.stderr
         assert calls == [*before_retry, (6, "cursor-25")]
@@ -1889,12 +4169,13 @@ graphql = timed_graphql
 def test_recovered_pull_page_split_is_reported_on_later_refusal(tmp_path, keep_split):
     forge = Forge(repository(*(pull(n, "DIRTY") for n in range(1, 14))))
     forge.read_statuses["fleet/app"] = [504, 200, 500]
+    forge.read_error_bodies[500] = MULTILINE_READ_ERROR
     source = None
     if not keep_split:
         source = script()
-        note = '            err.args = (f"{err} ({split_note})",)'
+        note = "        add_refusal_context(err, reader.split_note())"
         assert source.count(note) == 1
-        source = source.replace(note, "            pass")
+        source = source.replace(note, "        pass")
     done, summary = train(tmp_path, forge, text=source)
     assert done.returncode == 1, done.stdout + done.stderr
     assert [(v["first"], v["after"]) for _, v in forge.read_calls] == [
@@ -1903,11 +4184,12 @@ def test_recovered_pull_page_split_is_reported_on_later_refusal(tmp_path, keep_s
         (12, "cursor-12"),
     ]
     assert forge.writes == []
-    refusal = r"fleet/app: graphql PullPage: .*HTTP 500[^\n]*"
-    annotation = re.search(r"::error title=Merge train refused::(" + refusal + ")", done.stdout)
-    assert annotation and re.search(r"^- " + re.escape(annotation[1]) + "$", summary, re.M)
+    refusal = pull_refusal_line(done.stdout, summary)
+    assert refusal.startswith("fleet/app: graphql PullPage: ")
+    assert "page size 12, cursor cursor-12:" in refusal
+    assert refusal.endswith(f"HTTP 500 {FLATTENED_READ_ERROR}")
     split = r"Split open pull request page to 12 after graphql PullPage: .*HTTP 504"
-    assert bool(re.search(split, annotation[1])) is keep_split
+    assert bool(re.search(split, refusal)) is keep_split
 
 
 def test_read_500_is_not_retried(tmp_path):
@@ -2130,6 +4412,164 @@ def test_rebased_dependency_update_lands_when_pull_request_is_old_enough(tmp_pat
     assert forge.writes == [landed(1)]
 
 
+@pytest.mark.parametrize(
+    ("opened", "published", "lands"), [(1, 4, True), (7, 1, False), (7, None, False)]
+)
+def test_release_age_uses_the_current_heads_artifacts(
+    tmp_path, monkeypatch, opened, published, lands
+):
+    train_mod = load_train(tmp_path, monkeypatch)
+    update = pull(
+        1,
+        "CLEAN",
+        headRefName="renovate/crates",
+        baseRefOid="a" * 40,
+        createdAt=(NOW - timedelta(days=opened)).isoformat(),
+    )
+
+    def publication(compare, contents, base, head, *, registry):
+        assert (base, head) == ("a" * 40, update["headRefOid"])
+        if published is None:
+            raise ValueError("unknown release")
+        return NOW - timedelta(days=published)
+
+    monkeypatch.setattr(train_mod, "newest_publication", publication)
+    conf = {
+        "dependency": ("renovate/",),
+        "security": set(),
+        "min_age": timedelta(days=3),
+        "publication_hold": partial(
+            train_mod.dependency_publication_hold,
+            {"GITHUB_API_URL": "https://api.github.com", "GITHUB_REPOSITORY": "example/repo"},
+        ),
+    }
+    rules = load_rules(tmp_path)
+    assert (rules.too_young(update, set(), conf, NOW) is None) is lands
+
+
+@pytest.mark.parametrize(
+    "reason", [None, "dependency release publication evidence unavailable for this head"]
+)
+def test_queued_dependency_evaluates_release_evidence_before_queue_verdict(
+    tmp_path, monkeypatch, reason
+):
+    rules = load_rules(tmp_path)
+    train_mod = load_train(tmp_path, monkeypatch)
+    update = pull(1, "CLEAN", headRefName="renovate/crates", isInMergeQueue=True)
+    conf = {
+        "hold": set(),
+        "dependency": ("renovate/",),
+        "security": set(),
+        "min_age": timedelta(days=3),
+        "publication_hold": lambda *_: reason,
+    }
+    decision = rules.verdict(update, repository(update), conf, NOW)
+    assert decision == (reason or "in the merge queue")
+    writes = []
+    monkeypatch.setattr(train_mod, "graphql", lambda *args: writes.append(args))
+    train_mod.disarm_red_scanning({}, [(update, decision)], {}, conf)
+    assert writes == ([({}, train_mod.DEQUEUE, {"id": update["id"]})] if reason else [])
+
+
+@pytest.mark.parametrize("error", [ValueError("hash timeout"), OSError("git unavailable")])
+def test_regeneration_refuses_unavailable_git_blob(tmp_path, monkeypatch, error):
+    train_mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(train_mod, "contents_at", lambda *_: {"sha": "a" * 40})
+
+    def missing(_data):
+        raise error
+
+    monkeypatch.setattr(train_mod, "git_blob_id", missing)
+    with pytest.raises(
+        train_mod.RefusedError, match="cannot verify the Git blob for docs/intro.md"
+    ):
+        train_mod.filter_changed_files(
+            {}, {"headRefOid": "b" * 40}, {"docs/intro.md": b"some bytes"}
+        )
+
+
+def test_spent_sweep_budget_holds_release_without_forge_reads(tmp_path, monkeypatch):
+    train_mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(train_mod, "over_budget", lambda started: started == 123)
+    monkeypatch.setattr(train_mod, "compare_at", lambda *_: pytest.fail("unexpected read"))
+    update = {"baseRefOid": "b" * 40, "headRefOid": "a" * 40}
+    assert "evidence unavailable" in train_mod.dependency_publication_hold(
+        {}, update, timedelta(days=3), NOW, started=123
+    )
+
+
+def test_release_age_keeps_a_dependency_head_under_direct_train_control(tmp_path, monkeypatch):
+    train_mod = load_train(tmp_path, monkeypatch)
+    rules = load_rules(tmp_path)
+    update = pull(1, "BEHIND", headRefName="renovate/crates")
+    conf = {
+        "dependency": ("renovate/",),
+        "security": set(),
+        "min_age": timedelta(days=3),
+        "publication_hold": lambda *_: None,
+    }
+    repo = repository(update)
+    assert rules.updatable(repo, [(update, "behind")], {}, conf) == [(update, False)]
+    assert "exact head" in train_mod.auto_merge_hold(update, "land", conf)
+    update["autoMergeRequest"] = {"enabledAt": NOW.isoformat()}
+    reason = "merge state BLOCKED"
+    assert rules.in_flight(update, reason)
+    mutations = []
+    monkeypatch.setattr(train_mod, "graphql", lambda *args: mutations.append(args))
+    train_mod.disarm_red_scanning({}, [(update, reason)], {}, conf)
+    assert mutations == [({}, train_mod.DISARM, {"id": update["id"]})]
+    assert not rules.in_flight(update, reason)
+
+
+def _disarm_senders(source):
+    """Names of the functions that pass DISARM to a call, in source order."""
+    senders = []
+    for node in ast.walk(ast.parse(source)):
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        for call in ast.walk(node):
+            if isinstance(call, ast.Call) and any(
+                isinstance(arg, ast.Name) and arg.id == "DISARM" for arg in call.args
+            ):
+                senders.append(node.name)
+    return senders
+
+
+def test_disarm_mutation_is_sent_only_by_the_helper_that_clears_the_pull():
+    """Review lesson of PR 289: a disarmed pull request must not read as armed later.
+
+    Every disarm goes through disarm(), which also clears autoMergeRequest on the
+    in-memory pull, so later steps of the same sweep (regenerate wait, update
+    disarm, landing) never act on a stale armed state.
+    """
+    assert _disarm_senders(SCRIPT.read_text(encoding="utf-8")) == ["disarm"]
+    planted = "def other(env, pull):\n    graphql(env, DISARM, {'id': pull['id']})\n"
+    assert _disarm_senders(planted) == ["other"]
+
+
+@pytest.mark.parametrize(
+    ("labels", "conf_extra"),
+    [
+        (("hold-me",), {"hold": {"hold-me"}}),
+        ((), {"publication_hold": lambda *_: None, "min_age": timedelta(days=3)}),
+    ],
+)
+def test_disarmed_pull_reads_as_unarmed_in_the_same_sweep(
+    tmp_path, monkeypatch, labels, conf_extra
+):
+    """A label hold and a release-evidence hold both leave the pull unarmed in memory."""
+    train_mod = load_train(tmp_path, monkeypatch)
+    branch = "renovate/crates" if conf_extra else "feat/change-1"
+    held = pull(1, "CLEAN", labels=labels, headRefName=branch, autoMergeRequest={"enabledAt": OLD})
+    conf = {"hold": set(), "dependency": ("renovate/",), "security": set(), **conf_extra}
+    mutations, notes = [], {}
+    monkeypatch.setattr(train_mod, "graphql", lambda *args: mutations.append(args))
+    train_mod.disarm_red_scanning({}, [(held, "land")], notes, conf)
+    assert mutations == [({}, train_mod.DISARM, {"id": held["id"]})]
+    assert notes[1].startswith("disarmed: ")
+    assert held["autoMergeRequest"] is None
+
+
 def test_dependency_update_younger_than_minimum_age_does_not_land(tmp_path):
     one_day_ago = (NOW - timedelta(days=1)).isoformat()
     update = pull(
@@ -2189,6 +4629,59 @@ def test_behind_pull_request_is_armed_and_updated(tmp_path):
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == [armed(1), updated(1)]
     assert "| #1 | BEHIND | armed, updated from the default branch |" in summary
+
+
+def test_behind_with_incomplete_labels_is_not_armed_or_updated(tmp_path):
+    labels = tuple(f"other-label-{i}" for i in range(50))
+    pull_node = pull(1, "BEHIND", labels=labels)
+    pull_node["labels"]["totalCount"] = 51
+    forge = Forge(repository(pull_node))
+    done, summary = train(tmp_path, forge, required_status="", review_bots="")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert "| #1 | BEHIND | labels not fully read |" in summary
+
+
+def test_behind_with_incomplete_labels_leaves_next_pull_eligible(tmp_path):
+    labels = tuple(f"other-label-{i}" for i in range(50))
+    pull_node = pull(1, "BEHIND", labels=labels)
+    pull_node["labels"]["totalCount"] = 51
+    forge = Forge(repository(pull_node, pull(2, "BEHIND")))
+    done, _ = train(tmp_path, forge, required_status="", review_bots="")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [armed(2), updated(2)]
+
+
+def test_armed_behind_with_incomplete_labels_is_only_disarmed(tmp_path):
+    labels = tuple(f"other-label-{i}" for i in range(50))
+    pull_node = pull(1, "BEHIND", labels=labels, autoMergeRequest=armed_squash("change 1 (#1)"))
+    pull_node["labels"]["totalCount"] = 51
+    forge = Forge(repository(pull_node))
+    done, _ = train(tmp_path, forge, required_status="", review_bots="")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [disarmed(1)]
+
+
+def test_armed_behind_with_incomplete_labels_stays_idle_under_required_status(tmp_path):
+    """Review of PR 321: the disarm clears the armed state, the label hold must still hold.
+
+    disarm_red_scanning disarms the pull for its unread labels; advance then sees an
+    unarmed pull with arm=False (required_status set) and must not update it.
+    """
+    labels = tuple(f"other-label-{i}" for i in range(50))
+    pull_node = pull(
+        1,
+        "BEHIND",
+        labels=labels,
+        autoMergeRequest=armed_squash("change 1 (#1)"),
+        status=ctx("lanes/booked", "SUCCESS"),
+    )
+    pull_node["labels"]["totalCount"] = 51
+    forge = Forge(repository(pull_node))
+    done, summary = train(tmp_path, forge, required_status="lanes/booked")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [disarmed(1)]
+    assert "| #1 | BEHIND | disarmed: labels not fully read |" in summary
 
 
 def test_unarmed_behind_is_not_updated_without_auto_merge(tmp_path):
@@ -2369,6 +4862,9 @@ def test_switched_off_writes_nothing(tmp_path):
         ("required_status", "-lead"),
         ("required_status", "x" * 101),
         ("regenerate_label", "a,b"),
+        ("regenerate_workflows", "regenerate.yml"),
+        ("regenerate_workflows", ".github/workflows/../x.yml"),
+        ("regenerate_workflows", " ".join([".github/workflows/regenerate.yml"] * 11)),
     ],
 )
 def test_invalid_setting_stops_before_any_call(tmp_path, key, value):
@@ -2639,12 +5135,12 @@ def test_missing_app_credential_stops_before_any_call(tmp_path, key, value):
     assert (forge.minted, forge.where) == ([], [])
 
 
-def load_train(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+def load_train(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, source: Path | None = None):
     """The merge train script, imported with its rules module written to RUNNER_TEMP."""
     (tmp_path / "train_rules.py").write_text(module(), encoding="utf-8")
     monkeypatch.syspath_prepend(str(tmp_path))
     monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
-    spec = importlib.util.spec_from_file_location("merge_train", SCRIPT)
+    spec = importlib.util.spec_from_file_location("merge_train", source or SCRIPT)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
@@ -3247,21 +5743,15 @@ def plain_open(node):
 
 
 def allowed_report_opens(text):
-    """Exact allow-list of the summary append and release artifact writer sites."""
+    """Pin the only file open and its append-versus-replace modes to the report sink."""
     tree = ast.parse(text)
-    expected = {
-        "append": ast.dump(ast.parse('open(path, "a", encoding="utf-8")', mode="eval").body),
-        "summary": ast.dump(ast.parse('open(path, "w", encoding="utf-8")', mode="eval").body),
-    }
-    sites = [
-        (function.name, ast.dump(node))
-        for function in tree.body
-        if isinstance(function, ast.FunctionDef)
-        for node in ast.walk(function)
-        if plain_open(node)
-    ]
-    all_opens = sum(plain_open(node) for node in ast.walk(tree))
-    return all_opens == len(expected) and sorted(sites) == sorted(expected.items())
+    sink = top_level_functions(tree).get("write_records")
+    expected = ast.parse('open(path, mode, encoding="utf-8")', mode="eval").body
+    sites = [(scope, ast.dump(node)) for scope, node in scoped_nodes(tree) if plain_open(node)]
+    if sites != [(sink, ast.dump(expected))]:
+        return False
+    mode = ast.dump(ast.parse('mode = "w" if replace else "a"').body[0])
+    return any(ast.dump(node) == mode for node in ast.walk(sink))
 
 
 def key_on_disk(text: str) -> list[str]:
@@ -3388,6 +5878,579 @@ def test_release_off_follows_an_absolute_same_origin_redirect(tmp_path, location
     assert (9, "/repos/former/d") in forge.repository_calls
     assert (9, path) in forge.repository_calls
     assert len(forge.revoked) == len(forge.minted)
+
+
+def queue_faults_after_location(forge, key, faults):
+    """Arm a direct-route queue after the old name has issued its Location."""
+    repository_read = forge.repository_read
+
+    def queue_direct_fault(header, path):
+        """Queue a fault once the stand-in responds with a repository Location."""
+        response = repository_read(header, path)
+        if response[0] == 301:
+            forge.rest_faults[key] = faults
+        return response
+
+    forge.repository_read = queue_direct_fault
+
+
+def test_release_off_redirect_then_direct_lookup_at_same_url(tmp_path):
+    """The issued Location stages one lookup, and the later entry uses the direct fault."""
+    forge = release_fault_forge("/repos/other/app")
+    redirected = [404]  # A missing moved repository lets release_off process the next entry.
+    direct = [403]
+    forge.rest_faults[fault_request_key(RELEASE_RENAMED_CASE)] = redirected
+    queue_faults_after_location(forge, fault_request_key(RELEASE_NAME_ROUTE), direct)
+
+    done, summary = train(tmp_path, forge, release_off="former/app other/app")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not redirected and not direct
+    assert forge.fault_requests == [("GET", "/repos/other/app")] * 2
+    assert "release_off entry other/app: HTTP 403" in summary
+    assert "release_off entry former/app:" not in summary
+    assert releases_of(tmp_path) == []
+
+
+def test_release_off_rejected_redirect_cannot_stage_another_installation(tmp_path):
+    """A rejected second Location cannot consume another installation's direct fault."""
+    forge = release_forge()
+    forge.repository_moves.update(
+        {
+            "/repos/former/d": "{api}/repos/other/old-name",
+            "/repos/other/old-name": "{api}/repos/fleet/app",
+        }
+    )
+    direct, redirected = [403], [418]
+    repository_read = forge.repository_read
+
+    def queue_faults(header, path):
+        """Arm both staged queues only after installation 7 reaches the second Location."""
+        response = repository_read(header, path)
+        if (header, path) == ("Bearer list-token-7", "/repos/other/old-name"):
+            forge.rest_faults[fault_request_key(RELEASE_NAME_ROUTE)] = direct
+            forge.rest_faults[fault_request_key(RELEASE_RENAMED_CASE)] = redirected
+        return response
+
+    forge.repository_read = queue_faults
+    done, summary = train(tmp_path, forge, release_off="fleet/app former/d")
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (direct, redirected) == ([], [418])
+    assert forge.fault_requests == [("GET", "/repos/fleet/app")]
+    assert (
+        summary.splitlines().count(
+            "::warning title=Merge train::release_off entry former/d: second repository redirect; "
+            "release train off for installation 7"
+        )
+        == 1
+    )
+    assert (
+        summary.splitlines().count(
+            "::warning title=Merge train::release_off entry fleet/app: HTTP 403; "
+            "release train off for installation 9"
+        )
+        == 1
+    )
+    assert "Release train off: fleet/app, other/d" in summary.splitlines()
+    assert releases_of(tmp_path) == []
+
+
+@pytest.mark.parametrize("stage", ["direct", "redirect"])
+def test_release_off_rejected_redirect_cannot_stage_revoke(tmp_path, stage):
+    """A rejected GET Location cannot move a DELETE into the redirect fault queue."""
+    forge = release_fault_forge("/installation/token")
+    forge.installations[0]["repos"].clear()
+    direct_key = fault_request_key(REVOKE_ROUTE)
+    faults = [403]
+    queue_faults_after_location(forge, (*direct_key[:2], stage), faults)
+
+    done, summary = train(tmp_path, forge, release_off="former/app")
+
+    expect_fault = stage == "direct"
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert faults == ([] if expect_fault else [403])
+    assert forge.fault_requests == ([direct_key[:2]] if expect_fault else [])
+    assert forge.revoked == ([] if expect_fault else ["list-token-7"])
+    assert direct_key in forge.request_ledger
+    assert (*direct_key[:2], "redirect") not in forge.request_ledger
+    assert "release_off entry former/app: unsafe repository redirect" in summary
+    warnings = [line for line in done.stdout.splitlines() if "token not revoked" in line]
+    if expect_fault:
+        (warning,) = warnings
+        assert re.search(r"DELETE \S+/installation/token: HTTP 403\b", warning)
+    else:
+        assert warnings == []
+
+
+@pytest.mark.parametrize(
+    ("fragment", "next_token", "stage"),
+    [
+        pytest.param("#moved", "one", "redirect", id="fragment"),
+        pytest.param("", "two", "direct", id="different-token"),
+    ],
+)
+def test_forge_redirect_stage_matches_next_request(fragment, next_token, stage):
+    """A same-origin follow-up drops its fragment and must retain the issuing Authorization."""
+    forge = Forge(repository())
+    forge.tokens.update(one=("list", 7, None), two=("list", 7, None))
+    forge.repository_moves["/repos/former/app"] = f"/repos/fleet/app{fragment}"
+    server = serve(forge)
+    try:
+        host, port = server.server_address
+        with contextlib.closing(http.client.HTTPConnection(host, port, timeout=5)) as conn:
+            conn.request("GET", "/repos/former/app", headers={"Authorization": "Bearer one"})
+            response = conn.getresponse()
+            assert response.status == 301
+            assert response.getheader("Location") == f"/repos/fleet/app{fragment}"
+            response.read()
+            conn.request(
+                "GET", "/repos/fleet/app", headers={"Authorization": f"Bearer {next_token}"}
+            )
+            assert conn.getresponse().read()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    method, route, _ = fault_request_key(RELEASE_NAME_ROUTE)
+    assert forge.request_ledger == {
+        fault_request_key(RELEASE_NAME_ROUTE),
+        (method, route, stage),
+    }
+
+
+def test_forge_refuses_second_location(tmp_path, monkeypatch):
+    """Reject an ambiguous repository redirect before either destination can be staged."""
+    forge = release_fault_forge()
+    queued = [418]
+    forge.rest_faults[fault_request_key(RELEASE_ID_CASE)] = queued
+
+    class DuplicateLocationHandler(Handler):
+        """Send two Locations in the same answer to the old-name lookup."""
+
+        def _get_repository(self, path):
+            """Plant two redirect destinations on one repository lookup."""
+            if path != "/repos/former/app":
+                return super()._get_repository(path)
+            self.send_response(301)
+            self.send_header("Location", "/repositories/7000")
+            self.send_header("location", "/repositories/8000")
+            self.end_headers()
+
+    monkeypatch.setattr(sys.modules[__name__], "Handler", DuplicateLocationHandler)
+    refusal = (
+        "GET /repos/former/app: second Location '/repositories/8000' after '/repositories/7000'"
+    )
+    with pytest.raises(AssertionError, match=re.escape(refusal)):
+        done, _ = train(tmp_path, forge, release_off="former/app")
+        pytest.fail(
+            f"ambiguous response accepted: exit {done.returncode}, "
+            f"lookups {forge.repository_calls}, redirect faults left {queued}"
+        )
+    assert forge.redirect_location is None
+    assert queued == [418]
+    assert all(path != "/repositories/7000" for _, path in forge.repository_calls)
+
+
+def test_forge_raising_dispatch_discards_pending_redirect():
+    """A request rejected by route normalization cannot leave a redirect for a later GET."""
+    forge = release_fault_forge()
+    forge.tokens["one"] = ("list", 7, None)
+    key = fault_request_key(RELEASE_ID_CASE)
+    queued = [418]
+    forge.rest_faults[key] = queued
+    server = serve(forge)
+    host, port = server.server_address
+    refusal = (
+        f"GET *: pending redirect from {RELEASE_NAME_ROUTE} to http://{host}:{port}"
+        "/repositories/7000 refused: unresolved REST URL: *"
+    )
+
+    reported = None
+    try:
+        with contextlib.closing(http.client.HTTPConnection(host, port, timeout=5)) as conn:
+            headers = {"Authorization": "Bearer one"}
+            conn.request("GET", "/repos/former/app", headers=headers)
+            response = conn.getresponse()
+            assert response.status == 301
+            assert response.getheader("Location") == "/repositories/7000"
+            response.read()
+            conn.request("GET", "*", headers=headers)
+            with pytest.raises(http.client.RemoteDisconnected):
+                conn.getresponse()
+            conn.request("GET", "/repositories/7000", headers=headers)
+            response = conn.getresponse()
+            response.read()
+    finally:
+        server.shutdown()
+        try:
+            server.server_close()
+        except AssertionError as error:
+            reported = str(error)
+
+    assert (response.status, queued) == (200, [418]), (
+        f"{key}: expected an unconsumed redirect fault after GET *, "
+        f"got HTTP {response.status} and queue {queued}"
+    )
+    assert (*key[:2], "direct") in forge.request_ledger
+    assert key not in forge.request_ledger
+    assert reported == refusal
+    with pytest.raises(
+        AssertionError, match=re.escape(f"{RELEASE_ID_CASE}: consumed 0 of 1 faults")
+    ):
+        assert_faults_consumed(RELEASE_ID_CASE, queued, (), len(forge.fault_requests), 1)
+
+
+# Allow scheduling slack beyond the 0.5-second admission wait while bounding a deadlock.
+OVERLAPPING_DISPATCH_TIMEOUT_SECONDS = 5
+
+
+@pytest.mark.timeout(OVERLAPPING_DISPATCH_TIMEOUT_SECONDS, method="signal")
+def test_forge_rejects_overlapping_dispatch():
+    """A second dispatch fails by route while the first request is still being served."""
+    forge = Forge(repository())
+    # Let the nested callback return if the admission guard is removed.
+    forge.request_lock = threading.RLock()
+    first, second = object.__new__(Handler), object.__new__(Handler)
+    first.server = second.server = types.SimpleNamespace(forge=forge)
+    first.command = second.command = "GET"
+    first.path, second.path = "/app", "/app/installations"
+    first.headers = second.headers = {"Host": "127.0.0.1"}
+
+    def overlap():
+        """Arrive during the first request's dispatch callback."""
+        second.dispatch(serve_second)
+
+    def serve_second():
+        """Finish the nested request if the serial guard is missing."""
+
+    with pytest.raises(
+        AssertionError, match="concurrent stand-in forge request: GET /app/installations"
+    ):
+        first.dispatch(overlap)
+
+
+def test_overlapping_dispatch_has_signal_timeout(request):
+    """Require pytest-timeout to bound the nested dispatch if admission deadlocks."""
+    assert request.config.pluginmanager.hasplugin("timeout"), "pytest-timeout must be loaded"
+    marks = getattr(test_forge_rejects_overlapping_dispatch, "pytestmark", ())
+    assert [(mark.args, mark.kwargs) for mark in marks if mark.name == "timeout"] == [
+        ((OVERLAPPING_DISPATCH_TIMEOUT_SECONDS,), {"method": "signal"})
+    ], "nested dispatch must have its signal timeout"
+
+
+def test_forge_accepts_request_after_response_sent(monkeypatch):
+    """A new connection can follow a complete response while its handler is still serving."""
+    forge = Forge(repository())
+    first_sent, first_finished = threading.Event(), threading.Event()
+    second_entered, second_decided = threading.Event(), threading.Event()
+    dispatch, request_lock = Handler.dispatch, forge.request_lock
+
+    class ObservedRequestLock:
+        """Signal admission before the second handler waits for state access."""
+
+        acquire, release = request_lock.acquire, request_lock.release
+
+        def __enter__(self):
+            """Observe the second worker after the admission check."""
+            if second_entered.is_set():
+                second_decided.set()
+            assert self.acquire(timeout=5), "admitted worker could not acquire request_lock"
+
+        def __exit__(self, *_exc):
+            """Release the underlying request lock."""
+            self.release()
+
+    def observe_dispatch(self, serve_rest):
+        """Signal second dispatch entry and preserve any named refusal."""
+        if self.path == "/app/installations":
+            second_entered.set()
+        try:
+            dispatch(self, serve_rest)
+        except ForgeRequestRefusalError:
+            if self.path == "/app/installations":
+                second_decided.set()
+            raise
+
+    def serve_get(self):
+        """Pause the first request after its wire response and check the serialized handoff."""
+        if self.path == "/app/installations":
+            assert first_finished.is_set(), "second worker served before the first finished"
+        self.answer(200, {"path": self.path})
+        if self.path == "/app":
+            first_sent.set()
+            assert second_entered.wait(5), "second worker did not enter dispatch"
+            assert second_decided.wait(5), "second worker did not reach its admission decision"
+            first_finished.set()
+
+    forge.request_lock = ObservedRequestLock()
+    monkeypatch.setattr(Handler, "dispatch", observe_dispatch)
+    monkeypatch.setattr(Handler, "_serve_get", serve_get)
+    server = serve(forge)
+    host, port = server.server_address
+    try:
+        with contextlib.closing(http.client.HTTPConnection(host, port, timeout=5)) as first:
+            first.request("GET", "/app")
+            assert first.getresponse().read() == b'{"path": "/app"}'
+        assert first_sent.wait(5), "first worker did not complete its response"
+        with contextlib.closing(http.client.HTTPConnection(host, port, timeout=5)) as second:
+            second.request("GET", "/app/installations")
+            assert second.getresponse().read() == b'{"path": "/app/installations"}'
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+def test_forge_accepts_request_while_completion_is_published(monkeypatch):
+    """Admit a follow-up sent after the final write and before slot publication."""
+    forge = Forge(repository())
+    admission_started, publish = threading.Event(), threading.Event()
+    send_final, handle_error = Handler.send_final, ForgeServer.handle_error
+
+    class ObservedCompletion(threading.Condition):
+        """Signal when the second worker starts its bounded admission wait."""
+
+        def wait(self, timeout=None):
+            """Let the client release the first writer before waiting for publication."""
+            admission_started.set()
+            return super().wait(timeout)
+
+    def report_refusal(self, request, client_address):
+        """Surface a refusal immediately if admission fails before waiting."""
+        handle_error(self, request, client_address)
+        if isinstance(sys.exception(), ForgeRequestRefusalError):
+            admission_started.set()
+
+    def hold_publication(self, write, *args):
+        """Hold publication after the first final write returns."""
+        if self.path != "/storage/1":
+            return send_final(self, write, *args)
+
+        def write_then_wait(*args):
+            """Wait for the second worker after writing the complete first response."""
+            write(*args)
+            assert publish.wait(5), "first writer did not get permission to publish completion"
+
+        return send_final(self, write_then_wait, *args)
+
+    forge.response_done = ObservedCompletion(forge.response_lock)
+    forge.storage.update({1: b"first", 2: b"second"})
+    monkeypatch.setattr(ForgeServer, "handle_error", report_refusal)
+    monkeypatch.setattr(Handler, "send_final", hold_publication)
+    server = serve(forge)
+    host, port = server.server_address
+    try:
+        with (
+            contextlib.closing(http.client.HTTPConnection(host, port, timeout=5)) as first,
+            contextlib.closing(http.client.HTTPConnection(host, port, timeout=5)) as second,
+        ):
+            first.request("GET", "/storage/1")
+            assert first.getresponse().read() == b"first"
+            second.request("GET", "/storage/2")
+            assert admission_started.wait(5), "second worker did not reach admission"
+            publish.set()
+            assert second.getresponse().read() == b"second"
+    finally:
+        publish.set()
+        server.shutdown()
+        server.server_close()
+
+
+def test_forge_rejects_request_before_response_sent(monkeypatch):
+    """A second connection is refused by name while the first answer is still pending."""
+    forge = Forge(repository())
+    awaiting_answer, release_answer = threading.Event(), threading.Event()
+
+    def serve_get(self):
+        """Keep the first response unsent until the client has checked the second connection."""
+        if self.path == "/app":
+            awaiting_answer.set()
+            assert release_answer.wait(10)
+        self.answer(200, {"path": self.path})
+
+    monkeypatch.setattr(Handler, "_serve_get", serve_get)
+    server = serve(forge)
+    host, port = server.server_address
+    refusal = "concurrent stand-in forge request: GET /app/installations"
+    reported = None
+    try:
+        with contextlib.closing(http.client.HTTPConnection(host, port, timeout=5)) as first:
+            first.request("GET", "/app")
+            try:
+                assert awaiting_answer.wait(5)
+                with contextlib.closing(
+                    http.client.HTTPConnection(host, port, timeout=5)
+                ) as second:
+                    second.request("GET", "/app/installations")
+                    with pytest.raises(http.client.RemoteDisconnected):
+                        second.getresponse()
+            finally:
+                release_answer.set()
+                assert first.getresponse().read() == b'{"path": "/app"}'
+    finally:
+        server.shutdown()
+        try:
+            server.server_close()
+        except ForgeRequestRefusalError as error:
+            reported = str(error)
+    assert reported == refusal
+
+
+def fill_socket_buffers(sock, data):
+    """Return the unsent body suffix after the TCP socket reports backpressure."""
+    remaining = memoryview(data)
+    sock.setblocking(False)
+    try:
+        for _ in range(32):
+            sent = sock.send(remaining)
+            assert 0 < sent < len(remaining), "first response fit in the socket buffers"
+            remaining = remaining[sent:]
+    except BlockingIOError:
+        return remaining
+    finally:
+        sock.settimeout(10)
+    raise AssertionError("first response did not fill the socket buffers in 32 writes")
+
+
+def assert_blocked_write_refusal(monkeypatch, forge):
+    """Check the named refusal while the first client leaves its response unread."""
+    payload = b"z" * (1024 * 1024)
+    forge.storage.update({1: payload, 2: b"second"})
+    write_blocked, second_checked = threading.Event(), threading.Event()
+    send_final = Handler.send_final
+
+    def observe_final_write(self, write, *args):
+        """Signal backpressure inside the real final write of the large reply."""
+        if self.path != "/storage/1":
+            return send_final(self, write, *args)
+        self.request.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 4096)
+
+        def write_body(data):
+            """Resume the body write as soon as the first client starts reading."""
+            remaining = fill_socket_buffers(self.request, data)
+            write_blocked.set()
+            write(remaining)
+            assert second_checked.wait(5), "second client did not check the blocked response"
+
+        return send_final(self, write_body, *args)
+
+    monkeypatch.setattr(Handler, "send_final", observe_final_write)
+    server = serve(forge)
+    host, port = server.server_address
+    refusal = "concurrent stand-in forge request: GET /storage/2"
+    reported = None
+    try:
+        with (
+            socket.socket() as receiver,
+            contextlib.closing(http.client.HTTPConnection(host, port, timeout=10)) as first,
+            contextlib.closing(http.client.HTTPConnection(host, port, timeout=2)) as second,
+        ):
+            receiver.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
+            receiver.settimeout(10)
+            receiver.connect((host, port))
+            first.sock = receiver
+            first.request("GET", "/storage/1")
+            try:
+                assert write_blocked.wait(5), "first response did not reach a blocked write"
+                second.request("GET", "/storage/2")
+                with pytest.raises(http.client.RemoteDisconnected):
+                    second.getresponse()
+            except TimeoutError as error:
+                second.close()
+                raise AssertionError(f"{refusal}: second client timed out") from error
+            finally:
+                second_checked.set()
+                assert first.getresponse().read() == payload
+    finally:
+        server.shutdown()
+        try:
+            server.server_close()
+        except ForgeRequestRefusalError as error:
+            reported = str(error)
+    assert reported == refusal
+
+
+def test_forge_rejects_request_while_final_write_blocked(monkeypatch):
+    """Require both the disconnect and exact refusal during the final write."""
+    assert_blocked_write_refusal(monkeypatch, Forge(repository()))
+
+
+def test_forge_blocked_write_timeout_keeps_named_assertion(monkeypatch):
+    """Report the named assertion when the second client times out awaiting refusal."""
+    forge = Forge(repository())
+    refusal_held, release_refusal = threading.Event(), threading.Event()
+    handle_error = ForgeServer.handle_error
+    read_response = http.client.HTTPConnection.getresponse
+
+    def hold_refusal(self, request, client_address):
+        """Hold the refusal open until the second client's real socket timeout."""
+        if isinstance(sys.exception(), ForgeRequestRefusalError):
+            refusal_held.set()
+            assert release_refusal.wait(5), "fixture did not observe the second client timeout"
+        handle_error(self, request, client_address)
+
+    def getresponse(self):
+        """Release the refusal once the second response read times out."""
+        try:
+            return read_response(self)
+        except TimeoutError:
+            assert refusal_held.is_set(), "second client timed out before the refusal was held"
+            release_refusal.set()
+            raise
+
+    monkeypatch.setattr(ForgeServer, "handle_error", hold_refusal)
+    monkeypatch.setattr(http.client.HTTPConnection, "getresponse", getresponse)
+    with pytest.raises(
+        AssertionError,
+        match="^concurrent stand-in forge request: GET /storage/2: second client timed out$",
+    ):
+        assert_blocked_write_refusal(monkeypatch, forge)
+
+
+@pytest.mark.parametrize(
+    ("path", "token", "status", "location"),
+    [
+        pytest.param(
+            "/repos/fleet/app/actions/artifacts/1/zip", "repo", 302, "/storage/1", id="302"
+        ),
+        pytest.param("/repos/former/app", "list", 301, "/repositories/7000", id="301"),
+    ],
+)
+def test_forge_redirect_empty_body_completes_before_close(
+    monkeypatch, path, token, status, location
+):
+    """Read the empty redirect while the stand-in's HTTP/1.0 shutdown is held open."""
+    forge = release_fault_forge()
+    forge.tokens.update(repo=("repo", 7, "fleet/app", READ), list=("list", 7, None))
+    closing, allow_close = threading.Event(), threading.Event()
+    shutdown_request = ForgeServer.shutdown_request
+
+    def hold_close(self, request):
+        """Withhold EOF until the client completes or fails its read."""
+        closing.set()
+        try:
+            assert allow_close.wait(5), f"HTTP {status}: timed out waiting to close redirect socket"
+        finally:
+            shutdown_request(self, request)
+
+    monkeypatch.setattr(ForgeServer, "shutdown_request", hold_close)
+    server = serve(forge)
+    host, port = server.server_address
+    try:
+        with contextlib.closing(http.client.HTTPConnection(host, port, timeout=2)) as conn:
+            conn.request("GET", path, headers={"Authorization": f"Bearer {token}"})
+            response = conn.getresponse()
+            assert response.status == status
+            assert response.getheader("Location") == location
+            assert closing.wait(5), f"HTTP {status}: server did not reach redirect shutdown"
+            assert response.getheader("Content-Length") == "0", (
+                f"HTTP {status}: missing empty length"
+            )
+            assert response.read() == b""
+    finally:
+        allow_close.set()
+        server.shutdown()
+        server.server_close()
 
 
 def test_release_off_exact_match_needs_no_repository_lookup(tmp_path):
@@ -4138,6 +7201,1076 @@ def test_dependency_pull_with_valid_artifact_commits_generated_files(tmp_path):
     assert "| fleet | 1 | 0 | 1 | 0 |" in summary
 
 
+def producer_forge(*paths):
+    """Matching artifacts listed oldest first, with distinct runs and download IDs."""
+    dep = pull(1, "BLOCKED", headRefName="renovate/demo-dep")
+    forge = Forge(repository(dep))
+    add_producer_artifacts(forge, "fleet/app", dep, paths, 101)
+    return forge
+
+
+def add_producer_artifacts(forge, repo, dep, paths, first_id):
+    """Give one candidate a page of artifacts from the specified workflows."""
+    head = dep["headRefOid"]
+    forge.set_allowlist(repo, "main", ["notices.txt"])
+    assert len(paths) <= 100
+    for offset, path in enumerate(paths):
+        forge.add_artifact(
+            repo,
+            first_id + offset,
+            f"regenerated-{head}",
+            make_artifact_zip(head, {"notices.txt": b"licenses"}),
+            head_sha=head,
+            head_branch=dep["headRefName"],
+            created_at=(NOW + timedelta(seconds=offset)).isoformat(),
+            workflow_run_id=first_id + 300 + offset,
+            workflow_path=path,
+        )
+
+
+def test_regenerate_workflows_defaults_and_limit(tmp_path, monkeypatch):
+    """The workflow and standalone sweep agree, and ten entries fit."""
+    mod = load_train(tmp_path, monkeypatch)
+    spec = ciwf.load(TRAIN)["on"]["workflow_call"]["inputs"]["regenerate_workflows"]
+    default = TRAIN_DEFAULTS["TRAIN_REGENERATE_WORKFLOWS"]
+    assert spec["default"] == default == mod.DEFAULT_REGENERATE_WORKFLOWS
+    paths = [f".github/workflows/build_{i}.yaml" for i in range(10)]
+    assert mod.check_regenerate_workflows(" ".join(paths)) == frozenset(paths)
+    assert mod.check_regenerate_workflows("") == frozenset()
+
+
+@pytest.mark.parametrize(
+    ("path", "settings"),
+    [
+        (".github/workflows/generated-files.yml", {}),
+        (".github/workflows/regenerate.yml@refs/heads/x", {}),
+        (".github/workflows/regenerate.yml@main", {}),
+        (
+            ".github/workflows/Build_v2.yaml",
+            {"regenerate_workflows": ".github/workflows/Build_v2.yaml"},
+        ),
+    ],
+)
+def test_artifact_from_allowed_workflow_committed(tmp_path, path, settings):
+    """Both defaults and an explicitly configured producer can supply generated files."""
+    forge = producer_forge(path)
+    done, _ = train(tmp_path, forge, **settings)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.storage_reads == [101]
+    assert [write[0] for write in forge.writes] == ["commit"]
+
+
+@pytest.mark.parametrize(
+    ("path", "settings"),
+    [
+        (".github/workflows/other.yml", {}),
+        ("evil/.github/workflows/regenerate.yml", {}),
+        (".github/workflows/regenerate.yml.yml", {}),
+        (".github/workflows/regenerate.yml@foreign.yml", {}),
+        (".github/workflows/regenerate.yml@foreign.yaml", {}),
+        (".github/workflows/regenerate.yml", {"regenerate_workflows": ".github/workflows/x.yml"}),
+        (".github/workflows/regenerate.yml", {"regenerate_workflows": ""}),
+    ],
+)
+def test_planted_foreign_workflow_artifact_refused(tmp_path, path, settings):
+    """A matching name, commit and branch cannot authorize a different workflow."""
+    forge = producer_forge(path)
+    done, summary = train(tmp_path, forge, **settings)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == forge.storage_reads == []
+    assert f"generated files refused: artifact 101 from unapproved workflow {path}" in summary
+
+
+@pytest.mark.parametrize(("file_suffix", "ref"), [("foreign.yml", "main"), ("refs/heads/x", "y")])
+def test_artifact_producer_with_multiple_at_signs_refused(tmp_path, file_suffix, ref):
+    """Only the final suffix is stripped, leaving a path outside the allowlist."""
+    path = f".github/workflows/regenerate.yml@{file_suffix}"
+    forge = producer_forge(f"{path}@{ref}")
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == forge.storage_reads == []
+    assert f"artifact 101 from unapproved workflow {path} |" in summary
+
+
+@pytest.mark.parametrize("run_id", [None, "402", True, 402.0])
+def test_artifact_invalid_run_id_refused(tmp_path, run_id):
+    """Missing and non-integer IDs stop selection before any run request."""
+    forge = producer_forge(".github/workflows/regenerate.yml", ".github/workflows/other.yml")
+    run = next(iter(forge.artifacts.values()))[-1]["workflow_run"]
+    if run_id is None:
+        del run["id"]
+    else:
+        run["id"] = run_id
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.run_reads == forge.writes == forge.storage_reads == []
+    note = pull_note_cell(summary, 1, "BLOCKED")
+    assert note == "generated files refused: artifact 102: no run id"
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [[], {}, {"path": None}, {"path": ""}, {"path": [".github/workflows/regenerate.yml"]}],
+)
+def test_artifact_unknown_producer_refused(tmp_path, metadata):
+    """An unreadable run stops selection even with an older allowed artifact."""
+    forge = producer_forge(".github/workflows/regenerate.yml", ".github/workflows/other.yml")
+    forge.artifact_runs["fleet/app", 402] = metadata
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.run_reads == [402]
+    assert forge.writes == forge.storage_reads == []
+    note = pull_note_cell(summary, 1, "BLOCKED")
+    assert note.startswith("generated files refused: artifact 102: GET ")
+    assert note.endswith("/repos/fleet/app/actions/runs/402: no string path")
+
+
+@pytest.mark.parametrize("foreign_count", [1, 98])
+def test_newer_foreign_artifact_does_not_hide_allowed_producer(tmp_path, foreign_count):
+    """Skip foreign uploads and download only the newest allowed artifact."""
+    forge = producer_forge(
+        ".github/workflows/regenerate.yml",
+        ".github/workflows/generated-files.yml",
+        *([".github/workflows/other.yml"] * foreign_count),
+    )
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.run_reads == list(range(402 + foreign_count, 401, -1))
+    assert forge.storage_reads == [102]
+    assert [write[0] for write in forge.writes] == ["commit"]
+    assert "https://github.com/fleet/app/actions/runs/402," in forge.writes[0][-1]
+
+
+def producer_sweep(tmp_path, monkeypatch, forge, seconds):
+    """Spend 150 seconds on the first list, then a fixed cost per run, including failures."""
+    mod = load_train(tmp_path, monkeypatch)
+    listed = fault_request_key(ARTIFACTS_ROUTE)
+
+    def elapsed():
+        """Only the run requests should count against the producer allowance."""
+        return (150 if listed in forge.request_ledger else 0) + len(forge.run_reads) * seconds
+
+    clock = types.SimpleNamespace(monotonic=elapsed, time=time.time, sleep=lambda _: None)
+    monkeypatch.setattr(mod, "time", clock)
+    with train_environment(tmp_path, forge, {}) as env:
+        assert mod.main(env) == 0
+    return (tmp_path / "summary.md").read_text(encoding="utf-8")
+
+
+def test_producer_budget_fresh_for_next_repository(tmp_path, monkeypatch):
+    """Slow foreign runs in one repository leave the next repository able to commit."""
+    allowed = ".github/workflows/regenerate.yml"
+    forge = producer_forge(allowed, ".github/workflows/other.yml", ".github/workflows/other.yml")
+    dep = pull(2, "BLOCKED", headRefName="renovate/second")
+    forge.installations[0]["repos"].append("second")
+    forge.reads["fleet/second"] = [repository(dep)]
+    add_producer_artifacts(forge, "fleet/second", dep, [allowed], 201)
+    summary = producer_sweep(tmp_path, monkeypatch, forge, 61)
+    assert forge.run_reads == [403, 402, 501]
+    assert forge.storage_reads == [201]
+    assert [(repo, write[0]) for repo, write in forge.where] == [("fleet/second", "commit")]
+    assert pull_note_cell(summary, 1, "BLOCKED") == (
+        "generated files refused: artifact 101: repository producer read budget of 120 s spent"
+    )
+    assert pull_note_cell(summary, 2, "BLOCKED") == "generated files committed"
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_producer_budget_sums_candidate_pulls(tmp_path, monkeypatch, failed):
+    """Two reads across two pulls exhaust the allowance even if the first read fails."""
+    first = pull(1, "BLOCKED", headRefName="renovate/one")
+    second = pull(2, "BLOCKED", headRefName="renovate/two")
+    forge = Forge(repository(first, second))
+    foreign = ".github/workflows/other.yml"
+    add_producer_artifacts(forge, "fleet/app", first, [foreign], 101)
+    paths = [".github/workflows/regenerate.yml", foreign]
+    add_producer_artifacts(forge, "fleet/app", second, paths, 102)
+    if failed:
+        del forge.artifact_runs["fleet/app", 401]
+    summary = producer_sweep(tmp_path, monkeypatch, forge, 60)
+    assert forge.run_reads == [401, 403]
+    assert forge.writes == forge.storage_reads == []
+    reason = "HTTP 404" if failed else "unapproved workflow"
+    assert reason in pull_note_cell(summary, 1, "BLOCKED")
+    assert pull_note_cell(summary, 2, "BLOCKED") == (
+        "generated files refused: artifact 102: repository producer read budget of 120 s spent"
+    )
+
+
+def test_producer_budget_allows_full_page_of_fast_reads(tmp_path, monkeypatch):
+    """An allowed producer in last place is reachable after 99 quick foreign reads."""
+    foreign = [".github/workflows/other.yml"] * 99
+    forge = producer_forge(".github/workflows/regenerate.yml", *foreign)
+    producer_sweep(tmp_path, monkeypatch, forge, 1)
+    assert forge.run_reads == list(range(500, 400, -1))
+    assert forge.storage_reads == [101]
+    assert [write[0] for write in forge.writes] == ["commit"]
+
+
+def test_find_artifact_without_sweep_or_producer_budget(tmp_path, monkeypatch):
+    """Direct callers can select a producer without installing either clock guard."""
+    mod = load_train(tmp_path, monkeypatch)
+    allowed = ".github/workflows/regenerate.yml"
+    forge = producer_forge(allowed, ".github/workflows/other.yml")
+    artifacts = next(iter(forge.artifacts.values()))
+    answers = iter(
+        [
+            {"artifacts": artifacts},
+            forge.artifact_runs["fleet/app", 402],
+            forge.artifact_runs["fleet/app", 401],
+        ]
+    )
+    deadlines = []
+
+    def stub_call(*_, deadline=None):
+        """Serve the next canned response and record any producer deadline."""
+        deadlines.append(deadline)
+        return next(answers)
+
+    monkeypatch.setattr(mod, "call", stub_call)
+    dep = pull(1, "BLOCKED", headRefName="renovate/demo-dep")
+    env = {**CANCEL_ENV, "GITHUB_API_URL": "http://127.0.0.1"}
+    assert mod.find_artifact(env, {"regenerate_workflows": {allowed}}, dep)["id"] == 101
+    assert deadlines == [None, None, None]
+
+
+@pytest.mark.parametrize(("reads", "artifact_id"), [([], 102), ([402], 101)])
+def test_artifact_producer_stops_at_sweep_budget(tmp_path, monkeypatch, reads, artifact_id):
+    """Expire the budget after listing or after reading the newer foreign producer."""
+    mod = load_train(tmp_path, monkeypatch)
+    forge = producer_forge(".github/workflows/regenerate.yml", ".github/workflows/other.yml")
+    listed = fault_request_key(ARTIFACTS_ROUTE)
+    monkeypatch.setattr(
+        mod,
+        "over_budget",
+        lambda started: listed in forge.request_ledger and len(forge.run_reads) >= len(reads),
+    )
+    with train_environment(tmp_path, forge, {}) as env:
+        assert mod.main(env) == 0
+    assert forge.run_reads == reads
+    assert forge.writes == forge.storage_reads == []
+    summary = (tmp_path / "summary.md").read_text(encoding="utf-8")
+    assert pull_note_cell(summary, 1, "BLOCKED") == (
+        f"generated files refused: sweep budget of {mod.SWEEP_SECONDS} s spent "
+        f"before the producer read of artifact {artifact_id}"
+    )
+
+
+DEEP_JSON = b"[" * 500_000 + b"]" * 500_000
+MISSING_FIELD = object()
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        pytest.param(b"not JSON", "not valid JSON", id="non-json"),
+        pytest.param(b"\xff", "not valid JSON", id="non-utf8"),
+        pytest.param(DEEP_JSON, "not valid JSON", id="deep-json"),
+        pytest.param(b"[]", "no artifacts list", id="array-root"),
+        pytest.param(b"{}", "no artifacts list", id="empty-object"),
+        pytest.param(b'{"artifacts": null}', "no artifacts list", id="null-list"),
+        pytest.param(b'{"artifacts": {}}', "no artifacts list", id="object-list"),
+        pytest.param(b'{"artifacts": [null]}', "malformed artifact entry", id="null-entry"),
+        pytest.param(
+            b'{"artifacts": [{"name": "no id", "archive_download_url": "http://127.0.0.1/z"}]}',
+            "malformed artifact entry",
+            id="missing-id",
+        ),
+        pytest.param(
+            b'{"artifacts": [{"id": 1, "archive_download_url": "http://127.0.0.1/z", '
+            b'"workflow_run": "401"}]}',
+            "malformed artifact entry",
+            id="string-run",
+        ),
+        pytest.param(
+            b'{"artifacts": [{"id": 1, "archive_download_url": "http://127.0.0.1/z", '
+            b'"created_at": 5}]}',
+            "malformed artifact entry",
+            id="int-created-at",
+        ),
+    ],
+)
+def test_unreadable_artifact_list_stays_on_pull(tmp_path, body, reason):
+    """A malformed list refuses only its pull and the sweep reaches the next repository."""
+    forge = producer_forge(".github/workflows/regenerate.yml")
+    forge.rest_faults[ARTIFACTS_ROUTE] = [(200, body)]
+    forge.install(9, "other", b=[repository(pull(2, "BLOCKED", labels=("hold",)))])
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.rest_faults[ARTIFACTS_ROUTE] == []
+    assert forge.run_reads == forge.where == forge.storage_reads == []
+    note = pull_note_cell(summary, 1, "BLOCKED")
+    assert note.startswith("generated files refused: GET ")
+    assert "/repos/fleet/app/actions/artifacts?" in note
+    assert reason in note
+    assert "### other/b:" in summary
+    assert "| #2 | BLOCKED |" in summary
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        pytest.param("workflow_run", [], id="run-list"),
+        pytest.param("workflow_run", False, id="run-false"),
+        pytest.param("workflow_run", True, id="run-true"),
+        pytest.param("workflow_run", 0, id="run-zero"),
+        pytest.param("workflow_run", "", id="run-empty-str"),
+        pytest.param("workflow_run", "402", id="run-str"),
+        pytest.param("created_at", [], id="created-list"),
+        pytest.param("created_at", {}, id="created-dict"),
+        pytest.param("created_at", False, id="created-false"),
+        pytest.param("created_at", True, id="created-true"),
+        pytest.param("created_at", 0, id="created-zero"),
+        pytest.param("created_at", 5, id="created-int"),
+        pytest.param("id", MISSING_FIELD, id="id-missing"),
+        pytest.param("id", None, id="id-null"),
+        pytest.param("id", True, id="id-true"),
+        pytest.param("id", False, id="id-false"),
+        pytest.param("id", "102", id="id-str"),
+        pytest.param("id", 102.0, id="id-float"),
+        pytest.param("id", [], id="id-list"),
+        pytest.param("id", {}, id="id-dict"),
+    ],
+)
+def test_artifact_list_bad_entry_refuses_even_with_older_allowed(tmp_path, field, value):
+    """Any malformed id, workflow_run or created_at refuses the pull without fallback."""
+    forge = producer_forge(".github/workflows/regenerate.yml", ".github/workflows/other.yml")
+    newest = next(iter(forge.artifacts.values()))[-1]
+    if value is MISSING_FIELD:
+        del newest[field]
+    else:
+        newest[field] = value
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.run_reads == forge.storage_reads == forge.writes == []
+    note = pull_note_cell(summary, 1, "BLOCKED")
+    assert note.startswith("generated files refused: GET ")
+    assert note.endswith("malformed artifact entry")
+
+
+@pytest.mark.parametrize(
+    ("run_value", "created_value"),
+    [
+        pytest.param(MISSING_FIELD, "2026-12-22T00:00:00+00:00", id="run-absent"),
+        pytest.param(None, "2026-12-22T00:00:00+00:00", id="run-null"),
+        pytest.param("keep", MISSING_FIELD, id="created-absent"),
+        pytest.param("keep", None, id="created-null"),
+    ],
+)
+def test_artifact_list_absent_and_null_optional_fields_accepted(tmp_path, run_value, created_value):
+    """Absent and null workflow_run or created_at values stay readable and allow commit."""
+    forge = producer_forge(".github/workflows/regenerate.yml", ".github/workflows/other.yml")
+    older, newer = next(iter(forge.artifacts.values()))
+    if run_value != "keep":
+        if run_value is MISSING_FIELD:
+            del newer["workflow_run"]
+        else:
+            newer["workflow_run"] = run_value
+    else:
+        forge.artifacts.clear()
+        forge = producer_forge(".github/workflows/regenerate.yml")
+        (older,) = next(iter(forge.artifacts.values()))
+        if created_value is MISSING_FIELD:
+            del older["created_at"]
+        else:
+            older["created_at"] = created_value
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.storage_reads == [101]
+    assert [write[0] for write in forge.writes] == ["commit"]
+    assert pull_note_cell(summary, 1, "BLOCKED") == "generated files committed"
+
+
+@pytest.mark.parametrize(
+    "download_url",
+    [
+        pytest.param(MISSING_FIELD, id="missing"),
+        pytest.param(None, id="null"),
+        pytest.param(7, id="int"),
+        pytest.param("", id="empty"),
+        pytest.param("x", id="not-url"),
+        pytest.param(
+            "https://127.0.0.1/repos/fleet/app/actions/artifacts/101/zip", id="wrong-scheme"
+        ),
+        pytest.param("http:///repos/fleet/app/actions/artifacts/101/zip", id="no-host"),
+        pytest.param("http://:80/repos/fleet/app/actions/artifacts/101/zip", id="port-only"),
+        pytest.param("http://[", id="bad-ipv6"),
+    ],
+)
+def test_artifact_list_bad_download_url_stays_on_pull(tmp_path, download_url):
+    """A missing, non-URL, wrong-scheme or unparseable download URL refuses only that pull."""
+    forge = producer_forge(".github/workflows/regenerate.yml")
+    (entry,) = next(iter(forge.artifacts.values()))
+    if download_url is MISSING_FIELD:
+        del entry["archive_download_url"]
+    else:
+        entry["archive_download_url"] = download_url
+    forge.install(9, "other", b=[repository(pull(2, "BLOCKED", labels=("hold",)))])
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.run_reads == forge.where == forge.storage_reads == []
+    note = pull_note_cell(summary, 1, "BLOCKED")
+    assert note.startswith("generated files refused: GET ")
+    assert note.endswith("malformed artifact entry")
+    assert "### other/b:" in summary
+    assert "| #2 | BLOCKED |" in summary
+
+
+def assert_download_refused(tmp_path, forge, reason):
+    """The sweep refuses pull request 1 for this reason and still reaches the next repository.
+
+    Returns everything the sweep wrote, for a check on what it must not show.
+    """
+    forge.install(9, "other", b=[repository(pull(2, "BLOCKED", labels=("hold",)))])
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    note = pull_note_cell(summary, 1, "BLOCKED")
+    assert note.startswith("generated files refused: ")
+    assert reason in note
+    assert "### other/b:" in summary
+    assert "| #2 | BLOCKED |" in summary
+    return summary + done.stdout + done.stderr
+
+
+@pytest.mark.parametrize(
+    ("body", "reason"),
+    [
+        pytest.param(b"[]", "expected 302 redirect", id="list"),
+        pytest.param(b'["x"]', "expected 302 redirect", id="filled-list"),
+        pytest.param(b'"x"', "expected 302 redirect", id="string"),
+        pytest.param(b"7", "expected 302 redirect", id="number"),
+        pytest.param(b"null", "expected 302 redirect", id="null"),
+        pytest.param(b"{}", "expected 302 redirect", id="no-location"),
+        pytest.param(b'{"location": 7}', "expected 302 redirect", id="int-location"),
+        pytest.param(
+            b'{"location": "http://127.0.0.1:1/z"}', "expected 302 redirect", id="named-location"
+        ),
+        pytest.param(b"PK not JSON", "unreadable download answer", id="non-json"),
+        pytest.param(b"\xff", "unreadable download answer", id="non-utf8"),
+        pytest.param(DEEP_JSON, "unreadable download answer", id="deep-json"),
+    ],
+)
+def test_download_answer_without_redirect_stays_on_pull(tmp_path, body, reason):
+    """A 200 answer in place of the redirect refuses only that pull request."""
+    forge = producer_forge(".github/workflows/regenerate.yml")
+    forge.rest_faults[ARCHIVE_ROUTE] = [(200, body)]
+    assert_download_refused(tmp_path, forge, reason)
+    assert forge.rest_faults[ARCHIVE_ROUTE] == []
+    assert forge.storage_reads == []
+
+
+@pytest.mark.parametrize(
+    ("location", "reason"),
+    [
+        pytest.param("https://[", "unreadable download answer", id="bad-ipv6"),
+        pytest.param("http://127.0.0.1:x/z", "unreadable storage URL", id="bad-port"),
+        pytest.param("http://127.0.0.1:65536/z", "unreadable storage URL", id="port-range"),
+        pytest.param("http://:80/z", "unreadable storage URL", id="no-host"),
+        pytest.param("/storage/\xe9", "unreadable storage URL", id="non-ascii"),
+        pytest.param("/storage/1 01", "unreadable storage URL", id="space"),
+        pytest.param("/storage/1\x0101", "unreadable storage URL", id="control"),
+        pytest.param("http://a..b/z", "unreadable download answer", id="empty-host-label"),
+    ],
+)
+def test_unreadable_storage_address_stays_on_pull(tmp_path, location, reason):
+    """A storage address that cannot be requested refuses only that pull request."""
+    forge = producer_forge(".github/workflows/regenerate.yml")
+    forge.artifact_redirect_locations[101] = location
+    assert_download_refused(tmp_path, forge, reason)
+    assert forge.storage_reads == []
+
+
+@pytest.mark.parametrize(
+    ("offset", "value"),
+    [
+        pytest.param(8, b"\x01\x00", id="encrypted"),
+        pytest.param(10, b"\x63\x00", id="unknown-compression"),
+        pytest.param(16, b"\x00\x00\x00\x00", id="wrong-checksum"),
+    ],
+)
+def test_unreadable_zip_member_stays_on_pull(tmp_path, offset, value):
+    """A damaged file member refuses only that pull request.
+
+    `offset` is the place of the field in the member's central directory record.
+    """
+    forge = producer_forge(".github/workflows/regenerate.yml")
+    data = bytearray(forge.storage[101])
+    record = data.rindex(b"PK\x01\x02", 0, data.rindex(b"files/notices.txt"))
+    data[record + offset : record + offset + len(value)] = value
+    forge.storage[101] = bytes(data)
+    assert_download_refused(tmp_path, forge, "unreadable member 'files/notices.txt'")
+    assert forge.storage_reads == [101]
+
+
+@pytest.mark.parametrize(
+    ("fault", "reason"),
+    [
+        pytest.param(b"PK not JSON", "unreadable download answer", id="answer"),
+        pytest.param(b"{}", "expected 302 redirect to storage URL", id="no-redirect"),
+        pytest.param("http://127.0.0.1:x/z", "unreadable storage URL", id="storage-address"),
+        pytest.param("https://127.0.0.1/z", "storage URL scheme 'https' != 'http'", id="scheme"),
+    ],
+)
+def test_long_download_address_keeps_the_reason_in_the_note(tmp_path, fault, reason):
+    """Planted: a long listed address filled the note, so the cut dropped the reason."""
+    forge = producer_forge(".github/workflows/regenerate.yml")
+    (entry,) = next(iter(forge.artifacts.values()))
+    entry["archive_download_url"] += "?" + "a" * 300
+    if isinstance(fault, bytes):
+        forge.rest_faults[ARCHIVE_ROUTE] = [(200, fault)]
+    else:
+        forge.artifact_redirect_locations[101] = fault
+    assert "zip?" not in assert_download_refused(tmp_path, forge, reason)
+
+
+@pytest.mark.parametrize(
+    ("location", "reason"),
+    [
+        pytest.param("/storage/102", "artifact 101 storage: HTTP 404", id="refused"),
+        pytest.param(
+            "http://a..b/z", "artifact 101 storage: unreadable download answer", id="unreadable"
+        ),
+    ],
+)
+def test_storage_refusal_names_the_reason_and_no_signed_address(tmp_path, location, reason):
+    """Planted: a storage refusal showed the signed address instead of the reason."""
+    forge = producer_forge(".github/workflows/regenerate.yml")
+    forge.artifact_redirect_locations[101] = f"{location}?sig=" + "secret" * 50
+    assert "secret" not in assert_download_refused(tmp_path, forge, reason)
+
+
+def refused_files_forge(state):
+    """One candidate in this merge state whose artifact archive is no ZIP file."""
+    dep = pull(1, state, headRefName="renovate/demo-dep")
+    forge = Forge(repository(dep))
+    add_producer_artifacts(forge, "fleet/app", dep, [".github/workflows/regenerate.yml"], 101)
+    forge.storage[101] = b"no archive"
+    return forge
+
+
+@pytest.mark.parametrize(
+    ("state", "commits", "write", "note"),
+    [
+        ("CLEAN", None, ["merge"], "landed"),
+        ("CLEAN", [("chore: update", 1)], [], "skipped: dependency update without Signed-off-by"),
+        ("BLOCKED", None, [], "generated files refused: "),
+    ],
+    ids=["landed", "unsigned", "no-later-note"],
+)
+def test_refused_files_stay_beside_a_later_note(tmp_path, state, commits, write, note):
+    """Planted: the note of a later step replaced the reason for the missing files."""
+    forge = refused_files_forge(state)
+    if commits:
+        forge.commits[1] = commits
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [entry[0] for entry in forge.writes] == write
+    cell = pull_note_cell(summary, 1, state)
+    assert cell.startswith(note)
+    assert cell.count("generated files refused: ") == 1
+
+
+@pytest.mark.parametrize(
+    "address",
+    [
+        pytest.param("http://127.0.0.2/z", id="other-host"),
+        pytest.param("http://127.0.0.1:1/z", id="other-port"),
+        pytest.param("http://user@127.0.0.1/z", id="userinfo"),
+        pytest.param("http://127.0.0.1/\xe9", id="non-ascii"),
+        pytest.param("http://127.0.0.1/a b", id="space"),
+        pytest.param("http://127.0.0.1/a\tb", id="tab"),
+    ],
+)
+def test_download_address_off_the_api_origin_stays_on_pull(tmp_path, address):
+    """An address the train token must not go to refuses the list before any producer read."""
+    forge = producer_forge(".github/workflows/regenerate.yml")
+    (entry,) = next(iter(forge.artifacts.values()))
+    entry["archive_download_url"] = address
+    assert_download_refused(tmp_path, forge, "malformed artifact entry")
+    assert forge.run_reads == forge.storage_reads == []
+
+
+@pytest.mark.parametrize("expired", [0, 1, "", "false", "true", [], {}])
+def test_expired_of_the_wrong_type_refuses_the_list(tmp_path, expired):
+    """The train does not fall back to an older artifact when `expired` is unreadable."""
+    forge = producer_forge(*[".github/workflows/regenerate.yml"] * 2)
+    next(iter(forge.artifacts.values()))[-1]["expired"] = expired
+    assert_download_refused(tmp_path, forge, "malformed artifact entry")
+    assert forge.run_reads == forge.storage_reads == []
+
+
+@pytest.mark.parametrize(
+    ("expired", "read"),
+    [(MISSING_FIELD, 102), (None, 102), (False, 102), (True, 101)],
+    ids=["absent", "null", "false", "true"],
+)
+def test_readable_expired_values_choose_the_artifact(tmp_path, expired, read):
+    """Only a true `expired` skips the newest artifact; an absent or null value keeps it."""
+    forge = producer_forge(*[".github/workflows/regenerate.yml"] * 2)
+    newest = next(iter(forge.artifacts.values()))[-1]
+    if expired is MISSING_FIELD:
+        del newest["expired"]
+    else:
+        newest["expired"] = expired
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.storage_reads == [read]
+    assert pull_note_cell(summary, 1, "BLOCKED") == "generated files committed"
+
+
+@pytest.mark.parametrize(
+    ("api", "url", "expected"),
+    [
+        ("https://api.github.com", "https://api.github.com/r/zip", True),
+        ("https://api.github.com", "https://api.github.com:443/r/zip", True),
+        ("https://api.github.com:443", "https://api.github.com/r/zip", True),
+        ("https://api.github.com", "https://API.GitHub.com/r/zip", True),
+        ("https://ghe.example/api/v3", "https://ghe.example/api/v3/r/zip", True),
+        ("https://ghe.example:8443/api/v3", "https://ghe.example:8443/api/v3/r/zip", True),
+        ("https://ghe.example:8443/api/v3", "https://ghe.example/api/v3/r/zip", False),
+        ("https://api.github.com", "https://api.github.com:0/r/zip", False),
+        ("https://api.github.com", "https://api.github.com:8443/r/zip", False),
+        ("https://api.github.com", "http://api.github.com/r/zip", False),
+        ("https://api.github.com", "https://github.com/r/zip", False),
+        ("https://api.github.com", "https://api.github.com.example/r/zip", False),
+        ("https://api.github.com", "https://api.github.com@example.net/r/zip", False),
+        ("https://api.github.com", "https://api.github.com\\@example.net/r/zip", False),
+        ("https://api.github.com", "https://token@api.github.com/r/zip", False),
+        ("https://api.github.com", "https://api.github.com/r/\xe9", False),
+        ("https://api.github.com", "https://api.github.com/r/a b", False),
+        ("https://api.github.com", "https://api.github.com/r/a\tb", False),
+        ("//api.github.com", "//api.github.com/r/zip", False),
+        ("https://[", "https://api.github.com/r/zip", False),
+    ],
+)
+def test_download_address_must_share_the_api_origin(tmp_path, monkeypatch, api, url, expected):
+    """Scheme, host without case and effective port must match, with no user part."""
+    mod = load_train(tmp_path, monkeypatch)
+    assert mod.readable_download_url({"GITHUB_API_URL": api}, url) is expected
+
+
+def test_foreign_download_address_gets_no_request(tmp_path, monkeypatch):
+    """Only the artifact list is requested when an entry names another host."""
+    mod = load_train(tmp_path, monkeypatch)
+    forge = producer_forge(".github/workflows/regenerate.yml")
+    (entry,) = next(iter(forge.artifacts.values()))
+    entry["archive_download_url"] = "https://storage.example/zip"
+    requested = []
+
+    def stub_call(url, *_, **__):
+        """Record the address and answer with the artifact list."""
+        requested.append(url)
+        return {"artifacts": [entry]}
+
+    monkeypatch.setattr(mod, "call", stub_call)
+    dep = pull(1, "BLOCKED", headRefName="renovate/demo-dep")
+    env = {**CANCEL_ENV, "GITHUB_API_URL": "https://api.github.com"}
+    with pytest.raises(mod.RefusedError, match="malformed artifact entry"):
+        mod.find_artifact(env, {"regenerate_workflows": set()}, dep)
+    assert [url.split("/repos/")[0] for url in requested] == ["https://api.github.com"]
+
+
+def test_storage_on_another_host_is_read_without_token(tmp_path, monkeypatch):
+    """The storage host stays free, and the train token goes to the API address only."""
+    mod = load_train(tmp_path, monkeypatch)
+    address = "https://api.github.com/repos/fleet/app/actions/artifacts/101/zip"
+    storage = "https://storage.example/blob?sig=a%2Bb"
+    answers = {address: mod.Redirect(location=storage), storage: b"zip"}
+    tokens = {}
+
+    def stub_call(url, token=None, *_, **__):
+        """Serve the redirect, then the archive, and record the token of each request."""
+        tokens[url] = token
+        return answers[url]
+
+    monkeypatch.setattr(mod, "call", stub_call)
+    env = {**CANCEL_ENV, "GITHUB_API_URL": "https://api.github.com", "TRAIN_TOKEN": "t"}
+    assert mod.download_artifact(env, {"id": 1, "archive_download_url": address}) == b"zip"
+    assert tokens == {address: "t", storage: None}
+
+
+def test_artifact_list_stops_at_sweep_budget(tmp_path, monkeypatch):
+    """Expire the sweep after the allowlist and verify no artifact list was requested."""
+    mod = load_train(tmp_path, monkeypatch)
+    forge = producer_forge(".github/workflows/regenerate.yml")
+    allowed = fault_request_key(ALLOWLIST_ROUTE)
+    monkeypatch.setattr(mod, "over_budget", lambda started: allowed in forge.request_ledger)
+    with train_environment(tmp_path, forge, {}) as env:
+        assert mod.main(env) == 0
+    assert fault_request_key(ARTIFACTS_ROUTE) not in forge.request_ledger
+    assert forge.run_reads == forge.writes == forge.storage_reads == []
+    summary = (tmp_path / "summary.md").read_text(encoding="utf-8")
+    assert pull_note_cell(summary, 1, "BLOCKED") == (
+        f"generated files refused: sweep budget of {mod.SWEEP_SECONDS} s spent "
+        "before the artifact list read"
+    )
+
+
+@pytest.mark.parametrize(
+    "body", [b"not JSON", b"\xff", DEEP_JSON], ids=["non-json", "non-utf8", "deep-json"]
+)
+def test_undecodable_artifact_producer_stays_on_pull(tmp_path, body):
+    """A bad run response stops selection on this pull and leaves the next repo readable."""
+    forge = producer_forge(".github/workflows/regenerate.yml", ".github/workflows/other.yml")
+    forge.rest_faults[RUN_ROUTE] = [(200, body)]
+    forge.install(9, "other", b=[repository(pull(2, "BLOCKED", labels=("hold",)))])
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.rest_faults[RUN_ROUTE] == []
+    assert forge.run_reads == forge.writes == forge.storage_reads == []
+    note = pull_note_cell(summary, 1, "BLOCKED")
+    assert note.startswith("generated files refused: artifact 102: GET ")
+    assert "/actions/runs/402: " in note
+    assert "### other/b:" in summary
+    assert "| #2 | BLOCKED |" in summary
+
+
+def test_deep_json_recursion_error_chained_in_both_sites(tmp_path, monkeypatch):
+    """Both refuse_garbled and artifact_producer chain RecursionError into RefusedError."""
+    mod = load_train(tmp_path, monkeypatch)
+    with pytest.raises(mod.RefusedError) as list_err, mod.refuse_garbled("GET /artifacts"):
+        json.loads(DEEP_JSON.decode())
+    assert isinstance(list_err.value.__cause__, RecursionError)
+
+    def deep_call(*_, **__):
+        """Decode deeply nested JSON as request_once does."""
+        return json.loads(DEEP_JSON.decode())
+
+    monkeypatch.setattr(mod, "call", deep_call)
+    with pytest.raises(mod.RefusedError) as run_err:
+        mod.artifact_producer(CANCEL_ENV, 402, 102)
+    assert isinstance(run_err.value.__cause__, RecursionError)
+
+
+class _FakeClock:
+    """Monotonic fake clock recording sleep requests."""
+
+    def __init__(self, start=100.0, sleep_jitter=0.0):
+        """Initialize the fake clock with an optional sleep overshoot."""
+        self.now = start
+        self.jitter = sleep_jitter
+        self.sleeps: list[float] = []
+
+    def monotonic(self):
+        """Return the current fake monotonic timestamp."""
+        return self.now
+
+    def sleep(self, seconds):
+        """Record a backoff sleep and advance the fake clock."""
+        self.sleeps.append(seconds)
+        self.now += seconds + self.jitter
+
+
+def _install_timed_opener(mod, monkeypatch, clock, costs):
+    """Install a fake clock and an opener whose transient failures advance the clock."""
+    timeouts: list[float | None] = []
+    remaining_costs = iter(costs)
+
+    class TimedOpener:
+        """Opener recording per-attempt timeouts and raising transient timeouts."""
+
+        def open(self, request, timeout=None):
+            """Record the socket timeout, advance the fake clock and fail transiently."""
+            timeouts.append(timeout)
+            spent = next(remaining_costs, None)
+            clock.now += timeout if spent is None else spent
+            raise urllib.error.URLError(TimeoutError("timed out"))
+
+    monkeypatch.setattr(mod, "time", clock)
+    monkeypatch.setattr(mod.urllib.request, "build_opener", lambda *_: TimedOpener())
+    return timeouts
+
+
+def test_producer_deadline_shrinks_attempt_timeouts(tmp_path, monkeypatch):
+    """Each retry caps its socket wait to min(TIMEOUT, remaining producer allowance)."""
+    mod = load_train(tmp_path, monkeypatch)
+    clock = _FakeClock(start=200.0)
+    timeouts = _install_timed_opener(mod, monkeypatch, clock, [25.0, 4.0, 3.0])
+    conf = {"producer_reads": mod.ProducerReadBudget(spent=78.0)}
+    art = {"id": 101, "workflow_run": {"id": 401}}
+    env = {**CANCEL_ENV, "GITHUB_API_URL": "http://127.0.0.1"}
+    with pytest.raises(mod.UnreadError):
+        mod.read_artifact_producer(env, conf, art)
+    assert timeouts == [30, 12.0, 3.0]
+    assert clock.sleeps == [5, 5]
+    assert conf["producer_reads"].spent == 120.0
+
+
+@pytest.mark.parametrize(
+    ("spent", "attempt_cost", "jitter", "expected_timeouts", "expected_sleeps"),
+    [
+        pytest.param(100.0, 16.0, 0.0, [20.0], [], id="backoff-passes-deadline"),
+        pytest.param(100.0, 15.0, 0.0, [20.0], [], id="backoff-reaches-deadline"),
+        pytest.param(110.0, 10.0, 0.0, [10.0], [], id="attempt-reaches-deadline"),
+        pytest.param(100.0, 12.0, 4.0, [20.0], [5], id="sleep-overshoots-deadline"),
+    ],
+)
+def test_producer_deadline_skips_sleep_and_stops_at_deadline(
+    tmp_path, monkeypatch, spent, attempt_cost, jitter, expected_timeouts, expected_sleeps
+):
+    """No backoff runs past the deadline and no attempt starts once it is reached."""
+    mod = load_train(tmp_path, monkeypatch)
+    clock = _FakeClock(start=50.0, sleep_jitter=jitter)
+    timeouts = _install_timed_opener(mod, monkeypatch, clock, [attempt_cost])
+    conf = {"producer_reads": mod.ProducerReadBudget(spent=spent)}
+    art = {"id": 101, "workflow_run": {"id": 401}}
+    env = {**CANCEL_ENV, "GITHUB_API_URL": "http://127.0.0.1"}
+    with pytest.raises(mod.UnreadError):
+        mod.read_artifact_producer(env, conf, art)
+    assert timeouts == expected_timeouts
+    assert clock.sleeps == expected_sleeps
+
+
+@pytest.mark.parametrize("offset", [0.0, -1.0], ids=["at-deadline", "past-deadline"])
+def test_call_spent_deadline_before_first_attempt_refuses(tmp_path, monkeypatch, offset):
+    """A deadline already spent before attempt 1 raises RefusedError without opening."""
+    mod = load_train(tmp_path, monkeypatch)
+    clock = _FakeClock(start=50.0)
+    timeouts = _install_timed_opener(mod, monkeypatch, clock, [])
+    with pytest.raises(mod.RefusedError) as caught:
+        mod.call("http://127.0.0.1/run", "tok", "GET", deadline=clock.now + offset)
+    assert type(caught.value) is mod.RefusedError
+    assert timeouts == clock.sleeps == []
+
+
+class _TrickledAnswer:
+    """An answer whose body arrives in small pieces, one second of the fake clock apart."""
+
+    def __init__(self, clock: _FakeClock, body: bytes):
+        self.clock = clock
+        self.body = io.BytesIO(body)
+        self.headers = {"Content-Length": str(len(body))}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return None
+
+    def read(self, amt):
+        """The whole body at once, as a read without a deadline asks for it."""
+        self.clock.now += len(self.body.getvalue())
+        return self.body.read(amt)
+
+    def read1(self, amt):
+        """One byte, one second later; the end of the body takes no time."""
+        part = self.body.read(min(1, amt))
+        self.clock.now += len(part)
+        return part
+
+
+@pytest.mark.parametrize(
+    ("allowance", "answered"),
+    [(None, True), (5.0, True), (4.0, False), (2.0, False)],
+    ids=["no-deadline", "in-time", "at-the-deadline", "past-the-deadline"],
+)
+def test_a_body_in_small_pieces_ends_at_the_deadline(tmp_path, monkeypatch, allowance, answered):
+    """Every wait is short, so only the elapsed time can end the read; it is not tried again."""
+    mod = load_train(tmp_path, monkeypatch)
+    clock = _FakeClock(start=50.0)
+    opened: list[float] = []
+
+    class Opener:
+        """An opener that answers each request with a new trickled body."""
+
+        def open(self, request, timeout=None):
+            """Record the start and answer."""
+            opened.append(clock.now)
+            return _TrickledAnswer(clock, b"[1]\n")
+
+    monkeypatch.setattr(mod, "time", clock)
+    monkeypatch.setattr(mod.urllib.request, "build_opener", lambda *_: Opener())
+    deadline = None if allowance is None else clock.now + allowance
+    if answered:
+        assert mod.call("http://127.0.0.1/run", "tok", "GET", deadline=deadline) == [1]
+    else:
+        with pytest.raises(mod.UnreadError, match="read deadline reached"):
+            mod.call("http://127.0.0.1/run", "tok", "GET", deadline=deadline)
+        assert clock.now == 50.0 + allowance
+    assert opened == [50.0]
+    assert clock.sleeps == []
+
+
+@pytest.mark.parametrize("dropped", [1, 2], ids=["second-attempt", "last-attempt"])
+def test_a_repeated_read_ends_its_body_at_the_deadline(tmp_path, monkeypatch, dropped):
+    """An attempt after dropped connections gets the same deadline for its body."""
+    mod = load_train(tmp_path, monkeypatch)
+    clock = _FakeClock(start=50.0)
+    opened: list[float] = []
+
+    class Opener:
+        """An opener that drops the first connections and then trickles a body."""
+
+        def open(self, request, timeout=None):
+            """Record the start, then fail or answer."""
+            opened.append(clock.now)
+            if len(opened) <= dropped:
+                raise mod.urllib.error.URLError(ConnectionResetError("dropped"))
+            return _TrickledAnswer(clock, b"[1]\n")
+
+    monkeypatch.setattr(mod, "time", clock)
+    monkeypatch.setattr(mod.urllib.request, "build_opener", lambda *_: Opener())
+    deadline = clock.now + dropped * mod.READ_BACKOFF_SECONDS + 2
+    with pytest.raises(mod.UnreadError, match="read deadline reached"):
+        mod.call("http://127.0.0.1/run", "tok", "GET", deadline=deadline)
+    assert len(opened) == dropped + 1 <= mod.READ_ATTEMPTS
+    assert clock.now == deadline
+
+
+@pytest.mark.parametrize("code", [500, 502], ids=["refused", "gateway"])
+@pytest.mark.parametrize(
+    ("allowance", "shown"),
+    [
+        (None, "HTTP {} slow"),
+        (5.0, "HTTP {} slow"),
+        (2.0, "HTTP {} (body unreadable: TimeoutError"),
+    ],
+    ids=["no-deadline", "in-time", "past-the-deadline"],
+)
+def test_an_error_body_ends_at_the_deadline(tmp_path, monkeypatch, code, allowance, shown):
+    """A slow error text gives way to the deadline; the status, the cause and the close stay."""
+    mod = load_train(tmp_path, monkeypatch)
+    clock = _FakeClock(start=50.0)
+    errors: list[urllib.error.HTTPError] = []
+
+    class ErrorBody(_TrickledAnswer):
+        """An error body that can be closed."""
+
+        closed = False
+
+        def close(self):
+            """Record the close."""
+            self.closed = True
+
+    class Opener:
+        """An opener that refuses each request with a new trickled error body."""
+
+        def open(self, request, timeout=None):
+            """Raise the HTTP error."""
+            body = ErrorBody(clock, b"slow")
+            errors.append(urllib.error.HTTPError(request.full_url, code, "Error", {}, body))
+            raise errors[-1]
+
+    monkeypatch.setattr(mod, "time", clock)
+    monkeypatch.setattr(mod.urllib.request, "build_opener", lambda *_: Opener())
+    deadline = None if allowance is None else clock.now + allowance
+    with pytest.raises(mod.RefusedError) as caught:
+        mod.call("http://127.0.0.1/run", "tok", "GET", deadline=deadline)
+    assert shown.format(code) in str(caught.value)
+    assert caught.value.__cause__ is errors[-1]
+    assert all(error.fp.closed for error in errors)
+    if allowance == 2.0:
+        assert clock.now == deadline
+        assert len(errors) == 1
+
+
+def test_an_error_text_with_a_deadline_keeps_its_bound(tmp_path, monkeypatch):
+    """The error text is read up to its own bound, not up to the artifact cap."""
+    mod = load_train(tmp_path, monkeypatch)
+    body = io.BytesIO(b"a" * (8 * mod.ERROR_TEXT))
+    err = urllib.error.HTTPError("https://api.github.test/call", 500, "Error", {}, body)
+    with contextlib.closing(err):
+        assert mod.error_text(err, mod.time.monotonic() + 60) == "a" * mod.ERROR_TEXT
+        assert body.tell() == 4 * mod.ERROR_TEXT
+
+
+def test_a_body_with_a_deadline_keeps_the_size_cap(tmp_path, monkeypatch):
+    """The read stops one byte over the cap, so the caller can refuse the answer."""
+    mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "MAX_ARTIFACT_BYTES", 6)
+    monkeypatch.setattr(mod, "READ_CHUNK_BYTES", 4)
+    later = mod.time.monotonic() + 60
+    assert mod.read_body(io.BytesIO(b"123456789"), later) == b"1234567"
+    assert mod.read_body(io.BytesIO(b"123456"), later) == b"123456"
+    assert mod.read_body(io.BytesIO(b""), later) == b""
+
+
+def test_a_late_body_in_one_piece_is_used(tmp_path, monkeypatch):
+    """Nothing is left to wait for, so the deadline takes no complete answer away."""
+    mod = load_train(tmp_path, monkeypatch)
+    assert mod.read_body(io.BytesIO(b"[1]"), mod.time.monotonic() - 1) == b"[1]"
+
+
+def test_producer_deadline_summed_spent_stays_at_allowance(tmp_path, monkeypatch):
+    """A late producer read started at 119 s spends only 1 s instead of ~100 s."""
+    mod = load_train(tmp_path, monkeypatch)
+    clock = _FakeClock(start=10.0)
+    timeouts = _install_timed_opener(mod, monkeypatch, clock, [None, None, None])
+    budget = mod.ProducerReadBudget(spent=119.0)
+    conf = {"producer_reads": budget}
+    art = {"id": 101, "workflow_run": {"id": 401}}
+    env = {**CANCEL_ENV, "GITHUB_API_URL": "http://127.0.0.1"}
+    with pytest.raises(mod.UnreadError):
+        mod.read_artifact_producer(env, conf, art)
+    assert timeouts == [1.0]
+    assert clock.sleeps == []
+    assert budget.spent == mod.PRODUCER_READ_SECONDS
+    with pytest.raises(mod.RefusedError, match="repository producer read budget of 120 s spent"):
+        mod.read_artifact_producer(env, conf, {"id": 102, "workflow_run": {"id": 402}})
+    assert timeouts == [1.0]
+
+
+def test_call_without_deadline_keeps_timeout_and_three_attempts(tmp_path, monkeypatch):
+    """Callers without a deadline or repository budget keep TIMEOUT and READ_ATTEMPTS."""
+    mod = load_train(tmp_path, monkeypatch)
+    clock = _FakeClock(start=10.0)
+    timeouts = _install_timed_opener(mod, monkeypatch, clock, [40.0] * 7)
+    env = {**CANCEL_ENV, "GITHUB_API_URL": "http://127.0.0.1"}
+    with pytest.raises(mod.UnreadError):
+        mod.call("http://127.0.0.1/items", "tok", "GET")
+    assert timeouts == [mod.TIMEOUT] * mod.READ_ATTEMPTS
+    assert clock.sleeps == [mod.READ_BACKOFF_SECONDS] * (mod.READ_ATTEMPTS - 1)
+
+    timeouts.clear()
+    clock.sleeps.clear()
+    with pytest.raises(mod.UnreadError):
+        mod.read_artifact_producer(env, {}, {"id": 101, "workflow_run": {"id": 401}})
+    assert timeouts == [mod.TIMEOUT] * mod.READ_ATTEMPTS
+    assert clock.sleeps == [mod.READ_BACKOFF_SECONDS] * (mod.READ_ATTEMPTS - 1)
+
+    timeouts.clear()
+    clock.sleeps.clear()
+    with pytest.raises(mod.RefusedError) as post_err:
+        mod.call("http://127.0.0.1/items", "tok", "POST")
+    assert type(post_err.value) is mod.RefusedError
+    assert timeouts == [mod.TIMEOUT]
+    assert clock.sleeps == []
+
+
+def test_artifact_producer_preserves_unread_error(tmp_path, monkeypatch):
+    """Prefixing the artifact ID preserves the exhausted read and its cause."""
+    mod = load_train(tmp_path, monkeypatch)
+    cause = ConnectionResetError("disconnected")
+
+    def unread(url, token, method, *, deadline=None):
+        """Plant an exhausted read at the producer request."""
+        assert deadline is None
+        raise mod.UnreadError(f"{method} {url}: {cause}") from cause
+
+    monkeypatch.setattr(mod, "call", unread)
+    with pytest.raises(mod.UnreadError) as caught:
+        mod.artifact_producer(CANCEL_ENV, 402, 102)
+    assert str(caught.value) == (
+        "artifact 102: GET fixture/repos/fleet/app/actions/runs/402: disconnected"
+    )
+    assert caught.value.__cause__ is cause
+
+
+def test_artifact_run_404_stops_before_older_match(tmp_path):
+    """A failed run read stops selection even when an older producer would pass."""
+    forge = producer_forge(".github/workflows/regenerate.yml", ".github/workflows/other.yml")
+    del forge.artifact_runs["fleet/app", 402]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.run_reads == [402]
+    assert forge.writes == forge.storage_reads == []
+    note = pull_note_cell(summary, 1, "BLOCKED")
+    assert len(note) <= 200
+    assert note.startswith("generated files refused: artifact 102: GET ")
+    assert "/actions/runs/402: HTTP 404" in note
+
+
 def test_negative_no_allowlist_file(tmp_path):
     """Regeneration is refused when no allowlist file exists on the default branch."""
     head = f"{1:040x}"
@@ -4216,8 +8349,10 @@ def test_negative_artifact_from_another_head_branch(tmp_path):
         head_sha=head,
         head_branch="renovate/other-dep",
     )
-    done, _ = train(tmp_path, forge)
+    done, summary = train(tmp_path, forge)
     assert done.returncode == 0
+    assert forge.run_reads == []
+    assert "generated files refused:" not in summary
     assert not any(w[0] == "commit" for w in forge.writes)
 
 
@@ -4474,7 +8609,7 @@ def test_rights_token_carries_actions_read_and_storage_url_never_receives_author
     assert done.returncode == 0
     repo_token_mint = [m for m in forge.minted if m[1].get("repositories") == ["app"]]
     assert len(repo_token_mint) == 1
-    assert repo_token_mint[0][1]["permissions"]["actions"] == "read"
+    assert repo_token_mint[0][1]["permissions"]["actions"] == "write"
     assert len(forge.storage_auth_seen) == 0
 
 
@@ -5316,8 +9451,8 @@ def test_after_an_unsigned_bot_pull_request_the_next_clean_pull_lands(tmp_path):
     assert forge.writes == [landed(2)]
 
 
-def test_unsigned_bot_listed_in_summary_when_later_pull_is_refused(tmp_path):
-    """An unsigned bot skipped before a later refusal is retained in the sweep summary."""
+def unsigned_bot_before_failure(late_read):
+    """Skip an unsigned bot before a refused merge or an exhausted follow-up read."""
     bot = {"login": "praetor-ops", "__typename": "Bot"}
     forge = Forge(
         repository(
@@ -5326,7 +9461,17 @@ def test_unsigned_bot_listed_in_summary_when_later_pull_is_refused(tmp_path):
         )
     )
     forge.commits[1] = [("fix: automated update without trailer", 1)]
-    forge.refuse_merge = "refused here"
+    if late_read:
+        forge.rest_faults["Merged"] = [502] * 3
+    else:
+        forge.refuse_merge = "refused here"
+    return forge
+
+
+@pytest.mark.parametrize("late_read", [False, True], ids=["merge", "issue-scan"])
+def test_unsigned_bot_listed_in_summary_when_later_pull_is_refused(tmp_path, late_read):
+    """Keep the skipped bot in the summary even if the repository cannot finish."""
+    forge = unsigned_bot_before_failure(late_read)
     done, summary = train(tmp_path, forge)
     assert done.returncode == 1, done.stdout + done.stderr
     assert "Refused:" in summary
@@ -5334,23 +9479,17 @@ def test_unsigned_bot_listed_in_summary_when_later_pull_is_refused(tmp_path):
     assert "- fleet/app #1" in summary.splitlines()
 
 
-def test_planted_sweep_without_unsigned_bots_extend_drops_skipped_bot(tmp_path):
-    """Planted mutant: without unsigned_bots.extend on RefusedError, skipped bots are lost."""
+@pytest.mark.parametrize("late_read", [False, True], ids=["merge", "issue-scan"])
+def test_planted_sweep_without_unsigned_bots_extend_drops_skipped_bot(tmp_path, late_read):
+    """Remove both repository handlers' collection of skipped bots and check the loss."""
     target = "                unsigned_bots.extend(err.unsigned_bots)"
-    assert script().count(target) == 1
+    assert script().count(target) == 2
     flow = script().replace(target, "                pass")
     assert flow != script()
-    bot = {"login": "praetor-ops", "__typename": "Bot"}
-    forge = Forge(
-        repository(
-            pull(1, "CLEAN", author=bot, headRefName="fix/x"),
-            pull(2, "CLEAN"),
-        )
-    )
-    forge.commits[1] = [("fix: automated update without trailer", 1)]
-    forge.refuse_merge = "refused here"
+    forge = unsigned_bot_before_failure(late_read)
     done, summary = train(tmp_path, forge, flow)
     assert done.returncode == 1, done.stdout + done.stderr
+    assert "Refused:" in summary
     assert "- fleet/app #1" not in summary.splitlines()
 
 
@@ -6725,6 +10864,107 @@ def test_planted_session_hold_that_finds_no_session_lands_update(tmp_path):
 
 def armed_squash(headline: str = "old title (#1)", method: str = "SQUASH") -> dict:
     return {"enabledAt": OLD, "commitHeadline": headline, "mergeMethod": method}
+
+
+@pytest.mark.parametrize(
+    ("labels", "held_label"),
+    [
+        pytest.param(("hold",), "hold", id="configured"),
+        pytest.param((HOLD,), HOLD, id="security"),
+        pytest.param((SESSION,), SESSION, id="session"),
+        pytest.param(("hold", "do-not-merge"), "do-not-merge", id="first-sorted"),
+    ],
+)
+def test_armed_pull_with_hold_label_is_disarmed(tmp_path, labels, held_label):
+    """Disarm for a configured or managed hold, using the first label in sorted order."""
+    held = pull(1, "CLEAN", labels=labels, autoMergeRequest=armed_squash("change 1 (#1)"))
+    forge = Forge(repository(held))
+    done, summary = train(
+        tmp_path, forge, required_status="", review_bots="", session_authors="lusoris"
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    if held_label in (HOLD, SESSION):
+        # With no waiting security or session pull request, the sweep also releases its label.
+        assert forge.writes == [disarmed(1), ("unlabel", 1, held_label)]
+    else:
+        assert forge.writes == [disarmed(1)]
+        assert f"disarmed: labelled {held_label} |" in summary
+
+
+def test_armed_pull_with_hold_label_and_title_drift_is_disarmed_once(tmp_path):
+    """A held retitled pull request stays disarmed through the headline refresh step."""
+    held = pull(1, "CLEAN", labels=("hold",), autoMergeRequest=armed_squash())
+    forge = Forge(repository(held))
+    done, summary = train(tmp_path, forge, required_status="", review_bots="")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [disarmed(1)]
+    assert "disarmed: labelled hold |" in summary
+
+
+def test_unarmed_pull_with_hold_label_has_no_write(tmp_path):
+    """A hold keeps a clean pull request idle when auto-merge is already off."""
+    forge = Forge(repository(pull(1, "CLEAN", labels=("hold",))))
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+
+
+def test_armed_pull_with_incomplete_label_read_is_disarmed(tmp_path):
+    """Disarm when an unread label might be a hold label."""
+    labels = tuple(f"other-label-{i}" for i in range(50))
+    pull_node = pull(1, "BLOCKED", labels=labels, autoMergeRequest=armed_squash("change 1 (#1)"))
+    pull_node["labels"]["totalCount"] = 51
+    forge = Forge(repository(pull_node))
+    done, summary = train(tmp_path, forge, required_status="", review_bots="")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [disarmed(1)]
+    assert "disarmed: labels not fully read |" in summary
+
+
+def test_retitled_armed_pull_with_incomplete_label_read_is_disarmed_once(tmp_path):
+    """Skip headline refresh when an unread label might be a hold label."""
+    labels = tuple(f"other-label-{i}" for i in range(50))
+    pull_node = pull(1, "BLOCKED", labels=labels, autoMergeRequest=armed_squash())
+    pull_node["labels"]["totalCount"] = 51
+    forge = Forge(repository(pull_node))
+    done, summary = train(tmp_path, forge, required_status="", review_bots="")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [disarmed(1)]
+    assert "disarmed: labels not fully read |" in summary
+
+
+def test_read_hold_label_takes_priority_over_incomplete_label_read(tmp_path):
+    """Name the read hold label even when the label connection is incomplete."""
+    labels = ("hold", *(f"other-label-{i}" for i in range(49)))
+    pull_node = pull(1, "BLOCKED", labels=labels, autoMergeRequest=armed_squash("change 1 (#1)"))
+    pull_node["labels"]["totalCount"] = 51
+    forge = Forge(repository(pull_node))
+    done, summary = train(tmp_path, forge, required_status="", review_bots="")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [disarmed(1)]
+    assert "disarmed: labelled hold |" in summary
+
+
+def test_unarmed_pull_with_incomplete_label_read_has_no_write(tmp_path):
+    """An incomplete label read does not need a disarm when auto-merge is off."""
+    labels = tuple(f"other-label-{i}" for i in range(50))
+    pull_node = pull(1, "BLOCKED", labels=labels)
+    pull_node["labels"]["totalCount"] = 51
+    forge = Forge(repository(pull_node))
+    done, _ = train(tmp_path, forge, required_status="", review_bots="")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+
+
+def test_armed_pull_with_label_outside_hold_set_has_no_write(tmp_path):
+    """An unrelated label leaves auto-merge on while checks are pending."""
+    waiting = pull(
+        1, "BLOCKED", labels=("documentation",), autoMergeRequest=armed_squash("change 1 (#1)")
+    )
+    forge = Forge(repository(waiting))
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
 
 
 def test_retitled_armed_pull_request_is_re_armed_with_new_headline(tmp_path):
@@ -9386,7 +13626,27 @@ def test_retitled_armed_pr_not_re_armed_when_code_scanning_is_red(tmp_path):
     assert done.returncode == 0, done.stdout + done.stderr
     assert disarmed(1) in forge.writes
     assert armed(1) not in forge.writes
-    assert "not re-armed: code-scanning check failed" in summary
+    # Disarmed earlier in the sweep, it reads as unarmed, so the headline refresh skips it.
+    assert "| #1 | BLOCKED | disarmed: code-scanning check failed |" in summary
+
+
+def test_re_arm_drifted_keeps_red_scan_guard_for_an_armed_pull(tmp_path, monkeypatch):
+    """The second barrier: an armed retitled red-scan pull is never re-armed directly."""
+    train_mod = load_train(tmp_path, monkeypatch)
+    retitled = pull(
+        1,
+        "BLOCKED",
+        title="chore(deps): update tool to v2",
+        autoMergeRequest=armed_squash("chore(deps): update tool to v1 (#1)"),
+        suites=["SUCCESS", suite(1001, "FAILURE", 10, None, "github-code-scanning")],
+    )
+    conf = {"hold": set(), "dependency": (), "security": set(), "method": "SQUASH"}
+    monkeypatch.setattr(train_mod, "graphql", lambda *args: pytest.fail(f"write {args[1][:40]}"))
+    notes = {}
+    assert (
+        train_mod.re_arm_drifted({}, conf, [(retitled, "merge state BLOCKED")], {}, notes) is None
+    )
+    assert notes == {1: "not re-armed: code-scanning check failed"}
 
 
 def test_without_code_scanning_hold_the_red_scan_pr_would_land(tmp_path):
@@ -9593,8 +13853,12 @@ def test_bot_body_scans_stay_linear(tmp_path, monkeypatch, scan, body):
         ("refused", "review body: cannot read: graphql ReviewBodies: GraphQL: "),
         ("gone", "review body: cannot read: the forge returned no pull request"),
         ("oversize", "review body: cannot read: graphql ReviewBodies: POST "),
+        (
+            "malformed",
+            "review body: cannot read: graphql ReviewBodies: GraphQL: malformed error list: [null]",
+        ),
     ],
-    ids=["refused", "gone", "oversize"],
+    ids=["refused", "gone", "oversize", "malformed"],
 )
 def test_unreadable_review_bodies_hold_that_pull_request_alone(tmp_path, unreadable, reason):
     """A refused, missing or oversize read holds its pull request; the run lands the next one."""
@@ -9606,6 +13870,8 @@ def test_unreadable_review_bodies_hold_that_pull_request_alone(tmp_path, unreada
     )
     if unreadable == "refused":
         forge.review_refusals[1] = "stand-in refuses the read"
+    elif unreadable == "malformed":
+        forge.review_refusals[1] = {"errors": [None]}
     elif unreadable == "gone":
         forge.review_details[1] = None
     else:
@@ -10117,15 +14383,24 @@ def test_behind_pr_not_armed_or_updated_when_required_status_absent(tmp_path):
 
 
 def test_check_required_status_validates_and_strips(tmp_path):
-    """The check_required_status helper strips whitespace and validates context names."""
+    """Empty, bare and repository policies accept 39-character owners and 100-character names."""
     rules = load_rules(tmp_path)
-    assert rules.check_required_status("") == ""
-    assert rules.check_required_status("   ") == ""
-    assert rules.check_required_status("lanes/booked") == "lanes/booked"
-    assert rules.check_required_status("  lanes/booked  ") == "lanes/booked"
-    assert rules.check_required_status("ci/circleci: build") == "ci/circleci: build"
-    assert rules.check_required_status("has space") == "has space"
-    assert rules.check_required_status("x" * 100) == "x" * 100
+    assert rules.check_required_status("") == ("", {})
+    assert rules.check_required_status("   ") == ("", {})
+    assert rules.check_required_status("lanes/booked") == ("lanes/booked", {})
+    assert rules.check_required_status("  lanes/booked  ") == ("lanes/booked", {})
+    assert rules.check_required_status("x" * 100) == ("x" * 100, {})
+    assert rules.check_required_status("fleet/" + "a" * 100 + "=ctx") == (
+        "",
+        {"fleet/" + "a" * 100: "ctx"},
+    )
+    assert rules.check_required_status("a" * 39 + "/app=ctx") == ("", {"a" * 39 + "/app": "ctx"})
+    assert rules.check_required_status("a-b/app=ctx") == ("", {"a-b/app": "ctx"})
+    assert rules.check_required_status("a/app=ctx") == ("", {"a/app": "ctx"})
+    assert rules.check_required_status("a-" * 19 + "a" + "/app=ctx") == (
+        "",
+        {"a-" * 19 + "a" + "/app": "ctx"},
+    )
     with pytest.raises(ValueError, match="not a status context name"):
         rules.check_required_status("pipe|inside")
     with pytest.raises(ValueError, match="not a status context name"):
@@ -10135,22 +14410,184 @@ def test_check_required_status_validates_and_strips(tmp_path):
 
 
 def test_required_status_with_spaces_end_to_end(tmp_path):
-    """A status name with internal spaces holds while absent and lands on SUCCESS."""
-    status_name = "ci/circleci: build"
-    p_absent = pull(1, "CLEAN")
-    forge_absent = Forge(repository(p_absent))
-    done_absent, summary_absent = train(tmp_path, forge_absent, required_status=status_name)
-    assert done_absent.returncode == 0, done_absent.stdout + done_absent.stderr
-    assert forge_absent.writes == []
-    assert f"status {status_name} absent: held" in summary_absent
-    assert f"| #1 | CLEAN | status {status_name} absent: held |" in summary_absent
+    """Spaces separate status entries, so the former two-word context fails before any read."""
+    forge = two_repository_forge()
+    done, _ = train(tmp_path, forge, required_status="ci/circleci: build")
+    assert done.returncode == 3, done.stdout + done.stderr
+    assert "at most one bare context" in done.stdout
+    assert not forge.request_ledger
 
-    p_success = pull(1, "CLEAN", status=ctx(status_name, "SUCCESS"))
-    forge_success = Forge(repository(p_success))
-    done_success, summary_success = train(tmp_path, forge_success, required_status=status_name)
-    assert done_success.returncode == 0, done_success.stdout + done_success.stderr
-    assert forge_success.writes == [landed(1)]
-    assert "### fleet/app: landed #1" in summary_success
+    forge.reads["fleet/second"] = [repository(pull(2, "CLEAN", status=ctx("build", "SUCCESS")))]
+    done, summary = train(
+        tmp_path, forge, required_status="fleet/app=ci/circleci: fleet/second=build"
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "| #1 | CLEAN | status ci/circleci: absent: held |" in summary
+    assert forge.where == [("fleet/second", landed(2))]
+
+
+@pytest.mark.parametrize(
+    ("setting", "message"),
+    [
+        pytest.param("ctx fallback", "at most one bare context", id="two-bare"),
+        pytest.param("fleet/app=ctx Fleet/APP=other", "duplicate repository", id="duplicate"),
+        pytest.param("fleet=ctx", "is not owner/repo", id="missing-slash"),
+        pytest.param("/app=ctx", "is not owner/repo", id="missing-owner"),
+        pytest.param("fleet/=ctx", "is not owner/repo", id="missing-repo"),
+        pytest.param("fleet/app/extra=ctx", "is not owner/repo", id="extra-slash"),
+        pytest.param("fleet/a?b=ctx", "is not owner/repo", id="invalid-repo"),
+        pytest.param("a" * 40 + "/app=ctx", "is not owner/repo", id="owner-over-39"),
+        pytest.param("a-/app=ctx", "is not owner/repo", id="owner-trailing-dash"),
+        pytest.param("a--b/app=ctx", "is not owner/repo", id="owner-double-dash"),
+        pytest.param("fleet/" + "a" * 101 + "=ctx", "is not owner/repo", id="repo-over-100"),
+        pytest.param("fleet/app=", "is not a status context name", id="empty-context"),
+        pytest.param("fleet/app=pipe|inside", "is not a status context name", id="invalid-context"),
+    ],
+)
+def test_required_status_invalid_setting_stops_before_any_call(tmp_path, setting, message):
+    """Malformed status policy fails through InvalidSettingError before the first forge call."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    done, _ = train(tmp_path, forge, required_status=setting)
+    assert done.returncode == 3, done.stdout + done.stderr
+    assert done.stdout.startswith("::error title=Merge train setting::")
+    assert message in done.stdout
+    assert not forge.request_ledger
+
+
+@pytest.mark.parametrize(
+    ("state", "writes"),
+    [
+        pytest.param("CLEAN", [landed(1)], id="clean"),
+        pytest.param("BEHIND", [armed(1), updated(1)], id="behind"),
+    ],
+)
+def test_planted_required_status_other_repository_leaves_train_unchanged(tmp_path, state, writes):
+    """An entry for another repository leaves landing, arming and token permissions alone."""
+    forge = Forge(repository(pull(1, state, author={"login": "person"}), rules=()))
+    done, _ = train(tmp_path, forge, required_status="owner/other=ctx")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == writes
+    assert forge.minted[1] == (7, {"permissions": WRITE, "repositories": ["app"]})
+    assert forge.read_calls and all("status" not in variables for _, variables in forge.read_calls)
+
+
+@pytest.mark.parametrize(
+    ("status", "auto_merge", "writes"),
+    [
+        pytest.param(None, None, [], id="absent"),
+        pytest.param(None, {"enabledAt": OLD}, [disarmed(1)], id="armed"),
+        pytest.param(ctx("ctx", "SUCCESS"), None, [landed(1)], id="success"),
+    ],
+)
+def test_planted_required_status_entry_checks_head(tmp_path, status, auto_merge, writes):
+    """The matching entry holds an absent status, disarms a held pull and lands on SUCCESS."""
+    p = pull(1, "CLEAN", status=status, autoMergeRequest=auto_merge, author={"login": "person"})
+    forge = Forge(repository(p))
+    done, summary = train(tmp_path, forge, required_status="Fleet/APP=ctx")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == writes
+    if status is None:
+        assert "status ctx absent: held" in summary
+    assert forge.minted[1] == (7, {"permissions": {**WRITE, **STATUSES}, "repositories": ["app"]})
+    assert forge.read_calls and {variables.get("status") for _, variables in forge.read_calls} == {
+        "ctx"
+    }
+
+
+def test_required_status_entry_overrides_bare_context(tmp_path):
+    """The entry and bare fallback select different contexts in the same installation."""
+    forge = Forge(repository(pull(1, "CLEAN", status=ctx("ctx", "SUCCESS"))))
+    forge.install(
+        9,
+        "other",
+        override=[repository(pull(2, "CLEAN", status=ctx("override", "SUCCESS")))],
+        fallback=[repository(pull(3, "CLEAN"))],
+    )
+    done, summary = train(
+        tmp_path, forge, required_status="fallback\tOTHER/OVERRIDE=override\nfleet/app=ctx"
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.where == [("fleet/app", landed(1)), ("other/override", landed(2))]
+    assert "status fallback absent: held" in summary
+    assert {(full, variables.get("status")) for full, variables in forge.read_calls} == {
+        ("fleet/app", "ctx"),
+        ("other/override", "override"),
+        ("other/fallback", "fallback"),
+    }
+
+
+def forge_without_status_rights(**repos):
+    """Fleet accepts the ordinary train rights and refuses requests for status access."""
+    forge = Forge()
+    forge.installations.clear()
+    forge.install(7, "fleet", gated=[repository(pull(1, "CLEAN"))], **repos)
+    forge.ungranted_statuses.add(7)
+    return forge
+
+
+def test_status_right_refusal_still_lands_plain_repository(tmp_path):
+    """Refuse the gated repository while the plain repository lands its clean pull."""
+    forge = forge_without_status_rights(plain=[repository(pull(2, "CLEAN"))])
+    done, summary = train(tmp_path, forge, required_status="fleet/gated=ctx")
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.where == [("fleet/plain", landed(2))]
+    assert (
+        "::error title=Merge train refused::fleet/gated: required status ctx: "
+        "installation 7 refused the token request that adds statuses: read: "
+    ) in done.stdout
+    assert "| fleet | 2 | 1 | 0 | 1 |" in summary
+
+
+def test_status_right_refusal_avoids_second_gated_token_request(tmp_path):
+    """Reuse the installation's refusal for the second gated repository and land the plain pull."""
+    forge = forge_without_status_rights(
+        second=[repository(pull(2, "CLEAN"))], plain=[repository(pull(3, "CLEAN"))]
+    )
+    done, summary = train(tmp_path, forge, required_status="fleet/gated=ctx fleet/second=check")
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.minted == [
+        (7, {"permissions": {"metadata": "read"}}),
+        (7, {"permissions": {**WRITE, **STATUSES}, "repositories": ["gated"]}),
+        (7, {"permissions": WRITE, "repositories": ["plain"]}),
+    ]
+    assert forge.where == [("fleet/plain", landed(3))]
+    for repo, context in (("gated", "ctx"), ("second", "check")):
+        prefix = f"::error title=Merge train refused::fleet/{repo}: required status {context}: "
+        (refusal,) = [line for line in done.stdout.splitlines() if line.startswith(prefix)]
+        assert "has not accepted statuses: read" not in refusal
+        assert refusal.startswith(
+            f"{prefix}installation 7 refused the token request that adds statuses: read: "
+        )
+        assert "The permissions requested are not granted to this installation." in refusal
+    assert "| fleet | 3 | 1 | 0 | 2 |" in summary
+
+
+def test_default_required_status_keeps_installation_wide_refusal(tmp_path):
+    """A bare context keeps the installation-wide skip when its repo token is refused."""
+    forge = Forge()
+    forge.installations.clear()
+    forge.install(
+        7, "fleet", first=[repository(pull(1, "CLEAN"))], second=[repository(pull(2, "CLEAN"))]
+    )
+    forge.ungranted.add(7)
+    done, summary = train(tmp_path, forge, required_status="ctx")
+    assert done.returncode == 1, done.stdout + done.stderr
+    refusals = [
+        line
+        for line in done.stdout.splitlines()
+        if line.startswith("::error title=Merge train refused::")
+    ]
+    assert len(refusals) == 1, refusals
+    assert refusals[0].startswith(
+        "::error title=Merge train refused::fleet: installation 7 has not accepted "
+        "the rights the train asks for; 2 repositories skipped: "
+    )
+    assert "The permissions requested are not granted to this installation." in refusals[0]
+    assert "| fleet | 2 | 0 | 0 | 2 |" in summary
+    assert forge.minted == [
+        (7, {"permissions": {"metadata": "read"}}),
+        (7, {"permissions": {**WRITE, **STATUSES}, "repositories": ["first"]}),
+    ]
 
 
 def test_required_status_hold_with_empty_nodes_reports_absent(tmp_path):
@@ -10518,52 +14955,76 @@ def test_planted_input_wiring_mutants_are_found(mutator, drop, finding):
 def test_transient_rest_read_is_tried_again(tmp_path, fault):
     """Planted: the jobs read fails once at the gateway or drops; the refresh still runs."""
     forge = stopped_forge()
-    forge.rest_faults["jobs"] = [fault]
+    forge.rest_faults[JOBS_ROUTE] = [fault]
     done, summary = train(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == refreshed(1)
-    assert forge.rest_faults["jobs"] == []
+    assert forge.rest_faults[JOBS_ROUTE] == []
     assert "### fleet/app: refreshed #1" in summary
 
 
 @pytest.mark.parametrize("fault", [502, DROP])
 def test_exhausted_rest_read_retries_refuse_the_repository(tmp_path, fault):
+    """Gateway failures and dropped GETs both stop before the refresh write."""
     forge = stopped_forge()
-    forge.rest_faults["jobs"] = [fault] * 4
-    done, _ = train(tmp_path, forge)
+    forge.rest_faults[JOBS_ROUTE] = [fault] * 4
+    done, summary = train(tmp_path, forge)
     assert done.returncode == 1, done.stdout + done.stderr
-    assert "::error title=Merge train refused::fleet/app: GET " in done.stdout
+    assert pull_refusal_line(done.stdout, summary).startswith("fleet/app: GET ")
     assert "Traceback" not in done.stderr
-    assert forge.rest_faults["jobs"] == [fault]
+    assert forge.rest_faults[JOBS_ROUTE] == [fault]
     assert forge.writes == []
+
+
+def test_exhausted_installation_read_refusal_stays_on_one_line(tmp_path):
+    """Installation discovery must succeed before the train can report any accounts."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    failure = (502, MULTILINE_READ_ERROR)
+    forge.rest_faults[LIST_INSTALLATIONS_ROUTE] = [failure] * 4
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.rest_faults[LIST_INSTALLATIONS_ROUTE] == [failure]
+    assert forge.writes == []
+    assert summary == ""
+    prefix = "::error title=Merge train refused::"
+    (annotation,) = [line for line in done.stdout.splitlines() if line.startswith(prefix)]
+    refusal = annotation.removeprefix(prefix)
+    assert re.fullmatch(
+        r"GET \S+/app/installations\?\S+: HTTP 502 " + re.escape(FLATTENED_READ_ERROR),
+        refusal,
+    )
 
 
 def test_rest_read_500_is_not_tried_again(tmp_path):
     forge = stopped_forge()
-    forge.rest_faults["jobs"] = [500, 500]
+    forge.rest_faults[JOBS_ROUTE] = [500, 500]
     done, _ = train(tmp_path, forge)
     assert done.returncode == 1, done.stdout + done.stderr
     assert "HTTP 500" in done.stdout
-    assert forge.rest_faults["jobs"] == [500]
+    assert forge.rest_faults[JOBS_ROUTE] == [500]
 
 
 def test_without_the_read_retry_a_gateway_error_refuses(tmp_path):
-    """Mutation: a GET that runs once turns the planted 502 on the jobs read red."""
+    """Removing retries loses the refresh on the first gateway failure."""
     text = script()
     old = 'retries = READ_ATTEMPTS - 1 if method == "GET" else 0'
     assert text.count(old) == 1
     forge = stopped_forge()
-    forge.rest_faults["jobs"] = [502]
-    done, _ = train(tmp_path, forge, text.replace(old, "retries = 0"))
+    forge.rest_faults[JOBS_ROUTE] = [502]
+    done, summary = train(tmp_path, forge, text.replace(old, "retries = 0"))
     assert done.returncode == 1, done.stdout + done.stderr
+    assert "HTTP 502" in pull_refusal_line(done.stdout, summary)
     assert forge.writes == []
 
 
-@pytest.mark.parametrize("fault", [DROP, 502])
+@pytest.mark.parametrize(
+    "fault", [DROP, 502, pytest.param((502, MULTILINE_READ_ERROR), id="multiline-502")]
+)
 def test_failed_revocation_warns_and_the_sweep_goes_on(tmp_path, fault):
     """Planted: the first revocation drops or fails; every repository is still served."""
     forge = sweep_forge()
-    forge.rest_faults["revoke"] = [fault]
+    forge.rest_faults[REVOKE_ROUTE] = [fault]
     done, summary = train(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.where == [
@@ -10572,7 +15033,9 @@ def test_failed_revocation_warns_and_the_sweep_goes_on(tmp_path, fault):
         ("other/b", updated(2)),
     ]
     warning = "::warning title=Merge train::token not revoked, it expires within the hour: DELETE "
-    assert warning in done.stdout
+    (line,) = [line for line in done.stdout.splitlines() if line.startswith(warning)]
+    if isinstance(fault, tuple):
+        assert line.endswith(f"HTTP 502 {FLATTENED_READ_ERROR}")
     assert "### fleet/app: landed #1" in summary
     # A revocation is a write: it runs once, so exactly one token stays unrevoked.
     assert len(forge.revoked) == len(forge.tokens) - 1
@@ -10629,6 +15092,256 @@ def test_cut_artifact_body_once_is_downloaded_again(tmp_path):
     assert any(w[0] == "commit" for w in forge.writes)
     assert "body cut" not in summary
     assert forge.storage_reads == [101, 101]
+    assert fault_request_key(f"{STORAGE_ROUTE} [redirect]") in forge.request_ledger
+    assert fault_request_key(STORAGE_ROUTE) in forge.request_ledger
+    assert forge.storage_auth_seen == []
+
+
+def test_storage_redirect_refuses_authorization_before_queued_fault():
+    """A client that forwards its archive header is refused before the redirect fault runs."""
+    forge = Forge(repository())
+    forge.tokens["archive-fixture"] = ("repo", 7, "fleet/app", {"actions": "read"})
+    headers = {"Authorization": "Bearer archive-fixture"}
+    queued = [418]
+    key = fault_request_key(STORAGE_CASE)
+    forge.rest_faults[key] = queued
+    server = serve(forge)
+    try:
+        host, port = server.server_address
+        with contextlib.closing(http.client.HTTPConnection(host, port, timeout=5)) as conn:
+            conn.request("GET", "/repos/fleet/app/actions/artifacts/101/zip", headers=headers)
+            redirect = conn.getresponse()
+            assert redirect.status == 302
+            location = redirect.getheader("Location")
+            redirect.read()
+            conn.request("GET", location, headers=headers)
+            response = conn.getresponse()
+            status, body = response.status, json.loads(response.read())
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert key in forge.request_ledger
+    assert (status, forge.storage_auth_seen, queued) == (400, [headers["Authorization"]], [418])
+    assert body == {"message": "storage URL refuses Authorization header"}
+    assert forge.fault_requests == []
+
+
+@pytest.mark.parametrize(
+    ("path", "forward_authorization", "expected_status", "expected_reads"),
+    [
+        pytest.param("/storage/+101", True, 404, [], id="noncanonical-with-authorization"),
+        pytest.param("/storage/101", False, 200, [101], id="canonical-without-authorization"),
+    ],
+)
+def test_storage_redirect_requires_a_canonical_id(
+    path, forward_authorization, expected_status, expected_reads
+):
+    """Follow the archive redirect to storage with the supplied header policy."""
+    forge = Forge(repository())
+    forge.tokens["archive-fixture"] = ("repo", 7, "fleet/app", {"actions": "read"})
+    forge.storage[101] = b"planted artifact"
+    forge.artifact_redirect_locations[101] = path
+    headers = {"Authorization": "Bearer archive-fixture"}
+    server = serve(forge)
+    try:
+        host, port = server.server_address
+        with contextlib.closing(http.client.HTTPConnection(host, port, timeout=5)) as conn:
+            conn.request("GET", "/repos/fleet/app/actions/artifacts/101/zip", headers=headers)
+            redirect = conn.getresponse()
+            assert (redirect.status, redirect.getheader("Location")) == (302, path)
+            redirect.read()
+            conn.request("GET", path, headers=headers if forward_authorization else {})
+            response = conn.getresponse()
+            status, body = response.status, response.read()
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert (status, forge.storage_reads, forge.storage_auth_seen) == (
+        expected_status,
+        expected_reads,
+        [],
+    )
+    if expected_status == 404:
+        assert json.loads(body) == {"message": f"Unknown storage route: {path}"}
+    else:
+        assert body == forge.storage[101]
+
+
+@pytest.mark.parametrize(
+    "forward_authorization",
+    [
+        pytest.param(True, id="redirect"),
+        pytest.param(False, id="direct"),
+    ],
+)
+def test_storage_literal_id_leaves_canonical_fault_queued(forward_authorization):
+    """A literal template segment cannot consume either kind of canonical storage fault."""
+    path = "/storage/{id}"
+    forge = Forge(repository())
+    forge.tokens["archive-fixture"] = ("repo", 7, "fleet/app", {"actions": "read"})
+    forge.artifact_redirect_locations[101] = path
+    queued = [418]
+    fault_key = fault_request_key(STORAGE_CASE) if forward_authorization else STORAGE_ROUTE
+    forge.rest_faults[fault_key] = queued
+    headers = {"Authorization": "Bearer archive-fixture"}
+    server = serve(forge)
+    try:
+        host, port = server.server_address
+        with contextlib.closing(http.client.HTTPConnection(host, port, timeout=5)) as conn:
+            conn.request("GET", "/repos/fleet/app/actions/artifacts/101/zip", headers=headers)
+            redirect = conn.getresponse()
+            assert (redirect.status, redirect.getheader("Location")) == (302, path)
+            redirect.read()
+            conn.request("GET", path, headers=headers if forward_authorization else {})
+            response = conn.getresponse()
+            status, body = response.status, json.loads(response.read())
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert (status, body, queued) == (404, {"message": f"Unknown storage route: {path}"}, [418])
+    assert {fault_request_key(STORAGE_CASE), fault_request_key(STORAGE_ROUTE)}.isdisjoint(
+        forge.request_ledger
+    )
+    assert forge.fault_requests == forge.storage_reads == forge.storage_auth_seen == []
+
+
+def storage_handler(forge, path):
+    """Dispatch a raw target directly, leaving the client and HTTP parser out of the test."""
+    handler = object.__new__(Handler)
+    handler.server = types.SimpleNamespace(forge=forge)
+    handler.command = "GET"
+    handler.path = path
+    handler.headers = {"Host": "127.0.0.1"}
+    handler.requestline = f"GET {path} HTTP/1.1"
+    handler.request_version = "HTTP/1.1"
+    handler.wfile = io.BytesIO()
+    return handler
+
+
+@pytest.mark.parametrize(
+    "ident",
+    [
+        pytest.param("+101", id="plus"),
+        pytest.param("1_01", id="underscore"),
+        pytest.param("١٠١", id="arabic-indic"),
+        pytest.param("0101", id="leading-zero"),
+    ],
+)
+def test_storage_refuses_noncanonical_ids_without_authorization(ident):
+    """Dispatch a follow-up directly so the Unicode target reaches the route parser."""
+    path = f"/storage/{ident}"
+    forge = Forge(repository())
+    forge.storage[101] = b"planted artifact"
+    forge.redirect_location = (
+        "GET",
+        f"http://127.0.0.1{path}",
+        "Bearer archive-fixture",
+        ARCHIVE_ROUTE,
+    )
+    handler = storage_handler(forge, path)
+
+    handler.do_GET()
+
+    headers, _, body = handler.wfile.getvalue().partition(b"\r\n\r\n")
+    assert (headers.splitlines()[0], forge.storage_reads) == (b"HTTP/1.0 404 Not Found", [])
+    assert json.loads(body) == {"message": f"Unknown storage route: {path}"}
+
+
+@pytest.mark.parametrize("pending", [False, True], ids=["direct", "pending"])
+@pytest.mark.parametrize(
+    ("path", "position", "escaped"),
+    [
+        pytest.param("/storage/1\t01", 10, r"'\t'", id="tab"),
+        pytest.param("/storage/1\r01", 10, r"'\r'", id="cr"),
+        pytest.param("/storage/1\n01", 10, r"'\n'", id="lf"),
+        pytest.param("/storage/1\x0001", 10, r"'\x00'", id="inner-nul"),
+        pytest.param("\0/storage/101", 0, r"'\x00'", id="leading-nul"),
+        pytest.param(" /storage/101", 0, r"'\x20'", id="leading-space"),
+    ],
+)
+def test_storage_refuses_raw_target_before_parsing(path, position, escaped, pending):
+    """Refuse a forbidden target before parsing; escape it and any non-printable Location."""
+    forge = Forge(repository())
+    forge.storage[101] = b"planted artifact"
+    if pending:
+        forge.redirect_location = ("GET", path, None, ARCHIVE_ROUTE)
+    handler = storage_handler(forge, path)
+    refusal = f"GET request target has invalid character at position {position}: {escaped}"
+
+    with pytest.raises(ForgeRequestRefusalError, match=re.escape(refusal)) as error:
+        handler.do_GET()
+        status, _, _ = handler.wfile.getvalue().partition(b"\r\n")
+        pytest.fail(f"expected {refusal}; got {status!r}, storage reads {forge.storage_reads}")
+
+    message = str(error.value)
+    assert message.isprintable(), ascii(message)
+    if pending:
+        location = path if path.isprintable() else ascii(path)
+        context = f"GET {ascii(path)}: pending redirect from {ARCHIVE_ROUTE} to {location} "
+        assert context in message
+    assert forge.request_ledger == set()
+    assert forge.fault_requests == forge.storage_reads == []
+
+
+def test_forge_escapes_pending_location_when_route_asserts():
+    """A printable target can reach the route assertion with a NUL in the staged Location."""
+    forge = Forge(repository())
+    issuer = storage_handler(forge, "/repos/fleet/app/actions/artifacts/101/zip")
+    issuer.route, _ = issuer.normalized_route(None)
+    issuer.send_header("Location", "/storage/1\x0001")
+    issuer.end_headers()
+    handler = storage_handler(forge, "*")
+
+    with pytest.raises(
+        ForgeRequestRefusalError, match=re.escape("unresolved REST URL: *")
+    ) as error:
+        handler.do_GET()
+
+    message = str(error.value)
+    assert message.isprintable(), ascii(message)
+    assert (
+        rf"GET *: pending redirect from {ARCHIVE_ROUTE} to 'http://127.0.0.1/storage/1\x0001' "
+        in message
+    )
+
+
+def test_forge_keeps_printable_pending_location_when_route_asserts():
+    """Keep a printable Location with a space verbatim after a route assertion."""
+    forge = Forge(repository())
+    issuer = storage_handler(forge, "/repos/fleet/app/actions/artifacts/101/zip")
+    issuer.route, _ = issuer.normalized_route(None)
+    issuer.send_header("Location", "/storage/1 01")
+    issuer.end_headers()
+    handler = storage_handler(forge, "*")
+
+    with pytest.raises(
+        ForgeRequestRefusalError, match=re.escape("unresolved REST URL: *")
+    ) as error:
+        handler.do_GET()
+
+    message = str(error.value)
+    assert message.isprintable(), ascii(message)
+    context = f"GET *: pending redirect from {ARCHIVE_ROUTE} to http://127.0.0.1/storage/1 01 "
+    assert context in message
+
+
+def test_forge_escapes_raw_target_in_concurrent_refusal():
+    """A held response refuses the next target before parsing and escapes it."""
+    forge = Forge(repository())
+    forge.pending_response = object()
+    handler = storage_handler(forge, "/storage/1\x0001")
+
+    with pytest.raises(ForgeRequestRefusalError) as error:
+        handler.do_GET()
+
+    message = str(error.value)
+    assert message.isprintable(), ascii(message)
+    assert message == r"concurrent stand-in forge request: GET '/storage/1\x0001'"
+    assert forge.request_ledger == set()
+    assert forge.fault_requests == forge.storage_reads == []
 
 
 def test_without_the_cut_cause_a_cut_read_refuses(tmp_path):
@@ -10685,14 +15398,16 @@ def test_moved_state_read_is_tried_again(tmp_path, fault):
 
 
 def test_exhausted_moved_state_reads_refuse_the_repository(tmp_path):
-    """Boundary: three failed state reads refuse the repository; the fourth is never sent."""
+    """Three failed state reads refuse the repository without a fourth request."""
     forge = Forge(repository(pull(1, "CLEAN")))
     forge.merge_errors = [NOT_MERGEABLE]
     forge.merge_states[1] = "BEHIND"
     forge.merge_state_statuses = [502] * 4
     done, summary = train(tmp_path, forge)
     assert done.returncode == 1, done.stdout + done.stderr
-    assert re.search(r"fleet/app: graphql MergeState: .*HTTP 502", done.stdout)
+    assert re.search(
+        r"fleet/app: graphql MergeState: .*HTTP 502", pull_refusal_line(done.stdout, summary)
+    )
     assert forge.merge_state_statuses == [502]
     assert "not landed: the merge state moved" not in summary
 
@@ -10747,7 +15462,9 @@ def retry_file(**changes):
 
 def retry_modes(variables, modes=None):
     modes = modes or {}
-    paths = [value for key, value in variables.items() if re.fullmatch(r"p\d+", key)]
+    paths = [
+        value for key, value in variables.items() if key.startswith("p") and ascii_digits(key[1:])
+    ]
     return {
         side: {
             f"f{index}": {"mode": modes.get((variables[side], path), 33188)}
@@ -10969,6 +15686,1712 @@ def test_retry_hold_unreadable_holds_or_retries_alone(tmp_path, kind, cause, fol
     assert "held for retry: history unreadable:" in summary
     assert cause in summary
     assert ("retry hold released:" in summary) is not follower
+
+
+def pull_note_cell(text, number, state):
+    """Read the notes cell of one physical row with three Markdown cells."""
+    (row,) = [line for line in text.splitlines() if line.startswith(f"| #{number} |")]
+    cells = re.split(r"(?<!\\)\|", row)
+    assert len(cells) == 5, row
+    assert cells[:3] == ["", f" #{number} ", f" {state} "], row
+    assert cells[-1] == "", row
+    return cells[3].strip()
+
+
+def test_artifact_list_refusal_stays_in_one_notes_cell(tmp_path):
+    """All three artifact-list reads return a short two-line gateway failure."""
+    dep = pull(1, "BLOCKED", headRefName="renovate/demo-dep")
+    forge = Forge(repository(dep))
+    forge.set_allowlist("fleet/app", "main", ["notices.txt"])
+    forge.rest_faults[ARTIFACTS_ROUTE] = [(502, b"first line\r\nsecond line")] * 3
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.rest_faults[ARTIFACTS_ROUTE] == []
+    assert forge.writes == []
+    for text in (summary, done.stdout):
+        note = pull_note_cell(text, 1, "BLOCKED")
+        assert note.startswith("generated files refused: GET ")
+        assert note.endswith("HTTP 502 first line second line")
+
+
+def test_review_read_refusal_stays_in_one_notes_cell(tmp_path):
+    """A multiline gateway failure holds the reviewed pull and serves its follower."""
+    first = pull(1, "CLEAN", author={"login": "person"})
+    second = pull(2, "CLEAN", author={"login": "person"})
+    forge = Forge(repository(first, second))
+    forge.rest_faults["ReviewBodies"] = [(502, MULTILINE_READ_ERROR)] * 3
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.rest_faults["ReviewBodies"] == []
+    assert forge.writes == [landed(2)]
+    for text in (summary, done.stdout):
+        note = pull_note_cell(text, 1, "CLEAN")
+        assert note.startswith("review body: cannot read: graphql ReviewBodies: POST ")
+        assert note.endswith(f"HTTP 502 {FLATTENED_READ_ERROR}")
+
+
+def test_retry_read_refusal_stays_in_one_notes_cell(tmp_path):
+    """A multiline history failure holds the retry and lets the follower update."""
+    forge = retry_forge("BEHIND")
+    forge.rest_faults["RetryHistory"] = [(502, MULTILINE_READ_ERROR)] * 3
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.rest_faults["RetryHistory"] == []
+    assert forge.writes == [updated(2)]
+    for text in (summary, done.stdout):
+        note = pull_note_cell(text, 1, "BEHIND")
+        assert note.startswith("held for retry: history unreadable: graphql RetryHistory: POST ")
+        assert note.endswith(f"HTTP 502 {FLATTENED_READ_ERROR}")
+
+
+FORGE_FAULT_BODY = b"first line\r\nsecond line"
+FORGE_FAULT_LINE = "first line second line"
+ALLOWLIST_ROUTE = "GET /repos/{owner}/{repo}/contents/.github/generated-files"
+ARCHIVE_ROUTE = "GET /repos/{owner}/{repo}/actions/artifacts/{id}/zip"
+STORAGE_ROUTE = "GET /storage/{id}"
+STORAGE_CASE = f"{STORAGE_ROUTE} [redirect]"
+FILE_CONTENTS_ROUTE = "GET /repos/{owner}/{repo}/contents/{path}"
+COMPARE_ROUTE = "GET /repos/{owner}/{repo}/compare/{base}...{head}"
+PERMISSION_ROUTE = "GET /repos/{owner}/{repo}/collaborators/{login}/permission"
+RELEASE_NAME_ROUTE = "GET /repos/{owner}/{repo}"
+RELEASE_ID_ROUTE = "GET /repositories/{id}"
+RELEASE_RENAMED_CASE = f"{RELEASE_NAME_ROUTE} [redirect]"
+RELEASE_ID_CASE = f"{RELEASE_ID_ROUTE} [redirect]"
+LIST_INSTALLATIONS_ROUTE = "GET /app/installations"
+MINT_ROUTE = "POST /app/installations/{id}/access_tokens"
+ISSUE_COMMENT_ROUTE = "POST /repos/{owner}/{repo}/issues/{id}/comments"
+ISSUE_CLOSE_ROUTE = "PATCH /repos/{owner}/{repo}/issues/{id}"
+ADD_LABEL_ROUTE = "POST /repos/{owner}/{repo}/issues/{id}/labels"
+REMOVE_LABEL_ROUTE = "DELETE /repos/{owner}/{repo}/issues/{id}/labels/{label}"
+RUNS_ROUTE = "GET /repos/{owner}/{repo}/actions/runs"
+CANCEL_ROUTE = "POST /repos/{owner}/{repo}/actions/runs/{id}/cancel"
+
+FORGE_ISSUED_URLS = {
+    ("download_artifact", "art['archive_download_url']"): (ARCHIVE_ROUTE,),
+    ("download_artifact", "redirect['location']"): (STORAGE_CASE,),
+    ("release_off_repository_id", "answer['location']"): (RELEASE_RENAMED_CASE, RELEASE_ID_CASE),
+}
+TRANSPORT_URL = {
+    "call": (0, "url"),
+    "pages": (2, "path"),
+    "release_off_get": (0, "url"),
+}
+TRANSPORT_NAMES = {*TRANSPORT_URL, "request_once"}
+OPENER_SETUP = ast.dump(
+    ast.parse(
+        "forge_opener = urllib.request.build_opener() if redirect "
+        "else urllib.request.build_opener(NoRedirect)"
+    ).body[0]
+)
+TRANSPORT_FORWARDS = {
+    ("pages", "call"): (
+        '''f"{env['GITHUB_API_URL']}{path}?per_page=100&page={page}"''',
+        {"env": "parameter", "path": "parameter", "page": "loop"},
+    ),
+    ("release_off_get", "call"): ("url", {"url": "parameter"}),
+    ("call", "request_once"): ("url", {"url": "parameter"}),
+    ("request_once", "urllib.request.Request"): ("url", {"url": "parameter"}),
+    ("request_once", "forge_opener.open"): ("request", {"url": "parameter"}),
+    ("graphql", "call"): ("env['GITHUB_GRAPHQL_URL']", {"env": "parameter"}),
+}
+URL_FRAGMENTS = {
+    "api": "",
+    "env['GITHUB_API_URL']": "",
+    "env['GITHUB_REPOSITORY']": "~/~",
+    "target['full_name']": "~/~",
+    "urllib.parse.quote(entry, safe='/')": "~/~",
+}
+
+
+# These values occupy one dynamic route field. A request URL itself still needs a plain binding.
+URL_RUNTIME_FIELDS = {
+    "apply_dependency_holds": {"number"},
+    "close_issues": {"issue"},
+    "filter_changed_files": {"path"},
+}
+
+
+def scoped_nodes(tree):
+    """Yield nodes with their innermost definition, lambda or module."""
+    scopes = {tree: tree}
+    for node in ast.walk(tree):
+        scope = scopes[node]
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.Lambda, ast.ClassDef)):
+            scope = node
+        yield scope, node
+        scopes.update(dict.fromkeys(ast.iter_child_nodes(node), scope))
+
+
+def parent_nodes(tree):
+    """Index each AST child by its immediate parent."""
+    return {child: node for node in ast.walk(tree) for child in ast.iter_child_nodes(node)}
+
+
+def top_level_functions(tree):
+    """Index the module's synchronous functions by name."""
+    return {node.name: node for node in tree.body if isinstance(node, ast.FunctionDef)}
+
+
+def call_argument(node, index, name, *, default=None):
+    """Find a positional or keyword argument on a direct call."""
+    if index < len(node.args):
+        return node.args[index]
+    return next((arg.value for arg in node.keywords if arg.arg == name), default)
+
+
+def names_bound_by(node):
+    """Include both explicit name targets and bindings attached to other AST nodes."""
+    if isinstance(node, (ast.Global, ast.Nonlocal)):
+        return node.names
+    if isinstance(node, (ast.Import, ast.ImportFrom)):
+        return [name.asname or name.name.split(".")[0] for name in node.names]
+    if isinstance(node, ast.arg):
+        return [node.arg]
+    if isinstance(node, ast.MatchMapping):
+        return [node.rest] if node.rest else []
+    if isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)):
+        return [node.name] if node.name else []
+    if isinstance(node, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)):
+        return [node.name]
+    return []
+
+
+def url_binding_sites(tree):
+    """Index every binding or deletion by name and its enclosing definition."""
+    parents = parent_nodes(tree)
+    scopes = {}
+    sites = {}
+    for scope, node in scoped_nodes(tree):
+        scopes[node] = scope
+        if scope is node and node in parents:
+            scope = scopes[parents[node]]
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            parent = parents[node]
+            binding = (
+                parent if isinstance(parent, ast.Assign) and parent.targets == [node] else node
+            )
+            sites.setdefault(scope, {}).setdefault(node.id, []).append(binding)
+        for name in names_bound_by(node):
+            sites.setdefault(scope, {}).setdefault(name, []).append(node)
+    return sites
+
+
+def url_binding(name, sites):
+    """Allow one single-target plain assignment whose value precedes the name's use."""
+    bindings = sites.get(name.id, [])
+    if not bindings:
+        return None
+    first, *others = sorted(bindings, key=lambda node: (node.lineno, node.col_offset))
+    if not others and isinstance(first, ast.arg):
+        return None  # Function parameters stay opaque inside f-string fields.
+    if (
+        not others
+        and isinstance(first, ast.Assign)
+        and (first.end_lineno, first.end_col_offset) <= (name.lineno, name.col_offset)
+    ):
+        return first.value
+    bad = others[0] if others else first
+    raise AssertionError(f"{SCRIPT}:{bad.lineno}: unsupported URL binding: {name.id}")
+
+
+def expand_url_part(node, bindings, opaque=()):
+    """Expand a local name or an f-string by one level, leaving runtime values opaque."""
+    if isinstance(node, ast.JoinedStr):
+        return node.values
+    if isinstance(node, ast.FormattedValue):
+        return [node.value]
+    if (
+        isinstance(node, ast.Name)
+        and node.id not in opaque
+        and (value := url_binding(node, bindings)) is not None
+    ):
+        return [value]
+    return [node]
+
+
+def url_expression(url, bindings):
+    """Resolve an argument's local name to its defining expression."""
+    for _ in range(len(bindings) + 1):
+        (expression,) = expand_url_part(url, bindings) if isinstance(url, ast.Name) else [url]
+        if expression is url:
+            return url
+        url = expression
+    pytest.fail(f"cyclic transport URL at {SCRIPT}:{url.lineno}: {ast.unparse(url)}")
+
+
+def source_path(url, bindings, opaque):
+    """Fill f-string fields with markers and preserve literal path components."""
+    parts = [url]
+    for _ in range(3 * len(bindings) + 4):
+        expanded = [part for node in parts for part in expand_url_part(node, bindings, opaque)]
+        if expanded == parts:
+            return "".join(
+                str(part.value)
+                if isinstance(part, ast.Constant)
+                else URL_FRAGMENTS.get(ast.unparse(part), "~")
+                for part in parts
+            )
+        parts = expanded
+    pytest.fail(f"unresolved REST URL at {SCRIPT}:{url.lineno}: {ast.unparse(url)}")
+
+
+def rest_call_routes(name, called, node, url, bindings):
+    """Accept only URLs derived from literal, formatted or declared forge values."""
+    expression = url_expression(url, bindings)
+    issued = FORGE_ISSUED_URLS.get((name, ast.unparse(expression)))
+    if issued:
+        return issued
+    assert isinstance(expression, ast.JoinedStr) or (
+        isinstance(expression, ast.Constant) and isinstance(expression.value, str)
+    ), f"{SCRIPT}:{url.lineno}: unsupported {called} URL: {ast.unparse(expression)}"
+    method = call_argument(node, 2, "method", default=ast.Constant("POST"))
+    assert called != "call" or isinstance(method, ast.Constant), (
+        f"{SCRIPT}:{node.lineno}: unsupported transport method: {ast.unparse(method)}"
+    )
+    try:
+        route = rest_route(
+            method.value if called == "call" else "GET",
+            source_path(expression, bindings, URL_RUNTIME_FIELDS.get(name, ())),
+            source=True,
+        )
+    except AssertionError as failure:
+        raise AssertionError(f"{SCRIPT}:{url.lineno}: {failure}") from failure
+    return (route,)
+
+
+def transport_reference(node, parent):
+    """Identify transport references and reject aliases of the underlying urllib module."""
+    if isinstance(node, ast.Name) and node.id in TRANSPORT_NAMES:
+        return node.id
+    if isinstance(node, ast.Attribute) and (
+        node.attr in TRANSPORT_NAMES
+        or (isinstance(node.value, ast.Name) and node.value.id == "forge_opener")
+    ):
+        return ast.unparse(node)
+    if isinstance(node, ast.Name) and node.id == "forge_opener":
+        if isinstance(parent, ast.Attribute) and parent.attr == "open":
+            return None
+        return node.id
+    if (
+        isinstance(node, ast.Name)
+        and node.id == "urllib"
+        and (
+            not isinstance(parent, ast.Attribute)
+            or parent.attr not in {"error", "parse", "request"}
+        )
+    ):
+        return node.id
+    if isinstance(node, ast.Attribute) and ast.unparse(node) == "urllib.request":
+        if not isinstance(parent, ast.Attribute):
+            return "urllib.request"
+        return None
+    if isinstance(node, ast.Attribute) and ast.unparse(node.value) == "urllib.request":
+        return ast.unparse(node)
+    return None
+
+
+def allowed_opener_use(name, ref, node, parents, tree):
+    """Allow only the production request adapter's opener construction and handler class."""
+    parent = parents.get(node)
+    if ref == "urllib.request.HTTPRedirectHandler":
+        return (
+            isinstance(parent, ast.ClassDef)
+            and parent.name == "NoRedirect"
+            and parent in tree.body
+            and node in parent.bases
+        )
+    if name != "request_once":
+        return False
+    if ref == "forge_opener" and isinstance(node.ctx, ast.Store):
+        return isinstance(parent, ast.Assign) and ast.dump(parent) == OPENER_SETUP
+    if (
+        ref == "urllib.request.build_opener"
+        and isinstance(parent, ast.Call)
+        and parent.func is node
+    ):
+        branch = parents[parent]
+        return isinstance(branch, ast.IfExp) and ast.dump(parents[branch]) == OPENER_SETUP
+    return False
+
+
+def transport_calls(tree):
+    """Yield every direct transport call and refuse other transport references."""
+    parents = parent_nodes(tree)
+    top = set(top_level_functions(tree).values())
+    for scope, node in scoped_nodes(tree):
+        name = scope.name if scope in top else "<non-top-level>"
+        parent = parents.get(node)
+        if isinstance(node, ast.Import):
+            assert not any(
+                alias.asname and alias.name in {"urllib", "urllib.request"} for alias in node.names
+            ), f"{SCRIPT}:{node.lineno}: urllib request import alias"
+        if isinstance(node, ast.ImportFrom):
+            assert node.module != "urllib.request" and (
+                node.module != "urllib"
+                or all(alias.name not in {"request", "*"} for alias in node.names)
+            ), f"{SCRIPT}:{node.lineno}: urllib request import alias"
+        ref = transport_reference(node, parent)
+        if ref is None or allowed_opener_use(name, ref, node, parents, tree):
+            continue
+        assert (
+            isinstance(parent, ast.Call)
+            and parent.func is node
+            and not isinstance(scope, (ast.Lambda, ast.ClassDef))
+        ), f"{SCRIPT}:{node.lineno}: unsupported transport reference: {ref}"
+        yield scope, name, ref, parent
+
+
+def forwarding_url(ref, operand, bindings):
+    """Resolve the opener's request object to the URL in its single constructor binding."""
+    if ref != "forge_opener.open":
+        return operand
+    assert isinstance(operand, ast.Name) and operand.id == "request", (
+        f"{SCRIPT}:{operand.lineno}: unsupported forwarding request: {ast.unparse(operand)}"
+    )
+    request = url_binding(operand, bindings)
+    assert (
+        isinstance(request, ast.Call) and ast.unparse(request.func) == "urllib.request.Request"
+    ), f"{SCRIPT}:{operand.lineno}: unsupported forwarding request binding: {operand.id}"
+    return call_argument(request, 0, "url")
+
+
+def forwarding_loop_target(binding, url, parents):
+    """Recognize the simple for target whose body contains the forwarding expression."""
+    loop = parents.get(binding)
+    return (
+        isinstance(loop, ast.For)
+        and loop.target is binding
+        and any(url is item for statement in loop.body for item in ast.walk(statement))
+    )
+
+
+def check_forwarding_name(name, url, kind, parameters, body_bindings, parents):
+    """Check a declared parameter or the single for target that may supply a URL name."""
+    sites = body_bindings[name.id]
+    if kind == "parameter":
+        expected, allowed = None, name.id in parameters
+    else:
+        assert kind == "loop", kind
+        expected = next(
+            (site for site in sites if forwarding_loop_target(site, url, parents)), None
+        )
+        allowed = expected is not None and name.id not in parameters
+    unexpected = next((site for site in sites if site is not expected), None)
+    bad = unexpected if unexpected is not None else name
+    assert allowed and unexpected is None, (
+        f"{SCRIPT}:{bad.lineno}: unsupported forwarding URL binding: {name.id}"
+    )
+
+
+def check_forwarding_site(scope, ref, operand, spec, bindings, parents):
+    """Check all names in the forwarded expression before accepting its declared shape."""
+    template, declared = spec
+    url = forwarding_url(ref, operand, bindings.get(scope, {}))
+    assert url is not None, f"{SCRIPT}:{operand.lineno}: missing forwarding URL"
+    parameters = {
+        part.arg for part in ast.iter_child_nodes(scope.args) if isinstance(part, ast.arg)
+    }
+    body = {item for statement in scope.body for item in ast.walk(statement)}
+    body_bindings = {
+        name: [
+            site
+            for scope_sites in bindings.values()
+            for site in scope_sites.get(name, ())
+            if site in body
+        ]
+        for name in declared
+    }
+    for part in ast.walk(url):
+        if isinstance(part, ast.Name):
+            assert part.id in declared, (
+                f"{SCRIPT}:{part.lineno}: unsupported forwarding URL name: {part.id}"
+            )
+            check_forwarding_name(part, url, declared[part.id], parameters, body_bindings, parents)
+    assert ast.unparse(operand) == template, (
+        f"{SCRIPT}:{operand.lineno}: unsupported forwarding URL: {ast.unparse(operand)}"
+    )
+
+
+def rest_fault_routes(tree):
+    """Derive REST routes independently of the stand-in forge and fault scenarios.
+
+    The static forwarding inventory checks only name bindings and declared names,
+    leaves writes through a declared name (subscript, augmented subscript, or attribute)
+    to issue 269, and relies on the runtime transport allow-list to refuse requests
+    outside the declared routes.
+    After every faulted scenario the runtime allow-list checks its ledger, and the
+    stand-in refuses by name a second Location in one response and a pending redirect
+    when route normalization raises during dispatch.
+    """
+    bindings = url_binding_sites(tree)
+    parents = parent_nodes(tree)
+    routes = {}
+    for scope, name, ref, node in transport_calls(tree):
+        url = call_argument(node, *TRANSPORT_URL.get(ref, (0, "url")))
+        forwarding = TRANSPORT_FORWARDS.get((name, ref))
+        assert url is not None and (forwarding is not None or ref in TRANSPORT_URL), (
+            f"{SCRIPT}:{node.lineno}: unsupported transport call: {ast.unparse(node)}"
+        )
+        if forwarding is not None:
+            check_forwarding_site(scope, ref, url, forwarding, bindings, parents)
+            continue
+        for route in rest_call_routes(name, ref, node, url, bindings.get(scope, {})):
+            routes.setdefault(route, []).append(name)
+    return routes
+
+
+def rest_fault_cases(tree):
+    """Keep distinct call-site fault cases when direct routes are shared."""
+    cases = set()
+    for route, callers in rest_fault_routes(tree).items():
+        if len(callers) == 1:
+            cases.add(route)
+        else:
+            assert len(callers) == len(set(callers)), (route, callers)
+            cases.update(f"{route} [{caller}]" for caller in callers)
+    return cases
+
+
+def test_forge_fault_inventory(tmp_path, monkeypatch):
+    """Require a fault scenario for every source-derived REST route and GraphQL document."""
+    rules = load_rules(tmp_path)
+    train_mod = load_train(tmp_path, monkeypatch)
+    docs = train_graphql_documents(train_mod, rules, file_modes_document(train_mod, monkeypatch))
+    static_cases = rest_fault_cases(ast.parse(script())) | {
+        train_mod.graphql_name(doc) for doc in docs
+    }
+    assert FAULT_SCENARIOS.keys() == static_cases
+
+
+@pytest.mark.parametrize(
+    ("fragment", "message"),
+    [
+        ("api_get = call", "unsupported transport reference: call"),
+        ("alias = pages", "unsupported transport reference: pages"),
+        ("send(release_off_get)", "unsupported transport reference: release_off_get"),
+        ("def get(): return call", "unsupported transport reference: call"),
+        ("functools.partial(call, '/app')", "unsupported transport reference: call"),
+        ("def get(api): return api.call('/app')", r"unsupported transport call: api\.call"),
+        ("run = lambda: call('/app')", "unsupported transport reference: call"),
+        ("def get(url): return call(url)", "unsupported call URL: url"),
+        ("from urllib import request as api", "urllib request import alias"),
+        ("opener = urllib.request.build_opener()", r"unsupported transport call: urllib\.request"),
+        ("urllib.request.urlopen('/app')", r"unsupported transport call: urllib\.request"),
+        ("def get(): return forge_opener", "unsupported transport reference: forge_opener"),
+    ],
+)
+def test_transport_allow_list_refuses_undeclared_uses(fragment, message):
+    """Reject indirect transport references and forwarding through undeclared wrappers."""
+    with pytest.raises(AssertionError, match=rf"merge_train.py:\d+: {message}"):
+        rest_fault_routes(ast.parse(f"{fragment}\n"))
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        'url += "/extra"',
+        'if enabled: url = "/app"',
+        'url: str = "/app"',
+        '(url := "/app")',
+        "for url in routes: pass",
+        "with make_url() as url: pass",
+        "try: setup()\n    except Error as url: pass",
+        "url, extra = parts",
+        "global url",
+        "nonlocal url",
+        "del url",
+    ],
+    ids=[
+        "augmented",
+        "branch",
+        "annotated",
+        "walrus",
+        "for",
+        "with",
+        "except",
+        "unpacking",
+        "global",
+        "nonlocal",
+        "delete",
+    ],
+)
+def test_transport_url_binding_refuses_rebinding(mutation):
+    """Inventory refuses any second or non-plain binding by name and source line."""
+    source = f'def get():\n    url = "/app"\n    {mutation}\n    return call(url, method="GET")\n'
+    line = 4 if mutation.startswith("try:") else 3
+    with pytest.raises(
+        AssertionError, match=rf"merge_train.py:{line}: unsupported URL binding: url"
+    ):
+        rest_fault_routes(ast.parse(source))
+
+
+def test_source_route_does_not_match_another_routes_placeholder():
+    """Keep literal contents endpoints intact when deriving source coverage."""
+    source = """def get(api, target):
+    return call(f"{api}/repos/{target['full_name']}/contents/fixed.txt", method="GET")
+"""
+    route = "GET /repos/{owner}/{repo}/contents/fixed.txt"
+    assert rest_fault_cases(ast.parse(source)) == {route}
+    assert route not in FAULT_SCENARIOS
+
+
+@pytest.mark.parametrize(
+    ("statement", "name"),
+    [
+        pytest.param('path += "/extra"', "path", id="augmented"),
+        pytest.param('path = path + "/x"', "path", id="assignment"),
+        pytest.param('(path := path + "/x")', "path", id="walrus"),
+        pytest.param("for path in (): pass", "path", id="for"),
+        pytest.param("del path", "path", id="delete"),
+        pytest.param("page = 1", "page", id="loop-rebinding"),
+        pytest.param(None, "unlisted", id="undeclared-f-string-name"),
+    ],
+)
+def test_transport_forwarding_rejects_undeclared_bindings(statement, name):
+    """Forwarding URL names must come only from the declared binding kind."""
+    source = script()
+    if statement is None:
+        old = "?per_page=100&page={page}"
+        assert source.count(old) == 1
+        planted = source.replace(old, "?per_page=100&page={unlisted}")
+        line = next(
+            line for line, text in enumerate(planted.splitlines(), 1) if "{unlisted}" in text
+        )
+    else:
+        planted = plant_statement(source, "pages", statement)
+        pages = top_level_functions(ast.parse(planted))["pages"]
+        line = pages.body[1].lineno
+    with pytest.raises(
+        AssertionError,
+        match=rf"merge_train.py:{line}: unsupported forwarding URL (?:binding|name): {name}",
+    ):
+        rest_fault_routes(ast.parse(planted))
+
+
+def artifact_fault_forge():
+    """A dependency update with a changed artifact and a live merge-state recheck."""
+    dep = pull(1, "BLOCKED", headRefName="renovate/demo-dep")
+    forge = Forge(repository(dep))
+    regenerable(forge, dep)
+    return forge
+
+
+def pull_fault_forge(state="CLEAN", *, queue=False, **fields):
+    """One pull request in a repository with optional merge queue support."""
+    return Forge(repository(pull(1, state, **fields), queue=queue))
+
+
+def issue_fault_forge():
+    """A recent train merge links to an open issue."""
+    forge = pull_fault_forge("BLOCKED")
+    forge.merged_pulls["fleet/app"] = [merged_pull(5, (3, "OPEN"))]
+    return forge
+
+
+def dependency_hold_fault_forge():
+    """A security update holds an armed dependency update."""
+    return Forge(repository(*held_pair(), rules=LINEAR))
+
+
+def held_draft_runs_fault_forge():
+    """A security update holds a dependency update whose head has one queued run."""
+    update, fix = held_pair()
+    forge = Forge(repository(update, fix, rules=LINEAR))
+    forge.runs = [
+        {
+            "id": 901,
+            "head_sha": update["headRefOid"],
+            "head_branch": update["headRefName"],
+            "status": "queued",
+        }
+    ]
+    return forge
+
+
+def stale_dispatch_fault_forge():
+    """A stale dispatch takes the one slot of a held draft's release."""
+    forge = HELD_DRAFT_SCENARIO()
+    forge.runs = [stale_run()]
+    return forge
+
+
+def window_held_fault_forge():
+    """A held draft past the 100 oldest open pull requests has one queued run."""
+    held = pull(101, "BLOCKED", headRefName="renovate/late", isDraft=True, labels=(SESSION,))
+    forge = Forge(repository(*(pull(n, "BLOCKED") for n in range(1, 101)), held, rules=LINEAR))
+    forge.runs = [
+        {
+            "id": 971,
+            "head_sha": held["headRefOid"],
+            "head_branch": held["headRefName"],
+            "status": "queued",
+        }
+    ]
+    return forge
+
+
+def unsigned_label_fault_forge():
+    """An unsigned dependency update asks the update bot to recreate it."""
+    forge = Forge(repository(unsigned_dep_pull(1, "CLEAN")))
+    forge.commits[1] = [("chore(deps): update foo to v2", 1)]
+    return forge
+
+
+def reviewed_fault_forge():
+    """A reviewed pull request and a clean follower can both be served."""
+    return Forge(
+        repository(*(pull(number, "CLEAN", author={"login": "person"}) for number in (1, 2)))
+    )
+
+
+def release_fault_forge(location="/repositories/7000"):
+    """An old name redirects to metadata for a release-enabled repository."""
+    forge = Forge(repository(pull(1, "CLEAN"), release=(True, True)))
+    forge.repository_moves["/repos/former/app"] = location
+    return forge
+
+
+HELD_DRAFT_SCENARIO = functools.partial(
+    pull_fault_forge, headRefName="renovate/go-snaps", isDraft=True, labels=(HOLD,)
+)
+RECREATE_LABEL_CASE = f"{ADD_LABEL_ROUTE} [_ask_update_bot_recreate]"
+
+FAULT_SCENARIOS = {
+    **dict.fromkeys(
+        (
+            "LanderLease",
+            "Merge",
+            "Merged",
+            "Commits",
+            "PullPage",
+            "PullPageWithStatus",
+            LIST_INSTALLATIONS_ROUTE,
+            "GET /app",
+            "GET /users/{login}",
+            INSTALLATION_REPOSITORIES_ROUTE,
+            MINT_ROUTE,
+            REVOKE_ROUTE,
+        ),
+        pull_fault_forge,
+    ),
+    **dict.fromkeys(
+        ("FileModes", "RetryHistory", COMPARE_ROUTE), functools.partial(retry_forge, "BEHIND")
+    ),
+    **dict.fromkeys(
+        (
+            ARTIFACTS_ROUTE,
+            f"{RUN_ROUTE} [artifact_producer]",
+            ALLOWLIST_ROUTE,
+            ARCHIVE_ROUTE,
+            STORAGE_CASE,
+            FILE_CONTENTS_ROUTE,
+            "CreateCommit",
+            "MergeState",
+        ),
+        artifact_fault_forge,
+    ),
+    **dict.fromkeys(
+        (
+            JOBS_ROUTE,
+            f"{ADD_LABEL_ROUTE} [toggle_refresh]",
+            f"{REMOVE_LABEL_ROUTE} [toggle_refresh]",
+        ),
+        stopped_forge,
+    ),
+    **dict.fromkeys((ISSUE_COMMENT_ROUTE, ISSUE_CLOSE_ROUTE), issue_fault_forge),
+    **dict.fromkeys(
+        ("Arm", "PUT /repos/{owner}/{repo}/pulls/{id}/update-branch"),
+        functools.partial(pull_fault_forge, "BEHIND"),
+    ),
+    **dict.fromkeys(
+        ("Draft", f"{ADD_LABEL_ROUTE} [apply_dependency_holds]"), dependency_hold_fault_forge
+    ),
+    **dict.fromkeys(("Ready", f"{REMOVE_LABEL_ROUTE} [remove_release_label]"), HELD_DRAFT_SCENARIO),
+    **dict.fromkeys(
+        (RUNS_ROUTE, f"{RUN_ROUTE} [cancel_run]", CANCEL_ROUTE, PULL_ROUTE),
+        held_draft_runs_fault_forge,
+    ),
+    f"{RUN_ROUTE} [unchanged_dispatch]": stale_dispatch_fault_forge,
+    ISSUES_ROUTE: window_held_fault_forge,
+    "Dequeue": functools.partial(pull_fault_forge, queue=True, isInMergeQueue=True),
+    "Disarm": functools.partial(
+        pull_fault_forge, "BLOCKED", autoMergeRequest=armed_squash("change 1 (#1)")
+    ),
+    "Enqueue": functools.partial(pull_fault_forge, queue=True),
+    "ReviewBodies": reviewed_fault_forge,
+    PERMISSION_ROUTE: functools.partial(_maintainer_forge, comments=(_maintainer_answer(),)),
+    RECREATE_LABEL_CASE: unsigned_label_fault_forge,
+    **dict.fromkeys((RELEASE_NAME_ROUTE, RELEASE_ID_CASE), release_fault_forge),
+    RELEASE_RENAMED_CASE: functools.partial(release_fault_forge, "/repos/fleet/app"),
+}
+FAULT_SETTINGS = {
+    **dict.fromkeys(
+        ("Dequeue", "Disarm", "PullPageWithStatus"), {"required_status": "lanes/booked"}
+    ),
+    **dict.fromkeys(
+        (RELEASE_NAME_ROUTE, RELEASE_RENAMED_CASE, RELEASE_ID_CASE), {"release_off": "former/app"}
+    ),
+    RECREATE_LABEL_CASE: {"min_age_days": "0"},
+}
+
+
+def fault_request_key(case):
+    """Translate a case ID to the forge's method, route and stage key."""
+    route, _, variant = case.partition(" [")
+    method, separator, path = route.partition(" ")
+    if not separator:
+        return "POST", f"/graphql [{case}]", "direct"
+    return method, path, "redirect" if variant == "redirect]" else "direct"
+
+
+def assert_declared_requests(case, forge, *, retry_key=None):
+    """Refuse request keys outside the declared scenarios and this scenario's retry."""
+    covered = {fault_request_key(scenario) for scenario in FAULT_SCENARIOS}
+    if retry_key is not None:
+        covered.add(retry_key)
+    assert not (missing := forge.request_ledger - covered), f"{case}: no fault cases for {missing}"
+
+
+def test_transport_runtime_refuses_forwarded_subscript_write(tmp_path):
+    """A URL changed through a declared name is still subject to the runtime allow-list."""
+    source = script()
+    planted = plant_statement(source, "pages", 'env["GITHUB_API_URL"] += "/extra"')
+    assert rest_fault_routes(ast.parse(planted)) == rest_fault_routes(ast.parse(source))
+    forge = Forge(repository())
+    key = ("GET", "/extra/app/installations", "direct")
+    forge.rest_faults[key] = [(200, b"[]")]
+
+    done, _ = train(tmp_path, forge, planted)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.request_ledger == {key}
+    missing = {key}
+    with pytest.raises(AssertionError, match=re.escape(f"no fault cases for {missing}")):
+        assert_declared_requests("pages", forge)
+
+
+def test_transport_runtime_refuses_faulted_forwarded_subscript_write(
+    tmp_path, monkeypatch, capfd, record_property
+):
+    """Refuse a forwarded URL subscript write reached only while handling a delivered fault."""
+    source = script()
+    planted = plant_statement(
+        source,
+        "pages",
+        'if env.get("PLANTED_FAULT_HANDLING"):\n    env["GITHUB_API_URL"] += "/extra"',
+    )
+    assert rest_fault_routes(ast.parse(planted)) == rest_fault_routes(ast.parse(source))
+    path = tmp_path / "planted_train.py"
+    path.write_text(planted, encoding="utf-8")
+    follow_ups = []
+
+    class FaultFollowUpHandler(Handler):
+        """Serve the planted route only for this test."""
+
+        def _dispatch_app(self, request_path):
+            """Answer the planted GET without consuming another scenario fault."""
+            if request_path != "/extra/app/installations":
+                return super()._dispatch_app(request_path)
+            follow_ups.append((self.command, request_path))
+            self.answer(200, [])
+            return True
+
+    def load(path_to_run, patch):
+        """Load the plant and make a follow-up only after pages receives its refusal."""
+        mod = load_train(path_to_run, patch, source=path)
+        pages = mod.pages
+
+        def pages_with_follow_up(env, token, request_path, key=None):
+            """Follow up on the refused read and preserve its original disposition."""
+            try:
+                return pages(env, token, request_path, key)
+            except mod.RefusedError:
+                pages({**env, "PLANTED_FAULT_HANDLING": True}, token, request_path, key)
+                raise
+
+        mod.pages = pages_with_follow_up
+        return mod
+
+    monkeypatch.setattr(sys.modules[__name__], "Handler", FaultFollowUpHandler)
+    case = LIST_INSTALLATIONS_ROUTE
+    missing = {("GET", "/extra/app/installations", "direct")}
+    with pytest.raises(AssertionError, match=re.escape(f"{case}: no fault cases for {missing}")):
+        run_forge_fault_sweep(tmp_path, monkeypatch, capfd, record_property, case, load=load)
+        pytest.fail(f"faulted sweep accepted undeclared requests: {follow_ups}")
+    assert follow_ups == [("GET", "/extra/app/installations")]
+
+
+def fault_case_caller(case):
+    """Identify the expected caller when several write sites use the same route."""
+    _, _, variant = case.partition(" [")
+    return variant.removesuffix("]") if variant and variant != "redirect]" else None
+
+
+def graphql_fault_attempts(case, train_mod, patch, path):
+    """Use the document's read policy and include both pull-page splits."""
+    docs = train_graphql_documents(
+        train_mod, load_rules(path), file_modes_document(train_mod, patch)
+    )
+    (document,) = (doc for doc in docs if train_mod.graphql_name(doc) == case)
+    if document.lstrip().startswith("mutation"):
+        return 1
+    splits = 2 if case in {"PullPage", "PullPageWithStatus"} else 0
+    return train_mod.READ_ATTEMPTS + splits
+
+
+def observe_rest_fault_callers(train_mod, patch, route):
+    """Record the immediate caller of each final refusal on a shared REST route."""
+    call = train_mod.call
+    callers = []
+
+    def observed(url, token=None, method="POST", *args, **kwargs):
+        """Forward the call and record the source function if the route is refused."""
+        try:
+            return call(url, token, method, *args, **kwargs)
+        except train_mod.RefusedError:
+            if rest_route(method, url) == route:
+                callers.append(sys._getframe(1).f_code.co_name)
+            raise
+
+    patch.setattr(train_mod, "call", observed)
+    return callers
+
+
+def observe_sweep_refusals(train_mod, patch):
+    """Capture the sweep's refusals before the summary and annotation render them."""
+    sweep = train_mod.sweep
+    refusals = []
+
+    def observed(*args):
+        """Forward the sweep result and record the entries it passes to the renderer."""
+        result = sweep(*args)
+        refusals.extend(result.refusals)
+        return result
+
+    patch.setattr(train_mod, "sweep", observed)
+    return refusals
+
+
+ANNOTATION_COMMAND = re.compile(r"::(?:error|warning|notice)\b")
+
+
+def assert_one_line_fault_output(text):
+    """Reject traces, broken fault bodies and inline or duplicated workflow commands."""
+    assert "Traceback" not in text
+    for line in text.splitlines():
+        if "second line" in line:
+            assert "first line" in line.partition("second line")[0], line
+        if command := ANNOTATION_COMMAND.search(line):
+            assert command.start() == 0 and line.count("::") == 2, line
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "note: second line",
+        "| #1 | CLEAN | second line |",
+        "- ::warning title=Merge train::in a report row",
+        "::warning title=Merge train::first ::notice title=Again::second",
+    ],
+)
+def test_fault_output_check_rejects_broken_lines(line):
+    """The scanner rejects broken copies even after an intact diagnostic."""
+    with pytest.raises(AssertionError):
+        assert_one_line_fault_output(f"first line second line\n{line}")
+
+
+def fault_destinations(env, captured):
+    """Read every log and output destination from this sweep."""
+    files = dict(zip(("summary", "output", "release"), REPORT_FILES, strict=True))
+    paths = {name: Path(env[key]) for name, key in files.items() if key in env}
+    return {
+        "stdout": captured.out,
+        "stderr": captured.err,
+        **{
+            name: path.read_text(encoding="utf-8") if path.exists() else ""
+            for name, path in paths.items()
+        },
+    }
+
+
+def assert_fault_diagnostics(destinations, **expected):
+    """Require the complete expected diagnostic lines in each destination, and no extra copies."""
+    for name, text in destinations.items():
+        assert_one_line_fault_output(text)
+        found = [line for line in text.splitlines() if "HTTP 502" in line or "first line" in line]
+        assert found == expected.get(name, []), (name, found, expected)
+
+
+# A download refusal names its step, never the address.
+DOWNLOAD_FAULT_STEPS = {
+    ARCHIVE_ROUTE: "artifact 101 download",
+    STORAGE_ROUTE: "artifact 101 storage",
+}
+
+
+def fault_reason(key, forge, origin):
+    """Reconstruct the HTTP refusal from the last faulted request."""
+    method, path = forge.fault_requests[-1]
+    if key in DOWNLOAD_FAULT_STEPS:
+        return f"{DOWNLOAD_FAULT_STEPS[key]}: HTTP 502 {FORGE_FAULT_LINE}"
+    reason = f"{method} {origin}{path}: HTTP 502 {FORGE_FAULT_LINE}"
+    return f"graphql {key}: {reason}" if path == "/graphql" else reason
+
+
+FAULT_NOTES = {
+    "LanderLease": ("CLEAN", "lander lease unreadable: UnreadError: "),
+    "ReviewBodies": ("CLEAN", "review body: cannot read: "),
+    "RetryHistory": ("BEHIND", "held for retry: history unreadable: "),
+    "FileModes": ("BEHIND", "held for retry: history unreadable: "),
+    COMPARE_ROUTE: ("BEHIND", "held for retry: history unreadable: "),
+    PERMISSION_ROUTE: ("CLEAN", "review body: cannot read the right of maintainer: "),
+    f"{RUN_ROUTE} [artifact_producer]": ("BLOCKED", "generated files refused: artifact 101: "),
+    f"{RUN_ROUTE} [unchanged_dispatch]": (
+        "CLEAN",
+        (
+            "release waits: ready batch full (0 of 1, 1 runs queued); "
+            "stale queued run 601 (workflow_dispatch) still counts, not verified: "
+        ),
+    ),
+    **dict.fromkeys(
+        (ARTIFACTS_ROUTE, ARCHIVE_ROUTE, STORAGE_ROUTE, FILE_CONTENTS_ROUTE),
+        ("BLOCKED", "generated files refused: "),
+    ),
+}
+RELEASE_FAULTS = {RELEASE_NAME_ROUTE, RELEASE_RENAMED_CASE, RELEASE_ID_CASE}
+
+
+def assert_note_disposition(key, forge, reason, destinations):
+    """Verify a held pull or artifact note in both reports and the resulting writes."""
+    state, prefix = FAULT_NOTES[key]
+    note = prefix + reason
+    row = f"| #1 | {state} | {note} |"
+    lines = [row]
+    expected_writes = []
+    if key == "LanderLease":
+        lines.insert(0, f"### fleet/app: {note}")
+    elif key == "ReviewBodies":
+        expected_writes = [landed(2)]
+    elif key in {"RetryHistory", "FileModes", COMPARE_ROUTE}:
+        expected_writes = [updated(2)]
+    assert forge.writes == expected_writes
+    assert_fault_diagnostics(destinations, stdout=lines, summary=lines)
+
+
+def assert_fault_warning(key, forge, reason, destinations):
+    """Verify report warning placement and that the sweep continued as intended."""
+    prefix = "::warning title=Merge train::"
+    assert forge.writes == [landed(1)]
+    if key == REVOKE_ROUTE:
+        warning = f"{prefix}token not revoked, it expires within the hour: {reason}"
+        assert len(forge.revoked) == len(forge.tokens) - 1
+        assert_fault_diagnostics(destinations, stdout=[warning])
+    else:
+        warning = (
+            f"{prefix}release_off entry former/app: HTTP 502; release train off for installation 7"
+        )
+        assert "Release train off: fleet/app" in destinations["summary"].splitlines()
+        assert len(forge.revoked) == len(forge.tokens)
+        assert json.loads(destinations["release"])["releases"] == []
+        assert_fault_diagnostics(destinations, stdout=[warning], summary=[warning])
+
+
+def assert_reported_fault(case, reason, refusals, destinations, *, unread):
+    """Check the exact annotation and corresponding summary entry when a sweep ran."""
+    prefix = "::error title=Merge train refused::"
+    if case == LIST_INSTALLATIONS_ROUTE:
+        assert refusals == []
+        assert not any(destinations[name] for name in ("summary", "output", "release"))
+        assert_fault_diagnostics(destinations, stdout=[prefix + reason])
+        return
+    if case in {"PullPage", "PullPageWithStatus"}:
+        operation, _, request = reason.partition(": ")
+        initial = reason.removesuffix(" second line")
+        reason = (
+            f"{operation}: Split open pull request page to 6 after {initial}: "
+            f"page size 6, cursor start: {request}"
+        )
+    account_faults = {"GET /app", "GET /users/{login}", INSTALLATION_REPOSITORIES_ROUTE, MINT_ROUTE}
+    target = "fleet" if case in account_faults else "fleet/app"
+    if case == RECREATE_LABEL_CASE:
+        reason = f"#1: could not ask the update bot to recreate it: {reason}"
+    if case.endswith(" [remove_release_label]"):
+        reason = f"PR 1 marked ready: {reason}"
+    entry = f"{target}: {reason}"
+    if unread:
+        assert refusals == []
+        assert_unread_alert(destinations["stdout"], destinations["summary"], 1, 1)
+        assert f"{UNREAD_HEADING}\n\n- {entry}\n" in destinations["summary"]
+        prefix = "::warning title=Merge train not read::"
+    else:
+        assert refusals == [entry]
+    annotation = prefix + entry.replace("%", "%25")
+    assert_fault_diagnostics(
+        destinations, stdout=[f"- {entry}", annotation], summary=[f"- {entry}"]
+    )
+
+
+def run_fault_scenario(tmp_path, forge, case, train_mod, monkeypatch, capfd, caller=None):
+    """Run a clean or faulted scenario with the same fake clock and transport."""
+    settings = {**FAULT_SETTINGS.get(case, {}), "release_file": str(tmp_path / "releases.json")}
+    with train_environment(tmp_path, forge, settings) as env:
+        clock = types.SimpleNamespace(monotonic=lambda: 0.0, sleep=lambda _: None, time=time.time)
+        monkeypatch.setattr(train_mod, "time", clock)
+        opener = urllib.request.build_opener
+        monkeypatch.setattr(
+            urllib.request,
+            "build_opener",
+            lambda *handlers: opener(urllib.request.ProxyHandler({}), *handlers),
+        )
+        refusals = observe_sweep_refusals(train_mod, monkeypatch)
+        route = case.partition(" [")[0]
+        callers = observe_rest_fault_callers(train_mod, monkeypatch, route) if caller else []
+        code = train_mod.main(env)
+    return (
+        code,
+        refusals,
+        callers,
+        fault_destinations(env, capfd.readouterr()),
+        env["GITHUB_API_URL"],
+    )
+
+
+def assert_fault_disposition(case, forge, code, refusals, output, origin):
+    """Check the scenario's exit, writes, exact diagnostics and release destinations."""
+    route = case.partition(" [")[0]
+    reason = fault_reason(route, forge, origin)
+    note_key = case if case in FAULT_NOTES else route
+    if note_key in FAULT_NOTES or case in RELEASE_FAULTS or case == REVOKE_ROUTE:
+        assert code == 0 and refusals == [], output
+        if note_key in FAULT_NOTES:
+            assert_note_disposition(note_key, forge, reason, output)
+        else:
+            assert_fault_warning(case, forge, reason, output)
+    else:
+        unread = case in {INSTALLATION_REPOSITORIES_ROUTE, "PullPage", "PullPageWithStatus"}
+        assert code == 1, output
+        assert_reported_fault(case, reason, refusals, output, unread=unread)
+    if case != LIST_INSTALLATIONS_ROUTE:
+        (line,) = output["output"].splitlines()
+        assert line.startswith("releases=")
+        assert (
+            json.loads(line.removeprefix("releases=")) == json.loads(output["release"])["releases"]
+        )
+
+
+def assert_faults_consumed(case, faults, retries, consumed, attempts):
+    """Report any scenario fault that still has a response queued."""
+    assert not faults and not retries and consumed == attempts, (
+        f"{case}: consumed {consumed} of {attempts} faults"
+    )
+
+
+@pytest.mark.parametrize("case", sorted(FAULT_SCENARIOS))
+def test_forge_fault_sweep(tmp_path, monkeypatch, capfd, record_property, case):
+    """Require faults for every clean request, then exhaust this case's fault queue."""
+    run_forge_fault_sweep(tmp_path, monkeypatch, capfd, record_property, case)
+
+
+def run_forge_fault_sweep(tmp_path, monkeypatch, capfd, record_property, case, *, load=load_train):
+    """Run both sides of a sweep with the same train source."""
+    key = fault_request_key(case)
+    clean = FAULT_SCENARIOS[case]()
+    clean_path = tmp_path / "clean"
+    clean_path.mkdir()
+    with monkeypatch.context() as patch:
+        train_mod = load(clean_path, patch)
+        code, refusals, _, output, _ = run_fault_scenario(
+            clean_path, clean, case, train_mod, patch, capfd
+        )
+    assert_declared_requests(case, clean)
+    assert code == 0 and not refusals, output
+    assert key in clean.request_ledger, f"{case}: clean run never reached {key}"
+
+    forge = FAULT_SCENARIOS[case]()
+    train_mod = load(tmp_path, monkeypatch)
+    attempts = train_mod.READ_ATTEMPTS if key[0] == "GET" else 1
+    if key[1].startswith("/graphql ["):
+        attempts = graphql_fault_attempts(case, train_mod, monkeypatch, tmp_path)
+    response = (502, FORGE_FAULT_BODY)
+    faults = [response] * attempts
+    retries = []
+    retry_key = None
+    if key[2] == "redirect":
+        faults = [response]
+        retries = [response] * (attempts - 1)
+        retry_key = (*key[:2], "direct")
+        if retry_key == fault_request_key(RELEASE_NAME_ROUTE):
+            # The old name uses the same route template. Queue retries when it issues Location.
+            queue_faults_after_location(forge, retry_key, retries)
+        else:
+            forge.rest_faults[retry_key] = retries
+    forge.rest_faults[key] = faults
+    caller = fault_case_caller(case)
+    code, refusals, callers, output, origin = run_fault_scenario(
+        tmp_path, forge, case, train_mod, monkeypatch, capfd, caller
+    )
+    assert_declared_requests(case, forge, retry_key=retry_key)
+    consumed = len(forge.fault_requests)
+    record_property("request_key", key)
+    record_property("faults_consumed", consumed)
+    assert_faults_consumed(case, faults, retries, consumed, attempts)
+    assert callers == ([caller] if caller else [])
+    assert_fault_disposition(case, forge, code, refusals, output, origin)
+
+
+def test_report_escapes_pipe_in_notes_cell(tmp_path, monkeypatch):
+    """A literal pipe in the train's note preserves the three table cells."""
+    mod = load_train(tmp_path, monkeypatch)
+    p = pull(1, "CLEAN")
+    records = mod.report("fleet/app", repository(p), [(p, "land")], {1: "left | right"}, "done")
+    assert pull_note_cell("\n".join(records), 1, "CLEAN") == r"left \| right"
+
+
+@pytest.mark.parametrize("suffix", ["", " | tail"], ids=["newline", "newline-and-pipe"])
+def test_pull_page_merge_state_stays_in_one_cell(tmp_path, suffix):
+    """The pull page's multiline merge state renders in one row in both reports."""
+    state = "DIRTY\r\nsecond line" + suffix
+    forge = Forge(repository(pull(1, state)))
+    done, summary = train(tmp_path, forge)
+
+    assert done.returncode == 0, done.stdout + done.stderr
+    expected = "DIRTY second line" + suffix.replace("|", r"\|")
+    for text in (done.stdout, summary):
+        assert pull_note_cell(text, 1, expected) == f"merge state {expected}"
+
+
+def test_emit_writes_each_record_on_one_line(tmp_path, monkeypatch, capfd):
+    """Both destinations flatten raw records and preserve account table cells."""
+    mod = load_train(tmp_path, monkeypatch)
+    summary_path = tmp_path / "summary.md"
+    env = watch_report_files({"GITHUB_STEP_SUMMARY": str(summary_path)})
+    accounts = {
+        "active|account": {"repositories": 4, "landed": 3, "updated": 2, "refused": 1},
+        "stopped|account": "suspended\r\nsecond cell |",
+    }
+    records = mod.summary(env, mod.SweepResult(accounts, [], [], [], [], [], [], []))
+    mod.emit(env, [*records, "note: first line\r\nsecond line", ""])
+    stdout, stderr = capfd.readouterr()
+    assert stderr == ""
+    assert summary_path.read_text(encoding="utf-8") == stdout
+    assert stdout.endswith("note: first line second line\n\n")
+    assert r"| active\|account | 4 | 3 | 2 | 1 |" in stdout.splitlines()
+    assert r"| stopped\|account | suspended second cell \| | | | |" in stdout.splitlines()
+
+
+@pytest.mark.parametrize("queued", [False, True], ids=["immediate", "queued"])
+def test_annotation_title_stays_on_one_line(tmp_path, monkeypatch, capfd, queued):
+    """A multiline annotation title remains on the same line as its diagnostic."""
+    mod = load_train(tmp_path, monkeypatch)
+    records = [] if queued else None
+    written = []
+    if not queued:
+        monkeypatch.setattr(mod, "write_records", written.extend)
+
+    mod.annotate("warning", "first line\r\nsecond line", "message", records=records)
+    expected = "::warning title=first line second line::message\n"
+    if not queued:
+        assert written == [expected.removesuffix("\n")]
+        return
+
+    assert records == [expected.removesuffix("\n")]
+    assert capfd.readouterr().out == ""
+    summary = tmp_path / "summary"
+    mod.emit(watch_report_files({"GITHUB_STEP_SUMMARY": str(summary)}), records)
+    assert summary.read_text(encoding="utf-8") == expected
+    captured = capfd.readouterr()
+    assert captured.out == expected
+    assert captured.err == ""
+
+
+@pytest.mark.parametrize("field", ["data", "title"])
+def test_annotation_escapes_runner_fields(tmp_path, monkeypatch, capfd, field):
+    """Runner decoding preserves literal escapes and the title's property punctuation."""
+    mod = load_train(tmp_path, monkeypatch)
+    title = "forge:\r\nrefused, retry"
+    message = "literal %0A and %25\r\nsecond line"
+    if field == "title":
+        records = []
+        mod.annotate("warning", title, message, records=records)
+        summary = tmp_path / "summary"
+        mod.emit(watch_report_files({"GITHUB_STEP_SUMMARY": str(summary)}), records)
+    else:
+        mod.annotate("warning", title, message)
+
+    stdout, stderr = capfd.readouterr()
+    assert stderr == ""
+    (line,) = stdout.splitlines()
+    encoded_title, separator, data = line.removeprefix("::warning title=").partition("::")
+    assert separator == "::"
+    encoded = data if field == "data" else encoded_title
+    if field == "title":
+        assert encoded_title == "forge%3A refused%2C retry"
+    for escape, char in (("%0A", "\n"), ("%0D", "\r"), ("%3A", ":"), ("%2C", ","), ("%25", "%")):
+        encoded = encoded.replace(escape, char)
+    assert encoded == mod.refusal_line(message if field == "data" else title)
+    if field == "title":
+        assert summary.read_text(encoding="utf-8") == (
+            "::warning title=forge: refused, retry::literal %0A and %25 second line\n"
+        )
+    assert mod.note_cell(message) == "literal %0A and %25 second line"
+
+
+REPORT_SINK = "write_records"
+PIPE_WRITER = "write_key"  # The app key goes to an openssl pipe.
+RAW_WRITES = {
+    "print",
+    "write",
+    "write_text",
+    "write_bytes",
+    "writelines",
+    "json.dump",
+    "logging.basicConfig",
+    "logging.handlers",
+    "logging.log",
+    "logging.error",
+    "logging.warning",
+    "logging.info",
+    "logging.debug",
+    "logging.critical",
+    "addHandler",
+    "shutil.copy",
+    "shutil.copy2",
+    "shutil.copyfile",
+    "shutil.copyfileobj",
+    "shutil.copytree",
+    "shutil.move",
+    "os.open",
+}
+WRITER_OPENS = {"open", "builtins.open", "io.open", "os.fdopen"}
+WRITER_MODULES = {"builtins", "io", "json", "logging", "os", "shutil"}
+
+
+def raw_writer_name(function):
+    """Recognize sink APIs regardless of whether a reference invokes or aliases them."""
+    name = function.rsplit(".", 1)[-1]
+    return (
+        function in RAW_WRITES
+        or name in RAW_WRITES
+        or (function.startswith("logging.") and name.endswith("Handler"))
+    )
+
+
+def writes_output(node, parent):
+    """Recognize raw output functions and opens with writable or unresolved modes."""
+    if isinstance(node, ast.alias):
+        if isinstance(parent, ast.ImportFrom):
+            module = parent.module or ""
+            return module.split(".")[0] in WRITER_MODULES and (
+                raw_writer_name(f"{module}.{node.name}") or node.name in {"open", "fdopen", "*"}
+            )
+        return bool(node.asname) and node.name.split(".")[0] in WRITER_MODULES
+    if not isinstance(node, (ast.Attribute, ast.Name)):
+        return False
+    function = ast.unparse(node)
+    if raw_writer_name(function):
+        return True
+    name = function.rsplit(".", 1)[-1]
+    if name not in {"open", "fdopen"} or function == "forge_opener.open":
+        return False
+    if not isinstance(parent, ast.Call) or parent.func is not node:
+        return True
+    index = int(function in WRITER_OPENS)
+    mode = call_argument(parent, index, "mode")
+    if mode is None:
+        return any(isinstance(arg, ast.Starred) for arg in parent.args) or any(
+            arg.arg is None for arg in parent.keywords
+        )
+    return not isinstance(mode, ast.Constant) or any(flag in str(mode.value) for flag in "wax+")
+
+
+def annotation_fragment(node, parents):
+    """Reserve workflow command delimiters and split delimiter fragments for annotate."""
+    if not isinstance(node, ast.Constant) or not isinstance(node.value, str):
+        return False
+    text = node.value
+    parent = parents[node]
+    if (
+        isinstance(parent, ast.Call)
+        and ast.unparse(parent.func) == "re.compile"
+        and not ANNOTATION_COMMAND.search(text)
+    ):
+        text = text.replace("(?::", "(?:")
+    if text == ":":
+        keyword = parents[parent]
+        call = parents.get(keyword)
+        return not (
+            isinstance(parent, ast.Tuple)
+            and isinstance(keyword, ast.keyword)
+            and keyword.arg == "separators"
+            and isinstance(call, ast.Call)
+            and ast.unparse(call.func) == "json.dumps"
+        )
+    return "::" in text or (text.startswith(":") and not text[1].isspace())
+
+
+def writer_violations(tree):
+    """Find writes and command fragments outside their exact top-level definitions."""
+    functions = top_level_functions(tree)
+    writers = {functions[REPORT_SINK], functions[PIPE_WRITER]}
+    writer_body = {
+        node: writer for writer in writers for stmt in writer.body for node in ast.walk(stmt)
+    }
+    annotation = functions["annotate"]
+    annotation_body = {node for stmt in annotation.body for node in ast.walk(stmt)}
+    parents = parent_nodes(tree)
+    found = []
+    for scope, node in scoped_nodes(tree):
+        parent = parents.get(node)
+        name = getattr(scope, "name", type(scope).__name__)
+        writer = writer_body.get(node)
+        if scope is node and writer is not None:
+            found.append((node.lineno, f"nested {name} in {writer.name}"))
+        if writes_output(node, parent) and (
+            writer is not scope
+            or (
+                scope is functions[PIPE_WRITER]
+                and ast.unparse(node) not in {"os.fdopen", "pipe.write"}
+            )
+        ):
+            found.append((node.lineno, f"{name} writes through {ast.unparse(node)}"))
+        if (scope is not annotation or node not in annotation_body) and annotation_fragment(
+            node, parents
+        ):
+            found.append((node.lineno, f"{name} builds a workflow annotation"))
+    return [f"{SCRIPT}:{line}: {message}" for line, message in found]
+
+
+def test_train_writes_only_through_declared_writers():
+    """Tripwire for listed writes, opens, import aliases and nested definitions in the sinks."""
+    assert writer_violations(ast.parse(script())) == []
+
+
+@pytest.mark.parametrize(
+    ("statement", "target", "message"),
+    [
+        ('print("line")', "emit", "emit writes through print"),
+        ('sys.stderr.write("line")', "summary", "summary writes through sys.stderr.write"),
+        ('os.write(1, b"line")', "summary", "summary writes through os.write"),
+        ('Path("file").write_text("line")', "summary", "summary writes through"),
+        ('Path("file").write_bytes(b"line")', "summary", "summary writes through"),
+        ('open("file", "w")', "summary", "summary writes through open"),
+        ('io.open("file", mode)', "summary", "summary writes through io.open"),
+        ('io.open("file", **options)', "summary", "summary writes through io.open"),
+        ('os.fdopen(fd, "a")', "summary", "summary writes through os.fdopen"),
+        ("json.dump(data, handle)", "summary", "summary writes through json.dump"),
+        ("shutil.copyfile(src, dst)", "summary", "summary writes through shutil.copyfile"),
+        ("logging.FileHandler(path)", "summary", "summary writes through logging.FileHandler"),
+        ("from logging import FileHandler as log", "summary", "summary writes through FileHandler"),
+        ('def emit(): sys.stdout.write("line")', "summary", "emit writes through sys.stdout.write"),
+        ('def emit(): return "line"', REPORT_SINK, "nested emit in write_records"),
+        ('action = lambda: "line"', REPORT_SINK, "nested Lambda in write_records"),
+        ("class Writer: pass", PIPE_WRITER, "nested Writer in write_key"),
+        ('sys.stdout.write("line")', PIPE_WRITER, "write_key writes through sys.stdout.write"),
+    ],
+)
+def test_writer_boundary_refuses_raw_writes_and_nested_scopes(statement, target, message):
+    """Tripwire for listed write APIs, aliases, and nested functions, classes and lambdas."""
+    source = script()
+    tree = ast.parse(plant_statement(source, target, statement))
+    assert any(message in error for error in writer_violations(tree))
+
+
+@pytest.mark.parametrize(
+    "expression",
+    [
+        '"::notice title=Train::line"',
+        '":" + ":warning title=Train::line"',
+        '"%s%s%s" % (":", ":", "error title=Train")',
+        '"{}{}notice".format(":", ":")',
+        '"".join((":", ":", "warning"))',
+        "f\"{':' * 2}error\"",
+    ],
+    ids=["literal", "concatenation", "percent", "format", "join", "f-string"],
+)
+def test_annotation_boundary_refuses_command_fragments(expression):
+    """Tripwire for literal commands and colons in concatenation, format, joins and f-strings."""
+    tree = ast.parse(f"{script()}\nCOMMAND = {expression}\n")
+    assert any("Module builds a workflow annotation" in error for error in writer_violations(tree))
+
+
+def raw_table_cells(tree):
+    """Find fields that can introduce a row break or an extra cell."""
+    found = []
+    for node in ast.walk(tree):
+        if not isinstance(node, ast.JoinedStr):
+            continue
+        literals = "".join(value.value for value in node.values if isinstance(value, ast.Constant))
+        if not literals.startswith("|"):
+            continue
+        for part in node.values:
+            if isinstance(part, ast.FormattedValue) and not (
+                isinstance(part.value, ast.Call)
+                and ast.unparse(part.value.func) == "note_cell"
+                and len(part.value.args) == 1
+                and not part.value.keywords
+                and part.conversion == -1
+                and part.format_spec is None
+            ):
+                found.append(f"{SCRIPT}:{part.value.lineno}: {ast.unparse(part.value)}")
+    return found
+
+
+def test_table_rows_escape_every_cell():
+    """Tripwire for table-row f-strings whose interpolations bypass note_cell."""
+    assert raw_table_cells(ast.parse(script())) == []
+
+
+def plant_statement(source, target, statement, *, after=0):
+    """Insert an executable test statement after a known function-body statement."""
+    function = top_level_functions(ast.parse(source))[target]
+    lines = source.splitlines(keepends=True)
+    lines.insert(
+        function.body[after].end_lineno, "".join(f"    {line}\n" for line in statement.splitlines())
+    )
+    return "".join(lines)
+
+
+TRAIN_LINE_SHAPE_PLANTS = {
+    "inherited-fds": (
+        "summary",
+        (
+            'subprocess.run([sys.executable, "-c", '
+            "\"print('note: first', 'second', sep=chr(10))\"], check=True, timeout=5)"
+        ),
+        r"train stdout:2: unrecognized report record: 'second'",
+        "DIRTY",
+        0,
+    ),
+    "logging": (
+        "summary",
+        'import logging\nlogging.getLogger("x").warning("a\\nb")',
+        r"train stderr:1: unexpected stderr record: 'a'",
+        "DIRTY",
+        0,
+    ),
+    "sink-comprehension": (
+        REPORT_SINK,
+        '[sys.stdout.write("note: first\\nsecond\\n") for raw in (1,)]',
+        r"train stdout:2: unrecognized report record: 'second'",
+        "DIRTY",
+        0,
+    ),
+    "concatenated-row": (
+        "report",
+        (
+            'state = rows[0][0]["mergeStateStatus"]\n'
+            'lines.append("| #1 | " + state + " | no action |")'
+        ),
+        r"train stdout:\d+: expected 3 table cells, got 4",
+        "DIRTY | extra",
+        1,
+    ),
+    "annotation": (
+        "summary",
+        (
+            'marker = ": ".strip() * 2\n'
+            'title = "first\\r\\nsecond"\n'
+            'command = marker + "warning title=" + title + marker + "message\\n"\n'
+            'subprocess.run([sys.executable, "-c", '
+            '"import sys; sys.stdout.write(sys.argv[1])", command], check=True, timeout=5)'
+        ),
+        r"train stdout:1: forbidden record separator or NUL",
+        "DIRTY",
+        0,
+    ),
+}
+
+RELEASE_LINE_SHAPE_PLANTS = {
+    "workflow-output": ("GITHUB_OUTPUT", b"releases=[\n]\n", "1: expected compact releases= JSON"),
+    "two-release-records": (
+        "GITHUB_OUTPUT",
+        b'releases=[]\nreleases=[{"tag":"v1"}]\n',
+        "2: more than one releases= record",
+    ),
+    "spaced-release": (
+        "TRAIN_RELEASE_FILE",
+        b'{"releases": []}',
+        "1: expected one compact JSON document",
+    ),
+    "two-release-documents": (
+        "TRAIN_RELEASE_FILE",
+        b"{}\n{}",
+        "1: expected one compact JSON document",
+    ),
+}
+
+
+@pytest.fixture
+def line_shape_plant(request):
+    """Enable one deliberately failing inner test by its full case name."""
+    if os.environ.get("HORISTES_LINE_SHAPE_PLANT") != request.node.name:
+        pytest.skip("enabled only in the named line-shape plant session")
+
+
+def line_shape_train_source(case):
+    """Build the plant that emits through the actual train subprocess."""
+    target, statement, _, _, after = TRAIN_LINE_SHAPE_PLANTS[case]
+    return plant_statement(script(), target, statement, after=after)
+
+
+@pytest.mark.parametrize("case", TRAIN_LINE_SHAPE_PLANTS)
+def test_line_shape_train_plant(tmp_path, line_shape_plant, case):
+    """Emit output whose writer passes the static tripwires."""
+    state = TRAIN_LINE_SHAPE_PLANTS[case][3]
+    done, _ = train(tmp_path, Forge(repository(pull(1, state))), line_shape_train_source(case))
+    assert done.returncode == 0, done.stdout + done.stderr
+
+
+def test_line_shape_fd_stderr_plant(line_shape_plant, capfd):
+    """Write inherited stderr and drain the descriptors during the call phase."""
+    subprocess.run(
+        [sys.executable, "-c", "import sys; sys.stderr.write('a\\nb\\n')"], check=True, timeout=5
+    )
+    capfd.readouterr()
+
+
+def test_line_shape_step_summary_plant(tmp_path, line_shape_plant):
+    """Write a carriage return to the named summary without writing stdout."""
+    path = tmp_path / "any-summary-name"
+    watch_report_files({"GITHUB_STEP_SUMMARY": str(path)})
+    path.write_bytes(b"review bots: first\r\nsecond\n")
+
+
+@pytest.mark.parametrize("case", RELEASE_LINE_SHAPE_PLANTS)
+def test_line_shape_release_output_plant(tmp_path, line_shape_plant, case):
+    """Write the selected malformed payload to its release destination."""
+    name, content, _ = RELEASE_LINE_SHAPE_PLANTS[case]
+    path = tmp_path / "release-output"
+    watch_report_files({name: str(path)})
+    path.write_bytes(content)
+
+
+def test_line_shape_byte_cap_plant(line_shape_plant):
+    """Write one byte over the cap using only valid note records on inherited stdout."""
+    count, extra = divmod(LINE_SHAPE_MAX_BYTES + 1 - len(b"note: \n"), len(b"note: x\n"))
+    command = (
+        "import sys; count, extra = map(int, sys.argv[1:]); "
+        "sys.stdout.buffer.write(b'note: x\\n' * count + b'note: ' + b'x' * extra + b'\\n')"
+    )
+    subprocess.run([sys.executable, "-c", command, str(count), str(extra)], check=True, timeout=5)
+
+
+def test_line_shape_child_summary_fits_cap(tmp_path):
+    """A 40 KiB file fits when both the child wrapper and teardown snapshot it."""
+    path = tmp_path / "summary.md"
+    env = watch_report_files({"GITHUB_STEP_SUMMARY": str(path)})
+    write = (
+        "import sys; from pathlib import Path; Path(sys.argv[1]).write_bytes(b'note: x\\n' * 5120)"
+    )
+    done = run_train_process(
+        [sys.executable, "-c", write, str(path)], descriptor="train", env=env, timeout=5
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert path.stat().st_size == 40 * 1024
+
+
+def test_line_shape_summary_over_cap_names_destination(tmp_path, caplog):
+    """One oversized file snapshot fails with its destination and full byte count."""
+    path = tmp_path / "summary.md"
+    size = LINE_SHAPE_MAX_BYTES + 1
+    path.write_bytes(b"note: " + b"x" * (size - len(b"note: \n")) + b"\n")
+    capture = LineShapeCapture(lambda: ("", ""), caplog, None)
+    capture.watch_files({"GITHUB_STEP_SUMMARY": str(path)})
+    message = f"GITHUB_STEP_SUMMARY ({path}):1: {size} bytes exceeds the "
+    with pytest.raises(LineShapeError, match=re.escape(message)):
+        capture.check()
+
+
+@pytest.mark.usefixtures("line_shape")
+@pytest.mark.parametrize(
+    ("plant", "message"),
+    [
+        *(
+            pytest.param(f"test_line_shape_train_plant[{case}]", plant[2], id=case)
+            for case, plant in TRAIN_LINE_SHAPE_PLANTS.items()
+        ),
+        pytest.param(
+            "test_line_shape_fd_stderr_plant",
+            r"fd stderr:1: unexpected stderr record",
+            id="fd-stderr",
+        ),
+        pytest.param(
+            "test_line_shape_step_summary_plant",
+            r"GITHUB_STEP_SUMMARY .*:1: forbidden record separator",
+            id="step-summary",
+        ),
+        *(
+            pytest.param(
+                f"test_line_shape_release_output_plant[{case}]", rf"{name} .*:{message}", id=case
+            )
+            for case, (name, _, message) in RELEASE_LINE_SHAPE_PLANTS.items()
+        ),
+        pytest.param(
+            "test_line_shape_byte_cap_plant",
+            rf"fd stdout:1: {LINE_SHAPE_MAX_BYTES + 1} bytes exceeds the "
+            rf"{LINE_SHAPE_MAX_BYTES}-byte capture limit",
+            id="byte-cap",
+        ),
+    ],
+)
+def test_line_shape_rejects_unguarded_output(plant, message):
+    """Require the actual autouse teardown to reject a plant that passed its call phase."""
+    if plant.startswith("test_line_shape_train_plant["):
+        case = plant.partition("[")[2].removesuffix("]")
+        tree = ast.parse(line_shape_train_source(case))
+        assert writer_violations(tree) == []
+        assert raw_table_cells(tree) == []
+    env = {**os.environ, "HORISTES_LINE_SHAPE_PLANT": plant, "PYTHONDONTWRITEBYTECODE": "1"}
+    command = [
+        sys.executable,
+        "-m",
+        "pytest",
+        "-p",
+        "no:cacheprovider",
+        "-vv",
+        "--show-capture=no",
+        f"tests/test_merge_train.py::{plant}",
+    ]
+    done = run_train_process(
+        command, descriptor=LINE_SHAPE_PLANT_PYTEST, env=env, timeout=120, cwd=ROOT
+    )
+    output = done.stdout + done.stderr
+    assert done.returncode == 1, output
+    assert f"::{plant} PASSED" in output, output
+    assert f"ERROR at teardown of {plant}" in output, output
+    assert re.search(r"LineShapeError: " + message, output), output
+    assert "1 passed, 1 error" in output, output
+
+
+@pytest.mark.parametrize(
+    "text", [pytest.param("releases=[]\n", id="one-record"), pytest.param("", id="empty-text")]
+)
+def test_line_shape_accepts_workflow_output(text):
+    """Accept zero or one compact releases= record."""
+    check_line_shape("GITHUB_OUTPUT", text)
+
+
+@pytest.mark.parametrize(
+    "separator", sorted(RECORD_CONTROLS), ids=lambda value: f"U+{ord(value):04X}"
+)
+def test_emit_flattens_record_controls(tmp_path, monkeypatch, capfd, separator):
+    """Check the flattened value in both destinations for every forbidden separator."""
+    mod = load_train(tmp_path, monkeypatch)
+    path = tmp_path / "summary"
+    mod.emit(
+        watch_report_files({"GITHUB_STEP_SUMMARY": str(path)}), [f"note: first{separator}second"]
+    )
+    assert capfd.readouterr().out == "note: first second\n"
+    assert path.read_bytes() == b"note: first second\n"
+
+
+def test_table_cell_guard_refuses_raw_interpolation():
+    """Tripwire for a table-row f-string mixing escaped and raw interpolations."""
+    tree = ast.parse('row = f"| {note_cell(account)} | {raw_tally} |"')
+    assert raw_table_cells(tree) == [f"{SCRIPT}:1: raw_tally"]
 
 
 @pytest.mark.parametrize("operation", ["RetryHistory", "FileModes"])
@@ -11272,17 +17695,32 @@ def test_lander_lease_unchanged_lands_after_one_read(tmp_path, lease):
         ({"errors": [{"message": "lease read refused"}]}, "lease read refused"),
         ({"data": {"repository": {}}}, "landerLease"),
         ({"data": {"repository": None}}, "NoneType"),
+        pytest.param(None, "HTTP 502 first line second line", id="multiline-502"),
     ],
 )
 def test_lander_lease_unreadable_lands_nothing(tmp_path, answer, cause):
     forge = Forge(repository(pull(1, "CLEAN"), pull(2, "CLEAN")))
-    forge.lease_read = answer
+    if answer is None:
+        forge.rest_faults["LanderLease"] = [(502, FORGE_FAULT_BODY)] * 3
+    else:
+        forge.lease_read = answer
     done, summary = train(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == []
-    assert "lander lease unreadable" in summary
-    assert cause in summary
-    assert forge.lease_calls == 1
+    for output in (done.stdout, summary):
+        (heading,) = [line for line in output.splitlines() if line.startswith("### fleet/app: ")]
+        assert heading.startswith("### fleet/app: lander lease unreadable: ")
+        assert cause in heading
+        if answer is None:
+            assert re.fullmatch(
+                r"### fleet/app: lander lease unreadable: UnreadError: graphql LanderLease: "
+                r"POST http://127\.0\.0\.1:\d+/graphql: HTTP 502 first line second line",
+                heading,
+            )
+    if answer is None:
+        assert forge.rest_faults["LanderLease"] == []
+    else:
+        assert forge.lease_calls == 1
 
 
 def test_retry_hold_concluded_green_and_pending_app_releases(tmp_path, monkeypatch):
@@ -11562,7 +18000,8 @@ def test_retry_hold_all_held_conflict_keeps_other_holds(tmp_path):
 def test_retry_hold_urgent_after_spent_budget_is_updated(tmp_path):
     forge = retry_behind_forge(6, range(2, 6))
     forge.reads["fleet/app"][0]["pullRequests"]["nodes"][-1]["labels"] = {
-        "nodes": [{"name": "merge-train: urgent"}]
+        "totalCount": 1,
+        "nodes": [{"name": "merge-train: urgent"}],
     }
     forge.update_answers[1] = (422, f"{CONFLICT}.")
     done, summary = train(tmp_path, forge)
@@ -11603,7 +18042,8 @@ def test_retry_hold_all_held_in_flight_keeps_other_holds(tmp_path):
 def test_retry_hold_deferral_ends_advancement_before_later_urgent(tmp_path):
     forge = retry_behind_forge(7, range(2, 6))
     forge.reads["fleet/app"][0]["pullRequests"]["nodes"][-1]["labels"] = {
-        "nodes": [{"name": "merge-train: urgent"}]
+        "totalCount": 1,
+        "nodes": [{"name": "merge-train: urgent"}],
     }
     forge.update_answers[1] = (422, f"{CONFLICT}.")
     done, summary = train(tmp_path, forge)
@@ -12222,7 +18662,14 @@ def adr92_followup_mutations():
 
 def adr92_mutation_run(root, selector, log):
     """Run only the named regression files; writes bytecode nowhere."""
-    env = {**os.environ, "HORISTES_READER_SOURCE": str(root), "PYTHONDONTWRITEBYTECODE": "1"}
+    env = {
+        **os.environ,
+        "HORISTES_READER_SOURCE": str(root),
+        "PYTHONDONTWRITEBYTECODE": "1",
+        "GITHUB_STEP_SUMMARY": str(log.with_suffix(".summary.md")),
+        "GITHUB_OUTPUT": str(log.with_suffix(".output")),
+        "TRAIN_RELEASE_FILE": str(log.with_suffix(".release.json")),
+    }
     command = [
         sys.executable,
         "-m",
@@ -12234,11 +18681,39 @@ def adr92_mutation_run(root, selector, log):
         "-k",
         selector,
     ]
-    done = subprocess.run(
-        command, env=env, capture_output=True, text=True, timeout=120, check=False, cwd=ROOT
-    )
+    done = run_train_process(command, descriptor="ADR-92/93 pytest", env=env, timeout=120, cwd=ROOT)
     log.write_text(done.stdout + done.stderr)
     return done
+
+
+def test_adr92_mutation_run_uses_test_owned_report_paths(tmp_path, monkeypatch):
+    """Capture the child environment without running nested pytest."""
+    parent = tmp_path / "runner"
+    parent.mkdir()
+    inherited = {}
+    for name in REPORT_FILES:
+        path = parent / name
+        path.write_text("## Test results\n", encoding="utf-8")
+        inherited[name] = path
+        monkeypatch.setenv(name, str(path))
+
+    captured = {}
+
+    def capture_process(_command, *, env, **_settings):
+        captured.update((name, Path(env[name])) for name in REPORT_FILES)
+        return types.SimpleNamespace(stdout="", stderr="", returncode=0)
+
+    monkeypatch.setattr(sys.modules[__name__], "run_train_process", capture_process)
+    work = tmp_path / "mutation-test"
+    work.mkdir()
+    adr92_mutation_run(work / "mutation", "unused", work / "control.log")
+
+    assert set(captured) == set(REPORT_FILES)
+    assert {path.parent for path in captured.values()} == {work}
+    assert len(set(captured.values())) == len(REPORT_FILES)
+    assert all(
+        path.read_text(encoding="utf-8") == "## Test results\n" for path in inherited.values()
+    )
 
 
 @pytest.mark.parametrize(
@@ -12249,7 +18724,7 @@ def adr92_mutation_run(root, selector, log):
 def test_adr92_mutations_reject_defects(tmp_path, section, module_name, old, new, selector):
     root = tmp_path / "mutation"
     (root / "tools").mkdir(parents=True)
-    for name in ("review_state", "merge_train", "release_workflows"):
+    for name in ("review_state", "merge_train", "release_workflows", "cargo_release_age"):
         source = (ROOT / "tools" / f"{name}.py").read_text()
         (root / "tools" / f"{name}.py").write_text(source)
     path = root / "tools" / f"{module_name}.py"
@@ -12290,15 +18765,18 @@ def test_adr92_readable_connection_count(tmp_path, monkeypatch):
     assert mod.review_body_hold(pull(1, "CLEAN"), detail) is None
 
 
-def test_adr92_empty_review_bots_summary(tmp_path, monkeypatch, capsys):
+def test_adr92_empty_review_bots_summary(tmp_path, monkeypatch, capfd):
     mod = adr92_train(tmp_path, monkeypatch)
     env = {
         "TRAIN_REVIEW_BOTS": " , \t\n",
         "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md"),
         "GITHUB_OUTPUT": str(tmp_path / "output"),
     }
-    mod.summary(env, {}, [], [], [], [], [], [])
-    assert capsys.readouterr().out.count("review bots: none set, zero-review hold off") == 1
+    watch_report_files(env)
+    records = mod.summary(env, mod.SweepResult({}, [], [], [], [], [], [], []))
+    if records is not None:
+        mod.emit(env, records)
+    assert capfd.readouterr().out.count("review bots: none set, zero-review hold off") == 1
 
 
 @pytest.mark.parametrize("all_bot", [False, True], ids=["person-holds", "bots-land"])
@@ -12441,7 +18919,7 @@ def test_adr93_mutations_reject_defects(tmp_path, section, module_name, old, new
     workflow = root / ".github/workflows/merge-train.yml"
     workflow.parent.mkdir(parents=True)
     workflow.write_text(TRAIN.read_text())
-    for name in ("review_state", "merge_train", "release_workflows"):
+    for name in ("review_state", "merge_train", "release_workflows", "cargo_release_age"):
         (root / "tools" / f"{name}.py").write_text((ROOT / "tools" / f"{name}.py").read_text())
     path = workflow if module_name == "rules" else root / "tools" / f"{module_name}.py"
     source = path.read_text()
@@ -12466,16 +18944,18 @@ def test_summary_release_file_matches_output(tmp_path, monkeypatch, write_file):
     }
     if write_file:
         env["TRAIN_RELEASE_FILE"] = str(path)
+    watch_report_files(env)
     releases = [{"owner": "a", "name": f"r{i}"} for i in range(mod.MAX_RELEASES + 1)]
-    mod.summary(env, {}, [], [], [], releases, [], [])
+    result = mod.SweepResult({}, [], [], [], releases, [], [], [])
+    mod.emit(env, mod.summary(env, result))
+    mod.write_release_outputs(env, releases)
+    assert len(releases) == mod.MAX_RELEASES
+    expected = json.dumps(releases, separators=(",", ":"))
+    assert (tmp_path / "output").read_text(encoding="utf-8") == f"releases={expected}\n"
     assert path.exists() == write_file
     if write_file:
-        assert json.loads(path.read_text()) == {
-            "format": 1,
-            "hold_labels": "hold,exact ",
-            "releases": releases_of(tmp_path),
-        }
-        assert len(releases_of(tmp_path)) == mod.MAX_RELEASES
+        payload = {"format": 1, "hold_labels": "hold,exact ", "releases": releases_of(tmp_path)}
+        assert path.read_bytes() == json.dumps(payload, separators=(",", ":")).encode()
 
 
 @pytest.mark.parametrize("mutation", ["extra-open", "wrong-path", "wrong-mode"])
@@ -12485,12 +18965,10 @@ def test_report_writer_open_allow_list_refuses_other_files(mutation):
         source += "\nopen('unexpected.txt', 'w')\n"
     elif mutation == "wrong-path":
         source = source.replace(
-            'open(path, "w", encoding="utf-8")', 'open("unexpected.txt", "w", encoding="utf-8")'
+            'open(path, mode, encoding="utf-8")', 'open("unexpected.txt", mode, encoding="utf-8")'
         )
     else:
-        source = source.replace(
-            'open(path, "a", encoding="utf-8")', 'open(path, "w", encoding="utf-8")'
-        )
+        source = source.replace('mode = "w" if replace else "a"', 'mode = "w"')
     assert not allowed_report_opens(source)
     assert key_on_disk(source) == ["open() outside the summary and release file writers"]
 
@@ -12511,3 +18989,1594 @@ def test_hold_labels_setting_boundary(tmp_path):
     done, _ = train(tmp_path, forge, hold_labels="x" * 4096)
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == [landed(1)]
+
+
+def test_t1_planted_undraft_redraft_cancels_queued_runs_on_held_head(tmp_path):
+    """t1: person-readied session-held PR is drafted again and its 3 not-started runs cancelled."""
+    update, session = session_pair()
+    update["labels"] = {"nodes": [{"name": SESSION}]}
+    head = update["headRefOid"]
+    branch = update["headRefName"]
+    other_head = session["headRefOid"]
+    forge = Forge(repository(update, session, rules=LINEAR))
+    forge.runs = [
+        {"id": 101, "head_sha": head, "head_branch": branch, "status": "queued"},
+        {"id": 102, "head_sha": head, "head_branch": branch, "status": "queued"},
+        {"id": 103, "head_sha": head, "head_branch": branch, "status": "pending"},
+        {"id": 104, "head_sha": head, "head_branch": branch, "status": "in_progress"},
+        {
+            "id": 105,
+            "head_sha": other_head,
+            "head_branch": session["headRefName"],
+            "status": "queued",
+        },
+    ]
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [
+        ("draft", "PR_1"),
+        ("cancel", 101),
+        ("cancel", 102),
+        ("cancel", 103),
+    ], forge.writes
+    assert forge.cancels == [101, 102, 103]
+    remaining_on_head = [
+        r for r in forge.runs if r["head_sha"] == head and r["status"] in ("queued", "pending")
+    ]
+    assert len(remaining_on_head) == 0
+    assert [r["id"] for r in forge.runs if r["status"] != "cancelled"] == [104, 105]
+    assert "cancelled 3 queued runs on the held draft" in summary
+
+
+def later_attempt_forge(attempt):
+    """Held dependency update #1 with queued run 301 at the given attempt and queued run 302."""
+    update, session = session_pair()
+    update["labels"] = {"nodes": [{"name": SESSION}]}
+    forge = Forge(repository(update, session, rules=LINEAR))
+    head = {"head_sha": update["headRefOid"], "head_branch": update["headRefName"]}
+    forge.runs = [
+        {"id": 301, **head, "status": "queued", "run_attempt": attempt},
+        {"id": 302, **head, "status": "queued"},
+    ]
+    return forge
+
+
+def test_a_queued_later_attempt_on_a_held_draft_is_not_cancelled(tmp_path):
+    """A re-run someone asked for stays queued; release re-runs only first attempts."""
+    forge = later_attempt_forge(2)
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.cancels == [302]
+    assert 301 not in forge.run_reads
+    assert [run["status"] for run in forge.runs] == ["queued", "cancelled"]
+    assert "cancelled 1 queued runs on the held draft" in summary
+
+
+def test_a_run_re_run_after_it_was_listed_is_not_cancelled(tmp_path):
+    """The status re-read just before the cancel sees the new attempt and skips the run."""
+    forge = later_attempt_forge(1)
+    forge.run_attempts[301] = 2
+    done, _ = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.cancels == [302]
+    assert 301 in forge.run_reads
+
+
+@pytest.mark.parametrize(
+    ("fields", "expected"),
+    [({"run_attempt": 1}, [7]), ({"run_attempt": 3}, []), ({}, [])],
+    ids=["first", "later", "missing"],
+)
+def test_waiting_runs_lists_only_first_attempts(tmp_path, monkeypatch, fields, expected):
+    """Positive, negative and boundary: an attempt number other than 1, or none, stays."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    run = {"id": 7, "head_sha": "a", "head_branch": "b", "status": "queued", **fields}
+    assert merge_train.waiting_runs([run], "a", "b") == expected
+
+
+def test_t2_fresh_hold_drafts_then_cancels(tmp_path):
+    """t2: newly held dependency update with 1 queued run gets DRAFT then cancel."""
+    update, session = session_pair()
+    forge = Forge(repository(update, session, rules=LINEAR))
+    forge.runs = [
+        {
+            "id": 201,
+            "head_sha": update["headRefOid"],
+            "head_branch": update["headRefName"],
+            "status": "queued",
+        }
+    ]
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [
+        ("label", 1, SESSION),
+        ("draft", "PR_1"),
+        ("cancel", 201),
+    ], forge.writes
+    assert forge.cancels == [201]
+    assert "cancelled 1 queued runs on the held draft" in summary
+
+
+def test_t3_no_actions_write_right_skips_cancel_and_warns_once(tmp_path):
+    """t3: installation with actions: read mints actions: read, skips cancel, warns once."""
+    update1, session1 = session_pair()
+    update2, session2 = session_pair()
+    forge = Forge(repository(update1, session1, rules=LINEAR))
+    forge.installations[0]["permissions"] = dict(WRITE_READ_ACTIONS)
+    forge.installations[0]["repos"].append("second")
+    forge.reads["fleet/second"] = [repository(update2, session2, rules=LINEAR)]
+    forge.runs = [
+        {
+            "id": 301,
+            "head_sha": update1["headRefOid"],
+            "head_branch": update1["headRefName"],
+            "status": "queued",
+            "repo": "fleet/app",
+        },
+        {
+            "id": 302,
+            "head_sha": update2["headRefOid"],
+            "head_branch": update2["headRefName"],
+            "status": "queued",
+            "repo": "fleet/second",
+        },
+    ]
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    repo_mints = [m for m in forge.minted if "repositories" in m[1]]
+    assert repo_mints == [
+        (7, {"permissions": WRITE_READ_ACTIONS, "repositories": ["app"]}),
+        (7, {"permissions": WRITE_READ_ACTIONS, "repositories": ["second"]}),
+    ]
+    assert forge.cancels == []
+    assert "queued runs not cancelled: the installation has not accepted actions: write" in summary
+    warnings = [
+        line
+        for line in done.stdout.splitlines()
+        if line.startswith("::warning title=Merge train cannot cancel::")
+    ]
+    assert len(warnings) == 1
+    assert "fleet" in warnings[0]
+
+
+def test_t4_person_draft_without_hold_label_is_not_cancelled(tmp_path):
+    """t4: a person draft without a train hold label has no runs cancelled."""
+    person_draft = pull(1, "BLOCKED", isDraft=True)
+    forge = Forge(repository(person_draft))
+    forge.runs = [
+        {
+            "id": 401,
+            "head_sha": person_draft["headRefOid"],
+            "head_branch": person_draft["headRefName"],
+            "status": "queued",
+        }
+    ]
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.cancels == []
+    assert forge.writes == []
+    assert "cancelled" not in summary
+
+
+def test_t5_ready_batch_releases_four_then_remaining_two_next_sweep(tmp_path):
+    """t5: 6 held drafts released with ready_batch 4 and 0 queued -> 4 readied, 2 next sweep."""
+    pulls = [
+        pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        for n in range(1, 7)
+    ]
+    forge = Forge(repository(*pulls, rules=LINEAR))
+    s1 = tmp_path / "s1"
+    s1.mkdir()
+    done1, summary1 = train(s1, forge, session_authors="lusoris", ready_batch="4")
+    assert done1.returncode == 0, done1.stdout + done1.stderr
+    assert forge.writes == [
+        ("ready", "PR_1"),
+        ("unlabel", 1, SESSION),
+        ("ready", "PR_2"),
+        ("unlabel", 2, SESSION),
+        ("ready", "PR_3"),
+        ("unlabel", 3, SESSION),
+        ("ready", "PR_4"),
+        ("unlabel", 4, SESSION),
+    ], forge.writes
+    assert summary1.count("release waits: ready batch full (4 of 4, 0 runs queued)") == 2
+    assert "| #5 | BLOCKED | release waits: ready batch full (4 of 4, 0 runs queued) |" in summary1
+    assert "| #6 | BLOCKED | release waits: ready batch full (4 of 4, 0 runs queued) |" in summary1
+
+    forge.writes.clear()
+    s2 = tmp_path / "s2"
+    s2.mkdir()
+    done2, summary2 = train(s2, forge, session_authors="lusoris", ready_batch="4")
+    assert done2.returncode == 0, done2.stdout + done2.stderr
+    assert forge.writes == [
+        ("ready", "PR_5"),
+        ("unlabel", 5, SESSION),
+        ("ready", "PR_6"),
+        ("unlabel", 6, SESSION),
+    ], forge.writes
+    assert "release waits" not in summary2
+
+
+@pytest.mark.parametrize(
+    ("queued_count", "expected_ready", "wait_note"),
+    [
+        (3, 1, "release waits: ready batch full (1 of 4, 3 runs queued)"),
+        (5, 0, "release waits: ready batch full (0 of 4, 5 runs queued)"),
+    ],
+    ids=["3-queued", "5-queued"],
+)
+def test_t6_ready_batch_boundary_with_queued_runs(
+    tmp_path, queued_count, expected_ready, wait_note
+):
+    """t6: ready_batch 4 with 3 queued runs readies 1; with 5 queued runs readies 0."""
+    pulls = [
+        pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        for n in range(1, 4)
+    ]
+    forge = Forge(repository(*pulls, rules=LINEAR))
+    forge.runs = [
+        {"id": 600 + i, "head_sha": "other-head", "status": "queued"} for i in range(queued_count)
+    ]
+    done, summary = train(tmp_path, forge, session_authors="lusoris", ready_batch="4")
+    assert done.returncode == 0, done.stdout + done.stderr
+    ready_writes = [w for w in forge.writes if w[0] == "ready"]
+    assert len(ready_writes) == expected_ready
+    assert summary.count(wait_note) == 3 - expected_ready
+
+
+@pytest.mark.parametrize("raw", ["0", "101", "x"])
+def test_t7_ready_batch_invalid_inputs_refused_by_name(tmp_path, raw):
+    """t7 negative: ready_batch '0', '101', 'x' refused by name before any forge call."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    done, _ = train(tmp_path, forge, ready_batch=raw)
+    assert done.returncode == 3, done.stdout + done.stderr
+    assert "ready_batch" in done.stdout
+    assert (forge.minted, forge.writes) == ([], [])
+
+
+@pytest.mark.parametrize("raw", ["1", "100"])
+def test_t7_ready_batch_boundary_inputs_accepted(tmp_path, raw):
+    """t7 positive boundary: ready_batch '1' and '100' accepted."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    done, _ = train(tmp_path, forge, ready_batch=raw)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [landed(1)]
+
+
+def test_t9_ready_batch_default_readies_one_held_draft_per_sweep(tmp_path):
+    """t9: workflow default ready_batch 1: two held drafts at 0 queued -> 1 readied, 1 waits."""
+    source = ROOT / ".github/workflows/merge-train.yml"
+    workflow = yaml.safe_load(source.read_text(encoding="utf-8"))
+    trigger = workflow.get("on", workflow.get(True))  # YAML 1.1 reads a bare "on" key as True
+    default = trigger["workflow_call"]["inputs"]["ready_batch"]["default"]
+    assert default == TRAIN_DEFAULTS["TRAIN_READY_BATCH"] == "1"
+    pulls = [
+        pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        for n in (1, 2)
+    ]
+    forge = Forge(repository(*pulls, rules=LINEAR))
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [("ready", "PR_1"), ("unlabel", 1, SESSION)], forge.writes
+    assert "| #2 | BLOCKED | release waits: ready batch full (1 of 1, 0 runs queued) |" in summary
+
+
+def test_t8_no_held_draft_reads_no_runs(tmp_path):
+    """t8: when the repository has no held draft, no GET to /actions/runs is made."""
+    forge = Forge(repository(pull(1, "CLEAN"), pull(2, "BLOCKED", isDraft=True)))
+    forge.runs = [
+        {"id": 801, "head_sha": f"{1:040x}", "head_branch": "feat/change-1", "status": "queued"}
+    ]
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.runs_calls == []
+    assert forge.cancels == []
+    assert forge.writes == [landed(1)]
+
+
+CANCEL_ENV = {
+    "GITHUB_REPOSITORY": "fleet/app",
+    "GITHUB_API_URL": "fixture",
+    "TRAIN_TOKEN": "fixture",
+}
+HELD_FIVE = [{"number": 5, "headRefOid": "a" * 40, "headRefName": "b"}]
+# Branch b stands for a dependency branch: only those are the train's to hold.
+CANCEL_CONF = {"actions_write": True, "dependency": ("b",)}
+OWN_HEAD = {"sha": "a" * 40, "ref": "b", "repo": {"full_name": "fleet/app"}}
+RUNS_KEY = ("GET", "/repos/{owner}/{repo}/actions/runs", "direct")
+REFUSED_RUNS = (403, b'{"message": "Resource not accessible by integration"}')
+
+
+def fake_cancel_call(calls):
+    """A call() stand-in: held draft #5 on head a*40 and branch b, one queued run 77."""
+
+    def fake_call(url, token, method="GET", *rest):
+        calls.append((method, url.rsplit("/", 1)[-1].partition("?")[0]))
+        if method == "POST":
+            return {}
+        if url.endswith("/actions/runs/77"):
+            return {"id": 77, "status": "queued", "run_attempt": 1}
+        if url.endswith("/pulls/5"):
+            return {
+                "state": "open",
+                "draft": True,
+                "head": OWN_HEAD,
+                "labels": [{"name": SESSION}],
+            }
+        run = {
+            "id": 77,
+            "head_sha": "a" * 40,
+            "head_branch": "b",
+            "status": "queued",
+            "run_attempt": 1,
+        }
+        return {"workflow_runs": [run], "total_count": 1}
+
+    return fake_call
+
+
+@pytest.mark.parametrize(
+    ("conf", "cancels"),
+    [(CANCEL_CONF, 1), ({}, 0), (None, 0), ({**CANCEL_CONF, "actions_write": False}, 0)],
+    ids=["write", "unset", "no-conf", "read"],
+)
+def test_held_draft_cancel_fails_closed_without_the_write_setting(
+    tmp_path, monkeypatch, conf, cancels
+):
+    """Only a setting that names actions: write cancels; a missing setting cancels nothing."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    monkeypatch.setattr(mod, "call", fake_cancel_call(calls))
+    notes = {}
+    mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, conf)
+    assert [call for call in calls if call[0] == "POST"] == [("POST", "cancel")] * cancels
+    expected = "cancelled 1 queued runs on the held draft" if cancels else mod.NO_CANCEL_RIGHT
+    assert notes == {5: expected}
+
+
+def test_cancel_409_not_counted_and_full_head_pages_noted(tmp_path):
+    """A 409 cancel is not counted as cancelled, and five full head pages note truncation."""
+    update, session = session_pair()
+    head, branch = update["headRefOid"], update["headRefName"]
+    forge = Forge(repository(update, session, rules=LINEAR))
+    forge.runs = [{"id": 901, "head_sha": head, "head_branch": branch, "status": "queued"}] + [
+        {"id": 1000 + i, "head_sha": head, "head_branch": branch, "status": "completed"}
+        for i in range(499)
+    ]
+    forge.cancel_statuses[901] = 409
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.cancels == [901]
+    assert "cancelled 0 queued runs on the held draft (1 started or ended first)" in summary
+    assert "more runs than 5 pages read on a held head" in summary
+    assert [call[3] for call in forge.runs_calls if call[2] == head] == [1, 2, 3, 4, 5]
+
+
+def test_held_run_behind_many_other_runs_is_read_by_its_head(tmp_path):
+    """600 queued runs elsewhere and 100 ended runs on the head still leave the held run found."""
+    update, session = session_pair()
+    head, branch = update["headRefOid"], update["headRefName"]
+    forge = Forge(repository(update, session, rules=LINEAR))
+    forge.runs = [
+        {"id": 2000 + i, "head_sha": "other", "head_branch": "x", "status": "queued"}
+        for i in range(600)
+    ]
+    forge.runs += [
+        {"id": 3000 + i, "head_sha": head, "head_branch": branch, "status": "completed"}
+        for i in range(100)
+    ]
+    forge.runs.append({"id": 950, "head_sha": head, "head_branch": branch, "status": "queued"})
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.cancels == [950]
+    assert [(call[2], call[3]) for call in forge.runs_calls] == [(head, 1), (head, 2)]
+    assert "cancelled 1 queued runs on the held draft" in summary
+    assert "more runs than" not in summary
+
+
+def test_run_started_after_the_list_is_not_cancelled(tmp_path):
+    """A run listed queued that is in_progress at the status re-read gets no cancel."""
+    update, session = session_pair()
+    head, branch = update["headRefOid"], update["headRefName"]
+    forge = Forge(repository(update, session, rules=LINEAR))
+    forge.runs = [
+        {"id": 111, "head_sha": head, "head_branch": branch, "status": "queued"},
+        {"id": 112, "head_sha": head, "head_branch": branch, "status": "queued"},
+    ]
+    forge.run_starts[111] = "in_progress"
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.run_reads == [111, 112]
+    assert forge.cancels == [112]
+    assert "cancelled 1 queued runs on the held draft (1 started or ended first)" in summary
+
+
+def test_run_on_another_branch_with_the_held_head_is_not_cancelled(tmp_path):
+    """Only runs on the held draft's own branch match; the same SHA elsewhere is left alone."""
+    update, session = session_pair()
+    head = update["headRefOid"]
+    forge = Forge(repository(update, session, rules=LINEAR))
+    forge.runs = [
+        {"id": 121, "head_sha": head, "head_branch": update["headRefName"], "status": "queued"},
+        {"id": 122, "head_sha": head, "head_branch": "main", "status": "queued"},
+    ]
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.cancels == [121]
+    assert [r["id"] for r in forge.runs if r["status"] == "queued"] == [122]
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        {"state": "closed"},
+        {"draft": False},
+        {"labels": []},
+        {"head": {"sha": "f" * 40, "ref": "renovate/go-snaps"}},
+    ],
+    ids=["closed", "readied", "unlabelled", "new-head"],
+)
+def test_pull_no_longer_held_at_the_re_read_keeps_its_runs(tmp_path, override):
+    """A held draft closed, readied, unlabelled or pushed after the snapshot keeps its runs."""
+    update, session = session_pair()
+    head, branch = update["headRefOid"], update["headRefName"]
+    forge = Forge(repository(update, session, rules=LINEAR))
+    forge.runs = [{"id": 131, "head_sha": head, "head_branch": branch, "status": "queued"}]
+    forge.pull_overrides[1] = override
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.pull_reads == [1]
+    assert forge.cancels == []
+    assert "runs kept: no longer an open held draft on this head" in summary
+
+
+def test_pull_still_held_at_the_re_read_has_its_runs_cancelled(tmp_path):
+    """The re-read of a still-held draft lets its queued run be cancelled."""
+    update, session = session_pair()
+    head, branch = update["headRefOid"], update["headRefName"]
+    forge = Forge(repository(update, session, rules=LINEAR))
+    forge.runs = [{"id": 132, "head_sha": head, "head_branch": branch, "status": "queued"}]
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.pull_reads == [1]
+    assert forge.cancels == [132]
+    assert "runs kept" not in summary
+
+
+@pytest.mark.parametrize(
+    ("spent_after", "sent"),
+    [(0, []), (1, ["runs"]), (2, ["runs", "5"]), (3, ["runs", "5", "77"])],
+    ids=["before-runs", "before-pull", "before-run", "before-cancel"],
+)
+def test_held_draft_cancel_stops_when_the_sweep_budget_is_spent(
+    tmp_path, monkeypatch, spent_after, sent
+):
+    """A spent sweep budget stops the next run read, pull re-read, run re-read or cancel."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    checks = iter([False] * spent_after + [True] * 20)
+    monkeypatch.setattr(mod, "call", fake_cancel_call(calls))
+    monkeypatch.setattr(mod, "over_budget", lambda started: next(checks))
+    notes = {}
+    conf = {**CANCEL_CONF, "sweep_started": 0.0}
+    mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, conf)
+    assert [call[1] for call in calls] == sent
+    assert notes == {5: mod.CANCEL_BUDGET_NOTE}
+
+
+@pytest.mark.parametrize(("spent", "reads"), [(True, 0), (False, 1)], ids=["spent", "open"])
+def test_release_waits_when_the_sweep_budget_is_spent(tmp_path, monkeypatch, spent, reads):
+    """A spent sweep budget reads no queued runs and readies no held draft."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    monkeypatch.setattr(mod, "call", fake_cancel_call(calls))
+    monkeypatch.setattr(mod, "graphql", lambda *args: calls.append(("READY", args[2]["id"])))
+    monkeypatch.setattr(mod, "over_budget", lambda started: spent)
+    drafts = {5}
+    changes = {}
+    removals = [({"number": 5, "id": "PR_5"}, SESSION, "released from the session hold")]
+    conf = {"ready_batch": 4, "sweep_started": 0.0}
+    mod.apply_hold_removals(CANCEL_ENV, removals, {5: {SESSION}}, drafts, changes, conf)
+    assert len([call for call in calls if call[1] == "runs"]) == reads
+    if spent:
+        assert (calls, drafts) == ([], {5})
+        assert changes == {5: [mod.RELEASE_BUDGET_NOTE]}
+    else:
+        assert ("READY", "PR_5") in calls and drafts == set()
+
+
+def test_refused_run_read_leaves_held_runs_and_the_repository_trains_on(tmp_path):
+    """HTTP 403 on the held head's run read is noted; the hold writes stand, nothing refuses."""
+    update, session = session_pair()
+    forge = Forge(repository(update, session, rules=LINEAR))
+    forge.runs = [
+        {
+            "id": 141,
+            "head_sha": update["headRefOid"],
+            "head_branch": update["headRefName"],
+            "status": "queued",
+        }
+    ]
+    forge.rest_faults[RUNS_KEY] = [REFUSED_RUNS]
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [("label", 1, SESSION), ("draft", "PR_1")], forge.writes
+    assert forge.cancels == []
+    assert "held draft runs not yet cancelled left alone: GET " in summary
+    assert "HTTP 403" in summary
+    assert "Refused:" not in summary
+
+
+def test_refused_run_read_with_another_status_still_refuses(tmp_path):
+    """HTTP 500 on the run read is not an Actions refusal: the repository is refused."""
+    update, session = session_pair()
+    forge = Forge(repository(update, session, rules=LINEAR))
+    forge.runs = [
+        {
+            "id": 142,
+            "head_sha": update["headRefOid"],
+            "head_branch": update["headRefName"],
+            "status": "queued",
+        }
+    ]
+    forge.rest_faults[RUNS_KEY] = [(500, b'{"message": "stand-in forge: HTTP 500"}')]
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert forge.cancels == []
+    assert "held draft runs not yet cancelled left alone" not in summary
+    assert "Refused:" in summary
+    assert "HTTP 500" in summary
+
+
+def test_refused_queue_read_releases_within_the_batch_and_notes_it(tmp_path):
+    """HTTP 403 on the queue count releases at most ready_batch drafts and says so."""
+    pulls = [
+        pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        for n in (1, 2)
+    ]
+    forge = Forge(repository(*pulls, rules=LINEAR))
+    forge.rest_faults[RUNS_KEY] = [REFUSED_RUNS]
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [("ready", "PR_1"), ("unlabel", 1, SESSION)], forge.writes
+    assert "released without the queue count: GET " in summary
+    assert "release waits: ready batch full (1 of 1, 0 runs queued)" in summary
+
+
+@pytest.mark.parametrize(("count", "label_reads"), [(100, 0), (101, 2)], ids=["full", "past"])
+def test_label_reads_only_past_a_full_window(tmp_path, count, label_reads):
+    """Hold labels are read only when open pull requests run past the 100 read."""
+    forge = Forge(repository(*(pull(n, "BLOCKED") for n in range(1, count + 1)), rules=LINEAR))
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert len(forge.issue_lists) == label_reads
+    assert sorted(forge.issue_lists) == sorted([HOLD, SESSION])[:label_reads]
+    assert forge.runs_calls == []
+    assert "Held drafts past" not in summary
+
+
+def test_held_draft_past_the_window_has_its_runs_cancelled(tmp_path):
+    """A held draft past the 100 oldest open pull requests is found by its label and swept."""
+    forge = window_held_fault_forge()
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.pull_reads == [101, 101]
+    assert forge.cancels == [971]
+    assert "Held drafts past the pull requests read:" in summary
+    assert "- #101: cancelled 1 queued runs on the held draft" in summary
+
+
+def held_pull(**override):
+    """A re-read pull request that is an open held draft on head a*40 and branch b."""
+    body = {"state": "open", "draft": True, "head": OWN_HEAD, "labels": [{"name": SESSION}]}
+    return {**body, **override}
+
+
+def scripted_cancel_call(calls, answers):
+    """A call() stand-in answering by (method, path) or, for issues, (method, path, label, page).
+
+    A list answer is consumed in order; an exception answer is raised.
+    """
+
+    def fake_call(url, token, method="GET", *rest):
+        path, _, query = url.split("/repos/fleet/app/", 1)[-1].partition("?")
+        calls.append((method, path))
+        key = (method, path)
+        if path == "issues":
+            asked = parse_qs(query)
+            key = (method, path, asked["labels"][0], asked.get("page", [""])[0])
+        answer = answers.get(key, [] if path == "issues" else {})
+        if isinstance(answer, list) and path != "issues":
+            answer = answer.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        return answer
+
+    return fake_call
+
+
+def two_queued_runs():
+    """Runs 77 and 78, both queued on held head a*40 and branch b."""
+    runs = [
+        {"id": n, "head_sha": "a" * 40, "head_branch": "b", "status": "queued", "run_attempt": 1}
+        for n in (77, 78)
+    ]
+    return {"workflow_runs": runs, "total_count": 2}
+
+
+def test_release_waits_when_the_budget_runs_out_after_the_queue_read(tmp_path, monkeypatch):
+    """The sweep budget is read again before every READY write, not only before the queue read."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    checks = iter([False, False, True])
+    monkeypatch.setattr(mod, "call", fake_cancel_call(calls))
+    monkeypatch.setattr(mod, "graphql", lambda *args: calls.append(("READY", args[2]["id"])))
+    monkeypatch.setattr(mod, "over_budget", lambda started: next(checks))
+    drafts = {5, 6}
+    changes = {}
+    removals = [
+        ({"number": n, "id": f"PR_{n}"}, SESSION, "released from the session hold") for n in (5, 6)
+    ]
+    conf = {"ready_batch": 4, "sweep_started": 0.0}
+    mod.apply_hold_removals(
+        CANCEL_ENV, removals, {5: {SESSION}, 6: {SESSION}}, drafts, changes, conf
+    )
+    assert [call for call in calls if call[0] == "READY"] == [("READY", "PR_5")]
+    assert drafts == {6}
+    assert changes[6] == [mod.RELEASE_BUDGET_NOTE]
+
+
+def test_run_gone_before_its_re_read_is_skipped_and_the_next_cancelled(tmp_path, monkeypatch):
+    """HTTP 404 on one run's re-read is a deleted run, not an Actions refusal."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    gone = mod.RefusedError("GET fixture/repos/fleet/app/actions/runs/77: HTTP 404 Not Found")
+    answers = {
+        ("GET", "actions/runs"): two_queued_runs(),
+        ("GET", "pulls/5"): held_pull(),
+        ("GET", "actions/runs/77"): gone,
+        ("GET", "actions/runs/78"): {"id": 78, "status": "queued", "run_attempt": 1},
+    }
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    notes = {}
+    mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, CANCEL_CONF)
+    assert [call for call in calls if call[0] == "POST"] == [("POST", "actions/runs/78/cancel")]
+    assert notes == {5: "cancelled 1 queued runs on the held draft (1 started or ended first)"}
+
+
+def test_pull_readied_between_cancels_keeps_the_rest_of_its_runs(tmp_path, monkeypatch):
+    """The held drafts on a head are re-read before every cancel, not only before the first."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    answers = {
+        ("GET", "actions/runs"): two_queued_runs(),
+        ("GET", "pulls/5"): [held_pull(), held_pull(draft=False)],
+        ("GET", "actions/runs/77"): {"id": 77, "status": "queued", "run_attempt": 1},
+        ("GET", "actions/runs/78"): {"id": 78, "status": "queued", "run_attempt": 1},
+    }
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    notes = {}
+    mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, CANCEL_CONF)
+    assert [call for call in calls if call[0] == "POST"] == [("POST", "actions/runs/77/cancel")]
+    assert notes == {5: f"cancelled 1 queued runs on the held draft; {mod.NOT_HELD_NOTE}"}
+
+
+def test_pull_gone_at_the_re_read_keeps_its_runs_without_a_refusal(tmp_path, monkeypatch):
+    """HTTP 404 on a held draft's re-read means it is no held draft: runs kept, no refusal note."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    gone = mod.RefusedError("GET fixture/repos/fleet/app/pulls/5: HTTP 404 Not Found")
+    answers = {("GET", "actions/runs"): two_queued_runs(), ("GET", "pulls/5"): gone}
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    notes = {}
+    mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, CANCEL_CONF)
+    assert [call for call in calls if call[0] == "POST"] == []
+    assert notes == {5: mod.NOT_HELD_NOTE}
+
+
+def test_vanished_draft_past_the_window_is_skipped(tmp_path, monkeypatch):
+    """A pull request found by hold label and gone at its re-read is skipped; the sweep goes on."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    labelled = [{"number": n, "pull_request": {}} for n in (1101, 1102)]
+    answers = {
+        ("GET", "issues", SESSION, "1"): labelled,
+        ("GET", "pulls/1101"): mod.RefusedError("GET pulls/1101: HTTP 404 Not Found"),
+        ("GET", "pulls/1102"): held_pull(head={**OWN_HEAD, "sha": "c" * 40}),
+    }
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    held = mod.held_past_window(CANCEL_ENV, [], CANCEL_CONF)
+    assert held == [{"number": 1102, "headRefOid": "c" * 40, "headRefName": "b"}]
+
+
+def test_every_held_draft_past_the_window_is_re_read(tmp_path, monkeypatch):
+    """More than PULL_LIMIT held drafts across both hold labels are all re-read and swept."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    answers = {
+        ("GET", "issues", HOLD, "1"): [
+            {"number": n, "pull_request": {}} for n in range(1001, 1061)
+        ],
+        ("GET", "issues", SESSION, "1"): [
+            {"number": n, "pull_request": {}} for n in range(1061, 1121)
+        ],
+    }
+    answers.update({("GET", f"pulls/{n}"): held_pull() for n in range(1001, 1121)})
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    held = mod.held_past_window(CANCEL_ENV, [], CANCEL_CONF)
+    assert [pull["number"] for pull in held] == list(range(1001, 1121))
+
+
+def test_labelled_issues_do_not_hide_held_drafts(tmp_path, monkeypatch):
+    """Issues carrying a hold label fill a whole page; the held draft on the next page is found."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    answers = {
+        ("GET", "issues", SESSION, "1"): [{"number": n} for n in range(1, 101)],
+        ("GET", "issues", SESSION, "2"): [{"number": 1101, "pull_request": {}}],
+        ("GET", "pulls/1101"): held_pull(),
+    }
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    held = mod.held_past_window(CANCEL_ENV, [], CANCEL_CONF)
+    assert [pull["number"] for pull in held] == [1101]
+    assert calls.count(("GET", "issues")) == 3
+
+
+def test_label_pages_stop_when_the_sweep_budget_is_spent(tmp_path, monkeypatch):
+    """A spent sweep budget stops before the next label page and re-reads nothing."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    checks = iter([False] + [True] * 20)
+    full_page = [{"number": n, "pull_request": {}} for n in range(1, 101)]
+    answers = {("GET", "issues", HOLD, "1"): full_page}
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    monkeypatch.setattr(mod, "over_budget", lambda started: next(checks))
+    assert mod.held_past_window(CANCEL_ENV, [], {**CANCEL_CONF, "sweep_started": 0.0}) == []
+    assert calls == [("GET", "issues")]
+
+
+def test_cancel_warning_survives_a_later_refusal(tmp_path, monkeypatch, capfd):
+    """A repository refused after its held-draft notes still warns about the missing right."""
+    mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "repository_rights", lambda conf, installation: {"actions": "read"})
+    monkeypatch.setattr(mod, "mint", lambda *args: "fixture")
+    monkeypatch.setattr(mod, "revoke", lambda *args: None)
+    monkeypatch.setattr(mod, "fetch", lambda *args: {})
+
+    def run(env, conf, repo, now, notes):
+        notes[5] = mod.NO_CANCEL_RIGHT
+        return [], notes, "ok"
+
+    def close_issues(*args):
+        raise mod.RefusedError("PATCH fixture/repos/fleet/app/issues/9: HTTP 500")
+
+    monkeypatch.setattr(mod, "run", run)
+    monkeypatch.setattr(mod, "close_issues", close_issues)
+    monkeypatch.setattr(mod, "unsigned_bot_entries", lambda target, notes: [])
+    target = {"name": "app", "full_name": "fleet/app"}
+    with pytest.raises(mod.RefusedError):
+        mod.one(CANCEL_ENV, {"switch": "on"}, {"account": {"login": "fleet"}}, target, None, 0.0)
+    out = capfd.readouterr().out
+    assert out.count("::warning title=Merge train cannot cancel::") == 1
+
+
+def test_sweep_budget_leaves_room_for_one_read_and_its_retries(tmp_path, monkeypatch):
+    """A read started just before the sweep budget ends, retries included, ends inside the job.
+
+    The budget is checked before a request starts, as graphql does; a started read is estimated at
+    READ_ATTEMPTS times TIMEOUT plus its backoffs (each whole attempt within TIMEOUT), which the
+    job timeout must still cover.
+    """
+    mod = load_train(tmp_path, monkeypatch)
+    workflow = yaml.safe_load(TRAIN.read_text(encoding="utf-8"))
+    job_seconds = workflow["jobs"]["train"]["timeout-minutes"] * 60
+    read_seconds = (
+        mod.READ_ATTEMPTS * mod.TIMEOUT + (mod.READ_ATTEMPTS - 1) * mod.READ_BACKOFF_SECONDS
+    )
+    assert mod.SWEEP_SECONDS + read_seconds < job_seconds
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"headRefName": "feat/person-change"},
+        {"headRefName": "renovate/go-snaps", "isCrossRepository": True},
+    ],
+    ids=["person-branch", "fork"],
+)
+def test_hold_label_on_a_draft_the_train_does_not_hold_cancels_nothing(tmp_path, fields):
+    """A hold label a person put on another draft reads and cancels none of its runs."""
+    held = pull(1, "BLOCKED", isDraft=True, labels=(SESSION,), **fields)
+    forge = Forge(repository(held, rules=LINEAR))
+    forge.runs = [
+        {
+            "id": 161,
+            "head_sha": held["headRefOid"],
+            "head_branch": held["headRefName"],
+            "status": "queued",
+        }
+    ]
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [call for call in forge.runs_calls if call[2] == held["headRefOid"]] == []
+    assert forge.cancels == []
+    assert "cancelled" not in summary
+
+
+@pytest.mark.parametrize(
+    ("head", "found"),
+    [
+        (OWN_HEAD, True),
+        ({**OWN_HEAD, "ref": "feat/person-change"}, False),
+        ({**OWN_HEAD, "repo": {"full_name": "fork/app"}}, False),
+        ({**OWN_HEAD, "repo": None}, False),
+        ({**OWN_HEAD, "repo": {"full_name": "FLEET/App"}}, True),
+    ],
+    ids=["dependency", "person-branch", "fork", "fork-deleted", "name-case"],
+)
+def test_past_the_window_only_dependency_branches_are_held(tmp_path, monkeypatch, head, found):
+    """A labelled draft past the window counts only on a dependency branch of this repository."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    answers = {
+        ("GET", "issues", SESSION, "1"): [{"number": 1101, "pull_request": {}}],
+        ("GET", "pulls/1101"): held_pull(head=head),
+    }
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    held = mod.held_past_window(CANCEL_ENV, [], CANCEL_CONF)
+    assert [pull["number"] for pull in held] == ([1101] if found else [])
+
+
+def test_without_dependency_branches_no_held_draft_is_swept(tmp_path, monkeypatch):
+    """A setting naming no dependency branch fails closed: no re-read lets a cancel through."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    monkeypatch.setattr(mod, "call", fake_cancel_call(calls))
+    notes = {}
+    mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, {"actions_write": True})
+    assert [call for call in calls if call[0] == "POST"] == []
+    assert notes == {5: mod.NOT_HELD_NOTE}
+
+
+def test_refusal_after_a_cancel_keeps_the_count_on_its_head(tmp_path, monkeypatch):
+    """HTTP 403 on the second run's re-read keeps the first cancel in the note of that head."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    refused = mod.RefusedError("GET fixture/repos/fleet/app/actions/runs/78: HTTP 403 Forbidden")
+    answers = {
+        ("GET", "actions/runs"): two_queued_runs(),
+        ("GET", "pulls/5"): [held_pull(), held_pull()],
+        ("GET", "actions/runs/77"): {"id": 77, "status": "queued", "run_attempt": 1},
+        ("GET", "actions/runs/78"): refused,
+    }
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    notes = {}
+    mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, CANCEL_CONF)
+    assert [call for call in calls if call[0] == "POST"] == [("POST", "actions/runs/77/cancel")]
+    assert notes == {
+        5: "cancelled 1 queued runs on the held draft; "
+        f"{mod.RUNS_REFUSED_NOTE}: GET fixture/repos/fleet/app/actions/runs/78: HTTP 403 Forbidden"
+    }
+
+
+def test_refused_pull_re_read_is_not_an_actions_refusal(tmp_path, monkeypatch):
+    """HTTP 403 on a held draft's re-read raises; only Actions calls are noted as refused."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    refused = mod.RefusedError("GET fixture/repos/fleet/app/pulls/5: HTTP 403 Forbidden")
+    answers = {
+        ("GET", "actions/runs"): two_queued_runs(),
+        ("GET", "pulls/5"): [held_pull(), refused],
+        ("GET", "actions/runs/77"): {"id": 77, "status": "queued", "run_attempt": 1},
+    }
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    notes = {}
+    with pytest.raises(mod.RefusedError, match="pulls/5: HTTP 403"):
+        mod.cancel_held_draft_runs(CANCEL_ENV, HELD_FIVE, notes, CANCEL_CONF)
+    assert [call for call in calls if call[0] == "POST"] == [("POST", "actions/runs/77/cancel")]
+    assert notes == {}
+
+
+def test_refused_run_list_is_noted_on_its_own_head_only(tmp_path, monkeypatch):
+    """HTTP 403 on the second head's run list leaves the first head's cancel note alone."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    refused = mod.RefusedError("GET fixture/repos/fleet/app/actions/runs: HTTP 403 Forbidden")
+    first = {"workflow_runs": [two_queued_runs()["workflow_runs"][0]], "total_count": 1}
+    answers = {
+        ("GET", "actions/runs"): [first, refused],
+        ("GET", "pulls/5"): held_pull(),
+        ("GET", "actions/runs/77"): {"id": 77, "status": "queued", "run_attempt": 1},
+    }
+    monkeypatch.setattr(mod, "call", scripted_cancel_call(calls, answers))
+    held = [*HELD_FIVE, {"number": 6, "headRefOid": "c" * 40, "headRefName": "b"}]
+    notes = {}
+    mod.cancel_held_draft_runs(CANCEL_ENV, held, notes, CANCEL_CONF)
+    assert notes == {
+        5: "cancelled 1 queued runs on the held draft",
+        6: f"{mod.RUNS_REFUSED_NOTE}: GET fixture/repos/fleet/app/actions/runs: HTTP 403 Forbidden",
+    }
+
+
+def test_run_listed_twice_across_pages_is_cancelled_once(tmp_path, monkeypatch):
+    """A run shifted onto the next page by a newer one is re-read and cancelled only once."""
+    mod = load_train(tmp_path, monkeypatch)
+    assert mod.waiting_runs(
+        [
+            {
+                "id": 77,
+                "head_sha": "a" * 40,
+                "head_branch": "b",
+                "status": "queued",
+                "run_attempt": 1,
+            },
+            {
+                "id": 78,
+                "head_sha": "a" * 40,
+                "head_branch": "b",
+                "status": "queued",
+                "run_attempt": 1,
+            },
+            {
+                "id": 77,
+                "head_sha": "a" * 40,
+                "head_branch": "b",
+                "status": "queued",
+                "run_attempt": 1,
+            },
+        ],
+        "a" * 40,
+        "b",
+    ) == [77, 78]
+
+
+@pytest.mark.parametrize(("spent", "sent"), [(True, []), (False, ["77", "cancel"])])
+def test_cancel_run_checks_the_budget_before_its_status_read(tmp_path, monkeypatch, spent, sent):
+    """cancel_run sends no run-status read once the sweep budget is spent."""
+    mod = load_train(tmp_path, monkeypatch)
+    calls = []
+    monkeypatch.setattr(mod, "call", fake_cancel_call(calls))
+    monkeypatch.setattr(mod, "over_budget", lambda started: spent)
+    outcome = mod.cancel_run(CANCEL_ENV, 77, 0.0)
+    assert outcome == ("stopped" if spent else "cancelled")
+    assert [call[1] for call in calls] == sent
+
+
+@pytest.mark.parametrize("event", ["workflow_dispatch", "push", "dynamic"])
+@pytest.mark.parametrize(
+    ("age", "jobs", "ready", "reads"),
+    [(OLD, [], 1, [601]), (YOUNG, [], 0, []), (OLD, [{"id": 7}], 0, [601])],
+    ids=["stale-empty", "recent-empty", "stale-with-job"],
+)
+def test_stale_dispatch_pressure(tmp_path, age, jobs, ready, reads, event):
+    """Only an old run with a verified empty jobs page frees the one-slot batch."""
+    pulls = [
+        pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        for n in range(1, 18)
+    ]
+    forge = Forge(repository(*pulls, rules=LINEAR))
+    forge.runs = [
+        {
+            "id": 601,
+            "status": "queued",
+            "event": event,
+            "head_sha": "other-head",
+            "created_at": age,
+            "updated_at": age,
+        }
+    ]
+    forge.jobs[601] = jobs
+    done, summary = train(tmp_path, forge, session_authors="lusoris", ready_batch="1")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert sum(w[0] == "ready" for w in forge.writes) == ready
+    assert forge.jobs_calls == reads
+    assert summary.count(f"stale queued run 601 ({event}) has no jobs") == ready
+    assert f"| 1 | 0 | {ready} | 0 |" in summary
+    assert forge.runs[0]["status"] == "queued"
+
+
+def test_dispatch_pressure_boundary(tmp_path, monkeypatch):
+    """Retries, fresh activity and unknown timestamps still cost a slot."""
+    mod = load_train(tmp_path, monkeypatch)
+    run = {
+        "event": "workflow_dispatch",
+        "status": "queued",
+        "id": 601,
+        "run_attempt": 1,
+        "created_at": OLD,
+        "updated_at": OLD,
+    }
+    assert mod.stale_dispatch(run, NOW)
+    just_past = (NOW - timedelta(hours=6, seconds=1)).isoformat()
+    assert mod.stale_dispatch(run | {"created_at": just_past, "updated_at": just_past}, NOW)
+    for fields in (
+        {"id": True},
+        {"id": 0},
+        {"status": "in_progress"},
+        {"created_at": just_past},
+        {"run_attempt": True},
+        {"run_attempt": 1.0},
+        {"run_attempt": 2},
+        {"updated_at": (NOW - timedelta(hours=6)).isoformat()},
+        {"updated_at": "bad"},
+        {"created_at": NOW.replace(tzinfo=None).isoformat()},
+        {"event": "pull_request"},
+        {"event": "schedule"},
+        {"event": "merge_group"},
+        {"event": None},
+        {"event": ["push"]},
+        {"event": "PUSH"},
+    ):
+        assert not mod.stale_dispatch(run | fields, NOW), fields
+    del run["event"]
+    assert not mod.stale_dispatch(run, NOW)
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        None,
+        {},
+        {"jobs": []},
+        {"total_count": 1, "jobs": []},
+        {"total_count": False, "jobs": []},
+        {"total_count": 0.0, "jobs": []},
+        {"total_count": 0},
+        {"total_count": 0, "jobs": None},
+        {"total_count": 0, "jobs": {}},
+        {"total_count": 0, "jobs": [{"id": 7}]},
+        {"total_count": -1, "jobs": []},
+        [],
+    ],
+)
+def test_unproven_empty_jobs_keep_pressure(tmp_path, monkeypatch, response):
+    """An unusable jobs answer never grants an extra ready write, and the note names the run."""
+    mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": [stale_run()]})
+    monkeypatch.setattr(mod, "read_job_page", lambda *_: response)
+    monkeypatch.setattr(mod, "unchanged_dispatch", lambda *_: True)
+    count, wait, [note] = first_release(mod)
+    assert (count, bool(wait)) == (1, True)
+    assert note.startswith(
+        "stale queued run 601 (workflow_dispatch) still counts, not verified: jobs of run 601: "
+    )
+
+
+def first_release(mod, started=None, batch=1):
+    """The first release of a sweep: (runs still counted, why it waits, run evidence)."""
+    # On the real clock a start of 0 is the boot, so the outcome would depend on the uptime.
+    assert started != 0 or mod.time is not time, "start the sweep at time.monotonic()"
+    queue = mod.read_release_queue(CANCEL_ENV, started)
+    wait = mod.release_wait(CANCEL_ENV, queue, started, 0, batch)
+    return queue.count, wait, queue.evidence
+
+
+def test_first_release_refuses_a_start_at_boot(tmp_path, monkeypatch):
+    """Planted: a start of 0 on the real clock is refused; on a fixed clock it is allowed."""
+    mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": []})
+    with pytest.raises(AssertionError, match="start the sweep at"):
+        first_release(mod, 0.0)
+    monkeypatch.setattr(mod, "time", types.SimpleNamespace(monotonic=lambda: 1.0))
+    assert first_release(mod, 0.0) == (0, "", [])
+
+
+def stale_run(run_id=601, event="workflow_dispatch"):
+    """One run that has waited in the queue for days, by default a manual dispatch."""
+    return {
+        "id": run_id,
+        "status": "queued",
+        "event": event,
+        "head_sha": "other-head",
+        "run_attempt": 1,
+        "created_at": OLD,
+        "updated_at": OLD,
+    }
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        "HTTP 403",
+        "HTTP 404",
+        "HTTP 500",
+        "HTTP 502",
+        "timed out",
+        pytest.param(b"{", id="cut-json"),
+        pytest.param(b"\xff", id="non-utf8"),
+        pytest.param(DEEP_JSON, id="deep-json"),
+        pytest.param(b'{"total_count": ' + b"1" * 5000 + b"}", id="huge-number"),
+    ],
+)
+def test_dispatch_pressure_read_error(tmp_path, monkeypatch, failure):
+    """Unread or undecodable job evidence keeps the slot, names the run and raises nothing."""
+    mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": [stale_run()]})
+
+    def fail(*_args):
+        if isinstance(failure, bytes):
+            return json.loads(failure.decode())
+        raise mod.RefusedError(failure)
+
+    monkeypatch.setattr(mod, "read_job_page", fail)
+    count, wait, [note] = first_release(mod)
+    assert (count, wait) == (1, "release waits: ready batch full (0 of 1, 1 runs queued)")
+    assert note.startswith("stale queued run 601 (workflow_dispatch) still counts, not verified: ")
+
+
+@pytest.mark.parametrize(
+    "runs",
+    [[None], ["x"], [7], [[]], {"a": 1}, "x"],
+    ids=["null", "string", "number", "list", "object-for-list", "string-for-list"],
+)
+def test_malformed_queued_runs_keep_their_place_in_the_count(tmp_path, monkeypatch, runs):
+    """An entry that is no object counts as one queued run and gets no jobs read."""
+    mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": runs})
+    monkeypatch.setattr(mod, "read_job_page", lambda *_: pytest.fail("jobs read without a run"))
+    full = "release waits: ready batch full (0 of 1, 1 runs queued)"
+    assert first_release(mod) == (1, full, [])
+
+
+def test_spent_budget_stops_the_jobs_reads(tmp_path, monkeypatch):
+    """The budget runs out after the runs read: no jobs are read and releases wait."""
+    mod = load_train(tmp_path, monkeypatch)
+    spent = iter([False, True])
+    monkeypatch.setattr(mod, "budget_spent", lambda _started: next(spent))
+    monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": [stale_run()]})
+    monkeypatch.setattr(mod, "read_job_page", lambda *_: pytest.fail("jobs read past the budget"))
+    assert first_release(mod, time.monotonic()) == (1, mod.RELEASE_BUDGET_NOTE, [])
+
+
+@pytest.mark.parametrize("total", [None, "2", True, -1, 0, 2])
+def test_queue_count_without_a_usable_total_counts_the_runs(tmp_path, monkeypatch, total):
+    """A total that is no number or below the runs on the page falls back to those runs."""
+    mod = load_train(tmp_path, monkeypatch)
+    runs = [{"id": n, "status": "queued", "event": "pull_request"} for n in (1, 2, 3)]
+    answer = {"total_count": total, "workflow_runs": runs}
+    monkeypatch.setattr(mod, "read_runs", lambda *_: answer)
+    full = "release waits: ready batch full (0 of 1, 3 runs queued)"
+    assert first_release(mod) == (3, full, [])
+
+
+@pytest.mark.parametrize(
+    ("listed", "total", "reads"),
+    [(100, None, 0), (100, 0, 0), (100, 100, 100), (99, None, 99)],
+    ids=["no-total", "total-below-the-page", "total-of-one-page", "page-not-full"],
+)
+def test_full_page_without_a_usable_total_keeps_every_run(
+    tmp_path, monkeypatch, listed, total, reads
+):
+    """Planted: all listed dispatches are empty, but a full page may have a next one."""
+    mod = load_train(tmp_path, monkeypatch)
+    runs = [stale_run(n) for n in range(1, listed + 1)]
+    answer = {"total_count": total, "workflow_runs": runs}
+    monkeypatch.setattr(mod, "read_runs", lambda *_: answer)
+    monkeypatch.setattr(mod, "read_job_page", lambda *_: {"total_count": 0, "jobs": []})
+    monkeypatch.setattr(mod, "unchanged_dispatch", lambda *_: True)
+    count, wait, evidence = first_release(mod)
+    assert (count, len(evidence)) == (listed - reads, reads)
+    assert (not wait) == bool(reads)
+
+
+@pytest.mark.parametrize("status", [500, 502])
+def test_failed_jobs_read_does_not_stop_the_sweep(tmp_path, status):
+    """Planted: the jobs read of a stale dispatch keeps failing; the ready update still lands."""
+    held = pull(1, "BLOCKED", headRefName="renovate/a", isDraft=True, labels=(SESSION,))
+    forge = Forge(repository(held, pull(2, "CLEAN", headRefName="renovate/b"), rules=LINEAR))
+    forge.runs = [stale_run()]
+    forge.rest_faults[JOBS_ROUTE] = [status] * 3
+    done, summary = train(tmp_path, forge, session_authors="lusoris", ready_batch="1")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [write[0] for write in forge.writes] == ["merge"]
+    assert "release waits: ready batch full (0 of 1, 1 runs queued)" in summary
+    assert "stale queued run 601 (workflow_dispatch) still counts, not verified: GET " in summary
+    assert f"HTTP {status}" in summary
+
+
+@pytest.mark.parametrize(
+    ("batch", "reads", "expected"),
+    [
+        (2, [], (3, "release waits: ready batch full (0 of 2, 3 runs queued)", [])),
+        (3, [601], (2, "", ["stale queued run 601 (workflow_dispatch) has no jobs"])),
+        (4, [], (3, "", [])),
+    ],
+    ids=["full-anyway", "one-slot-can-open", "a-slot-is-free"],
+)
+def test_jobs_are_read_only_when_a_slot_can_open(tmp_path, monkeypatch, batch, reads, expected):
+    """A batch that is full anyway, or has a free slot, needs no jobs read."""
+    mod = load_train(tmp_path, monkeypatch)
+    others = [{"id": n, "status": "queued", "event": "pull_request"} for n in (1, 2)]
+    monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": [*others, stale_run()]})
+    seen = []
+
+    def page(_env, run_id, _deadline):
+        seen.append(run_id)
+        return {"total_count": 0, "jobs": []}
+
+    monkeypatch.setattr(mod, "read_job_page", page)
+    monkeypatch.setattr(mod, "unchanged_dispatch", lambda *_: True)
+    assert first_release(mod, batch=batch) == expected
+    assert seen == reads
+
+
+def release_drafts(mod, numbers, conf):
+    """Release the session hold on each draft; the notes per pull request and the drafts left."""
+    removals = [({"number": n, "id": f"PR_{n}"}, SESSION, "released") for n in numbers]
+    drafts, changes = set(numbers), {}
+    remaining = {n: {SESSION} for n in numbers}
+    mod.apply_hold_removals(CANCEL_ENV, removals, remaining, drafts, changes, conf)
+    return changes, drafts
+
+
+def test_jobs_are_read_release_by_release(tmp_path, monkeypatch):
+    """Each release reads only the dispatches it needs; its draft names the ones it read."""
+    mod = load_train(tmp_path, monkeypatch)
+    runs = [stale_run(n) for n in (601, 602, 603)]
+    order = []
+    monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": runs})
+    monkeypatch.setattr(mod, "graphql", lambda *args: order.append(args[2]["id"]))
+    monkeypatch.setattr(mod, "call", lambda *_: None)
+
+    def page(_env, run_id, _deadline):
+        order.append(run_id)
+        return {"total_count": 0, "jobs": []}
+
+    monkeypatch.setattr(mod, "read_job_page", page)
+    monkeypatch.setattr(mod, "unchanged_dispatch", lambda *_: True)
+    changes, drafts = release_drafts(mod, (4, 5, 6), {"ready_batch": 4})
+    assert order == ["PR_4", 601, "PR_5", 602, "PR_6"]
+    assert changes == {
+        4: ["released"],
+        5: ["released", "stale queued run 601 (workflow_dispatch) has no jobs"],
+        6: ["released", "stale queued run 602 (workflow_dispatch) has no jobs"],
+    }
+    assert not drafts
+
+
+def test_budget_spent_on_jobs_reads_keeps_the_release_with_a_free_slot(tmp_path, monkeypatch):
+    """Planted: one slot is free and the budget ends at the jobs reads; the first draft releases."""
+    mod = load_train(tmp_path, monkeypatch)
+    runs = [stale_run(n) for n in (601, 602, 603)]
+    spent = iter([False, False])
+    monkeypatch.setattr(mod, "budget_spent", lambda _started: next(spent, True))
+    monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": runs})
+    monkeypatch.setattr(mod, "read_job_page", lambda *_: pytest.fail("jobs read past the budget"))
+    monkeypatch.setattr(mod, "graphql", lambda *_: None)
+    monkeypatch.setattr(mod, "call", lambda *_: None)
+    changes, drafts = release_drafts(mod, (5, 6), {"ready_batch": 4, "sweep_started": 0.0})
+    assert changes == {5: ["released"], 6: [mod.RELEASE_BUDGET_NOTE]}
+    assert drafts == {6}
+
+
+def test_budget_spent_between_two_jobs_reads_stops_the_second(tmp_path, monkeypatch):
+    """One release needs two dispatches; the budget ends after the first jobs read."""
+    mod = load_train(tmp_path, monkeypatch)
+    runs = [stale_run(n) for n in (601, 602)]
+    spent = iter([False, False])
+    seen = []
+
+    def page(_env, run_id, _deadline):
+        seen.append(run_id)
+        return {"total_count": 0, "jobs": []}
+
+    monkeypatch.setattr(mod, "budget_spent", lambda _started: next(spent, True))
+    monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": runs})
+    monkeypatch.setattr(mod, "read_job_page", page)
+    monkeypatch.setattr(mod, "unchanged_dispatch", lambda *_: True)
+    evidence = ["stale queued run 601 (workflow_dispatch) has no jobs"]
+    # The reserve check reads the real clock, so the sweep starts now, not at boot.
+    assert first_release(mod, time.monotonic()) == (1, mod.RELEASE_BUDGET_NOTE, evidence)
+    assert seen == [601]
+
+
+@pytest.mark.parametrize("fault", ["ready", "label", "runs"])
+def test_refusal_after_a_release_names_the_dispatch(tmp_path, fault):
+    """Planted: a refusal at or after the READY drops the section; it still names the evidence."""
+    held = [
+        pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        for n in range(1, 18)
+    ]
+    forge = Forge(repository(*held, rules=LINEAR))
+    forge.runs = [stale_run()]
+    queue = (200, json.dumps({"total_count": 1, "workflow_runs": [stale_run()]}).encode())
+    route, faults = {
+        "ready": ("Ready", [502]),
+        "label": (REMOVE_LABEL_ROUTE, [500]),
+        "runs": (RUNS_ROUTE, [queue, 500, 500, 500]),
+    }[fault]
+    forge.rest_faults[route] = faults
+    done, summary = train(tmp_path, forge, session_authors="lusoris", ready_batch="1")
+    assert done.returncode == 1
+    [refusal] = [line for line in summary.splitlines() if line.startswith("- fleet/app: ")]
+    assert "stale queued run 601 (workflow_dispatch) has no jobs" in refusal
+
+
+@pytest.mark.parametrize("event", ["workflow_dispatch", "push", "dynamic"])
+def test_rerun_after_the_listing_keeps_its_slot(tmp_path, event):
+    """Planted: a run is re-run after the queue was listed; its new attempt has no jobs yet."""
+    held = pull(1, "BLOCKED", headRefName="renovate/a", isDraft=True, labels=(SESSION,))
+    forge = Forge(repository(held, rules=LINEAR))
+    forge.runs = [stale_run(event=event)]
+    forge.run_attempts[601] = 2
+    done, summary = train(tmp_path, forge, session_authors="lusoris", ready_batch="1")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert (forge.jobs_calls, forge.run_reads, forge.writes) == ([601], [601], [])
+    assert "release waits: ready batch full (0 of 1, 1 runs queued)" in summary
+
+
+@pytest.mark.parametrize(
+    ("fresh", "counted"),
+    [
+        ({}, 0),
+        ({"run_attempt": 2}, 1),
+        ({"updated_at": YOUNG}, 1),
+        ({"status": "in_progress"}, 1),
+    ],
+    ids=["unchanged", "re-run", "touched", "started"],
+)
+def test_only_an_unchanged_dispatch_leaves_the_count(tmp_path, monkeypatch, fresh, counted):
+    """The fresh read must show a stale first attempt; a run that moved on counts unnamed."""
+    mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": [stale_run()]})
+    monkeypatch.setattr(mod, "read_job_page", lambda *_: {"total_count": 0, "jobs": []})
+    monkeypatch.setattr(mod, "call", lambda *_, **_kw: stale_run() | fresh)
+    count, wait, evidence = first_release(mod)
+    assert (count, bool(wait), len(evidence)) == (counted, bool(counted), 1 - counted)
+
+
+@pytest.mark.parametrize(
+    "answer",
+    [
+        None,
+        [],
+        {},
+        stale_run(602),
+        stale_run() | {"status": None},
+        stale_run() | {"run_attempt": None},
+        stale_run() | {"updated_at": "bad"},
+        stale_run() | {"created_at": None},
+        stale_run() | {"updated_at": NOW.replace(tzinfo=None).isoformat()},
+        stale_run() | {"id": 601.0},
+        stale_run() | {"event": None},
+        stale_run() | {"event": 5},
+        stale_run() | {"created_at": YOUNG},
+        stale_run() | {"run_attempt": 0},
+        stale_run() | {"run_attempt": -1},
+        stale_run() | {"event": ""},
+        stale_run() | {"status": ""},
+    ],
+    ids=[
+        "null",
+        "list",
+        "empty",
+        "other-run",
+        "no-status",
+        "no-attempt",
+        "bad-time",
+        "no-time",
+        "time-without-zone",
+        "float-id",
+        "no-event",
+        "number-event",
+        "created-after-update",
+        "attempt-zero",
+        "attempt-negative",
+        "empty-event",
+        "empty-status",
+    ],
+)
+def test_unusable_fresh_read_keeps_and_names_the_run(tmp_path, monkeypatch, answer):
+    """A fresh read that cannot show the run's state keeps the slot, and the note says so."""
+    mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": [stale_run()]})
+    monkeypatch.setattr(mod, "read_job_page", lambda *_: {"total_count": 0, "jobs": []})
+    monkeypatch.setattr(mod, "call", lambda *_, **_kw: answer)
+    count, wait, [note] = first_release(mod)
+    assert (count, bool(wait)) == (1, True)
+    assert note.startswith(
+        "stale queued run 601 (workflow_dispatch) still counts, not verified: run 601: "
+    )
+
+
+@pytest.mark.parametrize("event", ["workflow_dispatch", "push", "dynamic"])
+@pytest.mark.parametrize(
+    ("fields", "named"),
+    [
+        ({"created_at": YOUNG}, "queued run 601"),
+        ({"updated_at": "bad"}, "queued run 601"),
+        ({"created_at": None}, "queued run 601"),
+        ({"updated_at": NOW.replace(tzinfo=None).isoformat()}, "queued run 601"),
+        ({"run_attempt": None}, "queued run 601"),
+        ({"run_attempt": True}, "queued run 601"),
+        ({"run_attempt": 0}, "queued run 601"),
+        ({"id": "601|x"}, "a listed queued run"),
+        ({"id": 0}, "a listed queued run"),
+        ({"id": True}, "a listed queued run"),
+    ],
+)
+def test_unusable_list_entry_keeps_and_names_the_run(tmp_path, monkeypatch, fields, named, event):
+    """An entry the train cannot judge costs a slot without a jobs read, and is named once."""
+    mod = load_train(tmp_path, monkeypatch)
+    run = stale_run(event=event) | fields
+    monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": [run, run]})
+    monkeypatch.setattr(mod, "read_job_page", lambda *_: pytest.fail("jobs of an unusable run"))
+    count, wait, [note] = first_release(mod)
+    assert (count, bool(wait)) == (2, True)
+    assert note.startswith(f"{named} ({event}) still counts, not verified: its ")
+    assert "|" not in note
+
+
+@pytest.mark.parametrize("total", [None, "100", True, 99])
+def test_unusable_entry_on_a_full_page_without_a_total_is_named(tmp_path, monkeypatch, total):
+    """Planted: a full page without a usable total frees no slot, yet names the entry once."""
+    mod = load_train(tmp_path, monkeypatch)
+    runs = [stale_run(number) for number in range(1, 100)] + [stale_run() | {"id": "x"}]
+    answer = {"workflow_runs": runs, "total_count": total}
+    monkeypatch.setattr(mod, "read_runs", lambda *_: answer)
+    monkeypatch.setattr(mod, "read_job_page", lambda *_: pytest.fail("jobs of a full page"))
+    count, wait, [note] = first_release(mod)
+    assert (count, bool(wait)) == (100, True)
+    assert note.startswith("a listed queued run (workflow_dispatch) still counts, not verified: ")
+
+
+@pytest.mark.parametrize(
+    "run",
+    [
+        None,
+        stale_run() | {"created_at": YOUNG, "updated_at": YOUNG},
+        stale_run() | {"run_attempt": 2, "updated_at": "bad"},
+        stale_run() | {"event": "pull_request", "updated_at": "bad"},
+        stale_run() | {"event": ["push"], "updated_at": "bad"},
+        stale_run() | {"status": "in_progress", "updated_at": "bad"},
+    ],
+    ids=["no-object", "recent", "re-run", "other-event", "list-event", "started"],
+)
+def test_run_that_counts_by_rule_is_not_named(tmp_path, monkeypatch, run):
+    """A run that counts whatever its times say needs no note."""
+    mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": [run]})
+    count, wait, evidence = first_release(mod)
+    assert (count, bool(wait), evidence) == (1, True, [])
+
+
+@pytest.mark.parametrize("fault", [None, "refused"])
+def test_unusable_list_entry_reaches_the_summary(tmp_path, fault):
+    """The note is in the section, once, and in the refusal when the repository is refused later."""
+    held = [
+        pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        for n in (1, 2)
+    ]
+    forge = Forge(repository(*held, rules=LINEAR))
+    forge.runs = [stale_run(event="push") | {"created_at": YOUNG}]
+    if fault:
+        forge.rest_faults["Ready"] = [502]
+    batch = "2" if fault else "1"
+    done, summary = train(tmp_path, forge, session_authors="lusoris", ready_batch=batch)
+    assert done.returncode == (1 if fault else 0), done.stdout + done.stderr
+    name = "queued run 601 (push) still counts, not verified: its attempt or times"
+    assert summary.count(name) == 1
+    if fault:
+        [refusal] = [line for line in summary.splitlines() if line.startswith("- fleet/app: ")]
+        assert name in refusal
+
+
+def test_run_listed_twice_leaves_the_count_once(tmp_path, monkeypatch):
+    """Planted: a run listed twice is one stale run, too few to open a slot, so the draft waits."""
+    mod = load_train(tmp_path, monkeypatch)
+    runs = [stale_run(event="push"), stale_run(event="dynamic")]
+    monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": runs})
+    monkeypatch.setattr(mod, "read_job_page", lambda *_: {"total_count": 0, "jobs": []})
+    monkeypatch.setattr(mod, "unchanged_dispatch", lambda *_: True)
+    count, wait, _ = first_release(mod)
+    assert (count, bool(wait)) == (2, True)
+
+
+@pytest.mark.parametrize("event", ["push", "dynamic"])
+@pytest.mark.parametrize("route", ["jobs", "run"])
+def test_refused_read_of_a_stale_run_keeps_its_slot(tmp_path, event, route):
+    """Planted: the jobs or the run cannot be read; the draft waits and the summary says why."""
+    held = pull(1, "BLOCKED", headRefName="renovate/a", isDraft=True, labels=(SESSION,))
+    forge = Forge(repository(held, rules=LINEAR))
+    forge.runs = [stale_run(event=event)]
+    forge.rest_faults[JOBS_ROUTE if route == "jobs" else RUN_ROUTE] = [500] * 3
+    done, summary = train(tmp_path, forge, session_authors="lusoris", ready_batch="1")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert "release waits: ready batch full (0 of 1, 1 runs queued)" in summary
+    assert f"stale queued run 601 ({event}) still counts, not verified: GET " in summary
+
+
+def test_two_ghost_runs_no_longer_block_the_release(tmp_path):
+    """The measured case: a push and a dynamic run without jobs hold every draft for days."""
+    held = pull(1, "BLOCKED", headRefName="renovate/a", isDraft=True, labels=(SESSION,))
+    forge = Forge(repository(held, rules=LINEAR))
+    forge.runs = [stale_run(601, "push"), stale_run(602, "dynamic")]
+    done, summary = train(tmp_path, forge, session_authors="lusoris", ready_batch="1")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert sum(write[0] == "ready" for write in forge.writes) == 1
+    assert "stale queued run 601 (push) has no jobs" in summary
+    assert "stale queued run 602 (dynamic) has no jobs" in summary
+    assert [run["status"] for run in forge.runs] == ["queued", "queued"]
+
+
+@pytest.mark.parametrize("failure", ["HTTP 404", b"{", b"\xff"])
+def test_unread_dispatch_keeps_its_slot(tmp_path, monkeypatch, failure):
+    """A refused or undecodable run read keeps the slot, names the run and raises nothing."""
+    mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": [stale_run()]})
+    monkeypatch.setattr(mod, "read_job_page", lambda *_: {"total_count": 0, "jobs": []})
+
+    def fail(*_args, **_kwargs):
+        if isinstance(failure, bytes):
+            return json.loads(failure.decode())
+        raise mod.RefusedError(failure)
+
+    monkeypatch.setattr(mod, "call", fail)
+    count, wait, [note] = first_release(mod)
+    assert (count, bool(wait)) == (1, True)
+    assert note.startswith("stale queued run 601 (workflow_dispatch) still counts, not verified: ")
+
+
+@pytest.mark.parametrize("slow", ["jobs", "601"])
+def test_slow_dispatch_reads_leave_time_for_the_run_cancels(tmp_path, monkeypatch, slow):
+    """Planted: a dispatch read hangs until its deadline; the draft's run is still cancelled."""
+    mod = load_train(tmp_path, monkeypatch)
+    clock = {"now": 100.0}
+    calls = []
+    answer = fake_cancel_call(calls)
+
+    def forge_call(url, token, method="GET", *rest, deadline=None):
+        name = url.rsplit("/", 1)[-1].partition("?")[0]
+        clock["now"] += 1  # so the cancel calls need time of their own after the slow read
+        if name == slow:
+            clock["now"] = 9999.0 if deadline is None else deadline
+            raise mod.RefusedError("read deadline spent")
+        if name == "jobs":
+            return {"total_count": 0, "jobs": []}
+        if url.partition("?")[2].startswith("status=queued"):
+            return {"workflow_runs": [stale_run()]}
+        return answer(url, token, method, *rest)
+
+    monkeypatch.setattr(mod, "call", forge_call)
+    monkeypatch.setattr(mod, "time", types.SimpleNamespace(monotonic=lambda: clock["now"]))
+    held = pull(5, "BLOCKED", headRefName="b", isDraft=True, labels=(SESSION,))
+    held |= {"headRefOid": "a" * 40, "isCrossRepository": False}
+    conf = {**CANCEL_CONF, "sweep_started": 0.0, "ready_batch": 1, "dependency": ("b",)}
+    notes = {}
+    removals = [(held, SESSION, "released")]
+    mod.apply_dependency_holds(CANCEL_ENV, [(held, "")], [], removals, notes, conf)
+    assert ("POST", "cancel") in calls, notes
+    assert "not verified: read deadline spent" in notes[5]
+
+
+@pytest.mark.parametrize(("early", "reads"), [(0.5, [601]), (0.0, [])], ids=["before", "at"])
+def test_dispatch_reads_stop_where_the_cancel_reserve_starts(tmp_path, monkeypatch, early, reads):
+    """The last moment before the reserve still reads jobs; the reserve itself does not."""
+    mod = load_train(tmp_path, monkeypatch)
+    now = mod.SWEEP_SECONDS - mod.CANCEL_RESERVE_SECONDS - early
+    monkeypatch.setattr(mod, "time", types.SimpleNamespace(monotonic=lambda: now))
+    monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": [stale_run()]})
+    monkeypatch.setattr(mod, "unchanged_dispatch", lambda *_: True)
+    seen = []
+
+    def page(_env, run_id, _deadline):
+        seen.append(run_id)
+        return {"total_count": 0, "jobs": []}
+
+    monkeypatch.setattr(mod, "read_job_page", page)
+    _, wait, _ = first_release(mod, 0.0)
+    assert (seen, wait) == (reads, "" if reads else mod.RELEASE_RESERVE_NOTE)
+
+
+def test_partial_release_refusal_names_the_completed_ready(tmp_path, monkeypatch):
+    """A refused label deletion reports the READY that the release already completed."""
+    mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "read_runs", lambda *_: {"workflow_runs": []})
+    monkeypatch.setattr(mod, "graphql", lambda *_: None)
+
+    def refuse(*_args):
+        raise mod.RefusedError("HTTP 403")
+
+    monkeypatch.setattr(mod, "call", refuse)
+    with pytest.raises(mod.RefusedError, match="^PR 5 marked ready: HTTP 403$"):
+        release_drafts(mod, (5,), {})

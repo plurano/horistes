@@ -58,17 +58,19 @@
 #   Once no such security update is open, the train marks the held pull
 #   requests ready again and removes the label. A held pull request a person
 #   marks ready keeps the label and is not held again (decision record 0062).
-# - When `required_status` names a commit status context, a pull request whose
-#   head commit lacks that context or reports a state other than SUCCESS is
-#   held from landing, an armed pull request held by it is disarmed and a
-#   queued one is dequeued (decision record 0076). While the check is active,
-#   the train never arms auto-merge. An empty input turns the check off.
+# - `required_status` takes whitespace-separated `owner/repo=context` entries
+#   and at most one bare context as a fallback (decision record 0124).
+#   Where a context resolves, the train holds pull requests without SUCCESS
+#   on the head commit, disarms or dequeues held ones and skips arming
+#   auto-merge (decision record 0076). An empty input turns the check off.
 # - After that write, it closes the open issues that the pull requests it
 #   merged in the last 7 days name as closed (`Closes #N` and the forge's
 #   other closing forms): the forge leaves them open when the app merges, and
 #   that holds for auto-merges the forge carries out for the app too
 #   (decision record 0039). Same repository only; an issue reopened after the
 #   merge stays open.
+# - An armed pull request with a label in `hold_labels` or a managed security
+#   or session hold label is disarmed (decision record 0122).
 #
 # Left alone: drafts, superseded pull requests (label `superseded`, a body
 # that says "Superseded by #N", or another open pull request whose body says
@@ -76,8 +78,9 @@
 # other than the default branch, the labels in `hold_labels`, heads in
 # `person_branches` (release pull requests by default: a release is a
 # person's act), dependency updates younger than `min_age_days` (3 days,
-# the fleet's minimum age: age counts from the pull request's opening; a
-# rebase or a new version pushed onto an open update does not restart it;
+# the fleet's minimum age). For callers listed in release_age_repositories
+# age follows every changed artifact at the current head. Other callers use
+# the pull request opening time;
 # an unsigned aged bot update gets labels that ask its update bot to recreate
 # it once, decision record 0105),
 # a security label or "[SECURITY]" in the title, in any letter case, skips
@@ -113,7 +116,7 @@
 # signs a JWT of the app (openssl, the key through a pipe, never a file).
 # For every repository the job mints a token limited to that repository, with
 # contents, pull requests and workflows write, checks and actions read, commit
-# statuses read when required_status is set (read rights only when `switch` is off),
+# statuses read when a context resolves for that repository (read rights only when `switch` is off),
 # and revokes it when the repository is done.
 # Only when an issue is to be closed, a second token for that repository
 # carries issues write alone, for the comment and the close.
@@ -160,6 +163,14 @@ on:
         type: string
         required: false
         default: ""
+      release_age_repositories:
+        description: >-
+          Space-separated owner/name repositories whose dependency updates require
+          verified release timestamps. Currently supports crates.io version changes
+          confined to the root Cargo.lock. Missing or unsupported evidence holds the update.
+        type: string
+        required: false
+        default: ""
       min_age_days:
         description: Minimum age of a dependency update, whole days from 0 to 30.
         type: string
@@ -184,6 +195,13 @@ on:
         type: string
         required: false
         default: rebase
+      regenerate_workflows:
+        description: >-
+          Workflow files whose runs may supply the generated files, separated
+          by spaces. Empty accepts none.
+        type: string
+        required: false
+        default: .github/workflows/regenerate.yml .github/workflows/generated-files.yml
       onboarding_branches:
         description: >-
           Exact head names of the update bot onboarding pull requests, separated
@@ -230,11 +248,18 @@ on:
         type: string
         required: false
         default: "4"
+      ready_batch:
+        description: Maximum held drafts marked ready per repository per sweep, whole number from 1 to 100.
+        type: string
+        required: false
+        default: "1"
       required_status:
         description: >-
-          Commit status context the head commit must report as success before
-          the train updates or lands a pull request; while it is set the train
-          arms none. Empty turns the check off.
+          Whitespace-separated owner/repo=context entries and at most one bare
+          context as a fallback. Repository names are matched case-insensitively.
+          Context names cannot contain whitespace. Where a context resolves, the
+          head must report it as SUCCESS before the train updates or lands a pull
+          request, and the train skips arming auto-merge. Empty turns the check off.
         type: string
         required: false
         default: ""
@@ -301,6 +326,10 @@ jobs:
           STILL_STOPPED = "stopped at the draft step, a refresh started no run: a person pushes"
           REQUIRED_STATUS_NAME = re.compile(
               r"^[A-Za-z0-9](?:[A-Za-z0-9._/: -]{0,98}[A-Za-z0-9._/:-])?$"
+          )
+          REQUIRED_STATUS_REPOSITORY = re.compile(
+              r"(?=[A-Za-z0-9-]{1,39}/)[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*"
+              r"/[A-Za-z0-9._-]{1,100}"
           )
 
 
@@ -409,16 +438,23 @@ jobs:
               return fixes[0], hold, []
 
 
+          def needs_publication(pull, conf):
+              """Whether this dependency head requires release publication evidence."""
+              return (bool(conf.get("publication_hold")) and bool(conf["min_age"])
+                      and pull["headRefName"].startswith(conf["dependency"]) and not is_security(pull, conf))
+
+
           def too_young(pull, labels, conf, now):
               """Why a dependency update waits for its minimum age, or None.
 
-              Age counts from the pull request's opening; a rebase or a new version pushed
-              onto an open update does not restart it.
+              Opted-in repositories use the proposed artifacts. Other callers use the opening time.
               """
               if not pull["headRefName"].startswith(conf["dependency"]):
                   return None
               if is_security(pull, conf):
                   return None
+              if needs_publication(pull, conf):
+                  return conf["publication_hold"](pull, conf["min_age"], now)
               created = datetime.fromisoformat(pull["createdAt"])
               if now - created < conf["min_age"]:
                   return f"dependency update opened {created:%Y-%m-%d %H:%M}Z, younger than the minimum age"
@@ -501,6 +537,10 @@ jobs:
               held = sorted(labels & (conf["hold"] | {SECURITY_HOLD_LABEL, SESSION_HOLD_LABEL}))
               if pull["baseRefName"] != repo["defaultBranchRef"]["name"]:
                   return "not for the default branch"
+              if pull.get("isInMergeQueue") and needs_publication(pull, conf):
+                  publication = too_young(pull, labels, conf, now)
+                  if publication:
+                      return publication
               if pull["isDraft"]:
                   return "draft"
               if "superseded" in labels or pull["number"] in replaced:
@@ -559,7 +599,8 @@ jobs:
               arms = not conf.get("required_status") and not conf.get("review_bots")
               for pull in behind:
                   if pull["autoMergeRequest"] or repo["autoMergeAllowed"]:
-                      picked.append((pull, arms and not pull["autoMergeRequest"]))
+                      arm = arms and not pull["autoMergeRequest"] and not needs_publication(pull, conf)
+                      picked.append((pull, arm))
                   else:
                       notes[pull["number"]] = "behind: auto-merge off, not armed, not updated"
               return picked
@@ -800,13 +841,27 @@ jobs:
 
 
           def check_required_status(raw, error_cls=ValueError):
-              """Status context required on the head commit, or empty string when off."""
-              name = (raw or "").strip()
-              if not name:
-                  return ""
-              if not REQUIRED_STATUS_NAME.match(name):
-                  raise error_cls(f"required_status {raw!r} is not a status context name")
-              return name
+              """Return the bare fallback and overrides keyed by casefolded repository names."""
+              default = ""
+              overrides = {}
+              for token in (raw or "").split():
+                  repository, separator, context = token.partition("=")
+                  if not separator:
+                      context = repository
+                  if not REQUIRED_STATUS_NAME.fullmatch(context):
+                      raise error_cls(f"required_status {context!r} is not a status context name")
+                  if not separator:
+                      if default:
+                          raise error_cls("required_status accepts at most one bare context")
+                      default = context
+                      continue
+                  if not REQUIRED_STATUS_REPOSITORY.fullmatch(repository):
+                      raise error_cls(f"required_status repository {repository!r} is not owner/repo")
+                  key = repository.casefold()
+                  if key in overrides:
+                      raise error_cls(f"required_status duplicate repository {repository!r}")
+                  overrides[key] = context
+              return default, overrides
 
 
           QUERY = """
@@ -823,6 +878,7 @@ jobs:
                 pageInfo { hasNextPage endCursor }
                 nodes {
                   number id title body createdAt isDraft isCrossRepository baseRefName headRefName headRefOid
+                  baseRefOid
                   mergeStateStatus isInMergeQueue reviewDecision
                   author { login __typename }
                   autoMergeRequest { enabledAt commitHeadline mergeMethod }
@@ -902,6 +958,7 @@ jobs:
           persist-credentials: false
           sparse-checkout: |
             tools/merge_train.py
+            tools/cargo_release_age.py
             tools/review_state.py
             tools/release_workflows.py
             tools/release_labels.py
@@ -919,7 +976,7 @@ jobs:
       # it, and the token is revoked at once. A refusal in one repository is recorded
       # and the sweep goes on with the next.
       #
-      # Exit codes: 0 done, 1 a forge call failed or was refused, 3 a setting is invalid.
+      # Exit codes: 0 done, 1 a refusal or mostly unread with nothing landed, 3 a setting is invalid.
       - name: Land or update one pull request in every repository of the app
         id: sweep
         shell: bash
@@ -929,10 +986,12 @@ jobs:
           TRAIN_SWITCH: ${{ inputs.switch }}
           TRAIN_MERGE_METHOD: ${{ inputs.merge_method }}
           TRAIN_ACCEPT_STATES: ${{ inputs.accept_states }}
+          TRAIN_RELEASE_AGE_REPOSITORIES: ${{ inputs.release_age_repositories }}
           TRAIN_MIN_AGE_DAYS: ${{ inputs.min_age_days }}
           TRAIN_HOLD_LABELS: ${{ inputs.hold_labels }}
           TRAIN_DEPENDENCY_BRANCHES: ${{ inputs.dependency_branches }}
           TRAIN_REGENERATE_LABEL: ${{ inputs.regenerate_label }}
+          TRAIN_REGENERATE_WORKFLOWS: ${{ inputs.regenerate_workflows }}
           TRAIN_ONBOARDING_BRANCHES: ${{ inputs.onboarding_branches }}
           TRAIN_PERSON_BRANCHES: ${{ inputs.person_branches }}
           TRAIN_RELEASE_OFF: ${{ inputs.release_off }}
@@ -941,6 +1000,7 @@ jobs:
           TRAIN_REVIEW_BOTS: ${{ inputs.review_bots }}
           TRAIN_SESSION_AUTHORS: ${{ inputs.session_authors }}
           TRAIN_SESSION_HOLD_HOURS: ${{ inputs.session_hold_hours }}
+          TRAIN_READY_BATCH: ${{ inputs.ready_batch }}
           TRAIN_REQUIRED_STATUS: ${{ inputs.required_status }}
         run: python3 "$GITHUB_WORKSPACE/merge-train-source/tools/merge_train.py"
 

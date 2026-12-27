@@ -525,11 +525,13 @@ def test_workflow_job_timeout_steps_and_caller_template_contract() -> None:
     assert problems == [] and link_count >= 8
 
 
-def _run_isolated_judge(script: str, run_env: dict[str, str]) -> subprocess.CompletedProcess[str]:
-    cmd_judge = [sys.executable, "-I", "-B", script, "judge"]
-    # nosemgrep: dangerous-subprocess-use-audit expires 2027-03-13 category D: fixed judge argv
+def _run_isolated(
+    script: str, command: str, run_env: dict[str, str] | None = None
+) -> subprocess.CompletedProcess[str]:
+    """Run one command of the copied tool with a deadline, without modules of the checkout."""
+    argv = [sys.executable, "-I", "-B", script, command]
     return subprocess.run(
-        cmd_judge, capture_output=True, text=True, check=False, timeout=30, env=run_env
+        argv, capture_output=True, text=True, check=False, timeout=30, env=run_env
     )
 
 
@@ -574,7 +576,7 @@ def _assert_isolated_sweep(tmp_path: Path, script: str, sys_env: dict[str, str])
             f"{REPO}/.github/workflows/required-checks-caller.yml@refs/heads/main"
         ),
     }
-    done_sweep = _run_isolated_judge(script, sweep_env)
+    done_sweep = _run_isolated(script, "judge", sweep_env)
     assert done_sweep.returncode == 0, done_sweep.stdout + done_sweep.stderr
     assert len(_forge_post_records(sweep_tree)) == 2
 
@@ -590,9 +592,7 @@ def test_sparse_checkout_runs_isolated_self_test_and_judge(tmp_path: Path) -> No
         dest.write_text((ROOT / rel).read_text(encoding="utf-8"), encoding="utf-8")
 
     script = str(isolated / "tools/required_checks.py")
-    cmd_self = [sys.executable, "-I", "-B", script, "self-test"]
-    # nosemgrep: dangerous-subprocess-use-audit expires 2027-03-13 category D: fixed self-test argv
-    done_self = subprocess.run(cmd_self, capture_output=True, text=True, check=False, timeout=30)
+    done_self = _run_isolated(script, "self-test")
     assert done_self.returncode == 0, done_self.stdout + done_self.stderr
     assert all(line.startswith("ok ") for line in done_self.stdout.splitlines())
 
@@ -610,7 +610,7 @@ def test_sparse_checkout_runs_isolated_self_test_and_judge(tmp_path: Path) -> No
         "REQUIRED_JSON": '["Gate"]',
         "GITHUB_WORKFLOW_REF": f"{REPO}/.github/workflows/ci.yml@refs/heads/main",
     }
-    done_judge = _run_isolated_judge(script, run_env)
+    done_judge = _run_isolated(script, "judge", run_env)
     assert done_judge.returncode == 0, done_judge.stdout + done_judge.stderr
     assert "OK (success): Gate" in done_judge.stdout
     posts = _forge_post_records(fixture_tree)
@@ -628,8 +628,7 @@ def test_sparse_checkout_runs_isolated_self_test_and_judge(tmp_path: Path) -> No
         removed = isolated / missing_rel
         saved = removed.read_text(encoding="utf-8")
         removed.unlink()
-        # nosemgrep: dangerous-subprocess-use-audit expires 2027-03-13 category D: self-test argv
-        broken = subprocess.run(cmd_self, capture_output=True, text=True, check=False, timeout=30)
+        broken = _run_isolated(script, "self-test")
         removed.write_text(saved, encoding="utf-8")
         assert broken.returncode != 0
         assert f"No module named '{missing_mod}'" in broken.stderr
@@ -2328,7 +2327,6 @@ def stub_gh_502(monkeypatch: pytest.MonkeyPatch) -> None:
     """Stand-in for forge._gh_run that returns a canned 502 response for any request."""
 
     def fail_gh(args: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
-        # nosemgrep: dangerous-subprocess-use-audit expires 2027-03-13 category D: fixed argv
         return subprocess.CompletedProcess(
             args,
             1,
@@ -3216,17 +3214,13 @@ def test_review_config_uses_frozen_raw_inputs() -> None:
         raw.sha = SHA256
 
 
-def test_review_subprocess_audit_exceptions_cover_fixed_argv() -> None:
-    source = Path(__file__).read_text(encoding="utf-8").splitlines()
-    markers = ("subprocess." + "run(", "return subprocess." + "CompletedProcess(")
-    calls = [index for index, line in enumerate(source) if any(key in line for key in markers)]
-    assert len(calls) == 4
-    ignore_word = "no" + "semgrep"
-    for index in calls:
-        assert (
-            f"# {ignore_word}: dangerous-subprocess-use-audit expires 2027-03-13 category D:"
-            in source[index - 1]
-        )
+def test_this_file_starts_processes_in_one_bounded_place() -> None:
+    """One helper starts the copied tool, with a deadline, so no other call needs a review."""
+    lines = Path(__file__).read_text(encoding="utf-8").splitlines()
+    marker = "subprocess." + "run("
+    calls = [index for index, line in enumerate(lines) if marker in line]
+    assert len(calls) == 1
+    assert "timeout=30" in lines[calls[0] + 1]
 
 
 @pytest.mark.parametrize("elapsed", [10, 11])

@@ -1,0 +1,18 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+---
+name: Configure Docker Hub mirror
+description: Pull Docker Hub images through a pull-through mirror
+inputs:
+  mirror:
+    description: Registry mirror URL; empty uses the script's default mirror
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Configure Docker daemon mirror
+      shell: bash
+      env:
+        DOCKER_HUB_MIRROR: ${{ inputs.mirror }}
+      run: bash "$GITHUB_ACTION_PATH/docker-hub-mirror.sh"

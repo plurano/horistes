@@ -24,9 +24,9 @@ repository, status and conclusion.
 No workflow-level concurrency on purpose: queued release legs must not hold
 the train. The reusable workflow serializes each repository's legs across runs.
 
-Required check: none; never a pull request check (cordanaLLM/praetor#1212).
+Required check: none; never a pull request check (tekmora/praetor#1212).
 Fields: .Shared.Repository, .Shared.Commit, .Shared.Version and .RunnerTag
-are supplied by the template renderer (cordanaLLM/praetor#1211).
+are supplied by the template renderer (tekmora/praetor#1211).
 
 Licence header: the rendered caller starts with the consumer's own header,
 written from .Licence. Empty notes inside the fields keep this repository's

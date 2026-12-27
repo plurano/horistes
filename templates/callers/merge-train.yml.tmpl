@@ -32,7 +32,7 @@ templates/callers/merge-train-release.yml.tmpl reads the sweep artifact with
 actions: read and runs release-please in its own workflow run (record 0098).
 
 Required check: none. The job runs on a schedule and by hand, never on a pull
-request, and is no check of a pull request (cordanaLLM/praetor#1212 for the
+request, and is no check of a pull request (tekmora/praetor#1212 for the
 name the engine declares).
 
 Triggers: every 20 minutes, off the top of the hour; one run lands or updates
@@ -40,7 +40,7 @@ at most one pull request in each repository. Dispatch is the manual nudge.
 Concurrency keeps one run at a time and never cancels a run halfway.
 
 Fields: .Shared.Repository, .Shared.Commit and .Shared.Version are working
-names until the engine renders caller templates (cordanaLLM/praetor#1211);
+names until the engine renders caller templates (tekmora/praetor#1211);
 .RunnerTag is the engine's own.
 
 Licence header: the rendered caller starts with the consumer's own header,

@@ -1,0 +1,333 @@
+<!--
+SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+SPDX-License-Identifier: EUPL-1.2
+-->
+
+# Workflow behaviour and permissions
+
+[Horistes](../README.md) · [Workflows](../README.md#workflows) · [Actions](../README.md#actions) · [Updates](../README.md#updates)
+
+## Licence checks
+
+The licence job reads the contents and takes no secret; the caller grants
+`contents: read` and nothing else. On a draft pull request the job stops with
+an error instead of running. `root` must be a plain relative path (letters,
+digits, dot, underscore, hyphen, slash; no `..`); anything else stops the job
+before the tool runs. A run with another `root` than `.` checks that folder
+only: its check carries the folder in its name, so it never satisfies a
+required `REUSE lint`, and its summary says that files outside it were not
+checked ([ADR-0027](adr/0027-a-narrowed-licence-run-is-named-for-its-folder.md)).
+
+## Python dependency scans
+
+**OSV scans Python requirements only. Other lock formats in the repository
+are not scanned.** Issue 315 tracks support for additional formats.
+
+Render `templates/callers/osv-scan.yml.tmpl` and set `outside_hosts` to true.
+In `lockfiles`, list every tracked `*requirements*.txt` and every tracked
+`.txt` below a `requirements/` directory, including vendored files. The job
+names missing paths. Use `requirements.txt:custom.txt` for other requirements
+filenames. This override cannot repurpose a known lock filename.
+
+Use UTF-8 without a byte order mark, LF line endings and distinct exact
+public pins such as `demo[extra]==1.2`. Simple platform markers and continued
+hashes are accepted. A backslash after an inline comment fails, because pip
+joins the next line into the comment.
+Local versions, coding declarations on the first two lines, includes,
+options, URLs, paths and version ranges fail.
+
+The job verifies the PyPI archive and prepares a temporary database for
+the pinned names. It normalizes distribution names, adds equivalent
+[PEP 440 spellings](https://packaging.python.org/en/latest/specifications/version-specifiers/#normalization)
+and removes Git ranges where they can hide package ranges. The cache stays
+unchanged. Planted certifi scans of one synthetic advisory check detection
+and exception handling without reading the downloaded database. A package
+range with a `limit` event fails, because the pinned matcher ignores it.
+
+Before the real scan, each pin must match two test advisories in its own
+file, one by listed version and one by range. Both scans check the full
+inventory. This cannot prove upstream advisory completeness or the scanner’s
+version comparisons inside a range.
+
+For temporary exceptions, add one `[[IgnoredVulns]]` table per advisory in
+`osv-scanner.toml`. Supply an `id`, a `reason` such as `category B: awaiting fix`
+and an unquoted TOML date in `ignoreUntil`. This first inactive day must be
+after today and within the MEL category limit. An exception can cover an
+alias group. The job rejects `..` components in listed paths and rejects
+exceptions if the text after the category prefix lacks a letter from A to Z
+or contains a comma.
+See [ADR-0118](adr/0118-a-shared-osv-scan-reads-lock-files-offline-with-dated-exceptions.md).
+
+## Scorecard
+
+The scorecard job passes whatever it finds and takes no secret. The caller
+grants `contents: read`, `security-events: write` and `id-token: write`. Two
+of its hosts are asked with the repository's name, so a caller switches the
+job on by the repository's visibility and never with a plain `true`, and the
+caller is kept in a public repository only. A run that analyses nothing
+fails: with `outside_hosts` false, `<calling job> / Analysis` is a failed job
+with the reason in its text, because a skipped analysis would read as a pass
+([ADR-0026](adr/0026-a-call-that-analyses-nothing-fails.md)). A caller that passes `true` for
+either input in a repository that is not public gets a failed check,
+`<calling job> / Public repository`, with the reason in its text, and the
+analysis does not start
+([ADR-0015](adr/0015-refusal-outside-a-public-repository-is-a-failed-job.md)).
+The runner is no input: the Scorecard
+service takes a published result only from a job whose label is written out,
+and `make check-scorecard` holds the file to that and the service's other
+rules.
+
+## Draft releases
+
+The draft release workflow creates a draft release on a pushed tag from an
+artifact holding the release files. The caller grants `contents: write` and
+calls the workflow on tag push. `artifact` defaults to `release-files` and must
+be a plain name; anything with slashes, spaces, leading hyphens or shell
+metacharacters stops the job before files are fetched. When the tag contains a
+hyphen, the release is created with `--prerelease`
+([ADR-0052](adr/0052-the-draft-release-job-is-shared.md)):
+
+```yaml
+  draft:
+    name: Draft release
+    needs: [build, verify]
+    permissions:
+      contents: write
+    uses: plurano/horistes/.github/workflows/draft-release.yml@<commit> # main
+    with:
+      artifact: release-files
+```
+
+The comment is one ref and nothing else (`# main` or a release tag), so the
+update bot moves the pin. `pins.py check` in the shared workflow check refuses
+any other comment (ADR-0075). A pin behind main's head passes while its commit
+is on main's history (ADR-0075).
+
+## Merge train
+
+The merge train runs from one caller in the fleet's operations repository
+and sweeps every repository the merge-train app is installed on; the
+repositories it serves keep no caller and no secret. The app's key is the
+secret `MERGE_TRAIN_APP_KEY` of the environment `merge-train` there, which
+only the branch main may use. The key must be RSA with at least 2048 bits,
+and the train refuses a shorter one before any call. `check_app_key` in
+tools/merge_train.py enforces this and refuses a non-RSA key too, verified by
+the key tests in tests/test_merge_train.py. For each repository the
+job mints a token limited to that repository, with `contents: write`,
+`pull_requests: write`, `workflows: write`, `actions: write` where granted
+(else `actions: read`) and `checks: read`, and revokes
+it when the repository is done; only when an issue is to be closed, a
+second token for that repository carries `issues: write` alone.
+When a hold releases drafts, `ready_batch` (default 1, whole number 1–100)
+caps the `READY` writes in a repository per sweep to `ready_batch` minus the
+repository's queued workflow runs. A first-attempt run of a `workflow_dispatch`,
+`push` or `dynamic` event that is idle for more than six hours stops counting
+only when the jobs API confirms zero jobs and a fresh read of the run still
+shows a queued first attempt, idle for more than six hours. When one of these
+reads fails or gives no usable answer, or the run list shows an unusable ID,
+attempt or time, the run still counts and the sweep goes on. The train checks
+one run at a time, and only while a release has no free slot and the runs left
+to check could still open one. In the last five minutes of the sweep budget no
+such read starts, to leave time for the run cancels on held drafts. A read
+that started before is given up when a further part of its body, or of an error
+text, arrives after that point. The clock is checked only between parts. Each
+single wait for the forge can take up to 30 seconds, and reading one part can
+take several such waits. So a read can overrun by more than 30 seconds, and the
+time for the run cancels is not guaranteed. The summary names each run that
+left the count or could not be verified, also when the repository is refused
+later in the sweep. This accounting step never
+cancels a run. The separate cancellation rule still applies to not-started runs
+on held drafts
+([ADR-0106](adr/0106-the-train-cancels-queued-runs-on-a-held-draft.md),
+[ADR-0137](adr/0137-queued-runs-without-jobs-leave-the-release-count.md)).
+GITHUB_TOKEN gets `actions: write` only, to dispatch the release caller from the
+train job that already holds the app key. A run lands at most one pull request per
+repository: the oldest the forge reports CLEAN, through the merge call with
+the head commit it read, so a red or blocked pull request is refused by the
+forge itself and the app has no bypass. With none CLEAN and no armed one in
+flight, it arms auto-merge on the oldest BEHIND pull request whose checks are
+not red and merges the default branch into it; an armed pull request that is
+BEHIND is updated first. Without `required_status` it updates no pull request
+it has not armed. With it, the train arms none: it updates a BEHIND pull request
+whose status is SUCCESS without arming it, disarming an armed one first, and
+lands it itself once it is CLEAN (decision record 0076). Where the repository
+allows no auto-merge, the train leaves an unarmed BEHIND pull request as it is,
+even when its status is SUCCESS. It updates none where a ruleset on the default
+branch demands linear history (decision record 0044). A red pull request whose red
+runs failed only at the draft step gets a fresh event instead, a label added
+and removed (a re-run would replay the draft payload). It then closes the open
+issues that its recent merges name as closed, which the forge leaves open when
+the app merges. It leaves alone drafts, forks, other bases, the hold labels,
+release branches (`release-please--`, a release is a person's act), dependency
+updates younger than the minimum age and archived repositories. After the
+sweep, the train job starts the separate [release caller](../templates/callers/merge-train-release.yml.tmpl)
+by `workflow_dispatch` with its run id only for a nonempty release list; an empty list
+uploads and dispatches nothing. The plan checks that train run before starting
+release-please in its own workflow run with release creation and release pull request updates
+split into separate steps: a repository that writes its own release skips
+release creation and has its labels moved once the tag is on the merge commit,
+while a pre-existing release is verified
+([ADR-0031](adr/0031-the-merge-train-app-runs-release-please.md),
+[ADR-0040](adr/0040-the-merge-train-leaves-a-release-to-its-writer.md)).
+Its `runner` input can select a separate runner set. Queued release legs cannot hold
+the train; each repository releases one leg at a time across runs
+([ADR-0098](adr/0098-the-release-fan-out-runs-in-its-own-workflow-run.md)).
+Add both callers when migrating; remove `release_runner` and `release_max_parallel`
+from the train call and configure the release call instead. The release caller
+uses `workflow_dispatch` with a required string `train_run_id` input and grants
+`actions: read` to read the train run and artifact; a person with write access may
+dispatch it by hand with a train run id, and its release legs use the app token
+limited to each repository.
+Set `release_age_repositories` to a space-separated list of repositories to
+measure dependency age from the proposed releases. The train reads the root
+`Cargo.lock` at the merge base and proposed head and verifies the name, version,
+checksum and publication time of each changed crate against crates.io. A mixed
+or unsupported change, yanked crate, unavailable record or fresh release holds
+the update. The train checks the exact head again after it changes. Other
+repositories keep their current age policy.
+
+### Release exclusions
+
+The `release_off` input accepts at most 50 space-separated `owner/name` entries.
+Opt-outs follow repository transfers and renames through forge metadata; the
+summary names each opted-out repository by its current full name. Once another
+repository takes a moved repository's former name, the forge drops the redirect
+and an entry under that name matches the new repository, so callers rename the
+entry to the current full name before the former name is reused. A 404 for an
+entry is not a resolution failure: the entry matches nothing, release runs
+continue and no warning is written. If resolution fails for any other reason,
+including a spent sweep budget before a lookup, that installation receives no
+release runs for this sweep and the summary warns with the entry and reason
+([ADR-0100](adr/0100-release-off-follows-a-moved-repository.md)).
+A push trigger counts only when its branch and tag filters admit the default
+branch ([ADR-0088](adr/0088-a-push-trigger-counts-only-for-the-default-branch.md)).
+The app is one public app installed on every account
+of the fleet; its rights are in `apps/merge-train.json`, and a test holds them
+equal to what the train asks the forge for.
+
+### Review bots and dependency updates
+
+When `review_bots` lists comma-separated reviewer logins, an eligible pull request
+needs a completed review on its current head from at least one listed reviewer.
+Logins are case-insensitive and may end in `[bot]`. Head evidence may be a completed
+formal review naming the full head commit, a summary carrying a reviewed range
+ending at that full head, or a completed pause summary from a listed reviewer
+carrying only pause notices whose block names the full head commit as last
+reviewed. Empty is the default and turns off only the zero-review hold; the sweep
+summary names that state. Repositories without a review bot can keep it empty.
+Incomplete-review notices and unanswered findings still hold independently
+([ADR-0092](adr/0092-the-train-requires-a-completed-review-on-the-head.md)).
+
+The dependency review exemption requires a bot PR author and a complete read of
+every commit author as a bot, up to 50 commits. A person commit or an unreadable
+author history applies the full review rules. A paused review holds across later
+pushes until the same reviewer covers the head with a completed formal review of
+the head, a reviewed range ending at the head, or a later pause summary naming
+the full head as last reviewed commit
+([ADR-0093](adr/0093-a-person-commit-ends-the-dependency-exemption.md)).
+
+Review settling holds a pull request while a `COMMENTED` or `CHANGES_REQUESTED`
+head review that is not a response is at or after the last push or response
+([ADR-0067](adr/0067-the-train-settles-reviews-before-landing.md)).
+On a person's pull request, reviews by the author are responses and reviews by
+anyone else can hold. On an app pull request, only a person's approval, or a
+person's `COMMENTED` review with an empty body whose comments are all fetched
+thread replies, is a response; any other review can hold
+([ADR-0081](adr/0081-a-person-review-answers-an-app-pull-request.md)).
+Every such review counts, including a bot follow-up that only replies inside a
+thread the author already resolved and raises nothing new. The train query
+reads no thread state, and the forge's GraphQL API gives no time at which a
+thread was resolved, so the train cannot tell such a follow-up from a new
+finding. The sweep summary then shows `review settle: review at <time> on head,
+last response at <time>`. To clear it, on a person's pull request the author
+posts one closing reply in that thread on the same head, with no new claim,
+question or mention, so the bot has nothing to answer; on an app pull request a
+person posts that reply with the same constraints, and it must arrive as a
+`COMMENTED` review with an empty body whose comments are all thread replies the
+train query fetched in full (`_thread_replies_only` in `tools/review_state.py`).
+The reply moves the last response past the follow-up; a
+further bot review on the head holds again.
+`test_planted_review_settle_holds_unaddressed_review` and
+`test_planted_review_settle_allows_after_reply` in `tests/test_merge_train.py`
+cover both sides.
+
+Review settling and the dependency exemption live in `tools/review_state.py`;
+the generated rules import them to keep the workflow step below its script cap.
+Every workflow run step has a conservative 4000-field guard
+([ADR-0094](adr/0094-the-review-settle-rule-leaves-the-rules-step.md)).
+
+The train hand-off and release-plan validation live in `tools/release_plan.py`
+([ADR-0098](adr/0098-the-release-fan-out-runs-in-its-own-workflow-run.md)).
+Release settings and label handling live in `tools/release_labels.py`, checked
+out from the workflow's own commit to keep the release step below the same cap
+([ADR-0096](adr/0096-the-release-labels-module-leaves-the-release-step.md)).
+
+### Session activity
+
+When `session_authors` lists comma-separated logins, non-security dependency
+updates become drafts labelled `merge-train: session hold` while a matching
+session pull request is ready to land, BEHIND, or BLOCKED while a workflow run
+on its head is pending. A session that still needs a review, or is superseded
+the way the train's verdict reads it, does not wait; neither does one in an
+accepted merge state whose configured `required_status` is missing or failing,
+while a BEHIND or pending session still waits. The train does not read thread
+state, so a session blocked by an unresolved conversation still waits while a
+run is pending, within the bound below. The hold is off by default. It releases when
+no session waits or the update's first hold reaches `session_hold_hours`
+(default 4, whole hours 1–48); an update that reaches the bound is never
+session-held again. A managed hold label keeps an update from landing even when
+a person marks it ready, and the next run drafts it again. Full query pages
+fail closed: 30 check suites count as pending, more than 100 open pull requests
+keep the hold within the bound, and 20 label events without the session event
+release the update. The train job runs one at a time per app client. Security
+updates keep landing, and a draft stays a draft until both managed holds are
+gone
+([ADR-0079](adr/0079-dependency-updates-wait-while-a-session-pull-request-lands.md)).
+To turn the hold off, clear `session_authors` and keep the train enabled until
+a run has removed every `merge-train: session hold` label; a train without the
+hold, such as an older pin, does not release those drafts.
+
+### Forge failures
+
+The train outlasts short forge faults (decision record 0080). A read (GET, and
+every GraphQL read) is tried up to three times when the forge answers 502, 503
+or 504, drops the connection or cuts the body short; a write runs once and a
+500 stays a refusal. The read of open pull requests first asks for smaller
+pages, then makes its three attempts at the smallest size. If retries run out
+before the forge has answered any page of an account's repository list or of a
+repository's open pull requests, the train marks that entry **not read** and
+warns. An outage after the first answer stays a refusal, also when the train
+reads the first page again to settle a merge state. The sweep exits 0 unless
+there is a refusal or the train lands nothing and more than half of the
+attempted entries go unread.
+Failure to list installations or look up the app's identity remains a refusal because
+every account depends on those reads. A read failure that stops pull processing
+or issue closure also counts as a refusal because a merge may already have
+landed. Any refusal makes the sweep exit 1
+([ADR-0126](adr/0126-an-unread-repository-leaves-the-sweep-green.md)).
+A failed token revocation is a warning, since the token
+expires within the hour. A merge or enqueue refused as not mergeable after
+another merge moved the pull request is a note, and the next run serves its
+new state. A failed
+release pull request step gets one second attempt after 30 seconds.
+
+### Required commit status
+
+When `required_status` names a commit status context, the train requires that
+context in state SUCCESS before it lands a pull request. Only then does the
+query select `status { context(name: $status) { state } }` and the token carry
+Commit statuses read; unset, both stay as before. While it is set the train
+arms no pull request for auto-merge, disarms an armed one the status holds and
+takes a held one out of the merge queue. A held dependency pull request still
+gets its generated files. Opting in needs `statuses: read` in
+`apps/merge-train.json` accepted by each installation, and a hard gate also
+needs the context required, with the writer's app as its expected source, by a
+ruleset or branch protection, and the writer reporting the context only as a
+commit status on the head commit and, with a merge queue, on each merge-group
+commit: the train's merge guards only the head commit, so
+neither a status that changes after the train reads it nor auto-merge armed by
+hand waits for the train. With a merge queue the forge judges the merge-group
+commit, so a head status that changes after that commit passes may not stop
+the landing, and the queue holds each pull request on its own only with its
+"Only merge non-failing pull requests" setting on
+([ADR-0076](adr/0076-train-holds-on-a-required-status.md)).
