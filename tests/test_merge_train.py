@@ -22604,8 +22604,10 @@ def rest_held(node, **changed):
 def two_held_forge():
     """Two held updates, the first with two queued runs, and a session between them."""
     one, two = (
-        pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
-        | {"headRefOid": str(n) * 40}
+        train_held(
+            pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+            | {"headRefOid": str(n) * 40}
+        )
         for n in (1, 3)
     )
     forge = Forge(repository(one, session_pair()[1], two, rules=LINEAR))
