@@ -48,6 +48,7 @@ COMMIT_PLACEHOLDER = "<full commit id>"
 CONTEXT_STEP = "write context.toml"
 FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
 LICENCE_TEMPLATE = "templates/callers/licence.yml.tmpl"
+PROJECT_REPO = "plurano/horistes"
 
 BADGE_GROUPS: dict[int, str] = {
     1: "release/version",
@@ -382,8 +383,8 @@ def _one_workflow_badge_problems(image_url: str, link_url: str, root: Path) -> l
     img_repo, img_file = status_match.group(1), status_match.group(2)
     lnk_repo, lnk_file = link_match.group(1), link_match.group(2)
     problems: list[str] = []
-    if img_repo != "plurano/horistes" or lnk_repo != "plurano/horistes":
-        problems.append(f"workflow badge names `{img_repo}` / `{lnk_repo}`, not plurano/horistes")
+    if img_repo != PROJECT_REPO or lnk_repo != PROJECT_REPO:
+        problems.append(f"workflow badge names `{img_repo}` / `{lnk_repo}`, not {PROJECT_REPO}")
     if img_file != lnk_file:
         problems.append(f"workflow badge image `{img_file}` differs from link `{lnk_file}`")
     wf_path = root / ".github" / "workflows" / img_file
@@ -526,7 +527,7 @@ def _logical_shell_commands(
             else:
                 heredoc_lines.append(raw)
             continue
-        stripped = raw.strip()
+        stripped = raw.strip(" \t")
         if not carry and (not stripped or stripped.startswith("#")):
             continue
         heredoc = HEREDOC_OPEN.match(stripped) if not carry else None
@@ -541,14 +542,14 @@ def _logical_shell_commands(
         if raw.endswith("\\"):
             carry += raw[:-1]
         else:
-            full = re.sub(r"\s+", " ", (carry + raw).strip())
+            full = re.sub(r"[ \t]+", " ", (carry + raw).strip(" \t"))
             commands.append(full)
             carry = ""
     if heredoc_end:
         problems.append("unterminated context.toml heredoc")
     if carry:
         problems.append("unfinished shell continuation")
-        commands.append(re.sub(r"\s+", " ", carry))
+        commands.append(carry)
     return commands, heredoc_lines
 
 
@@ -578,6 +579,15 @@ def _context_problems(heredoc_lines: list[str], adoption_section: str) -> list[s
         return [f"context.toml example is not valid TOML: {err}"]
     if _toml_key_paths(readme_ctx) != _toml_key_paths(adoption_ctx):
         return ["README context.toml fields differ from docs/adoption.md Caller templates"]
+    for source, ctx in (("README", readme_ctx), ("docs/adoption.md", adoption_ctx)):
+        shared = ctx.get("Shared")
+        if not isinstance(shared, dict) or shared.get("Repository") != PROJECT_REPO:
+            return [f"{source} must set Shared.Repository to `{PROJECT_REPO}`"]
+    return _licence_caller_problems(readme_ctx)
+
+
+def _licence_caller_problems(readme_ctx: dict) -> list[str]:
+    """Apply the documented commit edit and verify the rendered licence job's exact target."""
     shared = readme_ctx["Shared"]
     if shared["Commit"] == COMMIT_PLACEHOLDER:
         shared["Commit"] = render.SAMPLE["Shared"]["Commit"]
@@ -585,10 +595,15 @@ def _context_problems(heredoc_lines: list[str], adoption_section: str) -> list[s
         return ["README context.toml does not hold a full commit after the documented edit"]
     template = (ROOT / LICENCE_TEMPLATE).read_text(encoding="utf-8")
     try:
-        render.render(template, readme_ctx, LICENCE_TEMPLATE)
+        rendered = render.render(template, readme_ctx, LICENCE_TEMPLATE)
+        caller = ciwf.loads(rendered, LICENCE_TEMPLATE)
     except ciwf.ReadError as err:
         return [f"README context.toml does not render the caller: {err}"]
-    return []
+    expected = f"{PROJECT_REPO}/.github/workflows/licence.yml@{shared['Commit']}"
+    match caller:
+        case {"jobs": {"licence": {"uses": uses}}} if uses == expected:
+            return []
+    return [f"README licence job must call `{expected}`"]
 
 
 def _same_file(path: str, expected: str) -> bool:
@@ -636,34 +651,37 @@ def _command_problems(steps: list[str]) -> list[str]:
     return _render_command_problems(commands[1])
 
 
-def _shell_steps(section: str, problems: list[str]) -> tuple[list[str], list[str], int | None]:
-    """Collect shell steps and context in source order, recording the first render fence."""
+def _shell_steps(section: str, problems: list[str]) -> tuple[list[str], list[str], slice]:
+    """Collect commands, context and the lines between the write and render fences."""
     steps: list[str] = []
     heredoc_body: list[str] = []
+    after_write = 0
     render_at = None
     for start, lang, lines in _indexed_fences(section):
         if lang not in ("sh", "bash", "shell"):
             continue
         commands, body = _logical_shell_commands(lines, problems)
+        if CONTEXT_STEP in commands:
+            after_write = start + len(lines) + 2
         if render_at is None and any(cmd not in (CONTEXT_STEP, "make tools") for cmd in commands):
             render_at = start
         steps.extend(commands)
         heredoc_body.extend(body)
-    return steps, heredoc_body, render_at
+    return steps, heredoc_body, slice(after_write, render_at)
 
 
-def _prerequisite_problems(section: str, render_at: int | None) -> list[str]:
-    """Context edits precede rendering. Actionlint setup can follow it."""
-    prefix = "\n".join(gfm_lines(section)[:render_at])
-    before_render = " ".join(links.unfenced_lines(prefix))
+def _prerequisite_problems(section: str, edit_lines: slice) -> list[str]:
+    """Context edits belong between creation and rendering. Actionlint setup can follow."""
+    between = "\n".join(gfm_lines(section)[edit_lines])
+    guidance = " ".join(links.unfenced_lines(between))
     prose = " ".join(links.unfenced_lines(section))
     problems: list[str] = []
-    if "Before rendering, edit `context.toml`" not in before_render:
-        problems.append("README must tell consumers to edit `context.toml` before rendering")
-    if COMMIT_GUIDANCE.removesuffix(".") not in before_render:
-        problems.append("README must explain commit placeholder replacement before rendering")
-    if "Set `DefaultBranch` to your default branch" not in before_render:
-        problems.append("README must explain how to set `DefaultBranch` before rendering")
+    if "Before rendering, edit `context.toml`" not in guidance:
+        problems.append("README must explain the `context.toml` edit between creation and render")
+    if COMMIT_GUIDANCE.removesuffix(".") not in guidance:
+        problems.append("README must explain commit replacement between creation and render")
+    if "Set `DefaultBranch` to your default branch" not in guidance:
+        problems.append("README must explain `DefaultBranch` between creation and render")
     if not all(
         term in prose
         for term in (
@@ -687,9 +705,9 @@ def start_command_problems(readme_text: str, adoption_text: str) -> list[str]:
     if adoption_sec is None:
         return ["docs/adoption.md lacks `## Caller templates`"]
     problems: list[str] = []
-    readme_steps, heredoc_body, render_at = _shell_steps(readme_sec, problems)
+    readme_steps, heredoc_body, edit_lines = _shell_steps(readme_sec, problems)
     adoption_cmds, _, _ = _shell_steps(adoption_sec, problems)
-    problems.extend(_prerequisite_problems(readme_sec, render_at))
+    problems.extend(_prerequisite_problems(readme_sec, edit_lines))
     problems.extend(_command_problems(readme_steps))
     problems.extend(_context_problems(heredoc_body, adoption_sec))
     readme_cmds = [step for step in readme_steps if step != CONTEXT_STEP]
@@ -989,12 +1007,60 @@ def test_workflow_prerequisites_must_be_explained(guidance: str, expected: str) 
     assert any(expected in issue for issue in problems), problems
 
 
+@pytest.mark.parametrize(
+    "guidance",
+    [
+        "Before rendering, edit `context.toml`.",
+        COMMIT_GUIDANCE,
+        "Set `DefaultBranch` to your default branch so pushes trigger the check.",
+    ],
+)
+def test_edit_guidance_must_follow_context_creation(guidance: str) -> None:
+    """Instructions before the write would have the reader edit a nonexistent file."""
+    assert GOOD_README.count(guidance) == 1
+    edited = GOOD_README.replace(guidance, "").replace("```sh", f"{guidance}\n\n```sh", 1)
+    issues = start_command_problems(edited, GOOD_ADOPTION)
+    assert any("between creation and render" in issue for issue in issues), issues
+
+
 def test_commit_guidance_must_precede_render() -> None:
     """Moving just the commit instruction below the render fence is too late."""
     end = f"{RENDER_COMMAND}\n```"
     edited = GOOD_README.replace(COMMIT_GUIDANCE, "").replace(end, f"{end}\n\n{COMMIT_GUIDANCE}")
     assert edited.index(RENDER_COMMAND) < edited.index(COMMIT_GUIDANCE)
     assert any("commit" in issue for issue in start_command_problems(edited, GOOD_ADOPTION))
+
+
+@pytest.mark.parametrize(
+    ("change_readme", "change_guide"), [(True, False), (False, True), (True, True)]
+)
+def test_examples_must_call_the_project_repository(change_readme: bool, change_guide: bool) -> None:
+    """Matching examples can still send the licence job to a different project."""
+    original = 'Repository = "plurano/horistes"'
+    other = 'Repository = "plurano/horistes-fork"'
+    assert GOOD_README.count(original) == GOOD_ADOPTION.count(original) == 1
+    readme = GOOD_README.replace(original, other) if change_readme else GOOD_README
+    guide = GOOD_ADOPTION.replace(original, other) if change_guide else GOOD_ADOPTION
+    issues = start_command_problems(readme, guide)
+    assert any("plurano/horistes" in issue for issue in issues), issues
+
+
+def test_rendered_licence_job_must_call_the_project(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A correct context cannot compensate for a template calling the wrong repository."""
+    commit = render.SAMPLE["Shared"]["Commit"]
+    wrong = f"plurano/horistes-fork/.github/workflows/licence.yml@{commit}"
+    monkeypatch.setattr(render, "render", lambda *_: f"jobs:\n  licence:\n    uses: {wrong}\n")
+    issues = start_command_problems(GOOD_README, GOOD_ADOPTION)
+    assert any("plurano/horistes" in issue for issue in issues), issues
+
+
+@pytest.mark.parametrize("command", ["make\u00a0tools", "\u00a0make tools", "make tools\u00a0"])
+def test_make_tools_rejects_non_shell_whitespace(command: str) -> None:
+    """A non-breaking space stays part of the command name or argument."""
+    readme = GOOD_README.replace("make tools", command)
+    guide = GOOD_ADOPTION.replace("make tools", command)
+    issues = start_command_problems(readme, guide)
+    assert any("make tools" in issue for issue in issues), issues
 
 
 @pytest.mark.parametrize(
