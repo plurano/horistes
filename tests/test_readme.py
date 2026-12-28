@@ -12,6 +12,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 import ciwf
+import links
 import pytest
 import render
 from conftest import ROOT
@@ -40,6 +41,7 @@ NODE_LABEL = re.compile(
     r"(?::::([A-Za-z_][A-Za-z0-9_]*))?"
 )
 NODE_SHAPE_OPEN = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*[\[\(\{]")
+NODE_EDGE = re.compile(r'-->|-\.(?:\s+"[^"]+"\s+\.)?->')
 HEREDOC_OPEN = re.compile(r"^cat\s*>\s*context\.toml\s*<<('?)([A-Za-z0-9_]+)\1$")
 HEAD_EXPRESSION = "$(git rev-parse HEAD)"
 CONTEXT_STEP = "write context.toml"
@@ -115,16 +117,20 @@ flowchart TD
   {REQUIRED_CLASSDEFS[2]}
 
   repo["Your repository<br/>push or pull request"]:::input
-  caller["Caller at a pinned commit<br/>full commit SHA"]:::step
+  caller["Caller at a pinned commit<br/>thin workflow in .github/workflows"]:::step
   shared["Horistes workflow<br/>reusable job"]:::decide
   check["Check on the pull request<br/>reported status"]:::step
   renovate["Renovate<br/>proposes the next pin"]:::decide
 
   repo --> caller --> shared --> check
-  renovate -.-> caller
+  renovate -. "pull request" .-> caller
 ```
 
 ## Use a workflow
+
+Set `DefaultBranch` to your default branch so pushes trigger the check. Fill in `[Licence]`.
+For the shared workflow check, add `ubuntu-26.04` to `self-hosted-runner.labels`
+in `.github/actionlint.yaml`.
 
 ```sh
 cat > context.toml <<EOF
@@ -391,17 +397,18 @@ def badge_workflow_problems(readme_text: str, root: Path) -> list[str]:
 
 
 def _diagram_node_problems(body_lines: list[str]) -> list[str]:
-    """Verify node line widths <= 35 chars and class annotations on every node."""
+    """Require a labelled, classified declaration for every endpoint and check label widths."""
     problems: list[str] = []
-    nodes_found = 0
+    declared: set[str] = set()
+    referenced: set[str] = set()
     for line in body_lines[:MAX_LINES]:
         consumed = line
         for match in NODE_LABEL.finditer(line):
-            nodes_found += 1
             node_id = match.group(1)
+            declared.add(node_id)
             label = next(part for part in match.group(2, 3, 4, 5, 6, 7) if part is not None)
             role = match.group(8)
-            consumed = consumed.replace(match.group(0), " ", 1)
+            consumed = consumed.replace(match.group(0), node_id, 1)
             if role not in ("input", "step", "decide"):
                 problems.append(f"diagram node `{node_id}` lacks a standard `:::role` class")
             for part in label.split("<br/>")[:16]:
@@ -411,7 +418,12 @@ def _diagram_node_problems(body_lines: list[str]) -> list[str]:
         leftover = NODE_SHAPE_OPEN.search(consumed)
         if leftover:
             problems.append(f"diagram node `{leftover.group(1)}` uses an unsupported shape")
-    if nodes_found == 0:
+        endpoints = NODE_EDGE.split(consumed)
+        if len(endpoints) > 1:
+            referenced.update(endpoint.strip() for endpoint in endpoints)
+    for node_id in sorted(referenced - declared):
+        problems.append(f"diagram edge references undeclared node `{node_id}`")
+    if not declared:
         problems.append("diagram declares no labelled nodes")
     return problems
 
@@ -505,9 +517,9 @@ def _logical_shell_commands(
         if stripped.endswith("\\") and not raw.endswith("\\"):
             problems.append("shell continuation backslash followed by trailing whitespace")
         if raw.endswith("\\"):
-            carry = f"{carry} {stripped[:-1].strip()}".strip()
+            carry += raw[:-1]
         else:
-            full = re.sub(r"\s+", " ", f"{carry} {stripped}".strip())
+            full = re.sub(r"\s+", " ", (carry + raw).strip())
             commands.append(full)
             carry = ""
     if heredoc_end:
@@ -555,20 +567,36 @@ def _context_problems(heredoc_lines: list[str], adoption_section: str) -> list[s
 
 
 def _order_problems(steps: list[str]) -> list[str]:
-    """Verify that context.toml is written before the first command that reads it."""
-    readers = []
+    """Require one context write and allow only tool installation before it."""
+    if steps.count(CONTEXT_STEP) != 1:
+        return ["README must write `context.toml` exactly once"]
+    write = steps.index(CONTEXT_STEP)
     for at, step in enumerate(steps[:MAX_LINES]):
         try:
             tokens = shlex.split(step, comments=True)
         except ValueError:
             return ["invalid quoting in start command"]
-        if "--context=context.toml" in tokens or any(
-            tokens[i : i + 2] == ["--context", "context.toml"] for i in range(len(tokens))
-        ):
-            readers.append(at)
-    if CONTEXT_STEP in steps and readers and steps.index(CONTEXT_STEP) > readers[0]:
-        return ["README reads `context.toml` before it writes it"]
+        if at < write and tokens != ["make", "tools"]:
+            return ["README reads `context.toml` before it writes it"]
     return []
+
+
+def _prerequisite_problems(section: str) -> list[str]:
+    """Check the consumer instructions independently of the sample TOML."""
+    prose = " ".join(links.unfenced_lines(section))
+    problems: list[str] = []
+    if "Set `DefaultBranch` to your default branch" not in prose:
+        problems.append("README must explain how to set `DefaultBranch`")
+    if not all(
+        term in prose
+        for term in (
+            "shared workflow check",
+            "add `ubuntu-26.04` to `self-hosted-runner.labels`",
+            "`.github/actionlint.yaml`",
+        )
+    ):
+        problems.append("README must explain the actionlint runner declaration")
+    return problems
 
 
 def start_command_problems(readme_text: str, adoption_text: str) -> list[str]:
@@ -579,19 +607,20 @@ def start_command_problems(readme_text: str, adoption_text: str) -> list[str]:
         return ["README lacks `## Use a workflow`"]
     if adoption_sec is None:
         return ["docs/adoption.md lacks `## Caller templates`"]
-    problems: list[str] = []
+    problems = _prerequisite_problems(readme_sec)
     readme_steps: list[str] = []
     heredoc_body: list[str] = []
-    for _, lines in fenced_blocks(readme_sec, "sh")[:16]:
+    for _, lines in fenced_blocks(readme_sec, "sh")[:MAX_LINES]:
         cmds, body = _logical_shell_commands(lines, problems)
         readme_steps.extend(cmds)
         heredoc_body.extend(body)
     adoption_cmds: list[str] = []
-    for _, lines in fenced_blocks(adoption_sec, "sh")[:16]:
+    for _, lines in fenced_blocks(adoption_sec, "sh")[:MAX_LINES]:
         cmds, _ = _logical_shell_commands(lines, problems)
         adoption_cmds.extend(cmds)
+    if order_problems := _order_problems(readme_steps):
+        return [*problems, *order_problems]
     problems.extend(_context_problems(heredoc_body, adoption_sec))
-    problems.extend(_order_problems(readme_steps))
     readme_cmds = [step for step in readme_steps if step != CONTEXT_STEP]
     if not readme_cmds or not adoption_cmds:
         return [*problems, "README or docs/adoption.md holds no start shell commands"]
@@ -789,6 +818,16 @@ def test_planted_diagram_violations_refused(
     assert any(expected in item for item in problems), problems
 
 
+@pytest.mark.parametrize("node", ["repo", "caller", "shared", "check", "renovate"])
+def test_edge_requires_a_declared_node(node: str) -> None:
+    """Keep the edges but remove a source, intermediate or destination declaration."""
+    declaration = next(
+        line for line in gfm_lines(GOOD_README) if line.strip().startswith(f"{node}[")
+    )
+    problems = diagram_problems(GOOD_README.replace(declaration, "", 1))
+    assert any(f"`{node}`" in issue and "undeclared" in issue for issue in problems), problems
+
+
 @pytest.mark.parametrize(
     ("before", "after", "expected"),
     [
@@ -827,6 +866,29 @@ def test_a_custom_branch_name_in_the_start_passes(branch: str) -> None:
     assert GOOD_README.count(old) == 1
     edited = GOOD_README.replace(old, f'DefaultBranch = "{branch}"')
     assert start_command_problems(edited, GOOD_ADOPTION) == []
+
+
+@pytest.mark.parametrize(
+    ("guidance", "expected"),
+    [
+        (
+            "Set `DefaultBranch` to your default branch so pushes trigger the check.",
+            "DefaultBranch",
+        ),
+        (
+            (
+                "For the shared workflow check, add `ubuntu-26.04` to `self-hosted-runner.labels`\n"
+                "in `.github/actionlint.yaml`."
+            ),
+            "actionlint",
+        ),
+    ],
+)
+def test_workflow_prerequisites_must_be_explained(guidance: str, expected: str) -> None:
+    """The example values alone cannot tell adopters what to configure."""
+    assert GOOD_README.count(guidance) == 1
+    problems = start_command_problems(GOOD_README.replace(guidance, ""), GOOD_ADOPTION)
+    assert any(expected in issue for issue in problems), problems
 
 
 @pytest.mark.parametrize(
@@ -932,6 +994,29 @@ def test_shell_continuation_needs_immediate_newline(suffix: str) -> None:
     assert start_command_problems(changed, GOOD_ADOPTION)
 
 
+@pytest.mark.parametrize("left", ["", " "])
+@pytest.mark.parametrize("right", ["", "  "])
+def test_continuation_preserves_only_existing_spaces(left: str, right: str) -> None:
+    """Only a space on either side keeps render and --template separate."""
+    original = "render \\\n  --template"
+    assert GOOD_README.count(original) == 1
+    changed = GOOD_README.replace(original, f"render{left}\\\n{right}--template")
+    problems = start_command_problems(changed, GOOD_ADOPTION)
+    if left or right:
+        assert not problems
+    else:
+        assert any("render--template" in issue for issue in problems), problems
+
+
+@pytest.mark.parametrize("separator", ["", "```\n\n```sh\n"])
+def test_empty_second_heredoc_refused(separator: str) -> None:
+    """A second write truncates the context even across shell fences."""
+    assert GOOD_README.count("\nEOF\n") == 1
+    changed = GOOD_README.replace("\nEOF\n", f"\nEOF\n{separator}cat > context.toml <<EOF\nEOF\n")
+    problems = start_command_problems(changed, GOOD_ADOPTION)
+    assert any("exactly once" in issue for issue in problems), problems
+
+
 def test_context_must_end_in_its_own_fence() -> None:
     """A subsequent shell block cannot complete the first block."""
     changed = GOOD_README.replace("\nEOF\n", "\n", 1)
@@ -939,11 +1024,20 @@ def test_context_must_end_in_its_own_fence() -> None:
     assert start_command_problems(changed, GOOD_ADOPTION)
 
 
-@pytest.mark.parametrize("reader", ["--context=context.toml", '--context "context.toml"'])
+@pytest.mark.parametrize(
+    "reader",
+    [
+        "--context=context.toml > licence-check.yml",
+        '--context "context.toml" > licence-check.yml',
+        '--context="context.toml">licence-check.yml',
+    ],
+)
 def test_context_order_with_quoted_and_attached_options(reader: str) -> None:
     """Use matching documentation to isolate the ordering check."""
-    readme = GOOD_README.replace("--context context.toml", reader)
-    guide = GOOD_ADOPTION.replace("--context context.toml", reader)
+    original = "--context context.toml > licence-check.yml"
+    assert GOOD_README.count(original) == GOOD_ADOPTION.count(original) == 1
+    readme = GOOD_README.replace(original, reader)
+    guide = GOOD_ADOPTION.replace(original, reader)
     assert not start_command_problems(readme, guide)
     issues = start_command_problems(context_after_render(readme), guide)
     assert any("before it writes" in issue for issue in issues)

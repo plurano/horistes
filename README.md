@@ -40,7 +40,7 @@ Start with the [licence check](templates/callers/licence.yml.tmpl). It needs
 only `contents: read` and no secrets. A check rooted at `.` covers the whole
 repository.
 
-1. From a Horistes checkout, write `context.toml` for a [caller template](templates/callers). Pin a [release](https://github.com/plurano/horistes/releases) commit and tag once published, or the checked-out `main` commit until then, and set `[Licence]` to match your repository (see [Caller templates](docs/adoption.md#caller-templates)):
+1. From a reviewed checkout of Horistes `main`, write `context.toml` for the [caller template](templates/callers). Set `DefaultBranch` to your default branch so pushes trigger the check. Fill in `[Licence]` for your repository. Once a [release](https://github.com/plurano/horistes/releases) is available, use its commit and tag for `Commit` and `Version`.
 
 ```sh
 cat > context.toml <<EOF
@@ -70,10 +70,13 @@ make tools
 The command prints nothing and writes `licence-check.yml` with your SPDX
 licence header, a `licence` job pinned to
 `plurano/horistes/.github/workflows/licence.yml@<commit> # main`, and a `result`
-job named `Licence`. Copy `licence-check.yml` into `.github/workflows/` of your
-repository (with the named licence file in `LICENSES/`). On a ready pull request
-you see two checks: `Licence / REUSE lint` and `Licence`. On a draft pull
-request `Licence / REUSE lint` is skipped and `Licence` fails with
+job named `Licence`. Copy the file to your repository's `.github/workflows/`
+and keep the named licence in `LICENSES/`. For the shared workflow check
+(actionlint 1.7.12), add `ubuntu-26.04` to `self-hosted-runner.labels` in
+`.github/actionlint.yaml` as shown in [Caller templates](docs/adoption.md#caller-templates).
+
+On a ready pull request you see two checks: `Licence / REUSE lint` and
+`Licence`. On a draft, `Licence / REUSE lint` is skipped and `Licence` fails with
 `Gate not run on a draft`.
 
 Run the new check alongside the existing one. [Compare their verdicts](docs/adoption.md#switching-a-consumer)
