@@ -134,3 +134,4 @@ record that supersedes it.
 | [0140](0140-the-bot-merges-non-major-updates-after-their-age.md) | 2026-12-24 | The bot merges non-major updates after their age | Accepted |
 | [0142](0142-the-preset-reads-the-engine-pin.md) | 2026-12-24 | The preset reads the engine pin | Accepted |
 | [0147](0147-the-documentation-site-is-built-from-docs.md) | 2026-12-26 | The documentation site is built from docs | Accepted |
+| [0151](0151-an-update-waits-for-its-release-age-once.md) | 2026-12-24 | An update waits for its release age once | Accepted |
