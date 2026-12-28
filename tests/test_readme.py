@@ -28,8 +28,9 @@ WORKFLOW_STATUS_URL = re.compile(
     r"([^/]+/[^/]+)/([^/?#]+)(?:\?.*)?$"
 )
 WORKFLOW_LINK_URL = re.compile(r"^https://github\.com/([^/]+/[^/]+)/actions/workflows/([^/?#]+)$")
+NODE_ID = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 NODE_LABEL = re.compile(
-    r"\b([A-Za-z_][A-Za-z0-9_]*)"
+    rf"\b({NODE_ID.pattern})"
     r"(?:"
     r'\(\["([^"]+)"\]\)'
     r"|\(\[([^\]\"\n]+)\]\)"
@@ -40,7 +41,6 @@ NODE_LABEL = re.compile(
     r")"
     r"(?::::([A-Za-z_][A-Za-z0-9_]*))?"
 )
-NODE_SHAPE_OPEN = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*[\[\(\{>]")
 NODE_EDGE = re.compile(r'-->|-\.(?:\s+"[^"]+"\s+\.)?->')
 HEREDOC_OPEN = re.compile(r"^cat\s*>\s*context\.toml\s*<<('?)([A-Za-z0-9_]+)\1$")
 COMMIT_PLACEHOLDER = "<full commit id>"
@@ -82,6 +82,10 @@ RENDER_COMMAND = (
     "  --context context.toml > licence-check.yml"
 )
 TITLE = "# Horistes"
+ACTIONLINT_LICENCE = (
+    "If you create `.github/actionlint.yaml`, add your SPDX licence header or\n"
+    "cover the file with a `REUSE.toml` annotation."
+)
 OPENING = "Reuse GitHub Actions workflows and Renovate presets in your repository."
 ENTRY_LINKS = (
     "**[Documentation](https://plurano.github.io/horistes/)** · [Adopt](docs/adoption.md) · "
@@ -149,6 +153,7 @@ Replace `<full commit id>` with the output of `git rev-parse HEAD`.
 Set `DefaultBranch` to your default branch so pushes trigger the check. Fill in `[Licence]`.
 For the shared workflow check, add `ubuntu-26.04` to `self-hosted-runner.labels`
 in `.github/actionlint.yaml`.
+{ACTIONLINT_LICENCE}
 
 ```sh
 make tools
@@ -404,27 +409,28 @@ def _diagram_node_problems(body_lines: list[str]) -> list[str]:
     declared: set[str] = set()
     referenced: set[str] = set()
     for line in body_lines[:MAX_LINES]:
-        if line.lstrip().startswith("%%"):
+        comment = line.startswith("%%") and not line.startswith("%%{")
+        if comment or line in REQUIRED_CLASSDEFS:
             continue
-        consumed = line
         for match in NODE_LABEL.finditer(line):
             node_id = match.group(1)
             declared.add(node_id)
             label = next(part for part in match.group(2, 3, 4, 5, 6, 7) if part is not None)
             role = match.group(8)
-            consumed = consumed.replace(match.group(0), node_id, 1)
             if role not in ("input", "step", "decide"):
                 problems.append(f"diagram node `{node_id}` lacks a standard `:::role` class")
             for part in label.split("<br/>"):
                 if len(part) > MAX_NODE_LINE_CHARS:
                     msg = f"node `{node_id}` line `{part}` exceeds {MAX_NODE_LINE_CHARS} chars"
                     problems.append(msg)
-        leftover = NODE_SHAPE_OPEN.search(consumed)
-        if leftover:
-            problems.append(f"diagram node `{leftover.group(1)}` uses an unsupported shape")
-        endpoints = NODE_EDGE.split(consumed)
-        if len(endpoints) > 1:
-            referenced.update(endpoint.strip() for endpoint in endpoints)
+        if NODE_LABEL.fullmatch(line):
+            continue
+        edge = NODE_LABEL.sub(r"\1", line)
+        endpoints = [part.strip() for part in NODE_EDGE.split(edge)]
+        if len(endpoints) < 2 or not all(NODE_ID.fullmatch(part) for part in endpoints):
+            problems.append(f"unsupported Mermaid line `{line}`")
+        else:
+            referenced.update(endpoints)
     for node_id in sorted(referenced - declared):
         problems.append(f"diagram edge references undeclared node `{node_id}`")
     if not declared:
@@ -448,7 +454,7 @@ def diagram_problems(readme_text: str) -> list[str]:
         for classdef in REQUIRED_CLASSDEFS
         if classdef not in non_empty
     )
-    problems.extend(_diagram_node_problems(non_empty))
+    problems.extend(_diagram_node_problems(non_empty[2:]))
     return problems
 
 
@@ -569,41 +575,49 @@ def _context_problems(heredoc_lines: list[str], adoption_section: str) -> list[s
     return []
 
 
-def _uses_written_context(args: list[str]) -> bool:
-    """Require one --context argument naming the file written by the heredoc."""
-    paths = []
-    for index, arg in enumerate(args):
-        if arg == "--context":
-            if index + 1 == len(args):
-                return False
-            paths.append(PurePosixPath(args[index + 1]))
-        elif arg.startswith("--context="):
-            paths.append(PurePosixPath(arg.removeprefix("--context=")))
-    return paths == [PurePosixPath("context.toml")]
+def _same_file(path: str, expected: str) -> bool:
+    """Allow redundant ./ and slashes, but keep directory-only suffixes invalid."""
+    return not path.endswith(("/", "/.")) and PurePosixPath(path) == PurePosixPath(expected)
+
+
+def _render_argument_problems(tokens: list[str]) -> list[str]:
+    """Accept the two documented path options with separate or attached values."""
+    args = []
+    for token in tokens:
+        args.extend(token.split("=", 1) if token.startswith("--") else [token])
+    if len(args) < 2 or args[0] != "--template" or not _same_file(args[1], LICENCE_TEMPLATE):
+        return [f"render must use `--template {LICENCE_TEMPLATE}`"]
+    if len(args) != 4 or args[2] != "--context" or not _same_file(args[3], "context.toml"):
+        return ["render must end with `--context context.toml > licence-check.yml`"]
+    return []
+
+
+def _render_command_problems(step: str) -> list[str]:
+    """Split at the literal redirect before shell tokenisation discards quotes and escapes."""
+    command, _, target = step.partition(">")
+    try:
+        tokens = shlex.split(command)
+        output = shlex.split(target)
+    except ValueError:
+        return ["invalid quoting in render command or `> licence-check.yml`"]
+    if len(output) != 1 or not _same_file(output[0], "licence-check.yml"):
+        return ["render must end with exactly one `> licence-check.yml`"]
+    if tokens[:3] != [".venv/bin/python", "tools/render.py", "render"]:
+        return ["README must render the caller with tools/render.py"]
+    return _render_argument_problems(tokens[3:])
 
 
 def _command_problems(steps: list[str]) -> list[str]:
-    """Allow only tool installation before the write and verify the renderer's input."""
+    """Allow only tool installation before the write and one render afterwards."""
     if steps.count(CONTEXT_STEP) != 1:
         return ["README must write `context.toml` exactly once"]
     write = steps.index(CONTEXT_STEP)
-    rendered = False
-    for at, step in enumerate(steps[:MAX_LINES]):
-        lexer = shlex.shlex(step, posix=True, punctuation_chars=">")
-        lexer.whitespace_split = True
-        try:
-            tokens = list(lexer)
-        except ValueError:
-            return ["invalid quoting in start command"]
-        if at < write and tokens != ["make", "tools"]:
-            return ["README reads `context.toml` before it writes it"]
-        if tokens[:3] == [".venv/bin/python", "tools/render.py", "render"]:
-            rendered = True
-            if not _uses_written_context(tokens[3:]):
-                return ["render must use `--context context.toml` exactly once"]
-    if not rendered:
-        return ["README must render the caller with tools/render.py"]
-    return []
+    if any(step != "make tools" for step in steps[:write]):
+        return ["README reads `context.toml` before it writes it"]
+    commands = [step for step in steps if step != CONTEXT_STEP]
+    if len(commands) != 2 or commands[0] != "make tools":
+        return ["README must run `make tools` and render the caller once"]
+    return _render_command_problems(commands[1])
 
 
 def _prerequisite_problems(section: str) -> list[str]:
@@ -625,6 +639,8 @@ def _prerequisite_problems(section: str) -> list[str]:
         )
     ):
         problems.append("README must explain the actionlint runner declaration")
+    if ACTIONLINT_LICENCE.replace("\n", " ") not in prose:
+        problems.append("README must explain licence coverage for a new actionlint configuration")
     return problems
 
 
@@ -846,6 +862,23 @@ def test_planted_diagram_violations_refused(
     assert any(expected in item for item in problems), problems
 
 
+@pytest.mark.parametrize(
+    "line",
+    [
+        "repo ==> missing",
+        "repo ==> caller",
+        "repo --> caller ==> missing",
+        "repo",
+        "%%{init: {}}%%",
+    ],
+)
+def test_unsupported_diagram_lines_refused(line: str) -> None:
+    """An extra line must use the same grammar as the checked declarations and edges."""
+    edited = GOOD_README.replace("flowchart TD", f"flowchart TD\n  {line}", 1)
+    problems = diagram_problems(edited)
+    assert any("unsupported" in issue and line in issue for issue in problems), problems
+
+
 @pytest.mark.parametrize("node", ["repo", "caller", "shared", "check", "renovate"])
 def test_edge_requires_a_declared_node(node: str) -> None:
     """Keep the edges but remove a source, intermediate or destination declaration."""
@@ -919,6 +952,7 @@ def test_unquoted_context_heredoc_refused() -> None:
             ),
             "actionlint",
         ),
+        (ACTIONLINT_LICENCE, "licence"),
     ],
 )
 def test_workflow_prerequisites_must_be_explained(guidance: str, expected: str) -> None:
@@ -1091,6 +1125,9 @@ def test_context_must_end_in_its_own_fence() -> None:
         "--context=./context.toml > licence-check.yml",
         '--context "context.toml" > licence-check.yml',
         '--context="context.toml">licence-check.yml',
+        "--context context.toml> './licence-check.yml'",
+        '--context ./context.toml  >"./licence-check.yml"',
+        "--context=context.toml\t>\t./licence-check.yml",
     ],
 )
 def test_context_order_with_quoted_and_attached_options(reader: str) -> None:
@@ -1109,6 +1146,7 @@ def test_context_order_with_quoted_and_attached_options(reader: str) -> None:
     [
         '--context="missing.toml"',
         "--context other.toml",
+        "--context context.toml/",
         "",
         "--context context.toml --context missing.toml",
     ],
@@ -1122,8 +1160,48 @@ def test_matching_commands_must_use_written_context(option: str) -> None:
     assert any("--context" in issue and "context.toml" in issue for issue in issues), issues
 
 
-def test_matching_commands_must_render() -> None:
-    """Tool installation alone cannot produce the caller."""
-    readme = GOOD_README.replace(RENDER_COMMAND, "")
-    guide = GOOD_ADOPTION.replace(RENDER_COMMAND, "")
+@pytest.mark.parametrize(
+    "reader",
+    [
+        '--context="context.toml">context.toml',
+        "--context context.toml",
+        "--context context.toml >> licence-check.yml",
+        "--context context.toml > context.toml > licence-check.yml",
+        "--context context.toml > licence-check.yml > licence-check.yml",
+        "--context context.toml > licence-check.yml extra",
+        "--context context.toml 2> licence-check.yml",
+        "--context context.toml '>' licence-check.yml",
+        r"--context context.toml \> licence-check.yml",
+        "--context context.toml # > licence-check.yml",
+        "--context context.toml > $output",
+        "--context context.toml > licence-check.yml/",
+    ],
+)
+def test_matching_commands_must_redirect_to_caller(reader: str) -> None:
+    """Even matching examples must end with one literal redirect to the caller file."""
+    original = "--context context.toml > licence-check.yml"
+    assert GOOD_README.count(original) == GOOD_ADOPTION.count(original) == 1
+    readme = GOOD_README.replace(original, reader)
+    guide = GOOD_ADOPTION.replace(original, reader)
+    issues = start_command_problems(readme, guide)
+    assert any("licence-check.yml" in issue for issue in issues), issues
+
+
+@pytest.mark.parametrize(
+    "command",
+    ["", f"{RENDER_COMMAND}\n{RENDER_COMMAND}", RENDER_COMMAND.replace(LICENCE_TEMPLATE, "other")],
+)
+def test_matching_commands_must_render(command: str) -> None:
+    """The examples must render the licence template exactly once."""
+    readme = GOOD_README.replace(RENDER_COMMAND, command)
+    guide = GOOD_ADOPTION.replace(RENDER_COMMAND, command)
     assert any("render" in issue for issue in start_command_problems(readme, guide))
+
+
+def test_matching_commands_accept_relative_template_path() -> None:
+    """Quoted local paths are equivalent with an explicit current directory."""
+    option = f"--template {LICENCE_TEMPLATE}"
+    relative = f'--template="./{LICENCE_TEMPLATE}"'
+    readme = GOOD_README.replace(option, relative)
+    guide = GOOD_ADOPTION.replace(option, relative)
+    assert start_command_problems(readme, guide) == []

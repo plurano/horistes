@@ -76,6 +76,8 @@ job named `Licence`. Copy the file to your repository's `.github/workflows/`
 and keep the named licence in `LICENSES/`. For the shared workflow check
 (actionlint 1.7.12), add `ubuntu-26.04` to `self-hosted-runner.labels` in
 `.github/actionlint.yaml` as shown in [Caller templates](docs/adoption.md#caller-templates).
+If you create `.github/actionlint.yaml`, add your SPDX licence header or
+cover the file with a `REUSE.toml` annotation.
 
 On a ready pull request you see two checks: `Licence / REUSE lint` and
 `Licence`. On a draft, `Licence / REUSE lint` is skipped and `Licence` fails with
