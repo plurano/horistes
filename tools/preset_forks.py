@@ -25,7 +25,7 @@ OWN = "Own GitHub releases "
 FORKS = "Forks of outside projects "
 OWNERS_START, OWNERS_END = "/^(", ")\\//i"
 OWNER = re.compile(r"[a-z0-9-]+")
-FORMS = ("{}", "github.com/{}", "ghcr.io/{}")
+FORMS = ("{}", "github.com/{}", "ghcr.io/{}", "@{}")
 MAX_OWNERS = 50
 
 
@@ -105,7 +105,7 @@ def main() -> int:
     args = parser.parse_args()
     try:
         return check(json.loads(args.preset.read_text(encoding="utf-8")))
-    except (forge.ForgeError, OSError, ValueError, KeyError, AttributeError) as error:
+    except (forge.ForgeError, OSError, ValueError, KeyError, TypeError, AttributeError) as error:
         parser.error(str(error))
 
 

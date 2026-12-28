@@ -82,8 +82,9 @@ def test_a_new_fork_of_an_outside_project_is_named(run):
     assert out == "2 public forks read, 2 missing\n"
 
 
-def test_one_rule_without_the_fork_is_enough_to_fail(run):
-    start = "Forks of outside projects keep the three-day"
+@pytest.mark.parametrize("rule", ["keep the three-day", "keep the release age"])
+def test_one_rule_without_the_fork_is_enough_to_fail(run, rule):
+    start = preset_forks.FORKS + rule
     preset = without(PRESET, start, matchPackageNames=["/^lusoris\\/other(\\/|$)/i"])
     code, _, err, _ = run([fork("vidiko/zimg")], {"vidiko/zimg": "sekrit-twc/zimg"}, preset)
     assert code == 1
@@ -93,11 +94,12 @@ def test_one_rule_without_the_fork_is_enough_to_fail(run):
 @pytest.mark.parametrize(
     "known",
     [
-        r"(github\.com\/|ghcr\.io\/)",
-        r"(ghcr\.io\/)?",
-        r"(github\.com\/)?",
+        r"(github\.com\/|ghcr\.io\/|@)",
+        r"(ghcr\.io\/|@)?",
+        r"(github\.com\/|@)?",
+        r"(github\.com\/|ghcr\.io\/)?",
     ],
-    ids=["no-plain-name", "no-github-address", "no-image-address"],
+    ids=["no-plain-name", "no-github-address", "no-image-address", "no-npm-name"],
 )
 def test_a_rule_that_misses_one_form_of_the_name_fails(run, known):
     preset = without(PRESET, preset_forks.FORKS, matchPackageNames=[f"/^{known}vidiko\\/zimg$/i"])
@@ -126,6 +128,20 @@ def test_a_fork_without_a_known_source_is_not_judged(run):
     code, _, err, _ = run([fork("tekmora/new-fork")])
     assert code == 2
     assert "no source of the fork tekmora/new-fork" in err
+
+
+@pytest.mark.parametrize("start", [preset_forks.OWN, preset_forks.FORKS])
+def test_a_missing_rule_is_refused(run, start):
+    code, out, err, asked = run(preset=without(PRESET, start, description="Something else"))
+    assert (code, out, asked) == (2, "", [])
+    assert f"no rule '{start}...'" in err
+
+
+@pytest.mark.parametrize("preset", [[], None, {}, {"packageRules": None}, {"packageRules": [None]}])
+def test_a_malformed_preset_is_refused(run, preset):
+    code, out, err, asked = run(preset=preset)
+    assert (code, out, asked) == (2, "", [])
+    assert "error:" in err
 
 
 @pytest.mark.parametrize("start", [preset_forks.OWN, preset_forks.FORKS])

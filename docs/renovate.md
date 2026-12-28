@@ -66,8 +66,9 @@ and reports to the forge's code scanning ([ADR-0043](adr/0043-codeql-reports-to-
 
 Own releases skip the waiting time; forks of outside projects keep three days
 ([ADR-0054](adr/0054-own-releases-skip-the-waiting-time.md)). A weekly check,
-`tools/preset_forks.py`, names each public fork that the preset lacks. The Praetor
-engine pin on the `git-refs` datasource skips the waiting time as well, because
+`tools/preset_forks.py`, names each public fork of an outside project that the
+preset lacks. The Praetor engine pin on the `git-refs` datasource skips the
+waiting time as well, because
 `git-refs` supplies no release timestamp
 ([ADR-0132](adr/0132-the-engine-pin-skips-the-waiting-time.md)). Other
 `git-refs` packages keep the three-day hold. A digest
