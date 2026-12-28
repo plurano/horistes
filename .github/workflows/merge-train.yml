@@ -51,13 +51,17 @@
 #   write per run goes to the dependency update whose head has waited longest,
 #   so an update re-pushed on every default-branch push cannot keep the write
 #   from one never served (decision record 0060).
-# - Security hold: while a security update the train serves is open, every
-#   other dependency update to the default branch is turned into a draft and
-#   labelled "merge-train: security hold", so neither the forge's auto-merge
-#   nor the update bot's own merge moves the default branch ahead of the fix.
-#   Once no such security update is open, the train marks the held pull
-#   requests ready again and removes the label. A held pull request a person
-#   marks ready keeps the label and is not held again (decision record 0062).
+# - Security and session holds: while a security update the train serves is
+#   open, every other dependency update to the default branch is turned into a
+#   draft and labelled "merge-train: security hold", so neither the forge's
+#   auto-merge nor the update bot's own merge moves the default branch ahead of
+#   the fix (decision record 0062). While a listed session pull request waits,
+#   dependency updates wait in the same way under "merge-train: session hold"
+#   up to `session_hold_hours` (decision record 0079). The train lifts or
+#   redrafts a hold only when the train itself set that label on a dependency
+#   branch of the same repository, whoever opened it, and marks a draft ready
+#   only when the train itself made it a draft. A person lifts any other hold
+#   (decision record 0148).
 # - `required_status` takes whitespace-separated `owner/repo=context` entries
 #   and at most one bare context as a fallback (decision record 0124).
 #   Where a context resolves, the train holds pull requests without SUCCESS
@@ -291,9 +295,9 @@ jobs:
       # alone, which issues it closes, and the squash message) and its pull query,
       # written as a module the train script imports. The train's other GraphQL
       # documents live in tools/merge_train.py; review settle lives in
-      # tools/review_state.py, so this run script stays within
-      # the engine's cap of 4096 fields per run script (decision records 0034,
-      # 0037, 0039, 0053, 0082, 0094).
+      # tools/review_state.py and hold ownership in tools/train_holds.py, so this
+      # run script stays within the engine's cap of 4096 fields per run script
+      # (decision records 0034, 0037, 0039, 0053, 0082, 0094, 0148).
       - name: Write the train rules module
         shell: bash
         run: |
@@ -305,6 +309,13 @@ jobs:
 
           from review_state import is_bot_dependency as is_bot_dependency
           from review_state import review_settle
+          from train_holds import (
+              SECURITY_HOLD_LABEL,
+              SESSION_HOLD_LABEL,
+              label_names,
+              own_hold,
+              own_target,
+          )
 
           WRITE_HOLD_MINUTES = 60
           CLOCK_SKEW_MINUTES = 5
@@ -320,8 +331,6 @@ jobs:
           )
           DRAFT_STEP = "Stop on a draft pull request"
           REFRESH_LABEL = "merge-train: refresh"
-          SECURITY_HOLD_LABEL = "merge-train: security hold"
-          SESSION_HOLD_LABEL = "merge-train: session hold"
           RELEASE_HEAD = "release-please--"
           RELEASE_LABEL = "autorelease:"
           REFRESH_LIMIT = 3
@@ -395,22 +404,18 @@ jobs:
               return sorted(rows, key=lambda row: not is_security(row[0], conf))
 
 
-          def label_names(pull):
-              """The names of a pull request's labels."""
-              return frozenset(label["name"] for label in pull["labels"]["nodes"])
-
-
           def dependency_hold_target(pull, default_branch, conf, label):
               """An update this hold may mark, or draft again; a draft only while the other hold keeps it."""
               labels = label_names(pull)
               other = {SECURITY_HOLD_LABEL, SESSION_HOLD_LABEL} - {label}
+              other_own = any(own_hold(pull, conf, name) for name in sorted(labels & other)[:2])
+              # The same rule as for lifting it, so the train sets no hold that it cannot lift.
               return (
-                  pull["headRefName"].startswith(conf["dependency"])
+                  own_target(pull, conf)
                   and not is_security(pull, conf)
-                  and (not pull["isDraft"] or bool(labels & other))
-                  and not pull["isCrossRepository"]
+                  and (not pull["isDraft"] or other_own)
                   and pull["baseRefName"] == default_branch
-                  and (label not in labels or not pull["isDraft"])
+                  and (label not in labels or (not pull["isDraft"] and own_hold(pull, conf, label)))
               )
 
 
@@ -429,7 +434,12 @@ jobs:
                   for pull, reason in reasons
                   if is_security(pull, conf) and (reason in served or reason.startswith("merge state"))
               ]
-              marked = [pull for pull, _ in rows if SECURITY_HOLD_LABEL in label_names(pull)]
+              marked = [
+                  pull
+                  for pull, _ in rows
+                  if SECURITY_HOLD_LABEL in label_names(pull)
+                  and own_hold(pull, conf, SECURITY_HOLD_LABEL)
+              ]
               if not fixes:
                   return None, [], marked
               hold = [
@@ -675,7 +685,7 @@ jobs:
                       notes[pull["number"]] = STILL_STOPPED
                       continue
                   toggle(pull)
-                  notes[pull["number"]] = "refreshed: its red runs stopped at the draft step"
+                  notes.wrote(pull["number"], "refreshed: its red runs stopped at the draft step")
                   return f"refreshed #{pull['number']}"
               return None
 
@@ -900,6 +910,13 @@ jobs:
                   holds: timelineItems(itemTypes: [LABELED_EVENT], first: 20) {
                     nodes { ... on LabeledEvent { createdAt label { name } } }
                   }
+                  managed: timelineItems(itemTypes: [LABELED_EVENT, CONVERT_TO_DRAFT_EVENT], last: 50) {
+                    nodes {
+                      __typename
+                      ... on LabeledEvent { createdAt actor { __typename login } label { name } }
+                      ... on ConvertToDraftEvent { createdAt actor { __typename login } }
+                    }
+                  }
                   refreshes: timelineItems(itemTypes: [UNLABELED_EVENT], last: 5) {
                     nodes { ... on UnlabeledEvent { createdAt label { name } } }
                   }
@@ -946,9 +963,9 @@ jobs:
               return STATUS_QUERY if conf.get("required_status") else QUERY
           PY
 
-      # The sweep uses tools/merge_train.py and tools/review_state.py from this
+      # The sweep uses tools/merge_train.py and the modules it imports from this
       # workflow's own commit: a caller pinned to a commit runs that commit's
-      # script and reader. Inline, the script would exceed the engine's cap of 4096
+      # script and rules. Inline, the script would exceed the engine's cap of 4096
       # fields per run script. The public checkout needs no contents permission;
       # actions: write is used only to start the separate release run.
       - name: Check out the train script
@@ -965,6 +982,7 @@ jobs:
             tools/release_workflows.py
             tools/release_labels.py
             tools/release_plan.py
+            tools/train_holds.py
           sparse-checkout-cone-mode: false
 
       # Merge train of every repository the app is installed on.

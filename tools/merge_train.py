@@ -23,10 +23,12 @@ import sys
 import textwrap
 import threading
 import time
+import traceback
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
+from collections import UserDict
 from dataclasses import dataclass
 from dataclasses import field as dataclass_field
 from datetime import UTC, datetime, timedelta
@@ -37,12 +39,18 @@ sys.path.insert(0, os.environ["RUNNER_TEMP"])
 from cargo_release_age import git_blob_id, newest_publication, published
 from release_workflows import MAX_RELEASES, check_hold_labels
 from review_state import is_bot_dependency, review_evidence, review_incomplete
+from train_holds import (
+    SECURITY_HOLD_LABEL,
+    SESSION_HOLD_LABEL,
+    label_names,
+    newest_event,
+    older_events_wanted,
+    own_hold,
+)
 from train_rules import (
     RED,
     REFRESH_LABEL,
     REGENERATE_HEADLINE,
-    SECURITY_HOLD_LABEL,
-    SESSION_HOLD_LABEL,
     NoSignOffError,
     check_release_off,
     check_required_status,
@@ -54,7 +62,6 @@ from train_rules import (
     is_red,
     is_security,
     issues_to_close,
-    label_names,
     lease_until,
     needs_publication,
     newest_suites,
@@ -93,6 +100,8 @@ RUN_PAGES = 5
 READY_BATCH_LIMIT = 100
 CANCEL_STATUSES = ("queued", "pending", "waiting", "requested")
 HOLD_LABELS = frozenset({SECURITY_HOLD_LABEL, SESSION_HOLD_LABEL})
+KEPT_LABEL_NOTE = "hold kept: not proven that the train set the label"
+KEPT_DRAFT_NOTE = "hold kept: not proven that the train made this a draft"
 NO_CANCEL_RIGHT = "queued runs not cancelled: the installation has not accepted actions: write"
 MORE_RUNS_NOTE = f"more runs than {RUN_PAGES} pages read on a held head"
 CANCEL_BUDGET_NOTE = "run cancels stopped: the sweep budget is spent"
@@ -111,7 +120,9 @@ READ_BACKOFF_SECONDS = 5
 RETRY_CODES = (502, 503, 504)
 SWEEP_SECONDS = 1500
 # In this last part of the budget no optional read of a stale run starts, to leave time for the run
-# cancels on held drafts that come after. A slow read that is already running can still use some.
+# cancels on held drafts that come after. When such cancels can come, the review reads leave this
+# time free too, but never more than half of what is left (record 0138). A slow read that is already
+# running can still use some.
 CANCEL_RESERVE_SECONDS = 300
 # Events whose old queued runs may leave the release count once they are proven to have no jobs.
 # Measured on push and dynamic (code scanning) runs too: the forge can keep one queued for weeks.
@@ -170,6 +181,27 @@ LANDER_LEASE = """
 query LanderLease($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
     landerLease: label(name: "merge-train: lander lease") { description }
+  }
+}
+"""
+# The app's own label can sit behind the label changes of another tool (record 0148).
+OLDER_EVENT_PAGES = 5
+OLDER_EVENT_PULLS = 20
+HOLD_EVENTS = """
+query HoldEvents($owner: String!, $name: String!, $number: Int!, $before: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      managed: timelineItems(
+        itemTypes: [LABELED_EVENT, CONVERT_TO_DRAFT_EVENT], last: 100, before: $before
+      ) {
+        pageInfo { hasPreviousPage startCursor }
+        nodes {
+          __typename
+          ... on LabeledEvent { createdAt actor { __typename login } label { name } }
+          ... on ConvertToDraftEvent { createdAt actor { __typename login } }
+        }
+      }
+    }
   }
 }
 """
@@ -297,6 +329,8 @@ mutation CreateCommit($input: CreateCommitOnBranchInput!) {
   }
 }
 """
+# An answer to a write that does not say what the write did; None is a value of the forge.
+WRITE_UNKNOWN = object()
 ACCEPTABLE = ("UNSTABLE", "HAS_HOOKS")
 NO_NEW_COMMITS = "There are no new commits on the base branch."
 CONFLICT = "merge conflict between base and head"
@@ -330,8 +364,15 @@ FILES_REFUSED = "generated files refused: "
 SKIP_UNSIGNED_BOT = "skipped: bot pull request without Signed-off-by, its producer signs it"
 REGENERATION_REQUESTED_LABEL = "merge-train: regeneration requested"
 REVIEW_BODY = "review body: "
-# Pull requests whose review bodies one run reads in one repository (ADR-0070).
+UNEXPECTED_SHAPE = f"{REVIEW_BODY}cannot read: the answer has an unexpected shape: "
+# Pull requests whose review bodies one run reads in one repository (ADR-0070); more only
+# when auto-merge is on for more of them (ADR-0138).
 REVIEW_READS = 10
+# Of these, the reads in serving order; the others change with each run (ADR-0138).
+REVIEW_FIRST = 5
+# Time for the review reads of one repository, and for holds after a refused one; later
+# repositories need the sweep too (ADR-0138).
+REVIEW_READ_SECONDS = 300
 # advance arms at most one pull per sweep; a small allowance covers held candidates before it.
 ARMING_READS = 3
 # Distinct maintainer logins whose rights one pull request checks (ADR-0077).
@@ -399,9 +440,62 @@ query ReviewBodies($owner: String!, $name: String!, $number: Int!) {
   }
 }
 """
+# The kind of each value that REVIEW_BODIES asks for, and whether it may be null. The readers
+# skip what they do not know, so a value of another kind could hide a finding. A null that is
+# allowed here clears nothing: the readers then see no answer, no review of the head or no check.
+REVIEW_FIELD_KINDS = {
+    **dict.fromkeys(("headRefOid", "login", "__typename", "body", "state", "oid"), (str, False)),
+    **dict.fromkeys(("message", "slug", "name", "status"), (str, False)),
+    **dict.fromkeys(("submittedAt", "createdAt", "updatedAt", "committedDate"), (str, True)),
+    **dict.fromkeys(("url", "authorAssociation", "conclusion", "summary"), (str, True)),
+    "databaseId": (int, False),
+    "totalCount": (int, True),
+}
+# The apps of the check suites; without one, a failed check could pass as one of another app.
+REVIEW_OBJECTS_NEEDED = frozenset({"app"})
+REVIEW_QUERY_DEPTH = 12
 _CODERABBIT_COUNTS = re.compile(
     r"(?:Nitpick|Outside diff range|Duplicate|Additional) comments(?::\s*|\s+\()(\d+)"
 )
+# Sections and group labels of a CodeRabbit body whose findings have review threads, plus
+# failed pre-merge checks. Any other one holds the pull request (decision record 0138).
+_CODERABBIT_HEADINGS = frozenset({"review comments", "actionable comments", "inline comments"})
+_CODERABBIT_LABELS = frozenset({"", "critical", "major", "minor", "trivial", "failed"})
+_CODERABBIT_GROUPS = frozenset(
+    {
+        "",
+        "architecture context",
+        "autofix",
+        "commits",
+        "files ignored due to path filters",
+        "files selected for processing",
+        "files skipped from review as they are similar to previous changes",
+        "files with no reviewable changes",
+        "pre-merge checks",
+        "prompt for ai agents",
+        "prompt for all review comments with ai agents",
+        "prompt to fix all issues",
+        "prompt to fix issue",
+        "prompt to fix issues",
+        "prompt to fix review comments",
+        "review info",
+        "run configuration",
+        "suggested fix",
+    }
+)
+# One attribute with its value. The search goes on after the value, so text in it is no attribute.
+_ATTRIBUTE = re.compile(
+    r"""(?<![^\s"'<>/=])([^\s"'<>/=]+)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'<>]+))""", re.A
+)
+# The tag grammar of CommonMark, without "<" and ">" in a value. A tag that does not fit is
+# unreadable, never shorter.
+_TAG_ATTRIBUTES = r"""(?:\s+[a-z_:][\w.:-]*(?:\s*=\s*(?:[^\s"'=<>`]+|"[^<>"]*"|'[^<>']*'))?)*\s*"""
+_SUMMARY_TAG = re.compile(rf"<(/?)summary{_TAG_ATTRIBUTES}>", re.I | re.A)
+_SUMMARY_START = re.compile(r"</?summary(?=[\s/>])", re.I | re.A)
+_TAG = re.compile(rf"</?[a-z][a-z0-9-]*{_TAG_ATTRIBUTES}/?>", re.I | re.A)
+# Emoji and blanks before a title. An ASCII sign stays in the title, because it can open a
+# comment, code or a link that hides the end of the <summary>. U+2139 is a letter in Unicode.
+_LEADING_SIGNS = re.compile(r"(?:(?=[^\x00-\x7f])\W|[ \u2139])*")
 _ASCII_LOWER = str.maketrans("ABCDEFGHIJKLMNOPQRSTUVWXYZ", "abcdefghijklmnopqrstuvwxyz")
 _SOURCERY_MARKERS = re.compile(
     r"high level feedback|## Overall Comments|security issue|"
@@ -422,10 +516,15 @@ class RefusedError(Exception):
     """A forge call that failed or was refused."""
 
     unsigned_bots = ()
+    section = ()
 
 
 class UnreadError(RefusedError):
     """A transient forge read failure that persisted through the last attempt."""
+
+
+class ReadTimeOverError(RefusedError):
+    """A read that its time cut, or that failed and has no time left for another attempt."""
 
 
 class UnsignedBotError(RefusedError):
@@ -545,7 +644,11 @@ def session_hold(rows, default_branch, conf, now, unread=False, replaced=frozens
     `replaced` is the supersession set the verdicts use; a superseded session never waits.
     """
     sessions = [pull for pull, _ in rows if session_waiting(pull, default_branch, conf, replaced)]
-    marked = [pull for pull, _ in rows if SESSION_HOLD_LABEL in label_names(pull)]
+    marked = [
+        pull
+        for pull, _ in rows
+        if SESSION_HOLD_LABEL in label_names(pull) and own_hold(pull, conf, SESSION_HOLD_LABEL)
+    ]
     if sessions:
         why = f"session pull request #{sessions[0]['number']} waits"
     elif unread and conf["session_authors"]:
@@ -801,6 +904,89 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+class TimedReader(io.RawIOBase):
+    """The bytes of one answer; each wait for the socket ends at the deadline.
+
+    Status line, headers, chunk sizes and body all come through here.
+    """
+
+    def __init__(self, sock, raw, deadline):
+        super().__init__()
+        self.sock, self.raw, self.deadline = sock, raw, deadline
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        timeout = attempt_timeout(self.deadline)
+        if timeout is None:
+            raise TimeoutError("read deadline reached before the end of the answer")
+        self.sock.settimeout(timeout)
+        return self.raw.readinto(buffer)
+
+    def close(self):
+        self.raw.close()
+        super().close()
+
+
+class TimedResponse(http.client.HTTPResponse):
+    """An HTTP answer that is read up to a deadline."""
+
+    def __init__(self, deadline, sock, *args, **options):
+        super().__init__(sock, *args, **options)
+        self.fp = io.BufferedReader(TimedReader(sock, self.fp.detach(), deadline))
+
+    def begin(self):
+        """Read the status line and the headers; a refusal counts from its status line.
+
+        When its headers fail, it goes on as an answer without headers and text. The version
+        is set only after a complete status line of a known version (issue 318).
+        """
+        try:
+            super().begin()
+        except (OSError, http.client.HTTPException):
+            if not isinstance(self.version, int) or self.status < 400:
+                raise
+            self.headers = self.msg = http.client.HTTPMessage()
+            self.chunked, self.chunk_left = False, None
+            self.length, self.will_close = 0, True
+
+
+def timed_connection(kind, deadline, host, *, timeout, **options):
+    """A connection of this kind; a redirect gets only the time that is left."""
+    timeout = attempt_timeout(deadline)
+    if timeout is None:
+        raise TimeoutError("read deadline reached before the connection")
+    connection = kind(host, timeout=timeout, **options)
+    connection.response_class = partial(TimedResponse, deadline)
+    return connection
+
+
+class TimedHTTP(urllib.request.HTTPHandler):
+    """Open http addresses with a deadline."""
+
+    def __init__(self, deadline):
+        super().__init__()
+        self.deadline = deadline
+
+    def http_open(self, req):
+        return self.do_open(
+            partial(timed_connection, http.client.HTTPConnection, self.deadline), req
+        )
+
+
+class TimedHTTPS(urllib.request.HTTPSHandler):
+    """Open https addresses with a deadline; certificates are checked as by default."""
+
+    def __init__(self, deadline):
+        super().__init__()
+        self.deadline = deadline
+
+    def https_open(self, req):
+        kind = http.client.HTTPSConnection
+        return self.do_open(partial(timed_connection, kind, self.deadline), req)
+
+
 class Redirect(dict):
     """The unfollowed redirect of a request; a type no JSON answer can have."""
 
@@ -849,7 +1035,9 @@ def call(url, token=None, method="POST", body=None, raw=False, redirect=True, *,
     connection, at most READ_ATTEMPTS times. Any other method runs once (record 0080)."""
     timeout = attempt_timeout(deadline)
     if timeout is None:
-        raise RefusedError(f"{method} {url}: read deadline spent")
+        # The cause makes it a passing failure, which is what read_in_time asks for.
+        spent = TimeoutError("read deadline spent")
+        raise RefusedError(f"{method} {url}: {spent}") from spent
     retries = READ_ATTEMPTS - 1 if method == "GET" else 0
     for _ in range(retries):
         try:
@@ -872,8 +1060,8 @@ def read_body(answer, deadline=None, limit=None):
     Without a limit it is one byte over the artifact cap, so the caller can see an excess.
 
     The socket timeout bounds each wait, not their sum, so the clock is checked between the
-    pieces read1 returns. One read1 call can itself wait more than once and end after the
-    deadline; a body that is complete after its first piece is used even then.
+    pieces read1 returns; TimedReader ends the waits inside one piece. A body that is
+    complete after its first piece is used even after the deadline.
     """
     if limit is None:
         limit = MAX_ARTIFACT_BYTES + 1
@@ -898,8 +1086,11 @@ def request_once(url, token, method, body, raw, redirect, timeout=TIMEOUT, deadl
         request.add_header("Authorization", f"Bearer {token}")
     request.add_header("Accept", "application/vnd.github+json")
     request.add_header("X-GitHub-Api-Version", "2022-11-28")
+    timed = () if deadline is None else (TimedHTTP(deadline), TimedHTTPS(deadline))
     forge_opener = (
-        urllib.request.build_opener() if redirect else urllib.request.build_opener(NoRedirect)
+        urllib.request.build_opener(*timed)
+        if redirect
+        else urllib.request.build_opener(NoRedirect, *timed)
     )
     try:
         with forge_opener.open(request, timeout=timeout) as answer:
@@ -915,7 +1106,6 @@ def request_once(url, token, method, body, raw, redirect, timeout=TIMEOUT, deadl
                 raise RefusedError(message) from cut
             if raw:
                 return content
-            text = content.decode()
     except urllib.error.HTTPError as err:
         try:
             if not redirect and err.code in (301, 302, 303, 307, 308):
@@ -931,7 +1121,9 @@ def request_once(url, token, method, body, raw, redirect, timeout=TIMEOUT, deadl
         garbled = isinstance(err, http.client.BadStatusLine) and not isinstance(err, OSError)
         detail = "malformed status line" if garbled else err
         raise RefusedError(f"{method} {url}: {type(err).__name__}: {detail}") from err
-    return json.loads(text) if text else {}
+    with refuse_garbled(f"{method} {url}"):
+        text = content.decode()
+        return json.loads(text) if text else {}
 
 
 def graphql_name(query):
@@ -942,13 +1134,14 @@ def graphql_name(query):
     return operation[1]
 
 
-def graphql(env, query, variables):
+def graphql(env, query, variables, *, deadline=None):
     prefix = f"graphql {graphql_name(query)}: "
     try:
         answer = call(
             env["GITHUB_GRAPHQL_URL"],
             env["TRAIN_TOKEN"],
             body={"query": query, "variables": variables},
+            deadline=deadline,
         )
     except RefusedError as err:
         err.args = (prefix + str(err),)
@@ -970,6 +1163,20 @@ def graphql(env, query, variables):
     return answer["data"]
 
 
+def written(answer, *keys):
+    """The value under keys in the answer to a write, or WRITE_UNKNOWN when it is not there."""
+    for key in keys:
+        if not isinstance(answer, dict) or key not in answer:
+            return WRITE_UNKNOWN
+        answer = answer[key]
+    return answer
+
+
+def write_state(env, query, pull):
+    """The answer to a write that sets the state of one pull."""
+    return graphql(env, query, {"id": pull["id"]})
+
+
 def pull_page_budget_message(query):
     return f"graphql {graphql_name(query)}: sweep budget of {SWEEP_SECONDS} s spent before the read"
 
@@ -986,12 +1193,32 @@ def add_refusal_context(err, context):
         err.args = (f"{context}: {message}",)
 
 
-def read_graphql(env, query, variables, *, started=None):
+@contextlib.contextmanager
+def read_in_time(deadline):
+    """Raise ReadTimeOverError when a passing failure leaves no time to repeat the read.
+
+    transient names the passing failures; a read that the deadline cut is one of them. Every
+    other refusal, such as HTTP 403 or an error in a complete GraphQL answer, stays what it
+    is at any time.
+    """
+    try:
+        yield
+    except RefusedError as err:
+        if deadline is None or not transient(err):
+            raise
+        if time.monotonic() + READ_BACKOFF_SECONDS < deadline:
+            raise
+        raise ReadTimeOverError(str(err)) from err
+
+
+def read_graphql(env, query, variables, *, started=None, deadline=None):
     """A GraphQL read; a gateway error, a dropped connection or a cut body is tried again,
-    at most READ_ATTEMPTS times (record 0080). Mutations go through graphql and run once."""
+    at most READ_ATTEMPTS times (record 0080). Mutations go through graphql and run once.
+    A deadline ends a running answer too; started only stops the next attempt."""
     for attempt in range(1, READ_ATTEMPTS + 1):
         try:
-            return graphql(env, query, variables)
+            with read_in_time(deadline):
+                return graphql(env, query, variables, deadline=deadline)
         except RefusedError as err:
             if not transient(err):
                 raise
@@ -999,26 +1226,49 @@ def read_graphql(env, query, variables, *, started=None):
                 raise UnreadError(str(err)) from err.__cause__
             time.sleep(READ_BACKOFF_SECONDS)
             if started is not None and over_budget(started):
-                raise RefusedError(f"{pull_page_budget_message(query)} after {err}") from err
+                raise ReadTimeOverError(f"{pull_page_budget_message(query)} after {err}") from err
 
 
 @contextlib.contextmanager
 def refuse_garbled(what):
-    """Refuse a complete answer that cannot be decoded as UTF-8 JSON."""
+    """Refuse a complete answer that cannot be decoded as UTF-8 JSON.
+
+    request_once decodes every answer here, so each caller gets a refusal that names the request.
+    """
     try:
         yield
     except (ValueError, RecursionError) as err:
         raise RefusedError(f"{what}: the answer is not valid JSON: {err}") from err
 
 
+UNUSABLE = "an answer the train cannot use"
+LIBRARY = os.path.dirname(os.__file__) + os.sep
+
+
+@contextlib.contextmanager
+def refuse_unusable(what):
+    """Refuse what an answer of another shape does to the code that reads it.
+
+    One such answer must not end the sweep and lose the report of the writes before it. The
+    refusal names the last place outside the Python library, because a defect of the train
+    ends here too.
+    """
+    try:
+        yield
+    except (AttributeError, LookupError, RecursionError, TypeError, ValueError) as err:
+        frames = traceback.extract_tb(err.__traceback__)
+        place = [f for f in frames if not f.filename.startswith((LIBRARY, "<frozen"))][-1]
+        where = f"{place.name}, {os.path.basename(place.filename)} line {place.lineno}"
+        raise RefusedError(f"{what}: {type(err).__name__}: {err} ({where})") from err
+
+
 def read_page_data(env, query, variables, started):
     """One pull page answer; `started` is None for a page that can still be split."""
     name = f"graphql {graphql_name(query)}"
-    with refuse_garbled(name):
-        if started is None:
-            data = graphql(env, query, variables)
-        else:
-            data = read_graphql(env, query, variables, started=started)
+    if started is None:
+        data = graphql(env, query, variables)
+    else:
+        data = read_graphql(env, query, variables, started=started)
     if not isinstance(data, dict):
         raise RefusedError(f"{name}: data must be an object")
     return data
@@ -1116,7 +1366,7 @@ def pull_pages(env, conf, reader):
     """Judge each page as it arrives and read at most PULL_LIMIT rows, oldest first.
 
     The list can shift between two reads, so a pull may come on two pages. Both rows are kept:
-    a supersession that only one of them names still counts.
+    a supersession that only one of them names still counts. For the rest, see latest_rows.
     An outage after the first answer is a refusal: a fault in that answer must not turn green.
     """
     owner, name = env["GITHUB_REPOSITORY"].split("/", 1)
@@ -1143,6 +1393,16 @@ def pull_pages(env, conf, reader):
         variables["after"] = cursor
     connection["nodes"] = pulls
     return repo
+
+
+def latest_rows(pulls):
+    """One row for each pull request, the one read last, at the place of the first.
+
+    A pull request on two pages can have changed between the reads (record 0138). The row read
+    last says whether it is armed, queued or a draft now. An older row would hide that, and a
+    write for what it says can be refused or come a second time.
+    """
+    return list({pull["number"]: pull for pull in pulls}.values())
 
 
 def fetch(env, conf, reader):
@@ -1366,8 +1626,14 @@ def land(env, conf, pull, queue):
 
 
 def disarm(env, pull):
-    """Take auto-merge off; the pull then reads as unarmed for the rest of the sweep."""
-    graphql(env, DISARM, {"id": pull["id"]})
+    """Take auto-merge off; the pull then reads as unarmed for the rest of the sweep.
+
+    Refused unless the answer says that auto-merge is off now (record 0138).
+    """
+    answer = write_state(env, DISARM, pull)
+    armed = written(answer, "disablePullRequestAutoMerge", "pullRequest", "autoMergeRequest")
+    if armed is not None:
+        raise RefusedError(f"#{pull['number']}: the forge did not report auto-merge off")
     pull["autoMergeRequest"] = None
 
 
@@ -1377,45 +1643,54 @@ def arm(env, conf, pull):
         raise RefusedError(f"#{pull['number']}: the forge returned no auto-merge request")
 
 
+def draft(env, pull):
+    """Make it a draft; refused unless the answer says that it is one now (record 0138)."""
+    answer = write_state(env, DRAFT, pull)
+    if written(answer, "convertPullRequestToDraft", "pullRequest", "isDraft") is not True:
+        raise RefusedError(f"#{pull['number']}: the forge did not report it a draft")
+
+
+def mark_ready(env, pull):
+    """Take the draft state off; refused unless the answer says so (record 0138)."""
+    answer = write_state(env, READY, pull)
+    if written(answer, "markPullRequestReadyForReview", "pullRequest", "isDraft") is not False:
+        raise RefusedError(f"#{pull['number']}: the forge did not report it ready for review")
+
+
+UPDATED_NOTE = "updated from the default branch"
+CURRENT_NOTE = "already up to date with the default branch"
+
+
 def update(env, pull):
-    """Merge the default branch into the head branch; False when it conflicts."""
+    """Merge the default branch into the head branch; what the forge did, None on a conflict."""
     url = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/pulls/{pull['number']}"
+    body = {"expected_head_sha": pull["headRefOid"]}
     try:
-        call(
-            f"{url}/update-branch",
-            env["TRAIN_TOKEN"],
-            "PUT",
-            {
-                "expected_head_sha": pull["headRefOid"],
-            },
-        )
+        call(f"{url}/update-branch", env["TRAIN_TOKEN"], "PUT", body)
     except RefusedError as err:
         if NO_NEW_COMMITS in str(err):
-            return True
+            return CURRENT_NOTE
         if CONFLICT in str(err):
-            return False
+            return None
         raise
-    return True
+    return UPDATED_NOTE
 
 
 def prepare_update(env, conf, pull, notes, arming):
-    """Arm or disarm before updating; an unsigned bot leaves the next row eligible."""
+    """Arm or disarm before updating; False when an unsigned bot leaves the next row eligible."""
     if arming:
         try:
             arm(env, conf, pull)
         except UnsignedBotError as err:
             notes[pull["number"]] = err.note
             return False
-        notes[pull["number"]] = "armed, updated from the default branch"
-    elif needs_publication(pull, conf):
-        notes[pull["number"]] = (
-            "updated from the default branch, release evidence will be checked again"
-        )
-    elif (conf.get("required_status") or conf.get("review_bots")) and pull["autoMergeRequest"]:
+        notes.wrote(pull["number"], "armed")
+        return True
+    if needs_publication(pull, conf):
+        return True
+    if (conf.get("required_status") or conf.get("review_bots")) and pull["autoMergeRequest"]:
         disarm(env, pull)
-        notes[pull["number"]] = "disarmed, updated from the default branch"
-    else:
-        notes[pull["number"]] = "updated from the default branch"
+        notes.wrote(pull["number"], "disarmed")
     return True
 
 
@@ -1433,7 +1708,7 @@ def advance(env, conf, repo, rows, notes, check_retry=None):
             notes[pull["number"]] = "not armed: code-scanning check failed"
             continue
         if not labels_complete(pull):
-            if not notes.get(pull["number"], "").startswith("disarmed: "):
+            if not notes.changed(pull["number"]):
                 notes[pull["number"]] = HOLD_LABELS_INCOMPLETE
             continue
         hold = check_retry(pull) if check_retry is not None else None
@@ -1447,9 +1722,17 @@ def advance(env, conf, repo, rows, notes, check_retry=None):
             continue
         if not prepare_update(env, conf, pull, notes, arming):
             continue
-        if update(env, pull):
-            return
-        notes[pull["number"]] = "conflicts with the default branch"
+        done = update(env, pull)
+        if done is None:
+            notes[pull["number"]] = "conflicts with the default branch"
+            continue
+        if needs_publication(pull, conf):
+            done = f"{done}, release evidence will be checked again"
+        if done.startswith(UPDATED_NOTE):
+            notes.wrote(pull["number"], done)
+        else:
+            notes[pull["number"]] = done
+        return
 
 
 def read_job_page(env, run_id, deadline=None):
@@ -1474,13 +1757,75 @@ def toggle_refresh(env, pull):
         call(f"{url}/{name}", env["TRAIN_TOKEN"], "DELETE")
     except RefusedError as err:
         if "HTTP 404" not in str(err):
+            add_refusal_context(err, f"PR {pull['number']} labelled {REFRESH_LABEL}")
             raise
 
 
-def hold_dependency_updates(env, repo, rows, notes, conf, now):
-    """Plan both dependency holds before shared writes; return each newly held PR's label."""
-    if repo["defaultBranchRef"] is None:
-        return {}
+class DependencyHolds(NamedTuple):
+    """The planned holds of one repository, and what their writes have changed so far."""
+
+    rows: list
+    additions: list
+    removals: list
+    remaining: dict
+    drafts: set
+    changes: dict
+    drafted: set
+    unread: bool
+
+
+def older_events(env, conf, number, wanted):
+    """The newest event for each entry of wanted, read backwards over a few pages.
+
+    An entry that is not among the events read, or sits behind an unreadable one, is left out.
+    """
+    owner, name = env["GITHUB_REPOSITORY"].split("/", 1)
+    variables = {"owner": owner, "name": name, "number": number, "before": None}
+    found = []
+    for _ in range(OLDER_EVENT_PAGES):
+        if budget_spent(conf.get("sweep_started")):
+            raise ReadTimeOverError("the time of the sweep is over")
+        data = read_graphql(env, HOLD_EVENTS, dict(variables), started=conf.get("sweep_started"))
+        managed = data["repository"]["pullRequest"]["managed"]
+        newest = {label: newest_event(managed["nodes"], label) for label in wanted}
+        if not all(readable for readable, _ in newest.values()):
+            break
+        found += [node for _, node in newest.values() if node]
+        wanted = [label for label in wanted if newest[label][1] is None]
+        cursor = managed["pageInfo"]["startCursor"]
+        more = managed["pageInfo"]["hasPreviousPage"] is True and isinstance(cursor, str)
+        if not wanted or not more or cursor == variables["before"]:
+            break
+        variables["before"] = cursor
+    return found
+
+
+def complete_hold_events(env, conf, pulls):
+    """Look further back for who set a hold, where the first page of events does not say.
+
+    A failed read keeps the hold, like any other missing proof; note_kept_holds reports it.
+    """
+    short = [(pull, older_events_wanted(pull, conf)) for pull in pulls]
+    for pull, wanted in [row for row in short if row[1]][:OLDER_EVENT_PULLS]:
+        try:
+            found = older_events(env, conf, pull["number"], wanted)
+        except (RefusedError, AttributeError, KeyError, TypeError, ValueError) as err:
+            pull["olderUnread"] = f"older events unread: {err}"
+            continue
+        pull["managed"] = {"nodes": pull["managed"]["nodes"] + found}
+
+
+def dependency_holds(rows, additions, removals, unread=False):
+    """The plan of these additions and removals, before its first write."""
+    remaining = {pull["number"]: set(label_names(pull)) for pull, _ in rows}
+    drafts = {pull["number"] for pull, _ in rows if pull["isDraft"]}
+    return DependencyHolds(rows, additions, removals, remaining, drafts, {}, set(), unread)
+
+
+def plan_dependency_holds(repo, rows, conf, now):
+    """Plan both dependency holds before their shared writes; none under an invalid lease."""
+    if repo["defaultBranchRef"] is None or not lease_is_valid(repo, now):
+        return dependency_holds([], [], [])
     default_branch = repo["defaultBranchRef"]["name"]
     fix, hold, release = security_hold(rows, default_branch, conf)
     additions = [
@@ -1489,7 +1834,7 @@ def hold_dependency_updates(env, repo, rows, notes, conf, now):
     ]
     removals = [(pull, SECURITY_HOLD_LABEL, "released from the security hold") for pull in release]
     unread = repo["pullRequests"]["pageInfo"]["hasNextPage"]
-    replaced = superseded([pull for pull, _ in rows])
+    replaced = superseded(repo["pullRequests"]["nodes"])
     why, hold, release = session_hold(rows, default_branch, conf, now, unread, replaced)
     hours = conf["session_hold"] // timedelta(hours=1)
     additions += [
@@ -1503,8 +1848,7 @@ def hold_dependency_updates(env, repo, rows, notes, conf, now):
         )
         for pull in release
     ]
-    apply_dependency_holds(env, rows, additions, removals, notes, conf, unread)
-    return {pull["number"]: label for pull, label, _ in additions}
+    return dependency_holds(rows, additions, removals, unread)
 
 
 def session_release_reason(pull, why, conf, now):
@@ -1545,6 +1889,8 @@ def cancel_run(env, run_id, started):
         if "HTTP 404" not in str(err):
             raise
         return "skipped"
+    if not isinstance(run, dict):
+        raise RefusedError(f"GET {api}/actions/runs/{run_id}: the answer is not a run")
     if run.get("status") not in CANCEL_STATUSES or run.get("run_attempt") != 1:
         return "skipped"
     if budget_spent(started):
@@ -1625,8 +1971,7 @@ def unchanged_dispatch(env, run_id, deadline=None):
     one listed.
     """
     url = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/actions/runs/{run_id}"
-    with refuse_garbled(f"run {run_id}"):
-        run = call(url, env["TRAIN_TOKEN"], "GET", deadline=deadline)
+    run = call(url, env["TRAIN_TOKEN"], "GET", deadline=deadline)
     if not isinstance(run, dict) or not dispatch_integer(run.get("id")) or run["id"] != run_id:
         raise RefusedError(f"run {run_id}: the answer is not this run")
     named = all(isinstance(run.get(name), str) and run[name] for name in ("event", "status"))
@@ -1644,8 +1989,7 @@ def unchanged_dispatch(env, run_id, deadline=None):
 
 def dispatch_without_jobs(env, run_id, deadline=None):
     """Whether the run has no jobs; missing or inconsistent evidence is refused."""
-    with refuse_garbled(f"jobs of run {run_id}"):
-        result = read_job_page(env, run_id, deadline)
+    result = read_job_page(env, run_id, deadline)
     count, jobs = (
         (result.get("total_count"), result.get("jobs"))
         if isinstance(result, dict)
@@ -1717,7 +2061,7 @@ def release_wait(env, queue, started, readied, batch):
 
     Jobs are read one run at a time, only while the batch is full and the stale runs left
     could still open a slot. A release with a free slot therefore needs no jobs read. No read
-    starts in the last CANCEL_RESERVE_SECONDS of the budget; a slow one can still overrun.
+    starts in the last CANCEL_RESERVE_SECONDS of the budget, and a running one ends then.
     """
     if queue.count is None:
         return queue.note
@@ -1750,44 +2094,61 @@ def remove_release_label(env, number, label, readied):
         raise
 
 
+def _ensure_release_queue(env, queue, started, notes):
+    """Load the repository's queued-run state on the first draft release that needs it."""
+    if queue is not None:
+        return queue
+    loaded = read_release_queue(env, started)
+    notes.extend(loaded.evidence)
+    loaded.evidence = notes
+    return loaded
+
+
+def _draft_release_wait(env, queue, notes, started, readied, batch):
+    """(queue, wait reason, new stale-run evidence) before one READY write."""
+    reported = len(notes)
+    queue = _ensure_release_queue(env, queue, started, notes)
+    wait = release_wait(env, queue, started, readied, batch)
+    # Checked again before every READY write: the reads or earlier writes may spend it.
+    if not wait and budget_spent(started):
+        wait = RELEASE_BUDGET_NOTE
+    return queue, wait, notes[reported:]
+
+
+def note_step(changes, number, start, *steps):
+    """Replace what one hold noted since start with its newest steps the forge confirmed."""
+    changes.setdefault(number, [])[start:] = steps
+
+
 def apply_hold_removals(env, removals, remaining, drafts, changes, conf):
     """Release holds within the repository's ready_batch budget.
 
-    The evidence on stale runs also goes to conf["dispatch_notes"]: a refusal anywhere later in the
-    repository drops its section, and one() then names the evidence in that refusal.
+    The evidence on stale runs also goes to conf["dispatch_notes"]: a refusal can come before the
+    evidence is in the notes of the pull request, and one() then names it in that refusal.
     """
     conf = conf or {}
-    batch = conf.get("ready_batch", 1)
-    started = conf.get("sweep_started")
-    queue = None
-    notes = conf.get("dispatch_notes", [])
-    readied = 0
-    for pull, label, note in removals:
-        number = pull["number"]
-        evidence = []
+    batch, started = conf.get("ready_batch", 1), conf.get("sweep_started")
+    queue, notes, readied = None, conf.get("dispatch_notes", []), 0
+    for pull, label, note in removals[: PULL_LIMIT * 2]:
+        number, evidence, uncounted = pull["number"], [], []
+        start = len(changes.get(number, ()))
         would_ready = number in drafts and not (remaining[number] - {label}) & HOLD_LABELS
         if would_ready:
-            reported = len(notes)
-            if queue is None:
-                queue = read_release_queue(env, started)
-                notes.extend(queue.evidence)
-                queue.evidence = notes
-            wait = release_wait(env, queue, started, readied, batch)
-            evidence = notes[reported:]
-            # Checked again before every READY write: the reads or earlier writes may spend it.
-            if not wait and budget_spent(started):
-                wait = RELEASE_BUDGET_NOTE
+            if not own_hold(pull, conf):
+                changes.setdefault(number, []).append(KEPT_DRAFT_NOTE)
+                continue
+            queue, wait, evidence = _draft_release_wait(env, queue, notes, started, readied, batch)
             if wait:
                 changes.setdefault(number, []).extend([wait, *evidence])
                 continue
-            graphql(env, READY, {"id": pull["id"]})
+            mark_ready(env, pull)
             drafts.remove(number)
             readied += 1
-            if queue.note:
-                changes.setdefault(number, []).append(queue.note)
+            uncounted = [queue.note] if queue.note else []
+            note_step(changes, number, start, "marked ready")
         remaining[number].discard(label)
         remove_release_label(env, number, label, would_ready)
-        changes.setdefault(number, []).extend([note, *evidence])
+        note_step(changes, number, start, *uncounted, note, *evidence)
 
 
 def head_runs(env, sha, started):
@@ -1844,6 +2205,8 @@ def held_draft_head(env, number, prefixes):
         if "HTTP 404" not in str(err):
             raise
         return None
+    if not isinstance(pull, dict):
+        raise RefusedError(f"GET {api}/pulls/{number}: the answer is not a pull request")
     labels = {label.get("name") for label in pull.get("labels") or []}
     if pull.get("state") != "open" or pull.get("draft") is not True or not labels & HOLD_LABELS:
         return None
@@ -1881,15 +2244,14 @@ def refused_note(err):
     return f"{RUNS_REFUSED_NOTE}: {str(err).splitlines()[0]}"
 
 
-def cancel_pull_runs(env, key, numbers, run_ids, conf):
+def cancel_pull_runs(env, key, numbers, run_ids, conf, counts):
     """Cancel one held head's runs, re-reading its pull requests before each; (note, stop).
 
-    stop is "budget" or "refused" when the sweep's cancels end on this head, else "". A refusal
-    keeps the count of the runs already cancelled. A person may ready, close or push a pull
-    request between two cancels; the forge still leaves a gap between the last re-read and
-    the cancel it allows.
+    stop is "budget" or "refused" when the sweep's cancels end on this head, else "". counts
+    is the caller's, so a refusal that raises keeps the runs already cancelled. A person may
+    ready, close or push a pull request between two cancels; the forge still leaves a gap
+    between the last re-read and the cancel it allows.
     """
-    counts = {"cancelled": 0, "skipped": 0}
     kept, stop = "", ""
     for run_id in run_ids:
         kept, spent = held_check(env, key, numbers, conf)
@@ -1925,20 +2287,60 @@ def cancel_head_runs(env, key, numbers, notes, conf):
     note, stop = NO_CANCEL_RIGHT, ""
     # Fail closed: a setting without the minted right is a token without actions: write.
     if conf.get("actions_write", False):
-        note, stop = cancel_pull_runs(env, key, numbers, run_ids, conf)
+        counts = {"cancelled": 0, "skipped": 0}
+        try:
+            note, stop = cancel_pull_runs(env, key, numbers, run_ids, conf, counts)
+        except Exception:
+            # The forge confirmed these cancels. An answer the train cannot use gets here as
+            # another error and turns into a refusal further out.
+            add_notes(notes, numbers, cancel_note(counts, ""))
+            raise
     add_notes(notes, numbers, note)
     return full, stop
 
 
-def add_note(notes, number, note):
-    """Append one note to a pull request's notes."""
-    notes[number] = f"{notes[number]}; {note}" if number in notes else note
+class Notes(UserDict):
+    """The note of each pull request: what the forge confirmed, then the newest verdict.
+
+    A plain assignment replaces the verdict only. What wrote() and add() recorded stays in
+    front of it, so no later step can take a confirmed write out of the report (record 0138).
+    """
+
+    def __init__(self, *args):
+        """Start with these verdicts, and no write."""
+        self.kept, self.writes = {}, {}
+        super().__init__(*args)
+
+    def __getitem__(self, number):
+        """The whole note, as the report shows it."""
+        verdict = self.data[number]
+        return "; ".join([*self.kept.get(number, ()), *([verdict] if verdict else ())])
+
+    def wrote(self, number, step):
+        """Record a write the forge confirmed; the verdict before it is over."""
+        self.kept.setdefault(number, []).append(step)
+        self.writes.setdefault(number, []).append(step)
+        self.data[number] = ""
+
+    def add(self, number, note):
+        """Record a note beside the verdict; both stay."""
+        before = self.data.get(number)
+        self.kept.setdefault(number, []).extend([before, note] if before else [note])
+        self.data[number] = ""
+
+    def verdict(self, number):
+        """The newest verdict alone, empty when a write or an added note came after it."""
+        return self.data.get(number, "")
+
+    def changed(self, number):
+        """Whether wrote() recorded a step for this pull request."""
+        return number in self.writes
 
 
 def add_notes(notes, numbers, note):
-    """Append one note, when there is one, to each pull request on a head."""
+    """Add one note, when there is one, to each pull request on a head."""
     for number in numbers if note else ():
-        add_note(notes, number, note)
+        notes.add(number, note)
 
 
 def cancel_held_draft_runs(env, held_drafts, notes, conf):
@@ -1962,7 +2364,7 @@ def cancel_held_draft_runs(env, held_drafts, notes, conf):
             break
     for note, on in ((MORE_RUNS_NOTE, truncated), (CANCEL_BUDGET_NOTE, stop == "budget")):
         if on:
-            add_note(notes, first, note)
+            notes.add(first, note)
 
 
 def labelled_items(env, label, started):
@@ -2007,39 +2409,104 @@ def held_past_window(env, rows, conf):
     return held
 
 
-def apply_dependency_holds(env, rows, additions, removals, notes, conf=None, unread=False):
-    """Share label, draft and ready writes; only the last remaining hold may ready a draft."""
+def apply_hold_additions(env, plan, conf, refused):
+    """Label and draft each held update; the refusals go into refused.
+
+    After one, the others are tried until the time of the holds is over (record 0138).
+    """
     api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
-    remaining = {pull["number"]: set(label_names(pull)) for pull, _ in rows}
-    drafts = {pull["number"] for pull, _ in rows if pull["isDraft"]}
-    changes = {}
-    for pull, label, note in additions:
+    started = review_reads_started(conf.get("sweep_started"))
+    for pull, label, note in plan.additions:
+        if refused and over_budget(started):
+            break
         number = pull["number"]
-        # A labelled update a person readied, or whose draft write failed, is drafted again.
-        if label not in remaining[number]:
-            call(f"{api}/issues/{number}/labels", env["TRAIN_TOKEN"], "POST", {"labels": [label]})
-            remaining[number].add(label)
-        if number not in drafts:
-            graphql(env, DRAFT, {"id": pull["id"]})
-            drafts.add(number)
-        changes.setdefault(number, []).append(note)
-    apply_hold_removals(env, removals, remaining, drafts, changes, conf)
-    for number, messages in changes.items():
-        # The report keeps that the entry left the queue in this sweep.
-        left = [notes[number]] if notes.get(number, "").startswith("dequeued: ") else []
-        notes[number] = "; ".join(left + messages)
-    conf = conf or {}
+        start = len(plan.changes.get(number, ()))
+        with keep_refusal(refused):
+            # A labelled update a person readied, or whose draft write failed, is drafted again.
+            if label not in plan.remaining[number]:
+                url = f"{api}/issues/{number}/labels"
+                call(url, env["TRAIN_TOKEN"], "POST", {"labels": [label]})
+                plan.remaining[number].add(label)
+                note_step(plan.changes, number, start, f"labelled {label}")
+            if number not in plan.drafts:
+                draft(env, pull)
+                plan.drafts.add(number)
+                plan.drafted.add(number)
+            note_step(plan.changes, number, start, note)
+
+
+def note_hold_changes(plan, notes):
+    """Put what the hold steps did into the notes, in place of the verdict.
+
+    A release that waits says so there too; moved_something counts no such text as a change.
+    """
+    for number, messages in plan.changes.items():
+        notes.wrote(number, "; ".join(messages))
+
+
+def note_kept_holds(plan, notes, conf):
+    """Note every hold label not proven to be the train's, and every failed read of older events.
+
+    The read can fail for the draft event alone, while the label is proven: it is noted too.
+    """
+    for pull, _ in plan.rows[:PULL_LIMIT]:
+        kept = [
+            label
+            for label in sorted(label_names(pull) & HOLD_LABELS)[:2]
+            if not own_hold(pull, conf, label)
+        ]
+        number = pull["number"]
+        if kept and notes.get(number) in (None, "draft"):
+            notes[number] = KEPT_LABEL_NOTE
+        elif kept and KEPT_LABEL_NOTE not in notes[number]:
+            notes.add(number, KEPT_LABEL_NOTE)
+        if pull.get("olderUnread"):
+            notes.add(number, pull["olderUnread"])
+
+
+def apply_dependency_holds(env, plan, notes, conf):
+    """Release holds and cancel runs on held drafts, after apply_hold_additions.
+
+    Only the last remaining hold may ready a draft. The first refusal ends the releases; the
+    runs are still cancelled, and then it is raised (record 0138).
+    """
+    remaining, drafts, changes = plan.remaining, plan.drafts, plan.changes
+    refused = []
+    with keep_refusal(refused):
+        apply_hold_removals(env, plan.removals, remaining, drafts, changes, conf)
+    note_hold_changes(plan, notes)
+    note_kept_holds(plan, notes, conf)
+    with keep_refusal(refused):
+        cancel_planned_draft_runs(env, plan, notes, conf)
+    if refused:
+        raise refused[0]
+
+
+def planned_held_drafts(plan, conf):
+    """The drafts the plan still holds, as far as they are the train's."""
     # Only same-repository dependency branches are the train's: a hold label alone is not.
-    held_drafts = [
+    return [
         pull
-        for pull, _ in rows
-        if pull["number"] in drafts
-        and remaining[pull["number"]] & HOLD_LABELS
+        for pull, _ in plan.rows
+        if pull["number"] in plan.drafts
+        and plan.remaining[pull["number"]] & HOLD_LABELS
         and pull["headRefName"].startswith(conf.get("dependency", ()))
         and pull.get("isCrossRepository") is False
     ]
-    if unread:
-        held_drafts += held_past_window(env, rows, conf)
+
+
+def cancels_can_come(plan, conf):
+    """Whether the cancel step can find runs on held drafts, and the token may cancel them."""
+    if not conf.get("actions_write", False):
+        return False
+    return plan.unread or bool(planned_held_drafts(plan, conf))
+
+
+def cancel_planned_draft_runs(env, plan, notes, conf):
+    """Cancel runs on the drafts the plan still holds; releases and lands nothing."""
+    held_drafts = planned_held_drafts(plan, conf)
+    if plan.unread:
+        held_drafts += held_past_window(env, plan.rows, conf)
     cancel_held_draft_runs(env, held_drafts, notes, conf)
 
 
@@ -2089,8 +2556,6 @@ def artifact_producer(env, run_id, artifact_id, *, deadline=None):
     except RefusedError as err:
         err.args = (prefix + str(err),)
         raise
-    except (ValueError, RecursionError) as err:
-        raise RefusedError(f"{prefix}GET {url}: {err}") from err
     path = run.get("path") if isinstance(run, dict) else None
     if not isinstance(path, str) or not path:
         raise RefusedError(f"{prefix}GET {url}: no string path")
@@ -2184,8 +2649,7 @@ def artifact_list(env, conf, head_sha):
         f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/"
         f"actions/artifacts?name=regenerated-{head_sha}&per_page={ARTIFACT_PAGE}"
     )
-    with refuse_garbled(f"GET {url}"):
-        answer = call(url, env["TRAIN_TOKEN"], "GET")
+    answer = call(url, env["TRAIN_TOKEN"], "GET")
     if not isinstance(answer, dict) or not isinstance(answer.get("artifacts"), list):
         raise RefusedError(f"GET {url}: no artifacts list")
     if not all(readable_artifact(env, art) for art in answer["artifacts"][:ARTIFACT_PAGE]):
@@ -2507,7 +2971,7 @@ def regenerate(env, conf, repo, rows, notes):
             notes[pull["number"]] = f"merge state {state or 'missing'}: not regenerated"
             return f"#{pull['number']} merge state {state or 'missing'}: regenerate waits"
         commit_generated_files(env, conf, pull, art, changed)
-        notes[pull["number"]] = "generated files committed"
+        notes.wrote(pull["number"], "generated files committed")
         return f"committed generated files to #{pull['number']}"
     return None
 
@@ -2515,16 +2979,16 @@ def regenerate(env, conf, repo, rows, notes):
 def re_arm_after_review(env, conf, pull, notes):
     """Read reviews before disarming and re-arming a drifted headline; unread stays armed."""
     if late_review_hold(env, conf, pull, notes, arming=True):
-        if notes[pull["number"]].startswith("disarmed: "):
-            return f"disarmed #{pull['number']}"
-        return None
+        # The forge confirmed the disarm of the late hold in the listed state.
+        return None if pull.get("autoMergeRequest") else f"disarmed #{pull['number']}"
     disarm(env, pull)
+    notes.wrote(pull["number"], "disarmed: title changed after arming")
     try:
         arm(env, conf, pull)
     except UnsignedBotError as err:
         notes[pull["number"]] = err.note
         return f"disarmed #{pull['number']}: its commits carry no Signed-off-by"
-    notes[pull["number"]] = "re-armed: title changed after arming"
+    notes.wrote(pull["number"], "re-armed: title changed after arming")
     return f"re-armed #{pull['number']}"
 
 
@@ -2561,8 +3025,8 @@ def re_arm_drifted(env, conf, served, held, notes):
             continue
         if conf.get("required_status") or conf.get("review_bots"):
             disarm(env, pull)
-            notes[pull["number"]] = (
-                "disarmed: title changed after arming, the train lands it directly"
+            notes.wrote(
+                pull["number"], "disarmed: title changed after arming, the train lands it directly"
             )
             return f"disarmed #{pull['number']}"
         outcome = re_arm_after_review(env, conf, pull, notes)
@@ -2571,23 +3035,53 @@ def re_arm_drifted(env, conf, served, held, notes):
     return None
 
 
+def dequeue(env, pull):
+    """Take the entry out of the queue; the pull then reads as not queued.
+
+    Refused unless the answer names the entry that was taken out (record 0138).
+    """
+    answer = write_state(env, DEQUEUE, pull)
+    if not isinstance(written(answer, "dequeuePullRequest", "mergeQueueEntry", "id"), str):
+        raise RefusedError(f"#{pull['number']}: the forge did not report its queue entry removed")
+    pull["isInMergeQueue"] = False
+
+
+@contextlib.contextmanager
+def keep_refusal(refused):
+    """Keep the refusal of one write in refused, so that the holds after it are still tried."""
+    try:
+        with refuse_unusable(UNUSABLE):
+            yield
+    except RefusedError as err:
+        refused.append(err)
+
+
 def disarm_red_scanning(env, rows, notes, conf):
-    """Disarm or dequeue a held pull request (decision records 0068, 0070, 0076, 0122 and 0144)."""
+    """Disarm or dequeue a held pull request (records 0068, 0070, 0076, 0122 and 0144).
+
+    Returns the refusals. After one, the others are tried until the time of the holds is over.
+    """
+    refused, started = [], review_reads_started(conf.get("sweep_started"))
     for pull, reason in rows:
+        if refused and over_budget(started):
+            break
         if pull.get("isInMergeQueue"):
             status_hold = required_status_hold(pull, conf)
             if needs_publication(pull, conf) and reason.startswith("dependency release "):
                 status_hold = reason
             queue_hold = status_hold or label_hold(pull, conf)
             if queue_hold:
-                graphql(env, DEQUEUE, {"id": pull["id"]})
-                notes[pull["number"]] = f"dequeued: {queue_hold}"
+                with keep_refusal(refused):
+                    dequeue(env, pull)
+                    notes.wrote(pull["number"], f"dequeued: {queue_hold}")
         if not pull.get("autoMergeRequest"):
             continue
         cause = has_red_code_scanning(pull) or auto_merge_hold(pull, reason, conf)
         if cause:
-            disarm(env, pull)
-            notes[pull["number"]] = f"disarmed: {cause}"
+            with keep_refusal(refused):
+                disarm(env, pull)
+                notes.wrote(pull["number"], f"disarmed: {cause}")
+    return refused
 
 
 def _strip_html_comments(text):
@@ -2609,6 +3103,21 @@ def _strip_html_comments(text):
     return "".join(out)
 
 
+def _summaries(text):
+    """The content of each closed <summary> element, in one pass over the text.
+
+    The tag may have attributes and letters of any case.
+    """
+    out, start = [], None
+    for tag in _SUMMARY_TAG.finditer(text):
+        if start is None and not tag[1]:
+            start = tag.end()
+        elif start is not None and tag[1]:
+            out.append(text[start : tag.start()])
+            start = None
+    return out
+
+
 def _has_review_info(body):
     """Whether a <summary> element holds "Review info", ASCII letters in any case.
 
@@ -2616,27 +3125,118 @@ def _has_review_info(body):
     for ASCII text, in one pass; a non-ASCII letter that only re.I folds reads as no
     match, which holds the pull request.
     """
-    lower = body.translate(_ASCII_LOWER)
-    pos = 0
-    for _ in range(lower.count("<summary>") + 1):
-        start = lower.find("<summary>", pos)
-        if start < 0:
-            return False
-        end = lower.find("</summary>", start + 9)
-        if end < 0:
-            return False
-        if lower.find("review info", start + 9, end) >= 0:
-            return True
-        pos = end + 10
-    return False
+    return any("review info" in text for text in _summaries(body.translate(_ASCII_LOWER)))
 
 
-def _coderabbit_finding(body):
-    """Whether a non-empty comment-stripped CodeRabbit review body carries a finding."""
-    counts = [int(n) for n in _CODERABBIT_COUNTS.findall(body)]
-    if any(n > 0 for n in counts) or "[!CAUTION]" in body:
+def _fence_mark(line):
+    """The code fence a line starts with as (character, length, text after it), or None."""
+    text = line.lstrip(" ")
+    mark = text[:1]
+    if mark not in ("`", "~") or len(line) - len(text) > 3:
+        return None
+    rest = text.lstrip(mark)
+    length = len(text) - len(rest)
+    return (mark, length, rest.strip(" \t")) if length >= 3 else None
+
+
+def _outside_fences(body):
+    """The lines outside fenced code, one line for each fence, or None for hidden lines.
+
+    A fence that never closes hides what follows. A comment that goes on in the next line
+    can hide the start or the end of a fence.
+    """
+    out, opened = [], None
+    for line in body.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        mark = _fence_mark(line)
+        if opened:
+            if mark and mark[0] == opened[0] and mark[1] >= opened[1] and not mark[2]:
+                opened = None
+        elif mark and not (mark[0] == "`" and "`" in mark[2]):
+            opened = mark
+            out.append("fenced code")
+        elif line.rfind("<!--") > line.rfind("-->"):
+            return None
+        else:
+            out.append(line)
+    return None if opened else out
+
+
+def _heading(line):
+    """The lower-case title of a Markdown heading line, or None."""
+    text = line.lstrip(" ")
+    title = text.lstrip("#")
+    if not 1 <= len(text) - len(title) <= 6 or title[:1] not in (" ", "\t"):
+        return None
+    return title.strip().rstrip("#").rstrip().lower()
+
+
+def _summary_labels(summary):
+    """The lower-case alt values of the tags in a <summary>."""
+    return {
+        (found[2] or found[3] or found[4] or "").strip().lower()
+        for tag in _TAG.findall(summary)
+        for found in _ATTRIBUTE.finditer(tag)
+        if found[1].lower() == "alt"
+    }
+
+
+def _group_title(summary):
+    """The lower-case text of a <summary> without tags, leading signs, count and (Beta).
+
+    A tag that _TAG cannot read and an ASCII sign before the text stay in the title, so no
+    known title matches.
+    """
+    text = " ".join(_TAG.sub(" ", summary).replace("&nbsp;", " ").split())
+    title = text[_LEADING_SIGNS.match(text).end() :].lower().removesuffix(" (beta)")
+    return title.rstrip("0123456789():· ")
+
+
+def _unknown_section(body):
+    """Whether a CodeRabbit body has a section or group the train does not know.
+
+    Such a section can hold findings without a review thread, so it holds the pull
+    request. The body still has its HTML comments, since a comment mark in an attribute
+    hides nothing from a reader. What can hide a section holds the pull request too: a
+    code fence that never closes, a comment of several lines, a <summary> tag without its
+    partner, and in a <summary> a comment, a code fence, an ASCII sign before the title or
+    a tag the train cannot read, such as one with "<" or ">" in an attribute.
+    """
+    lines = _outside_fences(body)
+    if lines is None:
         return True
-    return "Actionable comments posted:" not in body and not _has_review_info(body)
+    text = "\n".join(lines)
+    tags = _SUMMARY_TAG.findall(text)
+    pairs = len(tags) // 2
+    if len(_SUMMARY_START.findall(text)) != len(tags) or tags != ["", "/"] * pairs:
+        return True
+    headings = {_heading(line) for line in lines} - {None}
+    summaries = _summaries(text)
+    labels = {label for summary in summaries for label in _summary_labels(summary)}
+    groups = {_group_title(text) for text in summaries}
+    return not (
+        headings <= _CODERABBIT_HEADINGS
+        and labels <= _CODERABBIT_LABELS
+        and groups <= _CODERABBIT_GROUPS
+    )
+
+
+def _coderabbit_finding(posted):
+    """Whether a CodeRabbit review carries a finding, from its body with its comments.
+
+    What stands in a closed code fence is an example: a count, a caution mark, a comment or
+    a mark of a clean review. Lines that hide each other make the section unknown. A body
+    of comments alone is clean when none of them holds one of these.
+    """
+    shown = "\n".join(_outside_fences(posted) or ())
+    clean = _strip_html_comments(shown)
+    for text in (shown, clean):
+        if any(int(n) > 0 for n in _CODERABBIT_COUNTS.findall(text)) or "[!CAUTION]" in text:
+            return True
+    if _unknown_section(posted):
+        return True
+    if not clean.strip():
+        return False
+    return "Actionable comments posted:" not in clean and not _has_review_info(clean)
 
 
 def _sourcery_finding(body):
@@ -2654,14 +3254,14 @@ def _codacy_finding(body):
 
 
 def _bot_body_has_finding(login, raw_body):
-    """Whether a bot review body carries a finding after stripping HTML comments."""
+    """Whether a bot review body carries a finding, for most bots without its comments."""
+    if login == "coderabbitai":
+        return _coderabbit_finding(raw_body or "")
     body = _strip_html_comments(raw_body or "").strip()
     if login == "codacy-production":
         return _codacy_finding(body)
     if not body:
         return False
-    if login == "coderabbitai":
-        return _coderabbit_finding(body)
     if login == "sourcery-ai":
         return _sourcery_finding(body)
     return True
@@ -2688,7 +3288,8 @@ def _answer_texts(pr_author, detail):
 
 def _is_review_answered(review_id, texts):
     """Whether any text names pullrequestreview-<id> or review <id>."""
-    pattern = re.compile(rf"\b(?:pullrequestreview-{review_id}|review\s+{review_id})\b", re.I)
+    number = re.escape(str(review_id))
+    pattern = re.compile(rf"\b(?:pullrequestreview-{number}|review\s+{number})\b", re.I)
     return any(pattern.search(text) for text in texts)
 
 
@@ -2728,19 +3329,36 @@ def _candidate_findings(candidates, remaining, candidate):
     ]
 
 
+def _certain_findings(candidates, remaining, unread):
+    """Still-unanswered findings that no login with an unread right has answered."""
+    return [
+        finding
+        for finding, answers in candidates
+        if finding in remaining and not any(login in unread for login, _ in answers)
+    ]
+
+
 def _maintainer_unanswered(pr_author, detail, unanswered, right):
-    """Remaining findings after at most ANSWER_RIGHTS globally ordered permission reads."""
+    """Remaining findings after at most ANSWER_RIGHTS globally ordered permission reads.
+
+    When the time ends, the findings that no further read could clear remain. Without one
+    the end of the time raises.
+    """
     candidates = [
         (finding, _answer_candidates(pr_author, detail, finding[1])) for finding in unanswered
     ]
     allowed = _ranked_logins(answers for _, answers in candidates)[:ANSWER_RIGHTS]
     remaining = set(unanswered)
-    for candidate in allowed:
+    for position, candidate in enumerate(allowed):
         pending = _candidate_findings(candidates, remaining, candidate)
         if not pending:
             continue
         try:
             granted = right(candidate)
+        except ReadTimeOverError:
+            if certain := _certain_findings(candidates, remaining, set(allowed[position:])):
+                return certain
+            raise
         except RefusedError as err:
             raise RefusedError(f"cannot read the right of {candidate}: {err}") from err
         if granted:
@@ -2763,6 +3381,53 @@ def _connection_hold(conn, kind):
     if any(not isinstance(node, dict) for node in conn["nodes"][:100]):
         return unread
     return None
+
+
+def asked_fields(query):
+    """The names a GraphQL query asks for below each name; None for a plain value."""
+    # Arguments go, and so does the field behind an alias: the answer uses the alias.
+    words = re.findall(r"\w+|[{}]", re.sub(r"\([^()]*\)|:\s*\w+", "", query))
+    top, name = {}, ""
+    stack = [top]
+    for word in words:
+        if word == "{":
+            stack.append({})
+            stack[-2][name] = stack[-1]
+        elif word == "}":
+            stack.pop()
+        else:
+            name = word
+            stack[-1][name] = None
+    return top["ReviewBodies"]
+
+
+def _wrong_value(name, value, asked):
+    """Whether one value is of another kind than the query asks for."""
+    if asked is None:
+        kind, nullable = REVIEW_FIELD_KINDS[name]
+        return not nullable if value is None else type(value) is not kind
+    if value is None:
+        return name in REVIEW_OBJECTS_NEEDED
+    return not isinstance(value, dict)
+
+
+def unexpected_value(detail):
+    """The path of the first missing value, or value of a wrong kind, in a review answer."""
+    asked = asked_fields(REVIEW_BODIES)["repository"]["pullRequest"]
+    level = [("", detail, asked)]
+    for _ in range(REVIEW_QUERY_DEPTH):
+        below = []
+        for path, value, fields in level:
+            for name, inner in fields.items():
+                here, found = f"{path}{name}", value.get(name)
+                if name not in value or name == "nodes" and not isinstance(found, list | None):
+                    return here
+                found = (found or []) if name == "nodes" else [found]
+                if any(_wrong_value(name, item, inner) for item in found):
+                    return here
+                below += [(f"{here}.", item, inner) for item in found if inner and item is not None]
+        level = below
+    return "too many levels" if level else None
 
 
 def _review_connection_hold(detail):
@@ -2831,6 +3496,8 @@ def _unanswered_body_hold(pull, detail, right):
     if unanswered and is_bot(pull) and right is not None:
         try:
             unanswered = _maintainer_unanswered(pr_author, detail, unanswered, right)
+        except ReadTimeOverError:
+            raise
         except RefusedError as err:
             return f"{REVIEW_BODY}{err}"[:200]
     if not unanswered:
@@ -2845,70 +3512,200 @@ def _unanswered_body_hold(pull, detail, right):
     return reason
 
 
-def pull_review_bodies(env, number):
+def pull_review_bodies(env, number, deadline=None):
     """The reviews, issue comments, and commits of one pull request for body-hold checks."""
     owner, name = env["GITHUB_REPOSITORY"].split("/", 1)
-    data = read_graphql(env, REVIEW_BODIES, {"owner": owner, "name": name, "number": number})
-    return (data.get("repository") or {}).get("pullRequest")
+    asked = {"owner": owner, "name": name, "number": number}
+    query = f"graphql {graphql_name(REVIEW_BODIES)}"
+    data = read_graphql(env, REVIEW_BODIES, asked, deadline=deadline)
+    if not isinstance(data, dict):
+        raise RefusedError(f"{query}: data must be an object")
+    found = data
+    for field in ("repository", "pullRequest"):
+        found = found.get(field)
+        if found is None:
+            return None
+        if not isinstance(found, dict):
+            raise RefusedError(f"{query}: {field} must be an object")
+    return found
 
 
-def collaborator_right(env, login):
+def collaborator_right(env, login, deadline=None):
     """Whether the collaborator has write or admin permission; a missing user does not."""
     user = urllib.parse.quote(login, safe="")
     url = (
         f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/collaborators/{user}/permission"
     )
     try:
-        answer = call(url, env["TRAIN_TOKEN"], "GET")
+        with read_in_time(deadline):
+            answer = call(url, env["TRAIN_TOKEN"], "GET", deadline=deadline)
     except RefusedError as err:
         if "HTTP 404" in str(err):
             return False
         raise
+    if not isinstance(answer, dict):
+        raise RefusedError(f"GET {url}: the answer is not a JSON object")
     return answer.get("permission") in ("admin", "write")
 
 
-def read_review_hold(env, pull, review_bots=frozenset()):
-    """The review-body hold of one pull request, or None; a failed read holds it."""
+def read_review_hold(env, pull, review_bots=frozenset(), started=None):
+    """The review-body hold of one pull request, or None; a failed read holds it.
+
+    A read that the end of its time cut raises: the pull request was not reached.
+    The reads of rights end at the same time; a finding that none of them could clear holds.
+    """
+    deadline = None if started is None else started + SWEEP_SECONDS
     try:
-        detail = pull_review_bodies(env, pull["number"])
+        detail = pull_review_bodies(env, pull["number"], deadline)
+    except ReadTimeOverError:
+        raise
     except RefusedError as err:
         return f"{REVIEW_BODY}cannot read: {err}"[:200]
     if not detail:
         return f"{REVIEW_BODY}cannot read: the forge returned no pull request"
-    return review_body_hold(
-        pull, detail, right=lambda login: collaborator_right(env, login), review_bots=review_bots
-    )
+    try:
+        if hold := _review_connection_hold(detail):
+            return hold
+        if wrong := unexpected_value(detail):
+            return f"{UNEXPECTED_SHAPE}{wrong}"
+        return review_body_hold(
+            pull,
+            detail,
+            right=lambda login: collaborator_right(env, login, deadline),
+            review_bots=review_bots,
+        )
+    except (AttributeError, LookupError, TypeError, ValueError, re.error) as err:
+        return f"{UNEXPECTED_SHAPE}{type(err).__name__}: {err}"[:200]
+
+
+def forge_may_merge(pull):
+    """Whether the forge can merge the pull request without the train: armed or queued."""
+    return bool(pull.get("autoMergeRequest") or pull.get("isInMergeQueue"))
 
 
 def review_body_eligible(pull, reason, conf):
     """Whether the train reads the review bodies of a pull request in this verdict."""
-    served = reason in ("land", "behind", "red") or bool(pull.get("autoMergeRequest"))
+    served = reason in ("land", "behind", "red") or forge_may_merge(pull)
     return served and not is_bot_dependency(pull, conf)
 
 
-def hold_review_bodies(env, conf, rows):
-    """Replace verdict reasons with review-body holds; read at most REVIEW_READS pull requests.
+def review_read_picks(env, eligible):
+    """The pull requests whose review bodies this run reads.
 
-    Reads go in serving order, security updates and the oldest first. An eligible pull
-    request past the bound is held unread and read in a later run.
+    The first REVIEW_FIRST go in serving order. When more are eligible than REVIEW_READS,
+    every other one that is queued or has auto-merge on is read too: unread, it stays so,
+    and the forge can merge it. The run's own number and attempt pick among the rest, up to
+    REVIEW_READS in all and at least one, so that no pull request can keep a later one unread
+    in every run. One of these goes before those the forge can merge, which could use up the
+    time.
     """
+    first, later = eligible[:REVIEW_FIRST], eligible[REVIEW_FIRST:PULL_LIMIT]
+    if len(eligible) > REVIEW_READS:
+        run = f"{env['GITHUB_RUN_ID']} {env['GITHUB_RUN_ATTEMPT']}"
+        later.sort(key=lambda pull: hashlib.sha256(f"{run} {pull['number']}".encode()).digest())
+        armed = [pull for pull in later if forge_may_merge(pull)]
+        others = [pull for pull in later if not forge_may_merge(pull)]
+        drawn = others[: max(1, REVIEW_READS - REVIEW_FIRST - len(armed))]
+        later = drawn[:1] + armed + drawn[1:]
+    return first + later
+
+
+def review_reads_started(sweep_started, reserve=0):
+    """A start from which SWEEP_SECONDS end the review reads of one repository.
+
+    They end after REVIEW_READ_SECONDS, or reserve seconds before the sweep when that is earlier.
+    The reserve is at most half of the time left, so the reads have time in a late run too.
+    """
+    now = time.monotonic()
+    share = now + REVIEW_READ_SECONDS - SWEEP_SECONDS
+    if sweep_started is None:
+        return share
+    left = max(0, sweep_started + SWEEP_SECONDS - now)
+    return min(share, sweep_started - min(reserve, left / 2))
+
+
+def read_review_holds(env, conf, picks, notes, refused, reserve=0):
+    """The review-body hold, or None, of each pull request read before the time is up.
+
+    With notes, a hold takes the pull request out of the queue and turns auto-merge off
+    before the next read; a refusal goes into refused. The reads leave the last reserve
+    seconds of the sweep free, or half of the time left when that is less.
+    """
+    holds = {}
+    bots = conf.get("review_bots", frozenset())
+    started = review_reads_started(conf.get("sweep_started"), reserve)
+    for pull in picks:
+        if over_budget(started):
+            break
+        number = pull["number"]
+        try:
+            hold = holds[number] = read_review_hold(env, pull, bots, started)
+        except ReadTimeOverError:
+            break
+        if not hold or notes is None:
+            continue
+        if pull.get("isInMergeQueue"):
+            with keep_refusal(refused):
+                dequeue(env, pull)
+                notes.wrote(number, f"dequeued: {hold}")
+        if pull.get("autoMergeRequest"):
+            with keep_refusal(refused):
+                disarm(env, pull)
+                notes.wrote(number, f"disarmed: {hold}")
+    return holds
+
+
+def hold_review_bodies(env, conf, rows, notes, refused, plan=None):
+    """Replace verdict reasons with the review-body holds of the pull requests read.
+
+    review_read_picks chooses them; the forge just made each one in plan.drafted a draft, so
+    it needs no read. When run cancels can come after the reads, these leave
+    CANCEL_RESERVE_SECONDS of the sweep for them, or half of the time left when that is less;
+    else they can use the whole sweep.
+    An eligible pull request that is not chosen is neither queued nor has auto-merge on; it
+    is held unread and read in a later run. One that the time did not reach is held too, and
+    stays queued or armed as in a repository the sweep did not reach.
+    """
+    drafted = plan.drafted if plan else ()
+    reserve = CANCEL_RESERVE_SECONDS if plan and cancels_can_come(plan, conf) else 0
     eligible = [
         pull
         for pull, reason in serving_order(rows, conf)[:PULL_LIMIT]
-        if review_body_eligible(pull, reason, conf)
+        if pull["number"] not in drafted and review_body_eligible(pull, reason, conf)
     ]
-    holds = {
-        pull["number"]: read_review_hold(env, pull, conf.get("review_bots", frozenset()))
-        for pull in eligible[:REVIEW_READS]
-    }
+    picks = review_read_picks(env, eligible)
+    holds = read_review_holds(env, conf, picks, notes, refused, reserve)
     conf["review_reads"] = len(holds)
-    unread = frozenset(pull["number"] for pull in eligible[REVIEW_READS:PULL_LIMIT])
-    over = f"{REVIEW_BODY}not read: more than {REVIEW_READS} pull requests to read in one run"
-    updated = []
-    for pull, reason in rows[:PULL_LIMIT]:
-        number = pull["number"]
-        updated.append((pull, over if number in unread else holds.get(number) or reason))
-    return updated
+    unread = dict.fromkeys(
+        (pull["number"] for pull in eligible),
+        f"{REVIEW_BODY}not read: more than {REVIEW_READS} pull requests to read in one run",
+    )
+    late = f"{REVIEW_BODY}not read: the time to read reviews in this run was over"
+    unread.update({pull["number"]: late for pull in picks})
+    return [
+        (pull, (holds if pull["number"] in holds else unread).get(pull["number"]) or reason)
+        for pull, reason in rows[:PULL_LIMIT]
+    ]
+
+
+def apply_holds(env, conf, verdicts, notes, plan, *, live):
+    """Write every hold: what the list shows and the planned drafts, then the reviews.
+
+    A review read can take minutes, in which the forge could merge an update ahead of a
+    security fix, so the drafts go first. Returns the rows with the review holds, and the
+    refusals of the writes (ADR-0138). It lands and releases nothing, so it precedes the
+    lease check. Without live nothing is written.
+    """
+    refused = []
+    if live:
+        refused = disarm_red_scanning(env, verdicts, notes, conf)
+        apply_hold_additions(env, plan, conf, refused)
+    listed = notes if live else None
+    rows = hold_review_bodies(env, conf, verdicts, listed, refused, plan)
+    for pull, reason in rows:
+        if not notes.changed(pull["number"]):
+            notes[pull["number"]] = reason
+    return rows, refused
 
 
 def late_review_hold(env, conf, pull, notes, *, arming=False):
@@ -2925,8 +3722,9 @@ def late_review_hold(env, conf, pull, notes, *, arming=False):
         return False
     if pull.get("autoMergeRequest"):
         disarm(env, pull)
-        hold = f"disarmed: {hold}"
-    notes[pull["number"]] = hold
+        notes.wrote(pull["number"], f"disarmed: {hold}")
+    else:
+        notes[pull["number"]] = hold
     return True
 
 
@@ -2939,10 +3737,14 @@ def land_clean(env, conf, repo, served, notes):
                 notes[pull["number"]] = hold
                 return hold
             try:
-                done = notes[pull["number"]] = land(env, conf, pull, repo.get("mergeQueue"))
+                done = land(env, conf, pull, repo.get("mergeQueue"))
             except (UnsignedBotError, UnreadLabelsError) as err:
                 notes[pull["number"]] = err.note
                 continue
+            if done in {"landed", "queued"}:
+                notes.wrote(pull["number"], done)
+            else:
+                notes[pull["number"]] = done
             return f"{done} #{pull['number']}"
     return None
 
@@ -3170,6 +3972,15 @@ def lander_lease(repo, now):
         raise RefusedError(f"{err}") from err
 
 
+def lease_is_valid(repo, now):
+    """Whether lander_lease will answer; run refuses the repository later when it does not."""
+    try:
+        lander_lease(repo, now)
+    except RefusedError:
+        return False
+    return True
+
+
 def dependency_publication_hold(env, pull, minimum, now, started=None):
     """Hold an opted-in update unless every target clears the publication window."""
 
@@ -3197,8 +4008,7 @@ def dependency_publication_hold(env, pull, minimum, now, started=None):
 
 def run(env, conf, repo, now, notes=None):
     """Execute one merge train cycle across served pull requests."""
-    if notes is None:
-        notes = {}
+    notes = Notes() if notes is None else notes
     pulls = repo["pullRequests"]["nodes"]
     release_age_repos = conf.get("release_age_repositories")
     if release_age_repos and env["GITHUB_REPOSITORY"].casefold() in release_age_repos:
@@ -3209,18 +4019,28 @@ def run(env, conf, repo, now, notes=None):
             ),
         }
     replaced = superseded(pulls)
-    verdicts = [(pull, verdict(pull, repo, conf, now, replaced)) for pull in pulls]
-    rows = hold_review_bodies(env, conf, verdicts)
-    notes.update({pull["number"]: reason for pull, reason in rows})
-    if conf["switch"] == "off":
+    verdicts = [(pull, verdict(pull, repo, conf, now, replaced)) for pull in latest_rows(pulls)]
+    notes.update({pull["number"]: reason for pull, reason in verdicts})
+    live = conf["switch"] != "off"
+    complete_hold_events(env, conf, [pull for pull, _ in verdicts])
+    # A security update a review body holds is still the fix the others wait for (record 0062).
+    plan = plan_dependency_holds(repo, serving_order(verdicts, conf), conf, now)
+    rows, refused = apply_holds(env, conf, verdicts, notes, plan, live=live)
+    if refused:
+        # The other holds were tried while time was left; nothing is released or landed now.
+        note_hold_changes(plan, notes)
+        note_kept_holds(plan, notes, conf)
+        with keep_refusal(refused):
+            cancel_planned_draft_runs(env, plan, notes, conf)
+        raise refused[0]
+    if not live:
+        note_kept_holds(plan, notes, conf)
         dry_note_unsigned_dependencies(env, conf, repo, rows, notes)
         return rows, notes, "switched off: nothing landed or updated"
-    # Taking auto-merge off a red pull request lands nothing, so it precedes the lease check.
-    disarm_red_scanning(env, rows, notes, conf)
     lease = lander_lease(repo, now)
     served = serving_order(rows, conf)
-    # A security update a review body holds is still the fix the others wait for (record 0062).
-    held = hold_dependency_updates(env, repo, serving_order(verdicts, conf), notes, conf, now)
+    apply_dependency_holds(env, plan, notes, conf)
+    held = {pull["number"]: label for pull, label, _ in plan.additions}
     served = [
         (pull, f"labelled {held[pull['number']]}" if pull["number"] in held else reason)
         for pull, reason in served
@@ -3245,7 +4065,8 @@ def serve_cycle(env, conf, repo, served, notes, now, held, lease):
     outcome = regenerate(env, conf, repo, served, notes)
     if outcome:
         return outcome
-    refused = {num: note for num, note in notes.items() if note.startswith(FILES_REFUSED)}
+    verdicts = {num: notes.verdict(num) for num in notes}
+    refused = {num: note for num, note in verdicts.items() if note.startswith(FILES_REFUSED)}
     outcome = (
         re_arm_drifted(env, conf, served, held, notes)
         or land_clean(env, conf, repo, served, notes)
@@ -3254,7 +4075,7 @@ def serve_cycle(env, conf, repo, served, notes, now, held, lease):
     for number, note in refused.items():
         # A later step replaces the note; the reason for the missing files stays beside it.
         if note not in notes[number]:
-            add_note(notes, number, note)
+            notes.add(number, note)
     return outcome
 
 
@@ -3275,8 +4096,8 @@ def serve_pending(env, conf, repo, served, notes, now, lease):
     )
     if not outcome:
         advance(env, conf, repo, served, notes, check_retry)
-    if released and notes[released[0]] != released[1]:
-        notes[released[0]] += f"; {released[1]}"
+    if released and notes.verdict(released[0]) != released[1]:
+        notes.add(*released)
     return outcome or "no pull request at a mergeable state"
 
 
@@ -3400,7 +4221,7 @@ def pages(env, token, path, key=None):
     by_name = {}
     for page in range(1, MAX_PAGES + 1):
         later = refuse_unread() if page > 1 else contextlib.nullcontext()
-        with later, refuse_garbled(f"GET {path}"):
+        with later:
             answer = call(f"{env['GITHUB_API_URL']}{path}?per_page=100&page={page}", token, "GET")
         batch = listing_batch(path, answer, key)
         for item in batch:
@@ -3417,11 +4238,13 @@ def mint(env, conf, installation, rights, repositories=None):
         body["repositories"] = repositories
     url = f"{env['GITHUB_API_URL']}/app/installations/{installation['id']}/access_tokens"
     try:
-        return call(url, app_jwt(env, conf), "POST", body)["token"]
+        answer = call(url, app_jwt(env, conf), "POST", body)
     except RefusedError as err:
         if "HTTP 422 " in str(err) and UNGRANTED in str(err):
             raise UngrantedError(str(err)) from err
         raise
+    with refuse_unusable("the answer to a token request"):
+        return answer["token"]
 
 
 def revoke(env, token):
@@ -3446,9 +4269,9 @@ def release_off_get(url, token):
             if cause.code == 404:
                 return RELEASE_OFF_NOT_FOUND
             raise ValueError(f"HTTP {cause.code}") from None
+        if isinstance(cause, (ValueError, RecursionError)):
+            raise ValueError("invalid repository metadata") from None
         raise ValueError("repository metadata request failed") from None
-    except (ValueError, UnicodeError):
-        raise ValueError("invalid repository metadata") from None
 
 
 def release_off_repository_id(api, token, entry):
@@ -3530,9 +4353,10 @@ def repositories(env, conf, installation, identity, started):
     return targets, resolved, warnings
 
 
-def close_issues(env, conf, installation, target, now):
-    """Close the open issues that pull requests the app merged name as closed; the lines to report.
+def close_issues(env, conf, installation, target, now, lines):
+    """Close the open issues that pull requests the app merged name as closed.
 
+    Each closed issue adds its line to lines at once, so a later refusal cannot take it away.
     The token for it carries issues write and nothing else, and is minted only when
     an issue is to be closed.
     """
@@ -3543,14 +4367,13 @@ def close_issues(env, conf, installation, target, now):
     since = now - timedelta(days=CLOSE_DAYS)
     found = issues_to_close(merged, target["full_name"], bot, since)
     if not found:
-        return []
+        return
     try:
         token = mint(env, conf, installation, ISSUE_RIGHTS, [target["name"]])
     except RefusedError as err:
         numbers = ", ".join(f"#{issue}" for _, _, issue in found)
         raise RefusedError(f"issues {numbers} stay open, no issues write: {err}") from err
     url = f"{env['GITHUB_API_URL']}/repos/{target['full_name']}/issues"
-    lines = []
     try:
         for number, oid, issue in found:
             text = f"Closed by #{number}, which the merge train merged as {oid}."
@@ -3559,13 +4382,12 @@ def close_issues(env, conf, installation, target, now):
             lines.append(f"Closed issue #{issue}: #{number} merged as {oid[:7]}.")
     finally:
         revoke(env, token)
-    return lines
 
 
 def unsigned_bot_entries(target, notes):
     """The formatted unsigned bot pull requests skipped during this repository run."""
     return [
-        f"{target['full_name']} #{num}" for num, note in notes.items() if note == SKIP_UNSIGNED_BOT
+        f"{target['full_name']} #{num}" for num, note in notes.items() if SKIP_UNSIGNED_BOT in note
     ]
 
 
@@ -3593,11 +4415,51 @@ def warn_cannot_cancel(installation, notes):
     annotate("warning", "Merge train cannot cancel", f"{account} has not accepted actions: write")
 
 
+def refused_report(name, repo, notes):
+    """The report of a repository whose run a refusal ended, with what was noted until then."""
+    # The verdict "land" is a plan; beside a refusal it would read as a landing.
+    notes = {n: "clean, no landing confirmed" if v == "land" else v for n, v in notes.items()}
+    pulls = latest_rows(repo["pullRequests"]["nodes"])
+    rows = [(pull, notes[pull["number"]]) for pull in pulls if pull["number"] in notes]
+    return report(name, repo, rows, notes, "refused before the end, the notes stop there")
+
+
+MOVED_NOTES = (
+    "armed",
+    "re-armed",
+    "disarmed",
+    "updated",
+    "queued",
+    "dequeued",
+    "refreshed",
+    "held",
+    "released",
+)
+
+
+def moved_something(notes):
+    """Whether a confirmed write in the notes changed a pull request, whatever came after it."""
+    steps = (step for steps in notes.writes.values() for step in steps)
+    parts = (part for step in steps for part in step.split("; "))
+    return any(
+        part.startswith(MOVED_NOTES) or part == "generated files committed" for part in parts
+    )
+
+
+def with_section_notes(name, outcome, section, lines):
+    """The section followed by lines; without a section they get a heading of their own."""
+    if not lines:
+        return section
+    return [*(section or [f"### {name}: {refusal_line(outcome)}"]), "", *lines]
+
+
+@refuse_unusable(UNUSABLE)
 def one(env, conf, installation, target, now, started):
     """The train in one repository, with a token for that repository alone."""
     rights = repository_rights(conf, installation)
     token = mint(env, conf, installation, rights, [target["name"]])
-    local = {**env, "GITHUB_REPOSITORY": target["full_name"], "TRAIN_TOKEN": token}
+    name = target["full_name"]
+    local = {**env, "GITHUB_REPOSITORY": name, "TRAIN_TOKEN": token}
     conf = {
         **conf,
         "actions_write": rights.get("actions") == "write",
@@ -3605,54 +4467,38 @@ def one(env, conf, installation, target, now, started):
         "producer_reads": ProducerReadBudget(),
         "dispatch_notes": [],
     }
-    section_notes = []
-    notes = {}
+    closed = []
+    notes = Notes()
     reader = PullPageReader(started)
     try:
-        repo = fetch(local, conf, reader)
-        with refuse_unread():
-            rows, notes, outcome = run(local, conf, repo, now, notes)
-            if conf["switch"] == "on":
-                section_notes.extend(close_issues(local, conf, installation, target, now))
+        # The whole result is built in here: after a write, no answer may cost the report.
+        with refuse_unusable(UNUSABLE):
+            repo = fetch(local, conf, reader)
+            with refuse_unread():
+                rows, notes, outcome = run(local, conf, repo, now, notes)
+                if conf["switch"] == "on":
+                    close_issues(local, conf, installation, target, now, closed)
+            section = report(name, repo, rows, notes, outcome) if rows else []
+            lines = [line for line in (reader.split_note(), *closed) if line]
+            return (
+                outcome,
+                with_section_notes(name, outcome, section, lines),
+                moved_something(notes),
+                bool(repo["releaseConfig"] and repo["releaseManifest"]),
+                unsigned_bot_entries(target, notes),
+            )
     except RefusedError as err:
         add_refusal_context(err, ", ".join(conf["dispatch_notes"]))
         add_refusal_context(err, reader.split_note())
         err.unsigned_bots = unsigned_bot_entries(target, notes)
+        # Without notes the run read nothing, and there is no row to report.
+        section = refused_report(name, repo, notes) if notes else []
+        err.section = with_section_notes(name, "refused before the end", section, closed)
         raise
     finally:
         # Before revoke, so a later refusal in this repository cannot skip the warning.
         warn_cannot_cancel(installation, notes)
         revoke(env, token)
-    moved = any(
-        note.startswith(
-            (
-                "armed",
-                "re-armed",
-                "updated",
-                "queued",
-                "dequeued",
-                "refreshed",
-                "held",
-                "released",
-            )
-        )
-        or note == "generated files committed"
-        for note in notes.values()
-    )
-    section = report(target["full_name"], repo, rows, notes, outcome) if rows else []
-    if split_note := reader.split_note():
-        section_notes.insert(0, split_note)
-    if section_notes:
-        section = section or [f"### {target['full_name']}: {refusal_line(outcome)}"]
-        section += ["", *section_notes]
-    unsigned_bots = unsigned_bot_entries(target, notes)
-    return (
-        outcome,
-        section,
-        moved,
-        bool(repo["releaseConfig"] and repo["releaseManifest"]),
-        unsigned_bots,
-    )
 
 
 def release_is_off(target, conf, resolved):
@@ -3702,7 +4548,10 @@ def listed_installations(env, conf, started, result):
             result.accounts[account] = "suspended"
             continue
         try:
-            targets, resolved, warnings = repositories(env, conf, installation, identity, started)
+            with refuse_unusable(UNUSABLE):
+                targets, resolved, warnings = repositories(
+                    env, conf, installation, identity, started
+                )
         except UnreadError as err:
             result.unread.append(f"{account}: {refusal_line(err)}")
             result.unsigned_bots.extend(err.unsigned_bots)
@@ -3757,6 +4606,7 @@ def sweep(env, conf, started):
                 tally["refused"] += 1
                 refusals.append(f"{target['full_name']}: {refusal_line(err)}")
                 unsigned_bots.extend(err.unsigned_bots)
+                sections.extend([*err.section, ""] if err.section else [])
                 continue
             tally["landed"] += outcome.startswith("landed")
             tally["updated"] += moved

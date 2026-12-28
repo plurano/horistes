@@ -5,7 +5,7 @@ SPDX-License-Identifier: EUPL-1.2
 
 # ADR-0144: A hold label takes an entry out of the queue
 
-- **Status**: Accepted
+- **Status**: Accepted (amends [ADR-0138](0138-a-review-section-without-a-thread-holds-the-train.md))
 - **Date**: 2026-12-25
 - **Authors**: Lusoris
 
@@ -36,6 +36,11 @@ a pull request whose labels it could not read in full.
 - The train reads the oldest open pull requests up to its read limit. An entry past
   that limit stays in the queue.
 - A sweep with the switch off takes no entry out of the queue.
+- A pull request that the forge lists on two pages is taken out once: the train
+  keeps one row for each number.
+- When the forge refuses to take one entry out, the train still tries the other
+  held entries until the time for holds is over, as
+  [ADR-0138](0138-a-review-section-without-a-thread-holds-the-train.md) says.
 
 ## Alternatives
 

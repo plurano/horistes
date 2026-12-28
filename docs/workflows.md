@@ -7,6 +7,25 @@ SPDX-License-Identifier: EUPL-1.2
 
 [Horistes](../README.md) · [Workflows](../README.md#workflows) · [Actions](../README.md#actions) · [Updates](../README.md#updates)
 
+## Overview
+
+Inputs, secrets, check names and hosts of each workflow are in the
+[workflow tables of the README](../README.md#workflows).
+
+| Workflow | What it does |
+| :--- | :--- |
+| `licence.yml` | checks that every file carries its licence information ([details](#licence-checks)) |
+| `secret-scan.yml` | scans the full Git history with Gitleaks; exceptions name one finding and expire ([ADR-0055](adr/0055-a-shared-secret-scan-keeps-dated-exceptions.md)) |
+| `osv-scan.yml` | scans pinned Python requirements for known vulnerabilities ([details](#python-dependency-scans)) |
+| `sign-off.yml` | checks the sign-off and the tool credit of each pull-request commit ([ADR-0095](adr/0095-pull-requests-check-the-full-sign-off-ident.md)) |
+| `workflow-check.yml` | lints workflows with actionlint and checks action pins with zizmor ([ADR-0057](adr/0057-a-shared-workflow-check.md)) |
+| `scorecard.yml` | runs the OpenSSF Scorecard checks ([details](#scorecard)) |
+| `draft-release.yml` | creates a draft release for a pushed tag ([details](#draft-releases)) |
+| `release-please.yml` | proposes release pull requests and creates releases from Conventional Commits ([ADR-0056](adr/0056-release-please-and-the-commit-hook-are-shared.md)) |
+| `hook-copy.yml` | checks a repository's copy of the shared commit-msg hook ([ADR-0056](adr/0056-release-please-and-the-commit-hook-are-shared.md)) |
+| `merge-train.yml` | lands clean pull requests one at a time and updates the next one ([details](#merge-train)) |
+| `merge-train-release.yml` | starts the releases that follow a merge train run ([ADR-0098](adr/0098-the-release-fan-out-runs-in-its-own-workflow-run.md)) |
+
 ## Licence checks
 
 The licence job reads the contents and takes no secret; the caller grants
@@ -128,18 +147,22 @@ reads fails or gives no usable answer, or the run list shows an unusable ID,
 attempt or time, the run still counts and the sweep goes on. The train checks
 one run at a time, and only while a release has no free slot and the runs left
 to check could still open one. In the last five minutes of the sweep budget no
-such read starts, to leave time for the run cancels on held drafts. A read
-that started before is given up when a further part of its body, or of an error
-text, arrives after that point. The clock is checked only between parts. Each
-single wait for the forge can take up to 30 seconds, and reading one part can
-take several such waits. So a read can overrun by more than 30 seconds, and the
-time for the run cancels is not guaranteed. The summary names each run that
-left the count or could not be verified, also when the repository is refused
-later in the sweep. This accounting step never
-cancels a run. The separate cancellation rule still applies to not-started runs
+such read starts, to leave time for the run cancels on held drafts. When a
+repository has such drafts, or open pull requests past the list, and the
+installation may cancel runs, its review reads end at that point at the
+latest, or when half of the time left is used if that is later. A read that
+started before is given up at that point, in whatever part of the answer it
+is. Only the start of a request, before the answer, can take longer: the name
+lookup has no limit here, and connecting to each address of the host, the TLS
+handshake and sending each get the time that was left at the start. So the time
+for the run cancels is not guaranteed. The summary names each run that left the
+count or could not be verified, also when the repository is refused later in
+the sweep. This accounting step never cancels a run. The separate
+cancellation rule still applies to not-started runs
 on held drafts
 ([ADR-0106](adr/0106-the-train-cancels-queued-runs-on-a-held-draft.md),
-[ADR-0137](adr/0137-queued-runs-without-jobs-leave-the-release-count.md)).
+[ADR-0137](adr/0137-queued-runs-without-jobs-leave-the-release-count.md),
+[ADR-0138](adr/0138-a-review-section-without-a-thread-holds-the-train.md)).
 GITHUB_TOKEN gets `actions: write` only, to dispatch the release caller from the
 train job that already holds the app key. A run lands at most one pull request per
 repository: the oldest the forge reports CLEAN, through the merge call with
@@ -253,6 +276,9 @@ cover both sides.
 
 Review settling and the dependency exemption live in `tools/review_state.py`;
 the generated rules import them to keep the workflow step below its script cap.
+The rules that tell a hold of the train from a hold of a person live in
+`tools/train_holds.py` for the same reason
+([ADR-0148](adr/0148-the-train-lifts-only-holds-it-set.md)).
 Every workflow run step has a conservative 4000-field guard
 ([ADR-0094](adr/0094-the-review-settle-rule-leaves-the-rules-step.md)).
 
@@ -276,7 +302,15 @@ run is pending, within the bound below. The hold is off by default. It releases 
 no session waits or the update's first hold reaches `session_hold_hours`
 (default 4, whole hours 1–48); an update that reaches the bound is never
 session-held again. A managed hold label keeps an update from landing even when
-a person marks it ready, and the next run drafts it again. Full query pages
+a person marks it ready, and the next run drafts it again. The train lifts
+`merge-train: security hold` and `merge-train: session hold`, and redrafts a
+readied update, only when the train itself set that label on a dependency
+branch of the repository. It marks a held draft ready only when the train itself
+converted it to a draft. The account that opened the update does not count,
+because an update bot can run with a personal token. A hold set by a person or
+another bot stays until a person lifts it, and the summary says why the hold was
+kept. The train looks back over the newest 500 label and draft events of an
+update; a hold set before those stays too ([ADR-0148](adr/0148-the-train-lifts-only-holds-it-set.md)). Full query pages
 fail closed: 30 check suites count as pending, more than 100 open pull requests
 keep the hold within the bound, and 20 label events without the session event
 release the update. The train job runs one at a time per app client. Security
@@ -284,8 +318,9 @@ updates keep landing, and a draft stays a draft until both managed holds are
 gone
 ([ADR-0079](adr/0079-dependency-updates-wait-while-a-session-pull-request-lands.md)).
 To turn the hold off, clear `session_authors` and keep the train enabled until
-a run has removed every `merge-train: session hold` label; a train without the
-hold, such as an older pin, does not release those drafts.
+a run has removed every `merge-train: session hold` label it set itself; a train
+without the hold, such as an older pin, does not release those drafts. Where the
+summary says `hold kept`, a person removes the label and marks the draft ready.
 
 ### Forge failures
 
@@ -304,7 +339,13 @@ Failure to list installations or look up the app's identity remains a refusal be
 every account depends on those reads. A read failure that stops pull processing
 or issue closure also counts as a refusal because a merge may already have
 landed. Any refusal makes the sweep exit 1
-([ADR-0126](adr/0126-an-unread-repository-leaves-the-sweep-green.md)).
+([ADR-0126](adr/0126-an-unread-repository-leaves-the-sweep-green.md)). When a
+refusal ends the run of a repository after its pull requests were listed, the
+summary still shows the table of that repository. A note there names a write only
+when the forge confirmed it
+([ADR-0138](adr/0138-a-review-section-without-a-thread-holds-the-train.md)).
+An answer in a shape the train does not expect is a refusal of that repository
+too; it does not end the sweep.
 A failed token revocation is a warning, since the token
 expires within the hour. A merge or enqueue refused as not mergeable after
 another merge moved the pull request is a note, and the next run serves its

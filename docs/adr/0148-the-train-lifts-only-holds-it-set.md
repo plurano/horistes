@@ -1,0 +1,178 @@
+<!--
+SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+SPDX-License-Identifier: EUPL-1.2
+-->
+
+# ADR-0148: The train lifts only holds it set
+
+- **Status**: Accepted (amends [ADR-0062](0062-dependency-updates-wait-while-a-security-update-is-open.md) and [ADR-0079](0079-dependency-updates-wait-while-a-session-pull-request-lands.md))
+- **Date**: 2026-12-26
+- **Authors**: Lusoris
+
+## Context
+
+[ADR-0062](0062-dependency-updates-wait-while-a-security-update-is-open.md) and
+[ADR-0079](0079-dependency-updates-wait-while-a-session-pull-request-lands.md) hold
+open dependency updates by converting them to drafts and adding
+`merge-train: security hold` or `merge-train: session hold`. When no security fix
+or qualifying session pull request remained, `security_hold` in
+[merge-train.yml](../../.github/workflows/merge-train.yml) and `session_hold` in
+[merge_train.py](../../tools/merge_train.py) put every open pull request carrying
+the corresponding label into the release list, without checking who applied the
+label or who converted the pull request to a draft.
+
+A person applied `merge-train: session hold` to their own draft session pull
+request while review fixes were still pending. On the next sweep, the train
+treated that label as a hold to release: it marked the draft ready for review and
+removed the label, allowing the pull request to merge before the fixes landed.
+
+## Decision
+
+The train removes a managed label, or makes a labelled update a draft again,
+only when the label is its own. It marks a draft ready only when, beside that,
+it made the draft itself. Both checks read the events of the pull request
+through one helper, `own_hold` in
+[train_holds.py](../../tools/train_holds.py). An error in that helper can
+therefore affect both.
+
+The module holds every rule that reads these events. It is checked out beside
+the train, because with them the step that writes the train rules would pass the
+limit of fields for one run script
+([ADR-0094](0094-the-review-settle-rule-leaves-the-rules-step.md)). The rules of
+the step and [merge_train.py](../../tools/merge_train.py) import it; it imports
+neither.
+
+- **Label ownership barrier**: The pull query selects a `managed` timeline
+  connection of recent `LABELED_EVENT` and `CONVERT_TO_DRAFT_EVENT` items with
+  `__typename`, `createdAt`, `actor { __typename login }` and, on label events,
+  `label { name }`, while keeping the `holds` connection unchanged for the
+  session-hold duration bound. A hold label belongs to the train only when the
+  head branch starts with a configured dependency prefix, is not from another
+  repository, and the newest
+  `LabeledEvent` for that label has an actor with `__typename` `"Bot"` and a
+  login matching the app's own identity from `bot_identity` (accepting only the
+  app slug or `<slug>[bot]`, case-insensitively). Missing, null, malformed or
+  absent event data, or an unknown own identity, fails closed as not owned by
+  the train without raising. `security_hold` and `session_hold` include only
+  train-owned holds in their release lists (including the security-update
+  exemption and the session time bound), and `dependency_hold_target` never adds
+  or redrafts a pull request for a label someone else set or takes over a draft
+  kept only by someone else's label. `verdict` continues to report
+  `labelled <name>` on non-draft pull requests carrying either label, and
+  [ADR-0122](0122-the-train-disarms-an-armed-pull-request-a-hold-label-covers.md)
+  continues to disarm auto-merge on them.
+- **Draft conversion barrier**: Beside `mark_ready` in `apply_hold_removals`
+  ([merge_train.py](../../tools/merge_train.py)), the train marks a draft ready
+  only when `own_hold` confirms that the newest `CONVERT_TO_DRAFT_EVENT` on that
+  dependency update has the train app as its actor. A pull request
+  opened directly as a draft has no such event and is never marked ready by the
+  train. When this barrier refuses, both the draft state and the hold label
+  remain, and the summary records
+  `hold kept: not proven that the train made this a draft`.
+
+The train sets a hold by the same rule it lifts one: `dependency_hold_target`
+uses the check of branch and repository (`own_target`) that `own_hold` uses.
+The account that opened the update does not count: an update bot that runs with
+a personal token opens its pull requests as a person. The two events prove whose
+hold it is.
+
+A hold label that is not proven to be the train's records
+`hold kept: not proven that the train set the label` in the repository summary,
+without an extra write, also when a refused write ends the sweep. This covers
+the up to 100 pull requests the train reads of a repository. A sweep that an
+invalid lander lease stops plans no holds and records none of them.
+
+The page of open pull requests carries the newest 50 label and draft events of
+each. Label changes of another tool can push the train's own events off that
+page, and the hold would then never be lifted. For a held update whose page is
+full and lacks a needed event, `complete_hold_events` reads up to 500 events
+back, 100 at a time, for at most 20 pull requests of a repository in one sweep.
+An event the train cannot read ends the search, and so does a failed read or a
+spent sweep budget: the hold stays, and a failed read is noted beside it, also
+when only the draft event is missing. The 20 are the first ones in the order the
+forge lists the pull requests, so updates that can never be proven may keep later
+ones from being read.
+
+## Alternatives
+
+- **Check only the pull request author or branch prefix**: A person can still put
+  a managed hold label on a dependency pull request to pause it, or convert a
+  dependency pull request to a draft by hand. Checking only the pull request
+  author would still lift a person's hold on a bot pull request and mark a
+  person-created draft ready.
+- **Reserve a separate hold label for persons**: Callers already configure
+  `hold_labels` for manual holds, yet both `merge-train:` labels remain visible
+  in the repository label picker and can still be applied by hand. A separate
+  label would not stop a misapplied `merge-train:` label from readying a draft.
+
+- **Require a bot as the author as well**: This was the first form. In a
+  repository whose update bot runs with a personal token, no update would be
+  held any more, and those the train holds would wait for a person. Revisit when
+  every update bot runs as an app.
+
+## Consequences
+
+- A person's `merge-train: security hold` or `merge-train: session hold` label is
+  never removed by the train, never causes the train to draft the pull request,
+  and never causes the train to mark a draft ready; a person lifts a person's
+  label.
+- An update can carry one label set by a person and one set by the train. The
+  train then removes only its own label and leaves the draft. The person who
+  later removes the other label also marks the update ready.
+- Queued runs on a held dependency draft are still cancelled, whoever set the
+  label. That changes neither the label nor the draft.
+  The train reads the status and the attempt of a run again directly before it
+  cancels it, and leaves a later attempt alone. The forge cancels by run and not
+  by attempt. If the first attempt ends and a person starts it again between
+  that read and the cancel, the later attempt is cancelled too. This is the
+  window of one request that
+  [ADR-0106](0106-the-train-cancels-queued-runs-on-a-held-draft.md) names.
+- Removing the label-ownership check alone leaves the draft-conversion check
+  beside `mark_ready` blocking readiness whenever the train was not the newest
+  actor to convert the pull request to a draft.
+- A train-held update keeps its hold while the proof is missing: its event is
+  older than the 500 read, an entry on a page read for it cannot be read, the
+  read failed, or the update was not among the 20 looked up. A sweep that tries
+  the release says in its summary that the hold was kept. The next sweep tries
+  again; where the proof stays missing, a person lifts the hold.
+- The events are read at the start of the sweep. A label a person sets again
+  between that read and the write of the train is not seen in that sweep.
+
+## Verification
+
+[test_merge_train.py](../../tests/test_merge_train.py) verifies both barriers and
+fail-closed handling:
+
+- `test_person_hold_label_on_session_draft_stays_untouched` covers a person's
+  session and security hold labels on a draft session pull request.
+- `test_train_own_hold_on_train_drafted_bot_update_is_released` covers releasing
+  the train's own session and security holds across the accepted app login forms.
+- `test_every_hold_the_train_sets_it_also_lifts` runs a sweep that may hold an
+  update and one that may lift the hold, for each kind of author.
+- `test_a_hold_on_an_update_a_person_opened_stays_when_it_is_not_the_trains`
+  covers a person's label, a person's draft and a fork branch with the same
+  prefix.
+- `test_person_hold_label_on_bot_update_stays_across_every_path` covers a
+  person's label on a dependency update when no session or fix waits, past
+  the session bound, on a security update, and without redrafting a ready pull
+  request.
+- `test_train_hold_with_non_train_or_missing_draft_event_keeps_draft_and_label`
+  and `test_apply_hold_removals_draft_barrier_refuses_without_train_draft_event`
+  cover the second barrier in full sweeps and directly on `apply_hold_removals`.
+- `test_unreadable_hold_events_keep_hold_without_exception` and
+  `test_own_hold_rejects_unknown_identity_and_ineligible_pull_shapes` cover
+  missing, null, malformed and absent timeline events and ineligible pull shapes.
+- `test_a_failed_read_is_noted_when_only_the_draft_event_is_missing` and
+  `test_a_refused_write_elsewhere_keeps_the_notes_on_kept_holds` cover the notes
+  on a failed read and on kept holds.
+- `test_no_older_event_is_read_for_a_pull_request_the_train_cannot_hold` covers
+  the choice of the updates that are looked up.
+- `test_newest_hold_label_event_decides_ownership` covers label removal and
+  re-application between a person and the train in both orders.
+- `test_a_hold_behind_later_label_changes_is_lifted` and
+  `test_a_persons_hold_behind_later_label_changes_stays` cover the read of older
+  events and its page limits; `test_a_hold_older_than_the_pages_read_stays`,
+  `test_an_unreadable_older_event_keeps_the_hold` and
+  `test_a_malformed_older_page_keeps_the_hold` cover its refusals.
+- `test_hold_query_selects_managed_timeline_events_with_actor` checks the
+  `managed` selection in `QUERY` and `STATUS_QUERY`.
