@@ -68,6 +68,7 @@ UNDECLARED = [
     ("bash tools/install-actionlint.sh>install.log out", "host sum.golang.org"),
     ("bash tools/install-actionlint.sh<input out", "host proxy.golang.org"),
     ("bash --noprofile --norc -uex tools/install-actionlint.sh out", "host proxy.golang.org"),
+    ("/usr/bin/bash -e tools/install-actionlint.sh out", "host proxy.golang.org"),
     ("bash -eo pipefail tools/install-actionlint.sh out", "host sum.golang.org"),
     (
         "go -C tools/actionlint build example.org/x/tool",
@@ -106,6 +107,20 @@ def test_continued_installer_implies_go_hosts(tree, command):
     assert done.returncode == 1, done.stdout
     for host in ("proxy.golang.org", "sum.golang.org"):
         assert f"host {host}" in done.stderr
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bash 'tools/install-\\\nactionlint.sh' out",
+        "bash -n <<< 'bash -e ./tools/install-actionlint.sh out'",
+        'echo "bash tools/install-actionlint.sh out"',
+        "# bash tools/install-actionlint.sh out",
+    ],
+)
+def test_quoted_data_is_not_an_installer_invocation(tree, command):
+    done = scan(tree, planted(command.replace("\n", "\n          ")))
+    assert done.returncode == 0, done.stderr
 
 
 @pytest.mark.parametrize("flags", ["-n", "-enx", "--noprofile -n", "-o noexec", "--pretty-print"])

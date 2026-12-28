@@ -41,6 +41,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import re
+import shlex
 import sys
 import tomllib
 from pathlib import Path
@@ -63,12 +64,12 @@ HOSTNAME = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z
 # --offline flag. Match Bash execution flags, excluding parse-only and stdin.
 GO_HOSTS = ("proxy.golang.org", "sum.golang.org")
 CONTINUATION = re.compile(r"(?<!\\)((?:\\\\)*)\\\r?\n")
+SHELL_QUOTE_OR_ESCAPE = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\\r?\n|\\.""", re.S)
 QUEUE_INSTALLER = re.compile(
-    r"\bbash\s+(?:(?:--(?:noprofile|norc|posix|verbose|login)|"
+    r"bash\s+(?:(?:--(?:noprofile|norc|posix|verbose|login)|"
     r"[-+][abefhiklmprtuvxBCEHPT]+|"
     r"[-+][abefhiklmprtuvxBCEHPT]*o\s+(?:pipefail|nounset|errexit|xtrace))\s+)*"
-    r"""(?:--\s+)?["']?(?:\./)?(?:workflow-check-source/)?"""
-    r"""tools/install-actionlint\.sh["']?(?=\s|$|[;&|)<>])"""
+    r"(?:--\s+)?(?:\./)?(?:workflow-check-source/)?tools/install-actionlint\.sh"
 )
 
 # Package commands and the registries they contact without naming them. A
@@ -133,6 +134,35 @@ def _uses(doc: dict):
                 yield step["uses"]
 
 
+def _installer_command(text: str) -> str | None:
+    """Match literal Bash words only. Preserve escaped newlines inside single quotes."""
+    if "bash" not in text:
+        return None
+    logical = SHELL_QUOTE_OR_ESCAPE.sub(
+        lambda m: m[0] if m[0].startswith("'") else CONTINUATION.sub(r"\1", m[0]), text
+    )
+    for line in logical.splitlines():
+        if "tools/install-actionlint.sh" not in line:
+            continue
+        lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
+        lexer.whitespace_split = True
+        words: list[str] = []
+        try:
+            for token in lexer:
+                if token == "bash" or token.endswith("/bash"):
+                    words = ["bash"]
+                elif words and len(words) < 32:
+                    words.append(token)
+                    if token.endswith("tools/install-actionlint.sh"):
+                        command = " ".join(words)
+                        if QUEUE_INSTALLER.fullmatch(command):
+                            return command
+        except ValueError:
+            # Workflow strings also include prose and shell fragments.
+            continue
+    return None
+
+
 def _text_hosts(text: str, origin: str, hosts: dict[str, str]) -> None:
     """Add the hosts one text names: URLs, registry paths and package commands."""
     plain = EXPRESSION.sub("", text)
@@ -142,10 +172,9 @@ def _text_hosts(text: str, origin: str, hosts: dict[str, str]) -> None:
         hosts.setdefault(host if known else DYNAMIC, f"{origin}URL")
     for host in REGISTRY_PATH.findall(plain):
         hosts.setdefault(host, f"{origin}registry path")
-    for line in CONTINUATION.sub(r"\1", plain).splitlines():
-        if match := QUEUE_INSTALLER.search(line):
-            for host in GO_HOSTS:
-                hosts.setdefault(host, f"{origin}command `{match[0]}`")
+    if installer := _installer_command(plain):
+        for host in GO_HOSTS:
+            hosts.setdefault(host, f"{origin}command `{installer}`")
     for line in plain.splitlines():
         if "--offline" in line:
             continue
