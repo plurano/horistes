@@ -51,7 +51,10 @@ def test_queue_lint_uses_the_workflow_owners_locked_module() -> None:
     assert 'bash workflow-check-source/tools/install-actionlint.sh "$RUNNER_TEMP/bin"' in script
     ci = ciwf.load(ROOT / ".github/workflows/ci.yml")["jobs"]["verify"]["steps"]
     check = next(s for s in ci if s.get("name") == "Verify the queue-aware actionlint lock")
-    assert check["run"] == 'bash tools/install-actionlint.sh "$RUNNER_TEMP/queue-check"'
+    assert check["run"].splitlines() == [
+        'bash tools/install-actionlint.sh "$RUNNER_TEMP/queue-check"',
+        'bash tools/check-actionlint-queue.sh "$RUNNER_TEMP/queue-check/actionlint"',
+    ]
     assert "if" not in check and "continue-on-error" not in check
     assert script.index("exit 0") < script.index("fetch_verified")
     lock = (ROOT / "tools/actionlint.sum").read_text(encoding="utf-8").splitlines()

@@ -93,7 +93,9 @@ jobs:
           rm -rf praetor-src
 
       - name: Verify the queue-aware actionlint lock
-        run: bash tools/install-actionlint.sh "$RUNNER_TEMP/queue-check"
+        run: |
+          bash tools/install-actionlint.sh "$RUNNER_TEMP/queue-check"
+          bash tools/check-actionlint-queue.sh "$RUNNER_TEMP/queue-check/actionlint"
 
       - name: Install the pinned actionlint
         env:
