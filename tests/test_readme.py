@@ -12,7 +12,6 @@ from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
 import ciwf
-import links
 import pytest
 import render
 from conftest import ROOT
@@ -21,6 +20,7 @@ MAX_LINES = 4096
 MAX_NODE_LINE_CHARS = 35
 GFM_NEWLINE = re.compile(r"\r\n|\r|\n")
 FENCE_OPEN = re.compile(r"^\s{0,3}(`{3,}|~{3,})([^\n]*)$")
+Fence = tuple[int, str, list[str]]
 GROUP_COMMENT = re.compile(r"^<!--\s*(\d+)\s+(.+?)\s*-->$")
 BADGE_LINE = re.compile(r"^\[!\[[^\]]*\]\(([^)\s]+)\)\]\(([^)\s]+)\)$")
 WORKFLOW_STATUS_URL = re.compile(
@@ -254,15 +254,32 @@ def header_lines(text: str) -> list[str] | None:
     return None
 
 
-def _indexed_fences(text: str) -> list[tuple[int, str, list[str]]]:
-    """Return each opening line index, language and body in GFM source order."""
+def _visible_prose(line: str, in_comment: bool) -> tuple[str, bool]:
+    """Keep text outside HTML comments and carry an open comment to the next line."""
+    if in_comment:
+        line = "<!--" + line
+    visible = []
+    start = 0
+    for comment in re.finditer(r"<!--.*?(-->|$)", line):
+        visible.append(line[start : comment.start()])
+        if not comment[1]:
+            return "".join(visible), True
+        start = comment.end()
+    visible.append(line[start:])
+    return "".join(visible), False
+
+
+def _visible_source(text: str) -> tuple[list[str], list[Fence]]:
+    """Keep prose and literal fences at their source indices, ignoring hidden examples."""
     lines = gfm_lines(text)
-    blocks: list[tuple[int, str, list[str]]] = []
+    prose = [""] * len(lines)
+    blocks: list[Fence] = []
+    in_comment = False
     start, fence_char, fence_len, lang, indent = 0, "", 0, "", 0
     current: list[str] | None = None
     for index, line in enumerate(lines[:MAX_LINES]):
         if current is None:
-            match = FENCE_OPEN.match(line)
+            match = None if in_comment else FENCE_OPEN.match(line)
             if match:
                 start = index
                 indent = match.start(1)
@@ -271,21 +288,20 @@ def _indexed_fences(text: str) -> list[tuple[int, str, list[str]]]:
                 info = match.group(2).strip().split()
                 lang = info[0].lower() if info else ""
                 current = []
+            else:
+                prose[index], in_comment = _visible_prose(line, in_comment)
         elif re.match(rf"^\s{{0,3}}{re.escape(fence_char)}{{{fence_len},}}\s*$", line):
             blocks.append((start, lang, current))
             current = None
         else:
             current.append(line[min(indent, len(line) - len(line.lstrip(" "))) :])
-    return blocks
+    return prose, blocks
 
 
 def fenced_blocks(text: str, wanted_lang: str | None = None) -> list[tuple[str, list[str]]]:
     """Extract fenced code blocks using GFM line endings."""
-    return [
-        (lang, body)
-        for _, lang, body in _indexed_fences(text)
-        if wanted_lang is None or lang == wanted_lang
-    ]
+    _, blocks = _visible_source(text)
+    return [(lang, body) for _, lang, body in blocks if wanted_lang is None or lang == wanted_lang]
 
 
 def title_problems(readme_text: str) -> list[str]:
@@ -518,6 +534,9 @@ def section_markdown(markdown: str, heading: str) -> str | None:
 
 def _can_continue(prefix: str) -> bool:
     """A shell removes a backslash-newline outside single quotes unless escaped."""
+    # The candidate backslash was removed. An odd run before it escapes it.
+    if (len(prefix) - len(prefix.rstrip("\\"))) % 2:
+        return False
     for ending in ("", '"'):
         try:
             shlex.split(prefix + ending)
@@ -554,14 +573,14 @@ def _logical_shell_commands(
             continue
         if stripped.endswith("\\") and not raw.endswith("\\"):
             problems.append("shell continuation backslash followed by trailing whitespace")
+        line = carry + raw
         if raw.endswith("\\"):
-            if not _can_continue(carry + raw[:-1]):
-                problems.append("shell continuation inside a quote or after an escape")
-            carry += raw[:-1]
-        else:
-            full = re.sub(r"[ \t]+", " ", (carry + raw).strip(" \t"))
-            commands.append(full)
-            carry = ""
+            if _can_continue(line[:-1]):
+                carry = line[:-1]
+                continue
+            problems.append("shell continuation inside a quote or after an escape")
+        commands.append(re.sub(r"[ \t]+", " ", line.strip(" \t")))
+        carry = ""
     if heredoc_end:
         problems.append("unterminated context.toml heredoc")
     if carry:
@@ -582,16 +601,16 @@ def _toml_key_paths(mapping: dict[str, object]) -> set[str]:
     return keys
 
 
-def _context_problems(heredoc_lines: list[str], adoption_section: str) -> list[str]:
-    """Verify that README's context.toml has adoption.md's fields and renders the caller."""
+def _context_problems(heredoc_lines: list[str], adoption_blocks: list[Fence]) -> list[str]:
+    """Check the context fields, runner and repository against the adoption example."""
     if not heredoc_lines:
         return ["README `Use a workflow` does not create `context.toml` for a fresh checkout"]
-    toml_blocks = fenced_blocks(adoption_section, "toml")
-    if not toml_blocks:
+    example = next((body for _, lang, body in adoption_blocks if lang == "toml"), None)
+    if example is None:
         return ["docs/adoption.md `Caller templates` holds no `toml` context example"]
     try:
         readme_ctx = tomllib.loads("\n".join(heredoc_lines))
-        adoption_ctx = tomllib.loads("\n".join(toml_blocks[0][1]))
+        adoption_ctx = tomllib.loads("\n".join(example))
     except tomllib.TOMLDecodeError as err:
         return [f"context.toml example is not valid TOML: {err}"]
     if _toml_key_paths(readme_ctx) != _toml_key_paths(adoption_ctx):
@@ -600,7 +619,10 @@ def _context_problems(heredoc_lines: list[str], adoption_section: str) -> list[s
         shared = ctx.get("Shared")
         if not isinstance(shared, dict) or shared.get("Repository") != PROJECT_REPO:
             return [f"{source} must set Shared.Repository to `{PROJECT_REPO}`"]
-    return _licence_caller_problems(readme_ctx)
+    problems = _licence_caller_problems(readme_ctx)
+    if readme_ctx.get("RunnerTag") != adoption_ctx.get("RunnerTag"):
+        problems.append("README RunnerTag differs from docs/adoption.md Caller templates")
+    return problems
 
 
 def _licence_caller_problems(readme_ctx: dict) -> list[str]:
@@ -669,13 +691,13 @@ def _command_problems(steps: list[str]) -> list[str]:
     return _render_command_problems(commands[1])
 
 
-def _shell_steps(section: str, problems: list[str]) -> tuple[list[str], list[str], slice]:
+def _shell_steps(blocks: list[Fence], problems: list[str]) -> tuple[list[str], list[str], slice]:
     """Collect commands, context and the lines between the write and render fences."""
     steps: list[str] = []
     heredoc_body: list[str] = []
     after_write = 0
     render_at = None
-    for start, lang, lines in _indexed_fences(section):
+    for start, lang, lines in blocks:
         if lang not in ("sh", "bash", "shell"):
             continue
         commands, body = _logical_shell_commands(lines, problems)
@@ -688,14 +710,11 @@ def _shell_steps(section: str, problems: list[str]) -> tuple[list[str], list[str
     return steps, heredoc_body, slice(after_write, render_at)
 
 
-def _prerequisite_problems(section: str, edit_lines: slice) -> list[str]:
+def _prerequisite_problems(lines: list[str], first_fence: int, edit_lines: slice) -> list[str]:
     """Context edits belong between creation and rendering. Actionlint setup can follow."""
-    lines = gfm_lines(section)
-    first_fence = next((i for i, line in enumerate(lines) if FENCE_OPEN.match(line)), len(lines))
     before = " ".join(lines[:first_fence])
-    between = "\n".join(lines[edit_lines])
-    guidance = " ".join(links.unfenced_lines(between))
-    prose = " ".join(links.unfenced_lines(section))
+    guidance = " ".join(lines[edit_lines])
+    prose = " ".join(lines)
     problems: list[str] = []
     if CHECKOUT_GUIDANCE not in before:
         problems.append("README must identify the Horistes checkout before writing context.toml")
@@ -728,18 +747,14 @@ def start_command_problems(readme_text: str, adoption_text: str) -> list[str]:
     if adoption_sec is None:
         return ["docs/adoption.md lacks `## Caller templates`"]
     problems: list[str] = []
-    readme_steps, heredoc_body, edit_lines = _shell_steps(readme_sec, problems)
-    adoption_cmds, _, _ = _shell_steps(adoption_sec, problems)
-    # Keep executable examples byte-exact. Mask hidden prose without moving the fences.
-    visible = re.sub(
-        r"<!--.*?(?:-->|\Z)",
-        lambda match: "\n" * match.group().count("\n"),
-        readme_sec,
-        flags=re.DOTALL,
-    )
-    problems.extend(_prerequisite_problems(visible, edit_lines))
+    prose, readme_blocks = _visible_source(readme_sec)
+    _, adoption_blocks = _visible_source(adoption_sec)
+    readme_steps, heredoc_body, edit_lines = _shell_steps(readme_blocks, problems)
+    adoption_cmds, _, _ = _shell_steps(adoption_blocks, problems)
+    first_fence = readme_blocks[0][0] if readme_blocks else len(prose)
+    problems.extend(_prerequisite_problems(prose, first_fence, edit_lines))
     problems.extend(_command_problems(readme_steps))
-    problems.extend(_context_problems(heredoc_body, adoption_sec))
+    problems.extend(_context_problems(heredoc_body, adoption_blocks))
     readme_cmds = [step for step in readme_steps if step != CONTEXT_STEP]
     if not readme_cmds or not adoption_cmds:
         return [*problems, "README or docs/adoption.md holds no start shell commands"]
@@ -1045,6 +1060,21 @@ def test_workflow_requires_visible_instructions(guidance: str) -> None:
         assert start_command_problems(changed, GOOD_ADOPTION)
 
 
+def test_context_write_must_be_visible() -> None:
+    """A commented-out shell fence leaves the reader without context.toml."""
+    changed = GOOD_README.replace("```sh", "<!--\n```sh", 1)
+    changed = changed.replace("EOF\n```", "EOF\n```\n-->", 1)
+    issues = start_command_problems(changed, GOOD_ADOPTION)
+    assert any("does not create `context.toml`" in issue for issue in issues), issues
+
+
+def test_comment_opener_in_context_is_literal() -> None:
+    """A TOML comment inside a fence cannot hide the following instructions."""
+    changed = GOOD_README.replace("\nEOF\n", "\n# <!--\nEOF\n")
+    assert changed != GOOD_README
+    assert start_command_problems(changed, GOOD_ADOPTION) == []
+
+
 def test_checkout_must_precede_context_write() -> None:
     """A consumer checkout or a late correction yields the wrong commit."""
     for replacement in ("From the consumer checkout", ""):
@@ -1091,6 +1121,15 @@ def test_examples_must_call_the_project_repository(change_readme: bool, change_g
     guide = GOOD_ADOPTION.replace(original, other) if change_guide else GOOD_ADOPTION
     issues = start_command_problems(readme, guide)
     assert any("plurano/horistes" in issue for issue in issues), issues
+
+
+def test_context_runner_must_match_adoption() -> None:
+    """The licence workflow requires Linux even when its uses target is correct."""
+    runner = 'RunnerTag = "ubuntu-26.04"'
+    assert GOOD_README.count(runner) == GOOD_ADOPTION.count(runner) == 1
+    changed = GOOD_README.replace(runner, 'RunnerTag = "windows-latest"')
+    issues = start_command_problems(changed, GOOD_ADOPTION)
+    assert any("RunnerTag" in issue for issue in issues), issues
 
 
 def test_rendered_licence_job_must_call_the_project(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1262,17 +1301,23 @@ def test_checkout_pin_is_editable() -> None:
     assert start_command_problems(changed, GOOD_ADOPTION)
 
 
-def test_double_quoted_continuation() -> None:
-    """A double-quoted word can cross a backslash-newline pair."""
-    changed = RENDER_COMMAND.replace("context.toml", '"context.\\\ntoml"')
+@pytest.mark.parametrize("quote", ["", '"'])
+def test_context_filename_continuation(quote: str) -> None:
+    """Unquoted and double-quoted words can cross a backslash-newline pair."""
+    changed = RENDER_COMMAND.replace("context.toml", f"{quote}context.\\\ntoml{quote}")
     assert not start_command_problems(
         GOOD_README.replace(RENDER_COMMAND, changed), GOOD_ADOPTION.replace(RENDER_COMMAND, changed)
     )
 
 
-def test_quoted_context_continuation_refused() -> None:
-    """Single quotes preserve the literal backslash and line break."""
-    changed = RENDER_COMMAND.replace("context.toml", "'context.\\\ntoml'")
+@pytest.mark.parametrize(
+    "filename",
+    ["'context.\\\ntoml'", "context.\\\\\ntoml", '"context.\\\\\ntoml"'],
+    ids=["single-quoted", "escaped", "double-quoted-escaped"],
+)
+def test_quoted_context_continuation_refused(filename: str) -> None:
+    """A single-quoted or escaped backslash cannot join the filename."""
+    changed = RENDER_COMMAND.replace("context.toml", filename)
     problems = start_command_problems(
         GOOD_README.replace(RENDER_COMMAND, changed), GOOD_ADOPTION.replace(RENDER_COMMAND, changed)
     )
