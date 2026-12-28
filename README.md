@@ -2,42 +2,16 @@
 
   # Horistes
 
-  <!-- badge block: one group, fixed order -->
+  Reuse GitHub Actions workflows and Renovate presets in your repository.
+
   <!-- 1 release/version -->
   [![Release](https://img.shields.io/badge/Release-first_one_in_preparation-3b82f6?style=for-the-badge&labelColor=111a35)](https://github.com/plurano/horistes/releases)
   <!-- 2 CI/build -->
   [![Verification gate](https://img.shields.io/github/actions/workflow/status/plurano/horistes/ci.yml?branch=main&event=push&style=for-the-badge&labelColor=111a35&label=Verification%20gate)](https://github.com/plurano/horistes/actions/workflows/ci.yml)
-  [![Licence check](https://img.shields.io/github/actions/workflow/status/plurano/horistes/licence-check.yml?branch=main&event=push&style=for-the-badge&labelColor=111a35&label=Licence%20check)](https://github.com/plurano/horistes/actions/workflows/licence-check.yml)
-  <!-- 3 security/scorecard -->
-  [![Code scanning](https://img.shields.io/github/actions/workflow/status/plurano/horistes/codeql.yml?branch=main&event=push&style=for-the-badge&logo=github&logoColor=white&labelColor=111a35&label=Code%20scanning)](https://github.com/plurano/horistes/actions/workflows/codeql.yml)
-  [![OSV scan check](https://img.shields.io/github/actions/workflow/status/plurano/horistes/osv-scan-check.yml?branch=main&event=push&style=for-the-badge&labelColor=111a35&label=OSV%20scan%20check)](https://github.com/plurano/horistes/actions/workflows/osv-scan-check.yml)
-  [![Scorecard check](https://img.shields.io/github/actions/workflow/status/plurano/horistes/scorecard-check.yml?branch=main&event=push&style=for-the-badge&labelColor=111a35&label=Scorecard%20check)](https://github.com/plurano/horistes/actions/workflows/scorecard-check.yml)
-  [![OpenSSF Scorecard](https://img.shields.io/ossf-scorecard/github.com/plurano/horistes?style=for-the-badge&labelColor=111a35&label=OpenSSF%20Scorecard)](https://scorecard.dev/viewer/?uri=github.com/plurano/horistes)
-  [![OpenSSF Best Practices](https://img.shields.io/cii/level/16453?style=for-the-badge&labelColor=111a35&label=OpenSSF%20Best%20Practices)](https://www.bestpractices.dev/projects/16453)
-  [![Codacy](https://img.shields.io/badge/Analysis-Codacy-8b5cf6?style=for-the-badge&logo=codacy&logoColor=white&labelColor=111a35)](https://app.codacy.com/gh/plurano/horistes/dashboard)
-  [![CodeRabbit](https://img.shields.io/badge/Reviews-CodeRabbit-8b5cf6?style=for-the-badge&logo=coderabbit&logoColor=white&labelColor=111a35)](https://coderabbit.ai)
-  <!-- 4 standards -->
-  [![HISS-21](https://img.shields.io/badge/Standards-HISS--21-06b6d4?style=for-the-badge&logo=nasa&labelColor=111a35)](AGENTS.md)
-  [![Power of 10](https://img.shields.io/badge/NASA_JPL-Power_of_10-3b82f6?style=for-the-badge&logo=nasa&labelColor=111a35)](CONTRIBUTING.md#modernized-nasa-jpl-power-of-10-rules)
-  [![Conventional Commits](https://img.shields.io/badge/Commits-Conventional-8b5cf6?style=for-the-badge&logo=conventionalcommits&logoColor=white&labelColor=111a35)](CONTRIBUTING.md#commit-messages)
-  [![REUSE](https://img.shields.io/badge/REUSE-compliant-06b6d4?style=for-the-badge&labelColor=111a35)](REUSE.toml)
   <!-- 5 licence -->
   [![Licence](https://img.shields.io/badge/Licence-EUPL--1.2-3b82f6?style=for-the-badge&labelColor=111a35)](LICENSE)
-  <!-- 6 support -->
-  [![GitHub Sponsors](https://img.shields.io/badge/Sponsor-GitHub-8b5cf6?style=for-the-badge&logo=githubsponsors&logoColor=white&labelColor=111a35)](https://github.com/sponsors/lusoris)
-  [![Ko-fi](https://img.shields.io/badge/Support-Ko--fi-8b5cf6?style=for-the-badge&logo=kofi&logoColor=white&labelColor=111a35)](https://ko-fi.com/lusoris)
-  [![Discord](https://img.shields.io/badge/Discord-join-8b5cf6?style=for-the-badge&labelColor=111a35&logo=discord&logoColor=white)](https://discord.gg/xrNmh56vb7)
-
-  **Shared GitHub Actions workflows, composite actions, caller templates and Renovate presets**
-
-  *For Plurano and other GitHub repositories that pin reusable CI checks, releases and update rules by commit*
 
 </div>
-
-Horistes holds the GitHub Actions workflows, composite actions, caller templates
-and Renovate presets shared by Plurano and other GitHub repositories. Keep each
-job in Horistes and call it from a thin caller pinned to a full commit SHA, so a
-check changes only with a commit in your repository that moves the pin.
 
 **[Documentation](https://plurano.github.io/horistes/)** · [Adopt](docs/adoption.md) · [Workflows](#workflows) · [Actions](#actions) · [Updates](#updates) · [Contribute](CONTRIBUTING.md)
 
@@ -177,6 +151,30 @@ Repository layout, local gate prerequisites, release verification, dependency
 pin tools and decision records are in [Maintaining Horistes](docs/maintenance.md).
 
 ## Status
+
+<div align="center">
+
+  <!-- 2 CI/build -->
+  [![Licence check](https://img.shields.io/github/actions/workflow/status/plurano/horistes/licence-check.yml?branch=main&event=push&style=for-the-badge&labelColor=111a35&label=Licence%20check)](https://github.com/plurano/horistes/actions/workflows/licence-check.yml)
+  <!-- 3 security/scorecard -->
+  [![Code scanning](https://img.shields.io/github/actions/workflow/status/plurano/horistes/codeql.yml?branch=main&event=push&style=for-the-badge&logo=github&logoColor=white&labelColor=111a35&label=Code%20scanning)](https://github.com/plurano/horistes/actions/workflows/codeql.yml)
+  [![OSV scan check](https://img.shields.io/github/actions/workflow/status/plurano/horistes/osv-scan-check.yml?branch=main&event=push&style=for-the-badge&labelColor=111a35&label=OSV%20scan%20check)](https://github.com/plurano/horistes/actions/workflows/osv-scan-check.yml)
+  [![Scorecard check](https://img.shields.io/github/actions/workflow/status/plurano/horistes/scorecard-check.yml?branch=main&event=push&style=for-the-badge&labelColor=111a35&label=Scorecard%20check)](https://github.com/plurano/horistes/actions/workflows/scorecard-check.yml)
+  [![OpenSSF Scorecard](https://img.shields.io/ossf-scorecard/github.com/plurano/horistes?style=for-the-badge&labelColor=111a35&label=OpenSSF%20Scorecard)](https://scorecard.dev/viewer/?uri=github.com/plurano/horistes)
+  [![OpenSSF Best Practices](https://img.shields.io/cii/level/16453?style=for-the-badge&labelColor=111a35&label=OpenSSF%20Best%20Practices)](https://www.bestpractices.dev/projects/16453)
+  [![Codacy](https://img.shields.io/badge/Analysis-Codacy-8b5cf6?style=for-the-badge&logo=codacy&logoColor=white&labelColor=111a35)](https://app.codacy.com/gh/plurano/horistes/dashboard)
+  [![CodeRabbit](https://img.shields.io/badge/Reviews-CodeRabbit-8b5cf6?style=for-the-badge&logo=coderabbit&logoColor=white&labelColor=111a35)](https://coderabbit.ai)
+  <!-- 4 standards -->
+  [![HISS-21](https://img.shields.io/badge/Standards-HISS--21-06b6d4?style=for-the-badge&logo=nasa&labelColor=111a35)](AGENTS.md)
+  [![Power of 10](https://img.shields.io/badge/NASA_JPL-Power_of_10-3b82f6?style=for-the-badge&logo=nasa&labelColor=111a35)](CONTRIBUTING.md#modernized-nasa-jpl-power-of-10-rules)
+  [![Conventional Commits](https://img.shields.io/badge/Commits-Conventional-8b5cf6?style=for-the-badge&logo=conventionalcommits&logoColor=white&labelColor=111a35)](CONTRIBUTING.md#commit-messages)
+  [![REUSE](https://img.shields.io/badge/REUSE-compliant-06b6d4?style=for-the-badge&labelColor=111a35)](REUSE.toml)
+  <!-- 6 support -->
+  [![GitHub Sponsors](https://img.shields.io/badge/Sponsor-GitHub-8b5cf6?style=for-the-badge&logo=githubsponsors&logoColor=white&labelColor=111a35)](https://github.com/sponsors/lusoris)
+  [![Ko-fi](https://img.shields.io/badge/Support-Ko--fi-8b5cf6?style=for-the-badge&logo=kofi&logoColor=white&labelColor=111a35)](https://ko-fi.com/lusoris)
+  [![Discord](https://img.shields.io/badge/Discord-join-8b5cf6?style=for-the-badge&labelColor=111a35&logo=discord&logoColor=white)](https://discord.gg/xrNmh56vb7)
+
+</div>
 
 Horistes is below version 1.0, so a minor version can break a caller. No
 release is published yet; callers pin a full commit SHA on `main` until

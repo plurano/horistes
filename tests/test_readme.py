@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import re
+import shlex
 import tomllib
 import urllib.parse
 from collections.abc import Callable
@@ -26,7 +27,19 @@ WORKFLOW_STATUS_URL = re.compile(
     r"([^/]+/[^/]+)/([^/?#]+)(?:\?.*)?$"
 )
 WORKFLOW_LINK_URL = re.compile(r"^https://github\.com/([^/]+/[^/]+)/actions/workflows/([^/?#]+)$")
-NODE_LABEL = re.compile(r'\b([A-Za-z_][A-Za-z0-9_]*)\["([^"]+)"\](?::::([A-Za-z_][A-Za-z0-9_]*))?')
+NODE_LABEL = re.compile(
+    r"\b([A-Za-z_][A-Za-z0-9_]*)"
+    r"(?:"
+    r'\(\["([^"]+)"\]\)'
+    r"|\(\[([^\]\"\n]+)\]\)"
+    r'|\["([^"]+)"\]'
+    r"|\[([^\]\"\n]+)\]"
+    r'|\("([^"]+)"\)'
+    r"|\(([^)\"\n]+)\)"
+    r")"
+    r"(?::::([A-Za-z_][A-Za-z0-9_]*))?"
+)
+NODE_SHAPE_OPEN = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*[\[\(\{]")
 HEREDOC_OPEN = re.compile(r"^cat\s*>\s*context\.toml\s*<<('?)([A-Za-z0-9_]+)\1$")
 HEAD_EXPRESSION = "$(git rev-parse HEAD)"
 CONTEXT_STEP = "write context.toml"
@@ -55,6 +68,7 @@ REQUIRED_CLASSDEFS: tuple[str, ...] = (
 )
 WHAT_TERMS: tuple[str, ...] = ("workflow", "caller", "renovate", "action")
 WHOM_PATTERNS: tuple[re.Pattern[str], ...] = (
+    re.compile(r"\byour repositor(?:y|ies)\b", re.IGNORECASE),
     re.compile(r"\bfor\s+(?:the\s+)?(?:plurano|github|repositories|projects)\b", re.IGNORECASE),
     re.compile(r"\bshared\s+by\s+(?:plurano|github|repositories)\b", re.IGNORECASE),
 )
@@ -66,33 +80,30 @@ RENDER_COMMAND = (
     "  --context context.toml > licence-check.yml"
 )
 TITLE = "# Horistes"
+OPENING = "Reuse GitHub Actions workflows and Renovate presets in your repository."
+ENTRY_LINKS = (
+    "**[Documentation](https://plurano.github.io/horistes/)** · [Adopt](docs/adoption.md) · "
+    "[Workflows](#workflows) · [Actions](#actions) · [Updates](#updates) · "
+    "[Contribute](CONTRIBUTING.md)"
+)
 
 GOOD_README = f"""\
 <div align="center">
 
   {TITLE}
 
-  <!-- badge block: one group, fixed order -->
+  {OPENING}
+
   <!-- 1 release/version -->
   [![Release](https://img.shields.io/github/v/release/plurano/horistes?style=for-the-badge&labelColor=111a35&color=3b82f6&label=release)](https://github.com/plurano/horistes/releases)
   <!-- 2 CI/build -->
   [![Verification gate](https://img.shields.io/github/actions/workflow/status/plurano/horistes/ci.yml?branch=main&event=push&style=for-the-badge&labelColor=111a35&label=Verification%20gate)](https://github.com/plurano/horistes/actions/workflows/ci.yml)
-  <!-- 3 security/scorecard -->
-  [![Code scanning](https://img.shields.io/github/actions/workflow/status/plurano/horistes/codeql.yml?branch=main&event=push&style=for-the-badge&labelColor=111a35&label=Code%20scanning)](https://github.com/plurano/horistes/actions/workflows/codeql.yml)
-  <!-- 4 standards -->
-  [![HISS-21](https://img.shields.io/badge/Standards-HISS--21-06b6d4?style=for-the-badge&labelColor=111a35)](AGENTS.md)
   <!-- 5 licence -->
   [![Licence](https://img.shields.io/badge/Licence-EUPL--1.2-3b82f6?style=for-the-badge&labelColor=111a35)](LICENSE)
-  <!-- 6 support -->
-  [![GitHub Sponsors](https://img.shields.io/badge/Sponsor-GitHub-8b5cf6?style=for-the-badge&labelColor=111a35)](https://github.com/sponsors/lusoris)
-
-  **Shared GitHub Actions workflows, caller templates and Renovate presets**
-
-  *For Plurano and other GitHub repositories that pin reusable CI checks by commit*
 
 </div>
 
-Horistes holds reusable GitHub Actions workflows for Plurano repositories.
+{ENTRY_LINKS}
 
 ## How it works
 
@@ -135,6 +146,32 @@ EOF
 make tools
 {RENDER_COMMAND}
 ```
+
+## Status
+
+<div align="center">
+
+  <!-- 2 CI/build -->
+  [![Licence check](https://img.shields.io/github/actions/workflow/status/plurano/horistes/licence-check.yml?branch=main&event=push&style=for-the-badge&labelColor=111a35)](https://github.com/plurano/horistes/actions/workflows/licence-check.yml)
+  <!-- 3 security/scorecard -->
+  [![Code scanning](https://img.shields.io/github/actions/workflow/status/plurano/horistes/codeql.yml?branch=main&event=push&style=for-the-badge&labelColor=111a35&label=Code%20scanning)](https://github.com/plurano/horistes/actions/workflows/codeql.yml)
+  [![OSV scan check](https://img.shields.io/github/actions/workflow/status/plurano/horistes/osv-scan-check.yml?branch=main&event=push&style=for-the-badge&labelColor=111a35&label=OSV%20scan%20check)](https://github.com/plurano/horistes/actions/workflows/osv-scan-check.yml)
+  [![Scorecard check](https://img.shields.io/github/actions/workflow/status/plurano/horistes/scorecard-check.yml?branch=main&event=push&style=for-the-badge&labelColor=111a35&label=Scorecard%20check)](https://github.com/plurano/horistes/actions/workflows/scorecard-check.yml)
+  [![OpenSSF Scorecard](https://img.shields.io/ossf-scorecard/github.com/plurano/horistes?style=for-the-badge&labelColor=111a35&label=OpenSSF%20Scorecard)](https://scorecard.dev/viewer/?uri=github.com/plurano/horistes)
+  [![OpenSSF Best Practices](https://img.shields.io/cii/level/16453?style=for-the-badge&labelColor=111a35&label=OpenSSF%20Best%20Practices)](https://www.bestpractices.dev/projects/16453)
+  [![Codacy](https://img.shields.io/badge/Analysis-Codacy-8b5cf6?style=for-the-badge&logo=codacy&logoColor=white&labelColor=111a35)](https://app.codacy.com/gh/plurano/horistes/dashboard)
+  [![CodeRabbit](https://img.shields.io/badge/Reviews-CodeRabbit-8b5cf6?style=for-the-badge&logo=coderabbit&logoColor=white&labelColor=111a35)](https://coderabbit.ai)
+  <!-- 4 standards -->
+  [![HISS-21](https://img.shields.io/badge/Standards-HISS--21-06b6d4?style=for-the-badge&labelColor=111a35)](AGENTS.md)
+  [![Power of 10](https://img.shields.io/badge/NASA_JPL-Power_of_10-3b82f6?style=for-the-badge&logo=nasa&labelColor=111a35)](CONTRIBUTING.md#modernized-nasa-jpl-power-of-10-rules)
+  [![Conventional Commits](https://img.shields.io/badge/Commits-Conventional-8b5cf6?style=for-the-badge&logo=conventionalcommits&logoColor=white&labelColor=111a35)](CONTRIBUTING.md#commit-messages)
+  [![REUSE](https://img.shields.io/badge/REUSE-compliant-06b6d4?style=for-the-badge&labelColor=111a35)](REUSE.toml)
+  <!-- 6 support -->
+  [![GitHub Sponsors](https://img.shields.io/badge/Sponsor-GitHub-8b5cf6?style=for-the-badge&labelColor=111a35)](https://github.com/sponsors/lusoris)
+  [![Ko-fi](https://img.shields.io/badge/Support-Ko--fi-8b5cf6?style=for-the-badge&labelColor=111a35)](https://ko-fi.com/lusoris)
+  [![Discord](https://img.shields.io/badge/Discord-join-8b5cf6?style=for-the-badge&labelColor=111a35)](https://discord.gg/xrNmh56vb7)
+
+</div>
 
 {GOVERNANCE_START}
 """
@@ -180,7 +217,7 @@ def without_governance(text: str) -> str:
 
 
 def header_lines(text: str) -> list[str] | None:
-    """Extract the lines inside the opening centred header block."""
+    """Extract the leading centred block of a document or section."""
     lines = gfm_lines(without_governance(text))
     start = -1
     for idx, raw in enumerate(lines[:MAX_LINES]):
@@ -230,13 +267,13 @@ def title_problems(readme_text: str) -> list[str]:
     text = [line.strip() for line in block[:MAX_LINES] if line.strip()]
     if not text or text[0] != TITLE:
         return [f"centred header does not open with `{TITLE}`"]
-    if text.count(TITLE) != 1:
-        return [f"centred header repeats `{TITLE}`"]
+    if sum(line.strip() == TITLE for line in gfm_lines(without_governance(readme_text))) != 1:
+        return [f"README repeats `{TITLE}`"]
     return []
 
 
 def _badge_style_problems(image_url: str) -> list[str]:
-    """Check that a top badge uses style=for-the-badge and labelColor=111a35."""
+    """Check that a badge uses style=for-the-badge and labelColor=111a35."""
     parsed = urllib.parse.urlsplit(image_url)
     params = urllib.parse.parse_qs(parsed.query)
     problems: list[str] = []
@@ -247,16 +284,11 @@ def _badge_style_problems(image_url: str) -> list[str]:
     return problems
 
 
-def badge_order_problems(readme_text: str) -> list[str]:
-    """Check that top badges sit in one block in fixed standard group order and style."""
-    block = header_lines(readme_text)
-    if block is None:
-        return ['README does not open with `<div align="center"> ... </div>`']
+def _badge_block_problems(block: list[str], expected_counts: dict[int, int]) -> list[str]:
+    """Check group labels, order, membership counts and style within a single block."""
     problems: list[str] = []
-    seen_groups: list[int] = []
     group_counts: dict[int, int] = {}
     current_group: int | None = None
-    badge_total = 0
     for raw in block[:MAX_LINES]:
         line = raw.strip()
         group_match = GROUP_COMMENT.match(line)
@@ -264,25 +296,54 @@ def badge_order_problems(readme_text: str) -> list[str]:
             num, label = int(group_match.group(1)), group_match.group(2)
             if BADGE_GROUPS.get(num) != label:
                 problems.append(f"unknown or mislabelled badge group comment `{line}`")
-            if seen_groups and num <= seen_groups[-1]:
-                problems.append(f"badge group {num} does not follow {seen_groups[-1]} in order")
-            seen_groups.append(num)
+            if current_group is not None and num <= current_group:
+                problems.append(f"badge group {num} does not follow {current_group} in order")
             group_counts.setdefault(num, 0)
             current_group = num
             continue
         badge_match = BADGE_LINE.match(line)
         if badge_match:
-            badge_total += 1
             if current_group is None:
                 problems.append(f"badge `{line}` appears before any numbered group comment")
             else:
-                group_counts[current_group] = group_counts.get(current_group, 0) + 1
+                group_counts[current_group] += 1
             problems.extend(_badge_style_problems(badge_match.group(1)))
-    if not seen_groups or badge_total == 0:
-        problems.append("centred header holds no numbered badge block")
+    if group_counts != expected_counts:
+        problems.append(f"badge groups contain {group_counts}, expected {expected_counts}")
     problems.extend(
         f"badge group {num} holds no badges" for num, count in group_counts.items() if count == 0
     )
+    return problems
+
+
+def _badge_destinations(lines: list[str]) -> list[str]:
+    """List badge links in display order, retaining duplicates."""
+    return [match[2] for line in lines if (match := BADGE_LINE.match(line.strip()))]
+
+
+def badge_order_problems(readme_text: str) -> list[str]:
+    """Keep the three primary badges in the header and the remaining groups in Status."""
+    body = without_governance(readme_text)
+    header = header_lines(body)
+    status = header_lines(section_markdown(body, "Status") or "")
+    headings = [line.strip() for line in gfm_lines(body) if line.strip().startswith("## ")]
+    if header is None:
+        return ["README lacks a centred header"]
+    if status is None or headings.count("## Status") != 1:
+        return ["README needs one Status section with a centred badge block"]
+    following = headings[headings.index("## Status") + 1 :]
+    if "## Use a workflow" in following or "## Maintenance" in following:
+        return ["Status must follow the setup and maintenance instructions"]
+    problems = _badge_block_problems(header, {1: 1, 2: 1, 5: 1})
+    problems.extend(_badge_block_problems(status, {2: 1, 3: 7, 4: 4, 6: 3}))
+    top = _badge_destinations(header)
+    if len(top) != 3:
+        problems.append("centred header must hold exactly three badges")
+    destinations = top + _badge_destinations(status)
+    if destinations != _badge_destinations(gfm_lines(GOOD_README)):
+        problems.append("badge destinations differ from the expected inventory or order")
+    if body.count("[![") != len(destinations):
+        problems.append("malformed badge or badge outside the header and Status blocks")
     return problems
 
 
@@ -334,15 +395,22 @@ def _diagram_node_problems(body_lines: list[str]) -> list[str]:
     problems: list[str] = []
     nodes_found = 0
     for line in body_lines[:MAX_LINES]:
+        consumed = line
         for match in NODE_LABEL.finditer(line):
             nodes_found += 1
-            node_id, label, role = match.group(1), match.group(2), match.group(3)
+            node_id = match.group(1)
+            label = next(part for part in match.group(2, 3, 4, 5, 6, 7) if part is not None)
+            role = match.group(8)
+            consumed = consumed.replace(match.group(0), " ", 1)
             if role not in ("input", "step", "decide"):
                 problems.append(f"diagram node `{node_id}` lacks a standard `:::role` class")
             for part in label.split("<br/>")[:16]:
                 if len(part) > MAX_NODE_LINE_CHARS:
                     msg = f"node `{node_id}` line `{part}` exceeds {MAX_NODE_LINE_CHARS} chars"
                     problems.append(msg)
+        leftover = NODE_SHAPE_OPEN.search(consumed)
+        if leftover:
+            problems.append(f"diagram node `{leftover.group(1)}` uses an unsupported shape")
     if nodes_found == 0:
         problems.append("diagram declares no labelled nodes")
     return problems
@@ -368,40 +436,23 @@ def diagram_problems(readme_text: str) -> list[str]:
     return problems
 
 
-def first_two_text_lines(readme_text: str) -> list[str]:
-    """Return the first two human-readable text lines of README.md."""
-    lines = gfm_lines(without_governance(readme_text))
-    found: list[str] = []
-    for raw in lines[:MAX_LINES]:
-        line = raw.strip()
-        if not line or line.startswith(("<", "# ")) or BADGE_LINE.match(line):
-            continue
-        found.append(line)
-        if len(found) == 2:
-            break
-    return found
-
-
 def opening_lines_problems(readme_text: str) -> list[str]:
-    """Check that the first two text lines state what Horistes is and for whom."""
-    first_two = first_two_text_lines(readme_text)
-    if len(first_two) < 2:
-        return ["README has fewer than two opening text lines"]
+    """Require one plain sentence between the title and badges, then the entry links."""
+    header = header_lines(readme_text) or []
+    lines = [line.strip() for line in header if line.strip()]
+    if len(lines) < 2 or not re.fullmatch(r"[A-Z][A-Za-z0-9 ,'-]{1,98}\.", lines[1]):
+        return ["title must be followed by a short plain sentence"]
     problems: list[str] = []
-    if not (first_two[0].startswith("**") and first_two[0].endswith("**")):
-        problems.append("first text line is not a bold tagline")
-    if not (
-        first_two[1].startswith("*")
-        and first_two[1].endswith("*")
-        and not first_two[1].startswith("**")
-    ):
-        problems.append("second text line is not an italic context line")
-    joined = " ".join(first_two)
-    lowered = joined.lower()
-    if sum(term in lowered for term in WHAT_TERMS) < 2:
-        problems.append("first two text lines do not state what Horistes provides")
-    if not any(pattern.search(joined) for pattern in WHOM_PATTERNS):
-        problems.append("first two text lines do not state whom Horistes is for")
+    if any(not (GROUP_COMMENT.match(line) or BADGE_LINE.match(line)) for line in lines[2:]):
+        problems.append("centred header must contain only one sentence before the badges")
+    sentence = lines[1]
+    if sum(term in sentence.lower() for term in WHAT_TERMS) < 2:
+        problems.append("opening does not state what Horistes provides")
+    if not any(pattern.search(sentence) for pattern in WHOM_PATTERNS):
+        problems.append("opening does not state whom Horistes is for")
+    after_header = without_governance(readme_text).partition("</div>")[2]
+    if after_header.partition("## How it works")[0].strip() != ENTRY_LINKS:
+        problems.append("only the entry links should follow the header before How it works")
     return problems
 
 
@@ -422,7 +473,9 @@ def section_markdown(markdown: str, heading: str) -> str | None:
     return "\n".join(lines[start:])
 
 
-def _logical_shell_commands(block_lines: list[str]) -> tuple[list[str], list[str]]:
+def _logical_shell_commands(
+    block_lines: list[str], problems: list[str]
+) -> tuple[list[str], list[str]]:
     """Split a shell block into its commands and the context.toml body as the shell writes it.
 
     CONTEXT_STEP stands in the commands where the heredoc opens. The shell expands an unquoted
@@ -449,13 +502,18 @@ def _logical_shell_commands(block_lines: list[str]) -> tuple[list[str], list[str
             commit = HEAD_EXPRESSION if quote else render.SAMPLE["Shared"]["Commit"]
             commands.append(CONTEXT_STEP)
             continue
-        if stripped.endswith("\\"):
+        if stripped.endswith("\\") and not raw.endswith("\\"):
+            problems.append("shell continuation backslash followed by trailing whitespace")
+        if raw.endswith("\\"):
             carry = f"{carry} {stripped[:-1].strip()}".strip()
         else:
             full = re.sub(r"\s+", " ", f"{carry} {stripped}".strip())
             commands.append(full)
             carry = ""
+    if heredoc_end:
+        problems.append("unterminated context.toml heredoc")
     if carry:
+        problems.append("unfinished shell continuation")
         commands.append(re.sub(r"\s+", " ", carry))
     return commands, heredoc_lines
 
@@ -498,7 +556,16 @@ def _context_problems(heredoc_lines: list[str], adoption_section: str) -> list[s
 
 def _order_problems(steps: list[str]) -> list[str]:
     """Verify that context.toml is written before the first command that reads it."""
-    readers = [at for at, step in enumerate(steps) if "--context context.toml" in step]
+    readers = []
+    for at, step in enumerate(steps[:MAX_LINES]):
+        try:
+            tokens = shlex.split(step, comments=True)
+        except ValueError:
+            return ["invalid quoting in start command"]
+        if "--context=context.toml" in tokens or any(
+            tokens[i : i + 2] == ["--context", "context.toml"] for i in range(len(tokens))
+        ):
+            readers.append(at)
     if CONTEXT_STEP in steps and readers and steps.index(CONTEXT_STEP) > readers[0]:
         return ["README reads `context.toml` before it writes it"]
     return []
@@ -512,17 +579,19 @@ def start_command_problems(readme_text: str, adoption_text: str) -> list[str]:
         return ["README lacks `## Use a workflow`"]
     if adoption_sec is None:
         return ["docs/adoption.md lacks `## Caller templates`"]
+    problems: list[str] = []
     readme_steps: list[str] = []
     heredoc_body: list[str] = []
     for _, lines in fenced_blocks(readme_sec, "sh")[:16]:
-        cmds, body = _logical_shell_commands(lines)
+        cmds, body = _logical_shell_commands(lines, problems)
         readme_steps.extend(cmds)
         heredoc_body.extend(body)
     adoption_cmds: list[str] = []
     for _, lines in fenced_blocks(adoption_sec, "sh")[:16]:
-        cmds, _ = _logical_shell_commands(lines)
+        cmds, _ = _logical_shell_commands(lines, problems)
         adoption_cmds.extend(cmds)
-    problems = _context_problems(heredoc_body, adoption_sec) + _order_problems(readme_steps)
+    problems.extend(_context_problems(heredoc_body, adoption_sec))
+    problems.extend(_order_problems(readme_steps))
     readme_cmds = [step for step in readme_steps if step != CONTEXT_STEP]
     if not readme_cmds or not adoption_cmds:
         return [*problems, "README or docs/adoption.md holds no start shell commands"]
@@ -582,13 +651,19 @@ def test_planted_title_violations_refused(replacement: str, expected: str) -> No
     assert any(expected in item for item in problems), problems
 
 
+def test_planted_title_repeated_in_status_refused() -> None:
+    """The second badge block must not introduce a second project title."""
+    mutated = GOOD_README.replace("<!-- 6 support -->", f"{TITLE}\n  <!-- 6 support -->")
+    assert any("repeats" in item for item in title_problems(mutated))
+
+
 @pytest.mark.parametrize(
     ("mutation", "expected"),
     [
         (
             lambda text: (
-                text.replace("<!-- 4 standards -->", "<!-- SWAP -->", 1)
-                .replace("<!-- 5 licence -->", "<!-- 4 standards -->", 1)
+                text.replace("<!-- 2 CI/build -->", "<!-- SWAP -->", 1)
+                .replace("<!-- 5 licence -->", "<!-- 2 CI/build -->", 1)
                 .replace("<!-- SWAP -->", "<!-- 5 licence -->", 1)
             ),
             "in order",
@@ -624,14 +699,60 @@ def test_planted_badge_order_violations_refused(
 
 
 @pytest.mark.parametrize(
+    ("before", "after", "expected"),
+    [
+        ("## Status", "## Other", "Status"),
+        ("## Status", "## Status\n\n## Other", "Status"),
+        ("## Use a workflow", "## Use a workflow\n\n## Status", "Status"),
+        ("<!-- 3 security/scorecard -->", "<!-- 3 other -->", "mislabelled"),
+        ("<!-- 6 support -->", "<!-- 2 CI/build -->", "in order"),
+        ("<!-- 4 standards -->", "", "groups"),
+        ("HISS--21-06b6d4?style=for-the-badge", "HISS--21-06b6d4?style=flat", "style="),
+        (
+            "labelColor=111a35)](https://discord.gg",
+            "labelColor=000000)](https://discord.gg",
+            "labelColor=",
+        ),
+        ("](LICENSE)", "](AGENTS.md)", "destinations"),
+        ("https://ko-fi.com/lusoris", "https://ko-fi.com/other", "destinations"),
+        ("[![Code scanning]", "[Code scanning]", "destinations"),
+        (ENTRY_LINKS, f"{ENTRY_LINKS}\n[![Extra](extra.svg)](LICENSE)", "outside"),
+    ],
+)
+def test_planted_badge_section_violations_refused(before: str, after: str, expected: str) -> None:
+    """Reject missing sections, damaged group markers, changed links and stray badges."""
+    assert before in GOOD_README
+    problems = badge_order_problems(GOOD_README.replace(before, after, 1))
+    assert any(expected in item for item in problems), problems
+
+
+def test_planted_status_before_instructions_refused() -> None:
+    """Keep the secondary badges after the reader's getting-started instructions."""
+    opening, instructions = GOOD_README.split("## Use a workflow")
+    steps, status = instructions.split("## Status")
+    mutated = f"{opening}## Status{without_governance(status)}## Use a workflow{steps}"
+    assert any("Status" in item for item in badge_order_problems(mutated))
+
+
+@pytest.mark.parametrize("copies", [0, 2])
+def test_planted_wrong_header_badge_count_refused(copies: int) -> None:
+    """Neither two nor four opening badges satisfy the three-badge limit."""
+    licence = next(line for line in gfm_lines(GOOD_README) if "[![Licence]" in line)
+    mutated = GOOD_README.replace(licence, "\n".join([licence] * copies))
+    problems = badge_order_problems(mutated)
+    assert any("exactly three" in item for item in problems), problems
+
+
+@pytest.mark.parametrize(
     ("mutation", "expected"),
     [
         (lambda text: text.replace("ci.yml", "no-such-workflow.yml"), "does not exist"),
         (lambda text: text.replace("ci.yml", "pins.yml"), "no `push` trigger"),
         (lambda text: text.replace("ci.yml", "licence.yml"), "no `push` trigger"),
         (lambda text: text.replace("ci.yml?", "licence-check.yml?", 1), "differs from link"),
+        (lambda text: text.replace("codeql.yml?", "ci.yml?", 1), "differs from link"),
     ],
-    ids=["missing-workflow", "non-push-workflow", "reusable-only-workflow", "mismatched-link"],
+    ids=["missing-workflow", "non-push-workflow", "reusable-only-workflow", "header", "status"],
 )
 def test_planted_badge_workflow_violations_refused(
     mutation: Callable[[str], str],
@@ -669,43 +790,25 @@ def test_planted_diagram_violations_refused(
 
 
 @pytest.mark.parametrize(
-    ("planted_lines", "expected"),
+    ("before", "after", "expected"),
     [
-        (
-            (
-                "**Shared GitHub Actions workflows, caller templates and Renovate presets**",
-                "*Pinned to a full commit SHA with hash-verified tools*",
-            ),
-            "whom Horistes is for",
-        ),
-        (
-            (
-                "**For Plurano and other GitHub repositories**",
-                "*Used across repositories that pin every commit*",
-            ),
-            "what Horistes provides",
-        ),
-        (
-            (
-                "Shared GitHub Actions workflows and Renovate presets",
-                "*For Plurano and other GitHub repositories*",
-            ),
-            "bold tagline",
-        ),
+        (OPENING, "Reuse GitHub Actions workflows and Renovate presets.", "whom Horistes is for"),
+        (OPENING, "Keep your repository up to date.", "what Horistes provides"),
+        (OPENING, f"**{OPENING}**", "plain sentence"),
+        (OPENING, f"*{OPENING}*", "plain sentence"),
+        (OPENING, f"{OPENING} Start here.", "plain sentence"),
+        (OPENING, OPENING.replace("Reuse", "Reuse " + "many " * 20), "plain sentence"),
+        (OPENING, f"{OPENING}\n\n  Another line.", "one sentence"),
+        (OPENING, "", "plain sentence"),
+        (OPENING, f"<!-- 1 release/version -->\n  {OPENING}", "plain sentence"),
+        (ENTRY_LINKS, f"{OPENING}\n\n{ENTRY_LINKS}", "entry links"),
+        ("[Adopt](docs/adoption.md)", "", "entry links"),
     ],
-    ids=["missing-for-whom", "missing-what", "unbolded-tagline"],
 )
-def test_planted_opening_lines_violations_refused(
-    planted_lines: tuple[str, str],
-    expected: str,
-) -> None:
-    """Planted opening lines omitting what, for whom, or tagline formatting are refused."""
-    actual = first_two_text_lines(GOOD_README)
-    assert len(actual) == 2
-    mutated = GOOD_README.replace(actual[0], planted_lines[0], 1).replace(
-        actual[1], planted_lines[1], 1
-    )
-    problems = opening_lines_problems(mutated)
+def test_planted_opening_lines_violations_refused(before: str, after: str, expected: str) -> None:
+    """Reject misplaced, formatted or vague introductions and displaced entry links."""
+    assert before in GOOD_README
+    problems = opening_lines_problems(GOOD_README.replace(before, after, 1))
     assert any(expected in item for item in problems), problems
 
 
@@ -811,3 +914,36 @@ def test_planted_pre_standard_readme_refused() -> None:
     assert diagram_problems(legacy) != []
     assert opening_lines_problems(legacy) != []
     assert start_command_problems(legacy, GOOD_ADOPTION) != []
+
+
+@pytest.mark.parametrize("node", ["ci[Build step]", 'ci(["Build step"])', "ci([Build step])"])
+def test_diagram_role_on_alternative_shapes(node: str) -> None:
+    """An unclassified node cannot hide beside a valid one."""
+    lines = ['ok["Known"]:::step', node]
+    assert any("lacks a standard" in issue for issue in _diagram_node_problems(lines))
+    assert _diagram_node_problems([lines[0], f"{node}:::step"]) == []
+
+
+@pytest.mark.parametrize("suffix", [" ", "\t"])
+def test_shell_continuation_needs_immediate_newline(suffix: str) -> None:
+    """The backslash escapes the next character, including a space."""
+    changed = GOOD_README.replace("\\\n", f"\\{suffix}\n", 1)
+    assert changed != GOOD_README
+    assert start_command_problems(changed, GOOD_ADOPTION)
+
+
+def test_context_must_end_in_its_own_fence() -> None:
+    """A subsequent shell block cannot complete the first block."""
+    changed = GOOD_README.replace("\nEOF\n", "\n", 1)
+    assert changed != GOOD_README
+    assert start_command_problems(changed, GOOD_ADOPTION)
+
+
+@pytest.mark.parametrize("reader", ["--context=context.toml", '--context "context.toml"'])
+def test_context_order_with_quoted_and_attached_options(reader: str) -> None:
+    """Use matching documentation to isolate the ordering check."""
+    readme = GOOD_README.replace("--context context.toml", reader)
+    guide = GOOD_ADOPTION.replace("--context context.toml", reader)
+    assert not start_command_problems(readme, guide)
+    issues = start_command_problems(context_after_render(readme), guide)
+    assert any("before it writes" in issue for issue in issues)
