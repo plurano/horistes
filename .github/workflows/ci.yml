@@ -116,6 +116,7 @@ jobs:
       # file, an ignore file or an allow comment would let the change that
       # adds it decide what the scan reports (decision record 0028).
       - name: Scan every commit for secrets
+        id: history_scan
         run: |
           unset GITLEAKS_CONFIG GITLEAKS_CONFIG_TOML
           for file in .gitleaks.toml .gitleaksignore; do
@@ -133,6 +134,8 @@ jobs:
 
       # The interface is compared with the commit the change starts from.
       - name: Verification gate
+        # A failed queue probe stays red but must not hide other diagnostics.
+        if: ${{ !cancelled() && steps.history_scan.outcome == 'success' }}
         env:
           BASE_REF: >-
             ${{ github.event.pull_request.base.sha

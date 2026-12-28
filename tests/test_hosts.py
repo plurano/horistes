@@ -113,8 +113,10 @@ def test_installer_reference_declares_hosts_even_with_variable_inputs(tree, comm
         assert f"host {host} (installer reference) is not declared" in done.stderr
 
 
-def test_unrelated_installer_suffix_has_no_implied_go_hosts(tree):
-    assert scan(tree, planted("bash ./tools/install-actionlint.sh.bak out")).returncode == 0
+@pytest.mark.parametrize("suffix", [".bak", "~", ".orig", "+"])
+def test_unrelated_installer_suffix_has_no_implied_go_hosts(tree, suffix):
+    line = f"bash ./tools/install-actionlint.sh{suffix} out"
+    assert scan(tree, planted(line)).returncode == 0
 
 
 def test_offline_command_implies_no_registry(tree):

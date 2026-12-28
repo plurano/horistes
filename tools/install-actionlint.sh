@@ -26,7 +26,11 @@ go version -m "$scratch/actionlint" |
   LC_ALL=C sort >"$scratch/modules"
 grep -Fq "github.com/astral-sh/actionlint $version h1:" "$scratch/modules"
 if [[ $1 == --refresh ]]; then
-  cp "$scratch/modules" "$lock"
+  # Stage next to the lock so replacement stays on the same filesystem.
+  staging=$(mktemp -d "${lock}.tmp.XXXXXX")
+  trap 'rm -rf -- "$scratch" "$staging"' EXIT
+  cp "$scratch/modules" "$staging/actionlint.sum"
+  mv -f -- "$staging/actionlint.sum" "$lock"
 else
   diff -u "$lock" "$scratch/modules"
   mkdir -p -- "$1"

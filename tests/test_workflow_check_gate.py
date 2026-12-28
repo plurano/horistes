@@ -60,7 +60,11 @@ def test_queue_lint_uses_the_workflow_owners_locked_module() -> None:
     ci = ciwf.load(ROOT / ".github/workflows/ci.yml")["jobs"]["verify"]["steps"]
     check = next(s for s in ci if s.get("name") == "Verify the queue-aware actionlint lock")
     scan = next(s for s in ci if s.get("name") == "Scan every commit for secrets")
-    assert ci.index(scan) < ci.index(check)
+    gate = next(s for s in ci if s.get("name") == "Verification gate")
+    assert ci.index(scan) < ci.index(check) < ci.index(gate)
+    assert scan["id"] == "history_scan"
+    assert gate["if"] == "${{ !cancelled() && steps.history_scan.outcome == 'success' }}"
+    assert "continue-on-error" not in gate
     assert check["run"].splitlines() == [
         f'bash tools/install-actionlint.sh "$RUNNER_TEMP/queue-check" {urls}',
         'bash tools/check-actionlint-queue.sh "$RUNNER_TEMP/queue-check/actionlint"',
@@ -130,6 +134,37 @@ export -f go
     assert (tmp_path / "bin/actionlint").exists() == (expected == 0)
     if drift:
         assert "h1:wrong" in done.stdout
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Bash steps run on Linux/macOS only")
+def test_partial_refresh_write_preserves_lock(tmp_path: Path) -> None:
+    lock = tmp_path / "actionlint.sum"
+    original = (ROOT / "tools/actionlint.sum").read_bytes()
+    lock.write_bytes(original)
+    shutil.copyfile(ROOT / "tools/install-actionlint.sh", tmp_path / "install-actionlint.sh")
+    script = """
+go() {
+  case "$1" in
+    -C) touch "$GOBIN/actionlint" ;;
+    version) awk '{print (NR == 1 ? "mod" : "dep"), $0}' actionlint.sum ;;
+    *) return 5 ;;
+  esac
+}
+cp() { printf 'partial' >"$2"; return 7; }
+export -f go cp
+bash install-actionlint.sh --refresh "$@"
+"""
+    done = subprocess.run(
+        ["bash", "-c", script, "refresh", *QUEUE_ENDPOINTS],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert done.returncode == 7, done.stderr
+    assert lock.read_bytes() == original
+    assert not list(tmp_path.glob("actionlint.sum.tmp.*"))
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Bash steps run on Linux/macOS only")

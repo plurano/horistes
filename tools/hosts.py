@@ -63,7 +63,7 @@ HOSTNAME = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z
 GO_HOSTS = ("proxy.golang.org", "sum.golang.org")
 # Treat a literal installer reference as a dependency, just like a URL.
 # Its runtime arguments can come from variables. Do not interpret shell syntax.
-ACTIONLINT_INSTALLER = re.compile(r"(?<![\w.-])install-actionlint\.sh(?![\w./-])")
+ACTIONLINT_INSTALLER = re.compile(r"""(?<![\w.-])install-actionlint\.sh(?=$|[\s'"<>;&|)])""")
 
 # Package commands and the registries they contact without naming them. A
 # line that carries --offline is taken at its word.
