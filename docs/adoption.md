@@ -68,13 +68,13 @@ in a Go build stage. Copy the executable and the upstream MIT licence into
 the final image, then pin the image by digest.
 
 ```sh
-set -eo pipefail
-version=$(awk '$1 == "github.com/astral-sh/actionlint" { print $2 }' tools/actionlint.sum)
-GOBIN=/out GOWORK=off go install -trimpath "github.com/astral-sh/actionlint/cmd/actionlint@$version"
-go version -m /out/actionlint |
-  awk '$1 == "mod" || $1 == "dep" { print $2, $3, $4 }' |
-  LC_ALL=C sort | diff -u tools/actionlint.sum -
+bash tools/install-actionlint.sh /out
 ```
+
+When Renovate proposes a new actionlint version, review the source change,
+run `bash tools/install-actionlint.sh --refresh` and review the resulting
+module checksums. The Horistes gate builds the pinned tool independently
+and rejects stale locks.
 
 By default the workflow check reads every workflow in your repository with actionlint,
 and actionlint 1.7.12 does not know the runner label `ubuntu-26.04`. If you use

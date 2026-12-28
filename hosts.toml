@@ -87,7 +87,7 @@ reason = "Go toolchain for the engine build, when the runner's cache and the for
 reason = "target of the Go distribution site's download redirect"
 
 [files.".github/workflows/ci.yml"."proxy.golang.org"]
-reason = "modules of the pinned engine commit"
+reason = "modules of the pinned engine and queue-aware actionlint"
 
 [files.".github/workflows/ci.yml"."sum.golang.org"]
 reason = "checksum database for those modules"

@@ -56,6 +56,10 @@ UNDECLARED = [
     ),
     ("npm ci", "host registry.npmjs.org (command `npm ci`) is not declared"),
     (
+        "bash tools/install-actionlint.sh out",
+        "host proxy.golang.org (command `bash tools/install-actionlint.sh`) is not declared",
+    ),
+    (
         "go -C tools/actionlint build example.org/x/tool",
         "host proxy.golang.org (command `go -C tools/actionlint build`) is not declared",
     ),

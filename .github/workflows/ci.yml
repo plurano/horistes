@@ -92,6 +92,9 @@ jobs:
           # licence check must not read it as content of this repository.
           rm -rf praetor-src
 
+      - name: Verify the queue-aware actionlint lock
+        run: bash tools/install-actionlint.sh "$RUNNER_TEMP/queue-check"
+
       - name: Install the pinned actionlint
         env:
           GH_TOKEN: ${{ github.token }}

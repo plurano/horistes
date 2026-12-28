@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import ast
 import re
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -47,9 +48,11 @@ def test_queue_lint_uses_the_workflow_owners_locked_module() -> None:
     assert "tools/actionlint.sum" in _sparse_paths()
     script = install["run"]
     assert 'if [ "$QUEUE_AWARE" = true ]; then' in script
-    assert 'go -C "$RUNNER_TEMP" install -p 2 -trimpath' in script
-    assert "github.com/astral-sh/actionlint/cmd/actionlint@$version" in script
-    assert 'LC_ALL=C sort | diff -u "$lock" -' in script
+    assert 'bash workflow-check-source/tools/install-actionlint.sh "$RUNNER_TEMP/bin"' in script
+    ci = ciwf.load(ROOT / ".github/workflows/ci.yml")["jobs"]["verify"]["steps"]
+    check = next(s for s in ci if s.get("name") == "Verify the queue-aware actionlint lock")
+    assert check["run"] == 'bash tools/install-actionlint.sh "$RUNNER_TEMP/queue-check"'
+    assert "if" not in check and "continue-on-error" not in check
     assert script.index("exit 0") < script.index("fetch_verified")
     lock = (ROOT / "tools/actionlint.sum").read_text(encoding="utf-8").splitlines()
     assert lock == sorted(set(lock))
@@ -57,12 +60,16 @@ def test_queue_lint_uses_the_workflow_owners_locked_module() -> None:
     assert all(re.fullmatch(r"\S+ v\S+ h1:[a-zA-Z0-9+/]{43}=", line) for line in lock)
 
 
+@pytest.mark.skipif(sys.platform == "win32", reason="Bash steps run on Linux/macOS only")
 @pytest.mark.parametrize("drift", [False, True])
 def test_queue_lint_checks_the_installed_dependencies(tmp_path: Path, drift: bool) -> None:
+    if shutil.which("bash") is None:
+        pytest.skip("bash executable not found")
     steps = ciwf.load(WORKFLOW)["jobs"]["check"]["steps"]
     script = next(s["run"] for s in steps if s.get("name") == "Install the pinned actionlint")
     target = tmp_path / "workflow-check-source/tools/actionlint.sum"
     target.parent.mkdir(parents=True)
+    shutil.copyfile(ROOT / "tools/install-actionlint.sh", target.parent / "install-actionlint.sh")
     lock = (ROOT / "tools/actionlint.sum").read_text(encoding="utf-8")
     target.write_text(lock, encoding="utf-8")
     rows = lock.splitlines()
@@ -77,11 +84,12 @@ RUNNER_TEMP=$PWD
 QUEUE_AWARE=true
 go() {
   case "$1" in
-    -C) test "$3" = install ;;
+    -C) test "$3" = install && touch "$GOBIN/actionlint" ;;
     version) cat modules ;;
     *) exit 5 ;;
   esac
 }
+export -f go
 """
     done = subprocess.run(
         ["bash", "-eo", "pipefail", "-c", stub + script],
@@ -91,6 +99,7 @@ go() {
         timeout=10,
     )
     assert done.returncode == int(drift), done.stderr
+    assert (tmp_path / "bin/actionlint").exists() is not drift
     if drift:
         assert "h1:wrong" in done.stdout
 

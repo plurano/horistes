@@ -71,6 +71,7 @@ jobs:
             tools/forge.py
             tools/results.py
             tools/actionlint.sum
+            tools/install-actionlint.sh
             requirements/tools.txt
           sparse-checkout-cone-mode: false
 
@@ -113,15 +114,7 @@ jobs:
         run: |
           if [ "$QUEUE_AWARE" = true ]; then
             unset GH_TOKEN
-            set -eo pipefail
-            export GOTOOLCHAIN=local GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
-            export GOWORK=off GOBIN="$RUNNER_TEMP/bin"
-            lock=workflow-check-source/tools/actionlint.sum
-            version=$(awk '$1 == "github.com/astral-sh/actionlint" { print $2 }' "$lock")
-            go -C "$RUNNER_TEMP" install -p 2 -trimpath "github.com/astral-sh/actionlint/cmd/actionlint@$version"
-            go version -m "$GOBIN/actionlint" |
-              awk '$1 == "mod" || $1 == "dep" { print $2, $3, $4 }' |
-              LC_ALL=C sort | diff -u "$lock" -
+            bash workflow-check-source/tools/install-actionlint.sh "$RUNNER_TEMP/bin"
             exit 0
           fi
           archive="$RUNNER_TEMP/actionlint.tar.gz"

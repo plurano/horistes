@@ -76,6 +76,7 @@ IMPLIED = (
     ),
     (
         re.compile(
+            r"\bbash\s+(?:workflow-check-source/)?tools/install-actionlint\.sh\b|"
             r"""\bgo\s+(?:-C(?:=|\s+)(?:"[^"]+"|'[^']+'|\S+)\s+)?"""
             r"(?:install|get|mod\s+download|mod\s+verify|build|test|vet|run)\b"
         ),
