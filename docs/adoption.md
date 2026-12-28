@@ -38,9 +38,9 @@ CopyrightText = "2026 Owner <owner@example.org>"
 Identifier = "EUPL-1.2"
 ```
 
-Replace the commit placeholder with the full commit of a
-[release](https://github.com/plurano/horistes/releases) and the version
-placeholder with its tag, such as `v0.1.0`.
+Check out the commit of the [release](https://github.com/plurano/horistes/releases)
+before installing tools or rendering a caller. Use that checkout's full commit ID
+for the commit placeholder and its tag for the version placeholder.
 [Upgrading a pinned caller](#upgrading-a-pinned-caller) shows how to read the
 commit. If no release is listed, use the output of `git rev-parse HEAD` from a
 reviewed checkout of `main`, and `main` as the version. Set the copyright and

@@ -43,7 +43,7 @@ NODE_LABEL = re.compile(
 )
 NODE_EDGE = re.compile(r'-->|-\.(?:\s+"[^"]+"\s+\.)?->')
 NODE_OR_EDGE = re.compile(rf"{NODE_LABEL.pattern}|{NODE_EDGE.pattern}")
-HEREDOC_OPEN = re.compile(r"^cat\s*>\s*context\.toml\s*<<('?)([A-Za-z0-9_]+)\1$")
+HEREDOC_OPEN = re.compile(r"^cat[ \t]*>[ \t]*context\.toml[ \t]*<<('?)([A-Za-z0-9_]+)\1$")
 COMMIT_PLACEHOLDER = "<full commit id>"
 CONTEXT_STEP = "write context.toml"
 FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
@@ -255,13 +255,14 @@ def _indexed_fences(text: str) -> list[tuple[int, str, list[str]]]:
     """Return each opening line index, language and body in GFM source order."""
     lines = gfm_lines(text)
     blocks: list[tuple[int, str, list[str]]] = []
-    start, fence_char, fence_len, lang = 0, "", 0, ""
+    start, fence_char, fence_len, lang, indent = 0, "", 0, "", 0
     current: list[str] | None = None
     for index, line in enumerate(lines[:MAX_LINES]):
         if current is None:
             match = FENCE_OPEN.match(line)
             if match:
                 start = index
+                indent = match.start(1)
                 fence_char = match.group(1)[0]
                 fence_len = len(match.group(1))
                 info = match.group(2).strip().split()
@@ -271,7 +272,7 @@ def _indexed_fences(text: str) -> list[tuple[int, str, list[str]]]:
             blocks.append((start, lang, current))
             current = None
         else:
-            current.append(line)
+            current.append(line[min(indent, len(line) - len(line.lstrip(" "))) :])
     return blocks
 
 
@@ -540,6 +541,10 @@ def _logical_shell_commands(
         if stripped.endswith("\\") and not raw.endswith("\\"):
             problems.append("shell continuation backslash followed by trailing whitespace")
         if raw.endswith("\\"):
+            try:
+                shlex.split(raw[:-1])
+            except ValueError:
+                problems.append("shell continuation inside a quote or after an escape")
             carry += raw[:-1]
         else:
             full = re.sub(r"[ \t]+", " ", (carry + raw).strip(" \t"))
@@ -1193,6 +1198,30 @@ def test_shell_continuation_needs_immediate_newline(suffix: str) -> None:
     changed = GOOD_README.replace("\\\n", f"\\{suffix}\n", 1)
     assert changed != GOOD_README
     assert start_command_problems(changed, GOOD_ADOPTION)
+
+
+def test_context_filename_rejects_nonbreaking_space() -> None:
+    """Nonbreaking space is part of the shell filename."""
+    changed = GOOD_README.replace("context.toml <<", "context.toml\N{NO-BREAK SPACE}<<")
+    assert changed != GOOD_README
+    assert start_command_problems(changed, GOOD_ADOPTION)
+
+
+def test_quoted_context_continuation_refused() -> None:
+    """Single quotes preserve the literal backslash and line break."""
+    changed = RENDER_COMMAND.replace("context.toml", "'context.\\\ntoml'")
+    problems = start_command_problems(
+        GOOD_README.replace(RENDER_COMMAND, changed), GOOD_ADOPTION.replace(RENDER_COMMAND, changed)
+    )
+    assert any("continuation inside" in issue for issue in problems)
+
+
+def test_indented_render_fence_removes_separator() -> None:
+    """Fence indentation cannot separate the command and its first option."""
+    changed = GOOD_README.replace("```sh\nmake tools", "  ```sh\nmake tools")
+    changed = changed.replace("render \\", "render\\")
+    problems = start_command_problems(changed, GOOD_ADOPTION)
+    assert any("render--template" in issue for issue in problems)
 
 
 @pytest.mark.parametrize("left", ["", " "])

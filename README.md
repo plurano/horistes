@@ -58,9 +58,9 @@ Identifier = "EUPL-1.2"
 EOF
 ```
 
-2. Before rendering, edit `context.toml`. Replace `<full commit id>` with the output of `git rev-parse HEAD`. Once a [release](https://github.com/plurano/horistes/releases) is available, use its full commit ID and tag for `Commit` and `Version`. Set `DefaultBranch` to your default branch so pushes trigger the check. Fill in `[Licence]` for your repository.
+2. Before rendering, edit `context.toml`. Replace `<full commit id>` with the output of `git rev-parse HEAD`. Keep `Version = "main"` for this checkout. Set `DefaultBranch` to your default branch so pushes trigger the check. Fill in `[Licence]` for your repository.
 
-3. Install the pinned tools into `.venv` and render the caller.
+3. Install the pinned tools into `.venv` and render the caller from that same checkout. To use a release instead, [check out the release commit and regenerate the caller](docs/adoption.md#upgrading-a-pinned-caller).
 
 ```sh
 make tools
