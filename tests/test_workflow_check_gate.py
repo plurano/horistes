@@ -61,15 +61,16 @@ def test_queue_lint_uses_the_workflow_owners_locked_module() -> None:
     check = next(s for s in ci if s.get("name") == "Verify the queue-aware actionlint lock")
     scan = next(s for s in ci if s.get("name") == "Scan every commit for secrets")
     gate = next(s for s in ci if s.get("name") == "Verification gate")
-    assert ci.index(scan) < ci.index(check) < ci.index(gate)
+    assert ci.index(scan) < ci.index(gate) < ci.index(check)
     assert scan["id"] == "history_scan"
-    assert gate["if"] == "${{ !cancelled() && steps.history_scan.outcome == 'success' }}"
+    assert check["timeout-minutes"] == 5
+    assert check["if"] == "${{ !cancelled() && steps.history_scan.outcome == 'success' }}"
     assert "continue-on-error" not in gate
     assert check["run"].splitlines() == [
         f'bash tools/install-actionlint.sh "$RUNNER_TEMP/queue-check" {urls}',
         'bash tools/check-actionlint-queue.sh "$RUNNER_TEMP/queue-check/actionlint"',
     ]
-    assert "if" not in check and "continue-on-error" not in check
+    assert "if" not in gate and "continue-on-error" not in check
     assert script.index("exit 0") < script.index("fetch_verified")
     lock = (ROOT / "tools/actionlint.sum").read_text(encoding="utf-8").splitlines()
     assert lock == sorted(set(lock))
@@ -203,7 +204,10 @@ def test_workflow_steps_guarded_after_draft_stop() -> None:
     assert steps[0]["name"] == "Stop on a draft pull request"
     assert steps[0]["if"] == "github.event.pull_request.draft == true"
     for step in steps[1:]:
-        assert step.get("if") == "github.event.pull_request.draft != true"
+        guard = "github.event.pull_request.draft != true"
+        if step["name"] == "Check action pins and comments":
+            guard = "${{ !cancelled() && " + guard + " && steps.pin_tools.outcome == 'success' }}"
+        assert step.get("if") == guard
 
 
 def test_workflow_tools_checkout_parameters() -> None:
@@ -327,6 +331,11 @@ def test_workflow_pins_check_invocation() -> None:
     check_step = [s for s in steps if s.get("name") == "Check action pins and comments"]
     assert len(check_step) == 1
     step = check_step[0]
+    tools = next(s for s in steps if s.get("name") == "Install the pinned zizmor and PyYAML")
+    install = next(s for s in steps if s.get("name") == "Install the pinned actionlint")
+    assert steps.index(tools) < steps.index(install) < steps.index(step)
+    assert tools["id"] == "pin_tools"
+    assert "continue-on-error" not in step
     assert step["env"]["GH_TOKEN"] == "${{ github.token }}"
     assert step["env"]["ZIZMOR"] == "${{ runner.temp }}/bin/zizmor"
     command = '"$RUNNER_TEMP/venv/bin/python" -I workflow-check-source/tools/pins.py check --root .'

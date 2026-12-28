@@ -84,6 +84,7 @@ jobs:
       # pins.py needs zizmor and PyYAML; both come from the hashed entries of
       # requirements/tools.txt, nothing else of that file is installed.
       - name: Install the pinned zizmor and PyYAML
+        id: pin_tools
         if: github.event.pull_request.draft != true
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
@@ -133,7 +134,8 @@ jobs:
           "$RUNNER_TEMP/bin/actionlint"
 
       - name: Check action pins and comments
-        if: github.event.pull_request.draft != true
+        # Pin diagnostics only need the caller, check tools and Python environment.
+        if: ${{ !cancelled() && github.event.pull_request.draft != true && steps.pin_tools.outcome == 'success' }}
         env:
           GH_TOKEN: ${{ github.token }}
           ZIZMOR: ${{ runner.temp }}/bin/zizmor

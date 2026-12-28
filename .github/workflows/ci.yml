@@ -127,21 +127,22 @@ jobs:
           done
           gitleaks git --no-banner --verbose --redact --exit-code 1 --ignore-gitleaks-allow --timeout 300 .
 
-      - name: Verify the queue-aware actionlint lock
-        run: |
-          bash tools/install-actionlint.sh "$RUNNER_TEMP/queue-check" https://proxy.golang.org https://sum.golang.org
-          bash tools/check-actionlint-queue.sh "$RUNNER_TEMP/queue-check/actionlint"
-
       # The interface is compared with the commit the change starts from.
       - name: Verification gate
-        # A failed queue probe stays red but must not hide other diagnostics.
-        if: ${{ !cancelled() && steps.history_scan.outcome == 'success' }}
         env:
           BASE_REF: >-
             ${{ github.event.pull_request.base.sha
             || github.event.merge_group.base_sha
             || github.event.before }}
         run: make verify-all BASE_REF="$BASE_REF"
+
+      - name: Verify the queue-aware actionlint lock
+        # The probe cannot consume the main suite's time or hide its diagnostics.
+        if: ${{ !cancelled() && steps.history_scan.outcome == 'success' }}
+        timeout-minutes: 5
+        run: |
+          bash tools/install-actionlint.sh "$RUNNER_TEMP/queue-check" https://proxy.golang.org https://sum.golang.org
+          bash tools/check-actionlint-queue.sh "$RUNNER_TEMP/queue-check/actionlint"
 
   # Stated Python floor (ADR-0048): consumer-facing tools promise Python 3.12,
   # so their tests run on that floor in addition to the runner's Python.
