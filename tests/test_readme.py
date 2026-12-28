@@ -84,6 +84,7 @@ RENDER_COMMAND = (
     "  --context context.toml > licence-check.yml"
 )
 TITLE = "# Horistes"
+CHECKOUT_GUIDANCE = "From a reviewed checkout of Horistes `main`, write `context.toml`"
 COMMIT_GUIDANCE = f"Replace `{COMMIT_PLACEHOLDER}` with the output of `git rev-parse HEAD`."
 ACTIONLINT_LICENCE = (
     "If you create `.github/actionlint.yaml`, add your SPDX licence header or\n"
@@ -134,6 +135,8 @@ flowchart TD
 ```
 
 ## Use a workflow
+
+{CHECKOUT_GUIDANCE}.
 
 ```sh
 cat > context.toml <<'EOF'
@@ -677,10 +680,15 @@ def _shell_steps(section: str, problems: list[str]) -> tuple[list[str], list[str
 
 def _prerequisite_problems(section: str, edit_lines: slice) -> list[str]:
     """Context edits belong between creation and rendering. Actionlint setup can follow."""
-    between = "\n".join(gfm_lines(section)[edit_lines])
+    lines = gfm_lines(section)
+    first_fence = next((i for i, line in enumerate(lines) if FENCE_OPEN.match(line)), len(lines))
+    before = " ".join(lines[:first_fence])
+    between = "\n".join(lines[edit_lines])
     guidance = " ".join(links.unfenced_lines(between))
     prose = " ".join(links.unfenced_lines(section))
     problems: list[str] = []
+    if CHECKOUT_GUIDANCE not in before:
+        problems.append("README must identify the Horistes checkout before writing context.toml")
     if "Before rendering, edit `context.toml`" not in guidance:
         problems.append("README must explain the `context.toml` edit between creation and render")
     if COMMIT_GUIDANCE.removesuffix(".") not in guidance:
@@ -703,7 +711,9 @@ def _prerequisite_problems(section: str, edit_lines: slice) -> list[str]:
 
 def start_command_problems(readme_text: str, adoption_text: str) -> list[str]:
     """Verify that README start commands run from a fresh checkout and match docs/adoption.md."""
-    readme_sec = section_markdown(readme_text, "Use a workflow")
+    # Strip hidden instructions before locating headings and counting fence offsets.
+    visible = re.sub(r"<!--.*?(?:-->|\Z)", "", readme_text, flags=re.DOTALL)
+    readme_sec = section_markdown(visible, "Use a workflow")
     adoption_sec = section_markdown(adoption_text, "Caller templates")
     if readme_sec is None:
         return ["README lacks `## Use a workflow`"]
@@ -1010,6 +1020,24 @@ def test_workflow_prerequisites_must_be_explained(guidance: str, expected: str) 
     assert GOOD_README.count(guidance) == 1
     problems = start_command_problems(GOOD_README.replace(guidance, ""), GOOD_ADOPTION)
     assert any(expected in issue for issue in problems), problems
+
+
+@pytest.mark.parametrize("guidance", [CHECKOUT_GUIDANCE, COMMIT_GUIDANCE])
+def test_workflow_requires_visible_instructions(guidance: str) -> None:
+    """GitHub hides inline and multiline HTML comments from adopters."""
+    for replacement in (f"<!-- {guidance} -->", f"<!--\n{guidance}\n-->"):
+        changed = GOOD_README.replace(guidance, replacement)
+        assert start_command_problems(changed, GOOD_ADOPTION)
+
+
+def test_checkout_must_precede_context_write() -> None:
+    """A consumer checkout or a late correction yields the wrong commit."""
+    for replacement in ("From the consumer checkout", ""):
+        changed = GOOD_README.replace(CHECKOUT_GUIDANCE, replacement)
+        assert start_command_problems(changed, GOOD_ADOPTION)
+    without_checkout = GOOD_README.replace(CHECKOUT_GUIDANCE, "")
+    late = without_checkout.replace(COMMIT_GUIDANCE, f"{CHECKOUT_GUIDANCE}. {COMMIT_GUIDANCE}")
+    assert start_command_problems(late, GOOD_ADOPTION)
 
 
 @pytest.mark.parametrize(
