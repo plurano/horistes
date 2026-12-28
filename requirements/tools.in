@@ -6,6 +6,7 @@
 coverage
 defusedxml
 lefthook
+mkdocs-material
 pytest
 pytest-timeout
 pytest-xdist
