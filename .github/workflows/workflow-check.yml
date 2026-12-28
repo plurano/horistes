@@ -114,7 +114,8 @@ jobs:
         run: |
           if [ "$QUEUE_AWARE" = true ]; then
             unset GH_TOKEN
-            bash workflow-check-source/tools/install-actionlint.sh "$RUNNER_TEMP/bin" https://proxy.golang.org https://sum.golang.org
+            bash workflow-check-source/tools/install-actionlint.sh "$RUNNER_TEMP/bin" \
+              https://proxy.golang.org https://sum.golang.org
             exit 0
           fi
           archive="$RUNNER_TEMP/actionlint.tar.gz"

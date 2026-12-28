@@ -54,7 +54,7 @@ def test_queue_lint_uses_the_workflow_owners_locked_module() -> None:
     assert 'if [ "$QUEUE_AWARE" = true ]; then' in script
     urls = " ".join(QUEUE_ENDPOINTS)
     assert (
-        f'bash workflow-check-source/tools/install-actionlint.sh "$RUNNER_TEMP/bin" {urls}'
+        f'bash workflow-check-source/tools/install-actionlint.sh "$RUNNER_TEMP/bin" \\\n    {urls}'
         in script
     )
     ci = ciwf.load(ROOT / ".github/workflows/ci.yml")["jobs"]["verify"]["steps"]
