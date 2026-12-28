@@ -55,6 +55,14 @@ UNDECLARED = [
         "host proxy.golang.org (command `go install`) is not declared",
     ),
     ("npm ci", "host registry.npmjs.org (command `npm ci`) is not declared"),
+    (
+        "go -C tools/actionlint build example.org/x/tool",
+        "host proxy.golang.org (command `go -C tools/actionlint build`) is not declared",
+    ),
+    (
+        "go -C=tools/actionlint mod verify",
+        "host sum.golang.org (command `go -C=tools/actionlint mod verify`) is not declared",
+    ),
     ("sudo apt-get install -y jq", "host <os-package-archive>"),
 ]
 
