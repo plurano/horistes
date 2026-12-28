@@ -9,14 +9,17 @@ import shlex
 import tomllib
 import urllib.parse
 from collections.abc import Callable
+from html.parser import HTMLParser
 from pathlib import Path, PurePosixPath
 
 import ciwf
+import links
 import pins
 import pytest
 import render
 import yaml
 from conftest import ROOT
+from markdown import Markdown
 
 MAX_LINES = 4096
 MAX_NODE_LINE_CHARS = 35
@@ -86,7 +89,9 @@ RENDER_COMMAND = (
     "  --context context.toml > licence-check.yml"
 )
 TITLE = "# Horistes"
-CHECKOUT_GUIDANCE = "From a reviewed checkout of Horistes `main`, write `context.toml`"
+# docs/adoption.md fills Shared.Version with the reviewed checkout's ref before a release.
+CHECKOUT_REF = "main"
+CHECKOUT_GUIDANCE = f"From a reviewed checkout of Horistes `{CHECKOUT_REF}`, write `context.toml`"
 COMMIT_GUIDANCE = f"Replace `{COMMIT_PLACEHOLDER}` with the output of `git rev-parse HEAD`."
 ACTIONLINT_LICENCE = (
     "If you create `.github/actionlint.yaml`, add your SPDX licence header or\n"
@@ -375,13 +380,13 @@ def badge_order_problems(readme_text: str) -> list[str]:
     prose, _ = _visible_source(body)
     bounds = _section_bounds(prose, "Status")
     status = header_lines("\n".join(gfm_lines(body)[bounds])) if bounds else None
-    headings = [line.strip() for line in prose if line.strip().startswith("## ")]
+    headings = [title for _, title in _section_headings(prose)]
     if header is None:
         return ["README lacks a centred header"]
-    if status is None or headings.count("## Status") != 1:
+    if status is None or headings.count("Status") != 1:
         return ["README needs one Status section with a centred badge block"]
-    following = headings[headings.index("## Status") + 1 :]
-    if "## Use a workflow" in following or "## Maintenance" in following:
+    following = headings[headings.index("Status") + 1 :]
+    if "Use a workflow" in following or "Maintenance" in following:
         return ["Status must follow the setup and maintenance instructions"]
     problems = _badge_block_problems(header, {1: 1, 2: 1, 5: 1})
     problems.extend(_badge_block_problems(status, {2: 1, 3: 7, 4: 4, 6: 3}))
@@ -514,21 +519,31 @@ def opening_lines_problems(readme_text: str) -> list[str]:
     if not any(pattern.search(sentence) for pattern in WHOM_PATTERNS):
         problems.append("opening does not state whom Horistes is for")
     after_header = without_governance(readme_text).partition("</div>")[2]
-    if after_header.partition("## How it works")[0].strip() != ENTRY_LINKS:
+    prose, _ = _visible_source(after_header)
+    end = next((idx for idx, title in _section_headings(prose) if title == "How it works"), None)
+    if end is None or "\n".join(gfm_lines(after_header)[:end]).strip() != ENTRY_LINKS:
         problems.append("only the entry links should follow the header before How it works")
     return problems
 
 
+def _section_headings(prose: list[str]) -> list[tuple[int, str]]:
+    """Keep the original line numbers and titles of visible level-two headings."""
+    headings = []
+    for idx, line in enumerate(prose[:MAX_LINES]):
+        match = links.HEADING.match(line.rstrip(" \t"))
+        if match and line.split(maxsplit=1)[0] == "##":
+            headings.append((idx, match[1].strip()))
+    return headings
+
+
 def _section_bounds(prose: list[str], heading: str) -> slice | None:
     """Locate a section between visible level-2 headings at the original line indices."""
-    target = f"## {heading}"
     start = None
-    for idx, line in enumerate(prose[:MAX_LINES]):
-        if start is None:
-            if line.strip() == target:
-                start = idx + 1
-        elif line.strip().startswith("## "):
+    for idx, title in _section_headings(prose):
+        if start is not None:
             return slice(start, idx)
+        if title == heading:
+            start = idx + 1
     return slice(start, len(prose)) if start is not None else None
 
 
@@ -653,15 +668,17 @@ def _licence_caller_problems(readme_ctx: dict) -> list[str]:
         job = pins._below(pins._below(top, "jobs"), "licence")
         call = pins._call(job, True, rendered.splitlines())
         comment = call.comment if call else None
-        valid_pin = pins._bare_ref((comment or "").strip())
+        ref = (comment or "").strip()
         caller = ciwf.loads(rendered, LICENCE_TEMPLATE)
     except (ciwf.ReadError, yaml.YAMLError) as err:
         return [f"README context.toml does not render the caller: {err}"]
     expected = f"{PROJECT_REPO}/.github/workflows/licence.yml@{shared['Commit']}"
     match caller:
         case {"jobs": {"licence": {"uses": uses}}} if uses == expected:
-            if not valid_pin:
+            if not pins._bare_ref(ref):
                 return ["README licence job version comment must name one bare ref"]
+            if ref != CHECKOUT_REF:
+                return [f"README licence job version comment must match checkout `{CHECKOUT_REF}`"]
             return []
     return [f"README licence job must call `{expected}`"]
 
@@ -730,30 +747,59 @@ def _shell_steps(blocks: list[Fence], problems: list[str]) -> tuple[list[str], l
     return steps, heredoc_body, slice(after_write, render_at)
 
 
+class _ReaderText(HTMLParser):
+    """Collect rendered text without link destinations, titles or other attributes."""
+
+    def __init__(self) -> None:
+        """Start a new text buffer for one range of instructions."""
+        super().__init__()
+        self.parts: list[str] = []
+
+    def handle_data(self, data: str) -> None:
+        """Keep adjacent text together across inline formatting."""
+        self.parts.append(data)
+
+
+def _reader_text(html: str) -> str:
+    """Extract the page text and collapse whitespace across wrapped lines."""
+    reader = _ReaderText()
+    reader.feed(html)
+    reader.close()
+    return " ".join("".join(reader.parts).split())
+
+
 def _prerequisite_problems(lines: list[str], first_fence: int, edit_lines: slice) -> list[str]:
     """Context edits belong between creation and rendering. Actionlint setup can follow."""
-    before = " ".join(lines[:first_fence])
-    guidance = " ".join(lines[edit_lines])
-    prose = " ".join(lines)
+    section = Markdown()
+    prose = _reader_text(section.convert("\n".join(lines)))
+
+    def step_text(source: list[str]) -> str:
+        """Resolve links with definitions from anywhere in the workflow section."""
+        step = Markdown()
+        step.references.update(section.references)
+        return _reader_text(step.convert("\n".join(source)))
+
+    before = step_text(lines[:first_fence])
+    guidance = step_text(lines[edit_lines])
     problems: list[str] = []
-    if CHECKOUT_GUIDANCE not in before:
+    if CHECKOUT_GUIDANCE.replace("`", "") not in before:
         problems.append("README must identify the Horistes checkout before writing context.toml")
-    if "Before rendering, edit `context.toml`" not in guidance:
+    if "Before rendering, edit context.toml" not in guidance:
         problems.append("README must explain the `context.toml` edit between creation and render")
-    if COMMIT_GUIDANCE.removesuffix(".") not in guidance:
+    if COMMIT_GUIDANCE.removesuffix(".").replace("`", "") not in guidance:
         problems.append("README must explain commit replacement between creation and render")
-    if "Set `DefaultBranch` to your default branch" not in guidance:
+    if "Set DefaultBranch to your default branch" not in guidance:
         problems.append("README must explain `DefaultBranch` between creation and render")
     if not all(
         term in prose
         for term in (
             "shared workflow check",
-            "add `ubuntu-26.04` to `self-hosted-runner.labels`",
-            "`.github/actionlint.yaml`",
+            "add ubuntu-26.04 to self-hosted-runner.labels",
+            ".github/actionlint.yaml",
         )
     ):
         problems.append("README must explain the actionlint runner declaration")
-    if ACTIONLINT_LICENCE.replace("\n", " ") not in prose:
+    if ACTIONLINT_LICENCE.replace("\n", " ").replace("`", "") not in prose:
         problems.append("README must explain licence coverage for a new actionlint configuration")
     return problems
 
@@ -886,6 +932,7 @@ def test_planted_badge_order_violations_refused(
     [
         ("## Status", "## Other", "Status"),
         ("## Status", "## Status\n\n## Other", "Status"),
+        ("## Status", "##\tStatus ###\n\n## Status", "Status"),
         ("## Use a workflow", "## Use a workflow\n\n## Status", "Status"),
         ("<!-- 3 security/scorecard -->", "<!-- 3 other -->", "mislabelled"),
         ("<!-- 6 support -->", "<!-- 2 CI/build -->", "in order"),
@@ -1080,6 +1127,55 @@ def test_workflow_requires_visible_instructions(guidance: str) -> None:
         assert start_command_problems(changed, GOOD_ADOPTION)
 
 
+@pytest.mark.parametrize(
+    "hidden",
+    [
+        '[unused]: docs/adoption.md "{}"',
+        "  [unused]: <docs/adoption.md>\n  '{}'",
+        "[unused]: docs/adoption.md ({})",
+        '[Guide](docs/adoption.md "{}")',
+    ],
+)
+@pytest.mark.parametrize(
+    ("instruction", "expected"),
+    [(f"{CHECKOUT_GUIDANCE}.", "Horistes checkout"), (COMMIT_GUIDANCE, "commit replacement")],
+)
+def test_link_titles_cannot_supply_instructions(
+    hidden: str, instruction: str, expected: str
+) -> None:
+    """A link title alone leaves the checkout or edit step out of the page text."""
+    changed = GOOD_README.replace(instruction, f"\n\n{hidden.format(instruction)}\n\n")
+    issues = start_command_problems(changed, GOOD_ADOPTION)
+    assert any(expected in issue for issue in issues), issues
+
+
+def test_visible_checkout_link_and_emphasis() -> None:
+    """A link in the checkout step can have its definition after the shell fences."""
+    linked = CHECKOUT_GUIDANCE.replace("reviewed checkout", "**reviewed** [checkout][guide]")
+    changed = GOOD_README.replace(CHECKOUT_GUIDANCE, linked)
+    changed = changed.replace("## Status", "[guide]: docs/adoption.md\n\n## Status")
+    assert start_command_problems(changed, GOOD_ADOPTION) == []
+
+
+@pytest.mark.parametrize("heading", ["##\tOther", "   ##  Other ###", "## Other"])
+def test_context_must_stay_in_workflow_section(heading: str) -> None:
+    """A peer heading ends the instructions before the context fence."""
+    changed = GOOD_README.replace("```sh", f"{heading}\n\n```sh", 1)
+    issues = start_command_problems(changed, GOOD_ADOPTION)
+    assert any("does not create `context.toml`" in issue for issue in issues), issues
+
+
+def test_alternate_section_headings_and_subsection() -> None:
+    """Tabs and closing hashes preserve section names, and a subsection keeps its commands."""
+    changed = GOOD_README.replace("## Use a workflow", "  ##\tUse a workflow ##")
+    changed = changed.replace("```sh", "###\tContext\n\n```sh", 1)
+    changed = changed.replace("## Status", "##\tStatus").replace("## How", "##\tHow")
+    guide = GOOD_ADOPTION.replace("## Caller templates", "##  Caller templates ###")
+    assert start_command_problems(changed, guide) == []
+    assert badge_order_problems(changed) == []
+    assert opening_lines_problems(changed) == []
+
+
 def test_context_write_must_be_visible() -> None:
     """A commented-out shell fence leaves the reader without context.toml."""
     changed = GOOD_README.replace("```sh", "<!--\n```sh", 1)
@@ -1168,6 +1264,23 @@ def test_empty_licence_pin_comment_refused() -> None:
     changed = GOOD_README.replace(version, 'Version = ""', 1)
     issues = start_command_problems(changed, GOOD_ADOPTION)
     assert any("version comment must name one bare ref" in issue for issue in issues), issues
+
+
+def test_licence_pin_must_match_reviewed_checkout() -> None:
+    """An unrelated bare ref points Renovate at a different checkout."""
+    changed = GOOD_README.replace('Version = "main"', 'Version = "unrelated"', 1)
+    issues = start_command_problems(changed, GOOD_ADOPTION)
+    assert any("version comment" in issue and "main" in issue for issue in issues), issues
+
+
+def test_rendered_licence_pin_must_match_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Check the effective job comment even when the context says main."""
+    commit = render.SAMPLE["Shared"]["Commit"]
+    target = f"{PROJECT_REPO}/.github/workflows/licence.yml@{commit}"
+    caller = f"jobs:\n  licence:\n    uses: {target} # unrelated\n"
+    monkeypatch.setattr(render, "render", lambda *_: caller)
+    issues = start_command_problems(GOOD_README, GOOD_ADOPTION)
+    assert any("version comment" in issue and "main" in issue for issue in issues), issues
 
 
 def test_rendered_licence_job_must_call_the_project(monkeypatch: pytest.MonkeyPatch) -> None:
