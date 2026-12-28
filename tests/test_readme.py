@@ -12,8 +12,10 @@ from collections.abc import Callable
 from pathlib import Path, PurePosixPath
 
 import ciwf
+import pins
 import pytest
 import render
+import yaml
 from conftest import ROOT
 
 MAX_LINES = 4096
@@ -370,8 +372,10 @@ def badge_order_problems(readme_text: str) -> list[str]:
     """Keep the three primary badges in the header and the remaining groups in Status."""
     body = without_governance(readme_text)
     header = header_lines(body)
-    status = header_lines(section_markdown(body, "Status") or "")
-    headings = [line.strip() for line in gfm_lines(body) if line.strip().startswith("## ")]
+    prose, _ = _visible_source(body)
+    bounds = _section_bounds(prose, "Status")
+    status = header_lines("\n".join(gfm_lines(body)[bounds])) if bounds else None
+    headings = [line.strip() for line in prose if line.strip().startswith("## ")]
     if header is None:
         return ["README lacks a centred header"]
     if status is None or headings.count("## Status") != 1:
@@ -515,21 +519,30 @@ def opening_lines_problems(readme_text: str) -> list[str]:
     return problems
 
 
-def section_markdown(markdown: str, heading: str) -> str | None:
-    """Extract the Markdown body of one level-2 section."""
-    lines = gfm_lines(markdown)
+def _section_bounds(prose: list[str], heading: str) -> slice | None:
+    """Locate a section between visible level-2 headings at the original line indices."""
     target = f"## {heading}"
-    start = -1
-    for idx, line in enumerate(lines[:MAX_LINES]):
-        if line.strip() == target:
-            start = idx + 1
-            break
-    if start < 0:
+    start = None
+    for idx, line in enumerate(prose[:MAX_LINES]):
+        if start is None:
+            if line.strip() == target:
+                start = idx + 1
+        elif line.strip().startswith("## "):
+            return slice(start, idx)
+    return slice(start, len(prose)) if start is not None else None
+
+
+def _visible_section(markdown: str, heading: str) -> tuple[list[str], list[Fence]] | None:
+    """Keep the document's comment state and rebase literal fences to the section body."""
+    prose, blocks = _visible_source(markdown)
+    bounds = _section_bounds(prose, heading)
+    if bounds is None:
         return None
-    for end in range(start, min(len(lines), MAX_LINES)):
-        if lines[end].startswith("## "):
-            return "\n".join(lines[start:end])
-    return "\n".join(lines[start:])
+    return prose[bounds], [
+        (start - bounds.start, lang, body)
+        for start, lang, body in blocks
+        if bounds.start <= start < bounds.stop
+    ]
 
 
 def _can_continue(prefix: str) -> bool:
@@ -626,7 +639,7 @@ def _context_problems(heredoc_lines: list[str], adoption_blocks: list[Fence]) ->
 
 
 def _licence_caller_problems(readme_ctx: dict) -> list[str]:
-    """Apply the documented commit edit and verify the rendered licence job's exact target."""
+    """Apply the documented commit edit and check the rendered licence target and pin comment."""
     shared = readme_ctx["Shared"]
     if shared["Commit"] != COMMIT_PLACEHOLDER:
         return ["README does not hold a full commit placeholder for the documented edit"]
@@ -636,12 +649,19 @@ def _licence_caller_problems(readme_ctx: dict) -> list[str]:
     template = (ROOT / LICENCE_TEMPLATE).read_text(encoding="utf-8")
     try:
         rendered = render.render(template, readme_ctx, LICENCE_TEMPLATE)
+        top = ciwf.node_pairs(yaml.compose(rendered, Loader=ciwf.StrictLoader))
+        job = pins._below(pins._below(top, "jobs"), "licence")
+        call = pins._call(job, True, rendered.splitlines())
+        comment = call.comment if call else None
+        valid_pin = pins._bare_ref((comment or "").strip())
         caller = ciwf.loads(rendered, LICENCE_TEMPLATE)
-    except ciwf.ReadError as err:
+    except (ciwf.ReadError, yaml.YAMLError) as err:
         return [f"README context.toml does not render the caller: {err}"]
     expected = f"{PROJECT_REPO}/.github/workflows/licence.yml@{shared['Commit']}"
     match caller:
         case {"jobs": {"licence": {"uses": uses}}} if uses == expected:
+            if not valid_pin:
+                return ["README licence job version comment must name one bare ref"]
             return []
     return [f"README licence job must call `{expected}`"]
 
@@ -740,15 +760,15 @@ def _prerequisite_problems(lines: list[str], first_fence: int, edit_lines: slice
 
 def start_command_problems(readme_text: str, adoption_text: str) -> list[str]:
     """Verify that README start commands run from a fresh checkout and match docs/adoption.md."""
-    readme_sec = section_markdown(readme_text, "Use a workflow")
-    adoption_sec = section_markdown(adoption_text, "Caller templates")
+    readme_sec = _visible_section(readme_text, "Use a workflow")
+    adoption_sec = _visible_section(adoption_text, "Caller templates")
     if readme_sec is None:
         return ["README lacks `## Use a workflow`"]
     if adoption_sec is None:
         return ["docs/adoption.md lacks `## Caller templates`"]
     problems: list[str] = []
-    prose, readme_blocks = _visible_source(readme_sec)
-    _, adoption_blocks = _visible_source(adoption_sec)
+    prose, readme_blocks = readme_sec
+    _, adoption_blocks = adoption_sec
     readme_steps, heredoc_body, edit_lines = _shell_steps(readme_blocks, problems)
     adoption_cmds, _, _ = _shell_steps(adoption_blocks, problems)
     first_fence = readme_blocks[0][0] if readme_blocks else len(prose)
@@ -1068,6 +1088,15 @@ def test_context_write_must_be_visible() -> None:
     assert any("does not create `context.toml`" in issue for issue in issues), issues
 
 
+def test_workflow_heading_and_context_write_must_be_visible() -> None:
+    """A comment opened before the heading hides the checkout and its context write."""
+    heading = "## Use a workflow"
+    end = "EOF\n```"
+    assert GOOD_README.index(heading) < GOOD_README.index(end)
+    changed = GOOD_README.replace(heading, f"<!--\n{heading}", 1).replace(end, f"{end}\n-->", 1)
+    assert start_command_problems(changed, GOOD_ADOPTION) == ["README lacks `## Use a workflow`"]
+
+
 def test_comment_opener_in_context_is_literal() -> None:
     """A TOML comment inside a fence cannot hide the following instructions."""
     changed = GOOD_README.replace("\nEOF\n", "\n# <!--\nEOF\n")
@@ -1130,6 +1159,15 @@ def test_context_runner_must_match_adoption() -> None:
     changed = GOOD_README.replace(runner, 'RunnerTag = "windows-latest"')
     issues = start_command_problems(changed, GOOD_ADOPTION)
     assert any("RunnerTag" in issue for issue in issues), issues
+
+
+def test_empty_licence_pin_comment_refused() -> None:
+    """An empty version leaves the correct commit without a usable update ref."""
+    version = 'Version = "main"'
+    assert GOOD_README.count(version) == 1
+    changed = GOOD_README.replace(version, 'Version = ""', 1)
+    issues = start_command_problems(changed, GOOD_ADOPTION)
+    assert any("version comment must name one bare ref" in issue for issue in issues), issues
 
 
 def test_rendered_licence_job_must_call_the_project(monkeypatch: pytest.MonkeyPatch) -> None:
