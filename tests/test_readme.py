@@ -98,6 +98,7 @@ TITLE = "# Horistes"
 # docs/adoption.md fills Shared.Version with the reviewed checkout's ref before a release.
 CHECKOUT_REF = "main"
 CHECKOUT_GUIDANCE = f"From a reviewed checkout of Horistes `{CHECKOUT_REF}`, write `context.toml`"
+VERSION_SETTING = f'Version = "{CHECKOUT_REF}"'
 COMMIT_LEAD = f"Replace `{COMMIT_PLACEHOLDER}` with the output of "
 COMMIT_COMMAND = "git rev-parse HEAD"
 COMMIT_GUIDANCE = f"{COMMIT_LEAD}`{COMMIT_COMMAND}`."
@@ -162,7 +163,7 @@ DefaultBranch = "main"
 [Shared]
 Repository = "plurano/horistes"
 Commit = "<full commit id>"
-Version = "main"
+{VERSION_SETTING}
 
 [Licence]
 CopyrightText = "2026 Owner <owner@example.org>"
@@ -172,6 +173,7 @@ EOF
 
 Before rendering, edit `context.toml`.
 {COMMIT_GUIDANCE}
+Keep `{VERSION_SETTING}` for this checkout.
 Set `DefaultBranch` to your default branch so pushes trigger the check. Fill in `[Licence]`.
 For the shared workflow check, add `ubuntu-26.04` to `self-hosted-runner.labels`
 in `.github/actionlint.yaml`.
@@ -306,7 +308,7 @@ def _visible_source(text: str) -> tuple[list[str], list[Fence]]:
                 current = []
             else:
                 prose[index], in_comment = _visible_prose(line, in_comment)
-        elif re.match(rf"^\s{{0,3}}{re.escape(fence_char)}{{{fence_len},}}\s*$", line):
+        elif re.match(rf"^ {{0,3}}{re.escape(fence_char)}{{{fence_len},}}[ \t]*$", line):
             blocks.append((start, lang, current))
             current = None
         else:
@@ -584,24 +586,24 @@ class _Document(Treeprocessor):
         self.blocks = tuple(root)
 
     def reader_text(self, node: Element) -> str:
-        """Keep the exact inline command distinct from plain text and longer commands."""
+        """Distinguish exact command and version spans from ordinary prose."""
         for code in node.iter("code"):
-            if code.text == COMMIT_COMMAND:
-                code.text = COMMIT_MARKER
+            if code.text in (COMMIT_COMMAND, VERSION_SETTING):
+                code.text = f"\0{code.text}\0"
         text = run_postprocessors("".join(node.itertext()), self.md)
         return unescape(strip_tags(text))
 
 
 def _visible_section(markdown: str, heading: str) -> tuple[list[str], list[Fence]] | None:
-    """Index the section's prose and fences by rendered block up to the next h2."""
+    """Index the section's prose and fences up to the next h1 or h2."""
     document = _Document(markdown)
     lines: list[str] | None = None
     blocks: list[Fence] = []
     for node in document.blocks:
-        if node.tag == "h2":
+        if node.tag in ("h1", "h2"):
             if lines is not None:
                 break
-            if document.reader_text(node) == heading:
+            if node.tag == "h2" and document.reader_text(node) == heading:
                 lines = []
         elif lines is not None and node.text in document.fences:
             blocks.append((len(lines), *document.fences[node.text]))
@@ -680,8 +682,10 @@ def _toml_key_paths(mapping: dict[str, object]) -> set[str]:
     return keys
 
 
-def _context_problems(heredoc_lines: list[str], adoption_blocks: list[Fence]) -> list[str]:
-    """Check the context fields, runner and repository against the adoption example."""
+def _context_problems(
+    heredoc_lines: list[str], adoption_blocks: list[Fence], guidance: str
+) -> list[str]:
+    """Check the context against the adoption example and the visible version instruction."""
     if not heredoc_lines:
         return ["README `Use a workflow` does not create `context.toml` for a fresh checkout"]
     example = next((body for _, lang, body in adoption_blocks if lang == "toml"), None)
@@ -699,6 +703,9 @@ def _context_problems(heredoc_lines: list[str], adoption_blocks: list[Fence]) ->
         if not isinstance(shared, dict) or shared.get("Repository") != PROJECT_REPO:
             return [f"{source} must set Shared.Repository to `{PROJECT_REPO}`"]
     problems = _licence_caller_problems(readme_ctx)
+    version = readme_ctx["Shared"].get("Version")
+    if f'Keep \0Version = "{version}"\0 for this checkout' not in guidance:
+        problems.append(f"README context.toml and 'Keep `{VERSION_SETTING}`' must agree")
     if readme_ctx.get("RunnerTag") != adoption_ctx.get("RunnerTag"):
         problems.append("README RunnerTag differs from docs/adoption.md Caller templates")
     return problems
@@ -798,11 +805,10 @@ def _shell_steps(blocks: list[Fence], problems: list[str]) -> tuple[list[str], l
     return steps, heredoc_body, slice(after_write, render_at)
 
 
-def _prerequisite_problems(lines: list[str], first_fence: int, edit_lines: slice) -> list[str]:
+def _prerequisite_problems(lines: list[str], first_fence: int, guidance: str) -> list[str]:
     """Context edits belong between creation and rendering. Actionlint setup can follow."""
     prose = " ".join(lines)
     before = " ".join(lines[:first_fence])
-    guidance = " ".join(lines[edit_lines])
     problems: list[str] = []
     if CHECKOUT_GUIDANCE.replace("`", "") not in before:
         problems.append("README must identify the Horistes checkout before writing context.toml")
@@ -840,9 +846,10 @@ def start_command_problems(readme_text: str, adoption_text: str) -> list[str]:
     readme_steps, heredoc_body, edit_lines = _shell_steps(readme_blocks, problems)
     adoption_cmds, _, _ = _shell_steps(adoption_blocks, problems)
     first_fence = readme_blocks[0][0] if readme_blocks else len(prose)
-    problems.extend(_prerequisite_problems(prose, first_fence, edit_lines))
+    guidance = " ".join(prose[edit_lines])
+    problems.extend(_prerequisite_problems(prose, first_fence, guidance))
     problems.extend(_command_problems(readme_steps))
-    problems.extend(_context_problems(heredoc_body, adoption_blocks))
+    problems.extend(_context_problems(heredoc_body, adoption_blocks, guidance))
     readme_cmds = [step for step in readme_steps if step != CONTEXT_STEP]
     if not readme_cmds or not adoption_cmds:
         return [*problems, "README or docs/adoption.md holds no start shell commands"]
@@ -1192,9 +1199,11 @@ def test_reference_image_cannot_supply_checkout_guidance() -> None:
     assert any("Horistes checkout" in issue for issue in issues), issues
 
 
-@pytest.mark.parametrize("heading", ["##\tOther", "   ##  Other ###", "## Other", "Other\n-----"])
+@pytest.mark.parametrize(
+    "heading", ["# Other", "##\tOther", "   ##  Other ###", "## Other", "Other\n-----"]
+)
 def test_context_must_stay_in_workflow_section(heading: str) -> None:
-    """A peer heading ends the instructions before the context fence."""
+    """A peer or higher heading ends the instructions before the context fence."""
     changed = GOOD_README.replace("```sh", f"{heading}\n\n```sh", 1)
     issues = start_command_problems(changed, GOOD_ADOPTION)
     assert any("does not create `context.toml`" in issue for issue in issues), issues
@@ -1217,6 +1226,13 @@ def test_context_write_must_be_visible() -> None:
     changed = changed.replace("EOF\n```", "EOF\n```\n-->", 1)
     issues = start_command_problems(changed, GOOD_ADOPTION)
     assert any("does not create `context.toml`" in issue for issue in issues), issues
+
+
+def test_nonbreaking_space_prevents_context_fence_closure() -> None:
+    """A nonbreaking space after the backticks leaves the edit instructions in code."""
+    changed = GOOD_README.replace("EOF\n```", "EOF\n```\u00a0", 1)
+    issues = start_command_problems(changed, GOOD_ADOPTION)
+    assert any("commit replacement" in issue for issue in issues), issues
 
 
 def test_workflow_heading_and_context_write_must_be_visible() -> None:
@@ -1307,18 +1323,25 @@ def test_context_runner_must_match_adoption() -> None:
     assert any("RunnerTag" in issue for issue in issues), issues
 
 
+def test_version_guidance_must_match_reviewed_checkout() -> None:
+    """Changing only the edit instruction would leave readers with the wrong update ref."""
+    changed = GOOD_README.replace(f"Keep `{VERSION_SETTING}`", 'Keep `Version = "unrelated"`')
+    issues = start_command_problems(changed, GOOD_ADOPTION)
+    assert any("Keep" in issue and VERSION_SETTING in issue for issue in issues), issues
+
+
 def test_empty_licence_pin_comment_refused() -> None:
     """An empty version leaves the correct commit without a usable update ref."""
-    version = 'Version = "main"'
+    version = f"{VERSION_SETTING}\n"
     assert GOOD_README.count(version) == 1
-    changed = GOOD_README.replace(version, 'Version = ""', 1)
+    changed = GOOD_README.replace(version, 'Version = ""\n', 1)
     issues = start_command_problems(changed, GOOD_ADOPTION)
     assert any("version comment must name one bare ref" in issue for issue in issues), issues
 
 
 def test_licence_pin_must_match_reviewed_checkout() -> None:
     """An unrelated bare ref points Renovate at a different checkout."""
-    changed = GOOD_README.replace('Version = "main"', 'Version = "unrelated"', 1)
+    changed = GOOD_README.replace(f"{VERSION_SETTING}\n", 'Version = "unrelated"\n', 1)
     issues = start_command_problems(changed, GOOD_ADOPTION)
     assert any("version comment" in issue and "main" in issue for issue in issues), issues
 
