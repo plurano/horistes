@@ -9,8 +9,9 @@ import shlex
 import tomllib
 import urllib.parse
 from collections.abc import Callable
-from html.parser import HTMLParser
+from html import unescape
 from pathlib import Path, PurePosixPath
+from typing import TYPE_CHECKING
 
 import ciwf
 import links
@@ -20,6 +21,11 @@ import render
 import yaml
 from conftest import ROOT
 from markdown import Markdown
+from markdown.extensions.toc import run_postprocessors, strip_tags
+from markdown.treeprocessors import Treeprocessor
+
+if TYPE_CHECKING:
+    from xml.etree.ElementTree import Element
 
 MAX_LINES = 4096
 MAX_NODE_LINE_CHARS = 35
@@ -92,7 +98,10 @@ TITLE = "# Horistes"
 # docs/adoption.md fills Shared.Version with the reviewed checkout's ref before a release.
 CHECKOUT_REF = "main"
 CHECKOUT_GUIDANCE = f"From a reviewed checkout of Horistes `{CHECKOUT_REF}`, write `context.toml`"
-COMMIT_GUIDANCE = f"Replace `{COMMIT_PLACEHOLDER}` with the output of `git rev-parse HEAD`."
+COMMIT_LEAD = f"Replace `{COMMIT_PLACEHOLDER}` with the output of "
+COMMIT_COMMAND = "git rev-parse HEAD"
+COMMIT_GUIDANCE = f"{COMMIT_LEAD}`{COMMIT_COMMAND}`."
+COMMIT_MARKER = f"\0{COMMIT_COMMAND}\0"
 ACTIONLINT_LICENCE = (
     "If you create `.github/actionlint.yaml`, add your SPDX licence header or\n"
     "cover the file with a `REUSE.toml` annotation."
@@ -547,17 +556,59 @@ def _section_bounds(prose: list[str], heading: str) -> slice | None:
     return slice(start, len(prose)) if start is not None else None
 
 
+class _Document(Treeprocessor):
+    """Keep the Markdown tree after inline links and code spans have been resolved."""
+
+    def __init__(self, markdown: str) -> None:
+        """Resolve references once across the document, preserving literal fence bodies."""
+        md = Markdown()
+        super().__init__(md)
+        self.blocks: tuple[Element, ...] = ()
+        self.fences: dict[str, tuple[str, list[str]]] = {}
+        prose, fences = _visible_source(markdown)
+        # Reserve NUL for fence positions and exact inline code in the rendered prose.
+        prose = [line.replace("\0", "\ufffd") for line in prose]
+        # Python Markdown requires ATX headings at the left margin.
+        for index, title in _section_headings(prose):
+            prose[index] = f"## {title}"
+        # Each fence occupies one block so Markdown cannot expand shell tabs.
+        for start, lang, body in fences:
+            marker = f"\0{start}\0"
+            self.fences[marker] = (lang, body)
+            prose[start] = f"\n\n{marker}\n\n"
+        md.treeprocessors.register(self, "reader", 0)
+        md.convert("\n".join(prose))
+
+    def run(self, root: Element) -> None:
+        """Retain the tree for inspection after conversion."""
+        self.blocks = tuple(root)
+
+    def reader_text(self, node: Element) -> str:
+        """Keep the exact inline command distinct from plain text and longer commands."""
+        for code in node.iter("code"):
+            if code.text == COMMIT_COMMAND:
+                code.text = COMMIT_MARKER
+        text = run_postprocessors("".join(node.itertext()), self.md)
+        return unescape(strip_tags(text))
+
+
 def _visible_section(markdown: str, heading: str) -> tuple[list[str], list[Fence]] | None:
-    """Keep the document's comment state and rebase literal fences to the section body."""
-    prose, blocks = _visible_source(markdown)
-    bounds = _section_bounds(prose, heading)
-    if bounds is None:
-        return None
-    return prose[bounds], [
-        (start - bounds.start, lang, body)
-        for start, lang, body in blocks
-        if bounds.start <= start < bounds.stop
-    ]
+    """Index the section's prose and fences by rendered block up to the next h2."""
+    document = _Document(markdown)
+    lines: list[str] | None = None
+    blocks: list[Fence] = []
+    for node in document.blocks:
+        if node.tag == "h2":
+            if lines is not None:
+                break
+            if document.reader_text(node) == heading:
+                lines = []
+        elif lines is not None and node.text in document.fences:
+            blocks.append((len(lines), *document.fences[node.text]))
+            lines.append("")
+        elif lines is not None and node.tag != "pre":
+            lines.append(document.reader_text(node))
+    return (lines, blocks) if lines is not None else None
 
 
 def _can_continue(prefix: str) -> bool:
@@ -739,7 +790,7 @@ def _shell_steps(blocks: list[Fence], problems: list[str]) -> tuple[list[str], l
             continue
         commands, body = _logical_shell_commands(lines, problems)
         if CONTEXT_STEP in commands:
-            after_write = start + len(lines) + 2
+            after_write = start + 1
         if render_at is None and any(cmd not in (CONTEXT_STEP, "make tools") for cmd in commands):
             render_at = start
         steps.extend(commands)
@@ -747,46 +798,17 @@ def _shell_steps(blocks: list[Fence], problems: list[str]) -> tuple[list[str], l
     return steps, heredoc_body, slice(after_write, render_at)
 
 
-class _ReaderText(HTMLParser):
-    """Collect rendered text without link destinations, titles or other attributes."""
-
-    def __init__(self) -> None:
-        """Start a new text buffer for one range of instructions."""
-        super().__init__()
-        self.parts: list[str] = []
-
-    def handle_data(self, data: str) -> None:
-        """Keep adjacent text together across inline formatting."""
-        self.parts.append(data)
-
-
-def _reader_text(html: str) -> str:
-    """Extract the page text and collapse whitespace across wrapped lines."""
-    reader = _ReaderText()
-    reader.feed(html)
-    reader.close()
-    return " ".join("".join(reader.parts).split())
-
-
 def _prerequisite_problems(lines: list[str], first_fence: int, edit_lines: slice) -> list[str]:
     """Context edits belong between creation and rendering. Actionlint setup can follow."""
-    section = Markdown()
-    prose = _reader_text(section.convert("\n".join(lines)))
-
-    def step_text(source: list[str]) -> str:
-        """Resolve links with definitions from anywhere in the workflow section."""
-        step = Markdown()
-        step.references.update(section.references)
-        return _reader_text(step.convert("\n".join(source)))
-
-    before = step_text(lines[:first_fence])
-    guidance = step_text(lines[edit_lines])
+    prose = " ".join(lines)
+    before = " ".join(lines[:first_fence])
+    guidance = " ".join(lines[edit_lines])
     problems: list[str] = []
     if CHECKOUT_GUIDANCE.replace("`", "") not in before:
         problems.append("README must identify the Horistes checkout before writing context.toml")
     if "Before rendering, edit context.toml" not in guidance:
         problems.append("README must explain the `context.toml` edit between creation and render")
-    if COMMIT_GUIDANCE.removesuffix(".").replace("`", "") not in guidance:
+    if COMMIT_LEAD.replace("`", "") + COMMIT_MARKER not in guidance:
         problems.append("README must explain commit replacement between creation and render")
     if "Set DefaultBranch to your default branch" not in guidance:
         problems.append("README must explain `DefaultBranch` between creation and render")
@@ -1149,15 +1171,28 @@ def test_link_titles_cannot_supply_instructions(
     assert any(expected in issue for issue in issues), issues
 
 
-def test_visible_checkout_link_and_emphasis() -> None:
-    """A link in the checkout step can have its definition after the shell fences."""
+@pytest.mark.parametrize(
+    "definition",
+    ["[guide]: docs/adoption.md\n\n## Status", "## Status\n\n[guide]: docs/adoption.md"],
+)
+def test_visible_checkout_link_and_emphasis(definition: str) -> None:
+    """A visible link can have its definition on either side of the next heading."""
     linked = CHECKOUT_GUIDANCE.replace("reviewed checkout", "**reviewed** [checkout][guide]")
     changed = GOOD_README.replace(CHECKOUT_GUIDANCE, linked)
-    changed = changed.replace("## Status", "[guide]: docs/adoption.md\n\n## Status")
+    changed = changed.replace("## Status", definition)
     assert start_command_problems(changed, GOOD_ADOPTION) == []
 
 
-@pytest.mark.parametrize("heading", ["##\tOther", "   ##  Other ###", "## Other"])
+def test_reference_image_cannot_supply_checkout_guidance() -> None:
+    """A definition in a later section turns the checkout words into image alt text."""
+    alt = CHECKOUT_GUIDANCE.replace("`", "")
+    changed = GOOD_README.replace(CHECKOUT_GUIDANCE, f"![{alt}][guide]")
+    changed = changed.replace("## Status", "## Status\n\n[guide]: docs/assets/call-flow.light.svg")
+    issues = start_command_problems(changed, GOOD_ADOPTION)
+    assert any("Horistes checkout" in issue for issue in issues), issues
+
+
+@pytest.mark.parametrize("heading", ["##\tOther", "   ##  Other ###", "## Other", "Other\n-----"])
 def test_context_must_stay_in_workflow_section(heading: str) -> None:
     """A peer heading ends the instructions before the context fence."""
     changed = GOOD_README.replace("```sh", f"{heading}\n\n```sh", 1)
@@ -1232,6 +1267,21 @@ def test_commit_guidance_must_precede_render() -> None:
     edited = GOOD_README.replace(COMMIT_GUIDANCE, "").replace(end, f"{end}\n\n{COMMIT_GUIDANCE}")
     assert edited.index(RENDER_COMMAND) < edited.index(COMMIT_GUIDANCE)
     assert any("commit" in issue for issue in start_command_problems(edited, GOOD_ADOPTION))
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        "`git rev-parse HEAD^{tree}`",
+        "git rev-parse HEAD",
+        "`git rev-parse HEAD~1`. See `git rev-parse HEAD`",
+    ],
+)
+def test_commit_guidance_requires_exact_inline_command(replacement: str) -> None:
+    """Only the instructed command may supply the commit, even beside a correct example."""
+    changed = GOOD_README.replace(f"`{COMMIT_COMMAND}`", replacement)
+    issues = start_command_problems(changed, GOOD_ADOPTION)
+    assert any("commit replacement" in issue for issue in issues), issues
 
 
 @pytest.mark.parametrize(
