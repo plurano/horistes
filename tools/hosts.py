@@ -28,7 +28,8 @@ needs it. A job that is skipped reads as a pass; a job that failed does not.
 Because the guard is never skipped, a job that needs it can refuse a call
 with every input off (decision record 0026).
 
-What the scan reads: URLs and registry paths in every string of the file,
+What the scan reads: URLs, registry paths and literal references to the
+actionlint installer in every string of the file,
 container and service images, and the registries that package commands
 contact without naming them (IMPLIED below). What it cannot see: a host a
 tool contacts on its own. It is a review aid, not an egress filter.
@@ -59,6 +60,11 @@ URL = re.compile(r"\b(?:https?|git|ssh|oci|docker)://([^\s/'\"`)<>]*)")
 REGISTRY_PATH = re.compile(r"(?<![\w./@:-])((?:[a-z0-9-]+\.)+(?:io|com|org|dev|net|sh))/[\w$.{-]")
 HOSTNAME = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$")
 
+GO_HOSTS = ("proxy.golang.org", "sum.golang.org")
+# Treat a literal installer reference as a dependency, just like a URL.
+# Its runtime arguments can come from variables. Do not interpret shell syntax.
+ACTIONLINT_INSTALLER = re.compile(r"(?<![\w.-])install-actionlint\.sh(?![\w./-])")
+
 # Package commands and the registries they contact without naming them. A
 # line that carries --offline is taken at its word.
 IMPLIED = (
@@ -79,7 +85,7 @@ IMPLIED = (
             r"""\bgo\s+(?:-C(?:=|\s+)(?:"[^"]+"|'[^']+'|\S+)\s+)?"""
             r"(?:install|get|mod\s+download|mod\s+verify|build|test|vet|run)\b"
         ),
-        ("proxy.golang.org", "sum.golang.org"),
+        GO_HOSTS,
     ),
     (re.compile(r"\bapt(?:-get)?\s+(?:install|update)\b"), ("<os-package-archive>",)),
     (re.compile(r"\bdocker\s+(?:pull|run|build|buildx)\b"), ("<container-images>",)),
@@ -130,6 +136,9 @@ def _text_hosts(text: str, origin: str, hosts: dict[str, str]) -> None:
         hosts.setdefault(host if known else DYNAMIC, f"{origin}URL")
     for host in REGISTRY_PATH.findall(plain):
         hosts.setdefault(host, f"{origin}registry path")
+    if ACTIONLINT_INSTALLER.search(plain.replace("\\\n", "")):
+        for host in GO_HOSTS:
+            hosts.setdefault(host, f"{origin}installer reference")
     for line in plain.splitlines():
         if "--offline" in line:
             continue

@@ -95,6 +95,28 @@ def test_installer_endpoints_must_be_declared(tree, command):
         assert f"host {host} (URL) is not declared" in done.stderr
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bash tools/install-actionlint.sh",
+        'bash -e "./tools/install-actionlint.sh"',
+        "bash -- 'workflow-check-source/tools/install-actionlint.sh'",
+        "other --offline && bash ./tools/install-actionlint.sh",
+        "bash tools/install-\\\nactionlint.sh",
+    ],
+)
+def test_installer_reference_declares_hosts_even_with_variable_inputs(tree, command):
+    line = command.replace("\n", "\n          ") + ' out "$PROXY" "$SUMDB_URL"'
+    done = scan(tree, planted(line))
+    assert done.returncode == 1, done.stdout
+    for host in ("proxy.golang.org", "sum.golang.org"):
+        assert f"host {host} (installer reference) is not declared" in done.stderr
+
+
+def test_unrelated_installer_suffix_has_no_implied_go_hosts(tree):
+    assert scan(tree, planted("bash ./tools/install-actionlint.sh.bak out")).returncode == 0
+
+
 def test_offline_command_implies_no_registry(tree):
     assert scan(tree, planted("cargo test --locked --offline")).returncode == 0
 
