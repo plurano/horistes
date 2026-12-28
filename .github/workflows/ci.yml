@@ -92,11 +92,6 @@ jobs:
           # licence check must not read it as content of this repository.
           rm -rf praetor-src
 
-      - name: Verify the queue-aware actionlint lock
-        run: |
-          bash tools/install-actionlint.sh "$RUNNER_TEMP/queue-check"
-          bash tools/check-actionlint-queue.sh "$RUNNER_TEMP/queue-check/actionlint"
-
       - name: Install the pinned actionlint
         env:
           GH_TOKEN: ${{ github.token }}
@@ -130,6 +125,11 @@ jobs:
             fi
           done
           gitleaks git --no-banner --verbose --redact --exit-code 1 --ignore-gitleaks-allow --timeout 300 .
+
+      - name: Verify the queue-aware actionlint lock
+        run: |
+          bash tools/install-actionlint.sh "$RUNNER_TEMP/queue-check"
+          bash tools/check-actionlint-queue.sh "$RUNNER_TEMP/queue-check/actionlint"
 
       # The interface is compared with the commit the change starts from.
       - name: Verification gate

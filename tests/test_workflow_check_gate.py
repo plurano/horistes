@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import ast
+import os
 import re
 import shutil
 import subprocess
@@ -51,6 +52,8 @@ def test_queue_lint_uses_the_workflow_owners_locked_module() -> None:
     assert 'bash workflow-check-source/tools/install-actionlint.sh "$RUNNER_TEMP/bin"' in script
     ci = ciwf.load(ROOT / ".github/workflows/ci.yml")["jobs"]["verify"]["steps"]
     check = next(s for s in ci if s.get("name") == "Verify the queue-aware actionlint lock")
+    scan = next(s for s in ci if s.get("name") == "Scan every commit for secrets")
+    assert ci.index(scan) < ci.index(check)
     assert check["run"].splitlines() == [
         'bash tools/install-actionlint.sh "$RUNNER_TEMP/queue-check"',
         'bash tools/check-actionlint-queue.sh "$RUNNER_TEMP/queue-check/actionlint"',
@@ -64,8 +67,18 @@ def test_queue_lint_uses_the_workflow_owners_locked_module() -> None:
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Bash steps run on Linux/macOS only")
-@pytest.mark.parametrize("drift", [False, True])
-def test_queue_lint_checks_the_installed_dependencies(tmp_path: Path, drift: bool) -> None:
+@pytest.mark.parametrize(
+    "drift,install_status,metadata_status",
+    [
+        (False, 0, 0),
+        (True, 0, 0),
+        (False, 3, 0),
+        (False, 0, 3),
+    ],
+)
+def test_queue_lint_checks_the_installed_dependencies(
+    tmp_path: Path, drift: bool, install_status: int, metadata_status: int
+) -> None:
     if shutil.which("bash") is None:
         pytest.skip("bash executable not found")
     steps = ciwf.load(WORKFLOW)["jobs"]["check"]["steps"]
@@ -87,8 +100,8 @@ RUNNER_TEMP=$PWD
 QUEUE_AWARE=true
 go() {
   case "$1" in
-    -C) test "$3" = install && touch "$GOBIN/actionlint" ;;
-    version) cat modules ;;
+    -C) test "$3" = install && touch "$GOBIN/actionlint" && return "$INSTALL_STATUS" ;;
+    version) cat modules && return "$METADATA_STATUS" ;;
     *) exit 5 ;;
   esac
 }
@@ -96,13 +109,18 @@ export -f go
 """
     done = subprocess.run(
         ["bash", "-eo", "pipefail", "-c", stub + script],
+        env=dict(
+            os.environ, INSTALL_STATUS=str(install_status), METADATA_STATUS=str(metadata_status)
+        ),
         cwd=tmp_path,
         capture_output=True,
         text=True,
         timeout=10,
+        check=False,
     )
-    assert done.returncode == int(drift), done.stderr
-    assert (tmp_path / "bin/actionlint").exists() is not drift
+    expected = install_status or metadata_status or int(drift)
+    assert done.returncode == expected, done.stderr
+    assert (tmp_path / "bin/actionlint").exists() == (expected == 0)
     if drift:
         assert "h1:wrong" in done.stdout
 

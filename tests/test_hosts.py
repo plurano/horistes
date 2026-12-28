@@ -59,6 +59,13 @@ UNDECLARED = [
         "bash tools/install-actionlint.sh out",
         "host proxy.golang.org (command `bash tools/install-actionlint.sh`) is not declared",
     ),
+    ('bash "tools/install-actionlint.sh" out', "host proxy.golang.org"),
+    ("bash ./tools/install-actionlint.sh out", "host sum.golang.org"),
+    (
+        "bash -e -- './workflow-check-source/tools/install-actionlint.sh' out",
+        "host proxy.golang.org",
+    ),
+    ("bash -eo pipefail tools/install-actionlint.sh out", "host sum.golang.org"),
     (
         "go -C tools/actionlint build example.org/x/tool",
         "host proxy.golang.org (command `go -C tools/actionlint build`) is not declared",
@@ -80,6 +87,10 @@ def test_undeclared_host_fails(tree, line, message):
     done = scan(tree, planted(line))
     assert done.returncode == 1, done.stdout
     assert message in done.stderr
+
+
+def test_unrelated_installer_suffix_has_no_implied_go_hosts(tree):
+    assert scan(tree, planted("bash ./tools/install-actionlint.sh.bak out")).returncode == 0
 
 
 def test_offline_command_implies_no_registry(tree):
