@@ -121,6 +121,8 @@ The composite step passes `TOOL_DIGESTS_TOKEN` from `github.token` only to the
 built-in generator (`python3 -I -B .../tool_digests.py`); consumer `argv`
 commands receive an environment copy without `TOOL_DIGESTS_TOKEN`. For `ZIZMOR`,
 install the GitHub CLI (`gh`) on the runner so provenance verification can run.
+That check also asks `tuf-repo-cdn.sigstore.dev` and `tuf-repo.github.com` for
+its trusted roots, so an egress allow-list has to name both.
 A repository whose own Renovate managers already move version and digest together
 does not need the command for those pins; ADR-0145 names the tools for which that
 works.
