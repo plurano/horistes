@@ -96,6 +96,9 @@ def test_undeclared_host_fails(tree, line, message):
 @pytest.mark.parametrize(
     "command",
     [
+        "# comment ending in \\\nbash tools/install-actionlint.sh out",
+        "echo 'setup' && bash tools/install-actionlint.sh out",
+        "if true; then bash tools/install-actionlint.sh out; fi",
         "bash tools/install-actionlint.sh\\\n  >install.log out",
         "bash -e \\\n  ./tools/install-actionlint.sh out",
         'bash "tools/install-\\\nactionlint.sh" out',
@@ -112,6 +115,10 @@ def test_continued_installer_implies_go_hosts(tree, command):
 @pytest.mark.parametrize(
     "command",
     [
+        "bash -n <<< '\nbash -e ./tools/install-actionlint.sh out\n'",
+        "bash -n -c 'bash' tools/install-actionlint.sh",
+        "printf '%s\\n' >bash ./tools/install-actionlint.sh",
+        "echo bash tools/install-actionlint.sh out",
         "bash 'tools/install-\\\nactionlint.sh' out",
         "bash -n <<< 'bash -e ./tools/install-actionlint.sh out'",
         'echo "bash tools/install-actionlint.sh out"',

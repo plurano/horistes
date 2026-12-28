@@ -64,7 +64,11 @@ HOSTNAME = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z
 # --offline flag. Match Bash execution flags, excluding parse-only and stdin.
 GO_HOSTS = ("proxy.golang.org", "sum.golang.org")
 CONTINUATION = re.compile(r"(?<!\\)((?:\\\\)*)\\\r?\n")
-SHELL_QUOTE_OR_ESCAPE = re.compile(r"""'[^']*'|"(?:[^"\\]|\\.)*"|\\\r?\n|\\.""", re.S)
+SHELL_QUOTE_OR_ESCAPE = re.compile(
+    r"""(?<!\S)#[^\n]*|'[^']*'|"(?:[^"\\]|\\.)*"|\\\r?\n|\\.""", re.S
+)
+COMMAND_BREAK = re.compile(r"[;&|()\n]+")
+COMMAND_PREFIX = re.compile(r"if|then|else|elif|do|while|until|!|exec|command|sudo|env|\w+=.*")
 QUEUE_INSTALLER = re.compile(
     r"bash\s+(?:(?:--(?:noprofile|norc|posix|verbose|login)|"
     r"[-+][abefhiklmprtuvxBCEHPT]+|"
@@ -134,32 +138,43 @@ def _uses(doc: dict):
                 yield step["uses"]
 
 
+def _shell_piece(match: re.Match[str]) -> str:
+    """Keep comment boundaries and single-quoted data during line joining."""
+    piece = match[0]
+    if piece.startswith("#"):
+        return ""
+    if piece.startswith("'"):
+        return piece
+    return CONTINUATION.sub(r"\1", piece)
+
+
 def _installer_command(text: str) -> str | None:
-    """Match literal Bash words only. Preserve escaped newlines inside single quotes."""
+    """Check literal Bash commands, keeping multiline quoted words intact."""
     if "bash" not in text:
         return None
-    logical = SHELL_QUOTE_OR_ESCAPE.sub(
-        lambda m: m[0] if m[0].startswith("'") else CONTINUATION.sub(r"\1", m[0]), text
-    )
-    for line in logical.splitlines():
-        if "tools/install-actionlint.sh" not in line:
-            continue
-        lexer = shlex.shlex(line, posix=True, punctuation_chars=True)
-        lexer.whitespace_split = True
-        words: list[str] = []
-        try:
-            for token in lexer:
-                if token == "bash" or token.endswith("/bash"):
-                    words = ["bash"]
-                elif words and len(words) < 32:
-                    words.append(token)
-                    if token.endswith("tools/install-actionlint.sh"):
-                        command = " ".join(words)
-                        if QUEUE_INSTALLER.fullmatch(command):
-                            return command
-        except ValueError:
-            # Workflow strings also include prose and shell fragments.
-            continue
+    logical = SHELL_QUOTE_OR_ESCAPE.sub(_shell_piece, text)
+    if "tools/install-actionlint.sh" not in logical:
+        return None
+    lexer = shlex.shlex(logical, posix=True, punctuation_chars="();<>|&\n")
+    lexer.whitespace = " \t\r"
+    lexer.commenters = ""
+    lexer.whitespace_split = True
+    words: list[str] = []
+    try:
+        for token in lexer:
+            if COMMAND_BREAK.fullmatch(token):
+                words.clear()
+            elif not words and COMMAND_PREFIX.fullmatch(token):
+                continue
+            elif len(words) < 32:
+                words.append("bash" if not words and token.endswith("/bash") else token)
+                if words[0] == "bash" and token.endswith("tools/install-actionlint.sh"):
+                    command = " ".join(words)
+                    if QUEUE_INSTALLER.fullmatch(command):
+                        return command
+    except ValueError:
+        # Workflow strings also include prose and shell fragments.
+        return None
     return None
 
 
