@@ -14,6 +14,7 @@ import time
 from pathlib import Path
 
 import pytest
+import taken_over_age
 import update_age
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -22,6 +23,16 @@ SHARED_PRESET = (ROOT / "default.json").read_text(encoding="utf-8")
 RULES = update_age.own_rules(json.dumps(TABLE["preset"]))
 HEAD = TABLE["head"]
 OWN = next(row for row in TABLE["changes"] if row["change"] == "a reusable workflow")["files"]
+
+
+def test_git_blob_name():
+    # git hash-object --stdin </dev/null in a Git repository using SHA-1.
+    assert taken_over_age.git_sha(b"blob", b"") == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+
+
+def test_reject_unknown_yaml_tag():
+    with pytest.raises(ValueError, match="not plain YAML"):
+        taken_over_age.without_exceptions("exceptions: !unsupported []")
 
 
 def named(key):
@@ -275,7 +286,7 @@ def taken(row):
         else:
             target[keys[-1]] = value
     head, texts = case["head"], case["texts"]
-    forge = update_age.Forge(
+    forge = taken_over_age.Forge(
         compare=lambda base, _sha: {"files": case["files"], "merge_base_commit": {"sha": base}},
         text=lambda file, commit: texts["head" if commit == head else "base"][file],
         engine=lambda file, _commit: case["engine"][file],
@@ -286,7 +297,7 @@ def taken(row):
         signed=lambda _payload, signature: "fleet-key" in signature,
     )
     rows = (case["pull"], case["pushes"], case["commits"])
-    return update_age.taken_over_gap(head, *rows, RULES, forge)
+    return taken_over_age.taken_over_gap(head, *rows, RULES, forge)
 
 
 @pytest.mark.parametrize("row", TABLE["taken"]["rows"], ids=named("case"))
@@ -314,8 +325,8 @@ END = 512 + 1024 + 512
 
 
 def test_a_plain_archive_is_read_whole():
-    assert list(update_age.members(PLAIN)) == [("a/b", b"x" * 700), ("c", b"")]
-    assert update_age.unpacked(gzip.compress(PLAIN)) == PLAIN
+    assert list(taken_over_age.members(PLAIN)) == [("a/b", b"x" * 700), ("c", b"")]
+    assert taken_over_age.unpacked(gzip.compress(PLAIN)) == PLAIN
 
 
 @pytest.mark.parametrize(
@@ -334,7 +345,7 @@ def test_a_plain_archive_is_read_whole():
 def test_another_form_of_archive_is_refused(stream):
     """What the build would unpack and this reader would not see keeps the wait."""
     with pytest.raises(update_age.OtherChangeError):
-        list(update_age.members(stream))
+        list(taken_over_age.members(stream))
 
 
 @pytest.mark.parametrize(
@@ -342,10 +353,10 @@ def test_another_form_of_archive_is_refused(stream):
     [
         gzip.compress(PLAIN) * 2,
         gzip.compress(PLAIN)[:-9],
-        gzip.compress(bytes(update_age.ARCHIVE_BYTES + 1), 1),
+        gzip.compress(bytes(taken_over_age.ARCHIVE_BYTES + 1), 1),
     ],
     ids=["two streams", "a cut stream", "past the bound"],
 )
 def test_another_form_of_stream_is_refused(packed):
     with pytest.raises(update_age.OtherChangeError):
-        update_age.unpacked(packed)
+        taken_over_age.unpacked(packed)

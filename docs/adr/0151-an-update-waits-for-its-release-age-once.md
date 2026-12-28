@@ -106,7 +106,7 @@ A success covers the packages an update names. It says nothing of these:
 An update whose branch the fleet repaired is no longer pushed by Renovate, so
 neither proof above applies, although its outside packages can be the same as
 before. A third proof counts for such a head
-(`taken_over_gap` in [`tools/update_age.py`](../../tools/update_age.py)). The
+(`taken_over_gap` in [`tools/taken_over_age.py`](../../tools/taken_over_age.py)). The
 landing helper of the operations repository asks it. The train does not: it
 holds no copy of the fleet's signing key, so such a head keeps waiting there.
 
@@ -292,9 +292,9 @@ second one beside it.
 - A group of many Go modules costs one read for each `go.mod`; one of
   golusoris/goenvoy with 43 took 47 reads. The train looks at the sweep's time
   budget once, before the first of them.
-- The landing helper of the operations repository judges by the same module, and
-  both tests read the same table of 186 settings, 80 changes, 45 rows of
-  pushes, statuses and commits and 125 rows of a repaired head
+- The landing helper uses the same Renovate policy as the train. Its separate
+  signed-branch module runs only in the landing helper. Both test suites
+  read the same table of expected results
   ([`tests/test_update_age.py`](../../tests/test_update_age.py)). What the train
   does with the answers stands in
   [`tests/test_merge_train.py`](../../tests/test_merge_train.py).
