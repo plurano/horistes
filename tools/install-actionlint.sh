@@ -4,8 +4,9 @@
 # Install only after comparing every linked module with the reviewed lock.
 set -euo pipefail
 
-if [[ $# != 1 || -z $1 ]]; then
-  echo 'usage: bash tools/install-actionlint.sh OUTPUT_DIRECTORY|--refresh' >&2
+# Visible URL arguments let the same host audit cover every invocation.
+if [[ $# != 3 || -z $1 || $2 != https://proxy.golang.org || $3 != https://sum.golang.org ]]; then
+  echo 'usage: bash tools/install-actionlint.sh OUTPUT_DIRECTORY|--refresh https://proxy.golang.org https://sum.golang.org' >&2
   exit 2
 fi
 lock="$(dirname "$0")/actionlint.sum"
@@ -16,7 +17,8 @@ version=$(awk '$1 == "github.com/astral-sh/actionlint" { print $2 }' "$lock")
 }
 scratch=$(mktemp -d)
 trap 'rm -rf -- "$scratch"' EXIT
-export GOTOOLCHAIN=local GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
+export GOTOOLCHAIN=local GOPROXY="$2" GOSUMDB="${3#https://}"
+export GONOPROXY=none GONOSUMDB=none
 export GOWORK=off GOBIN="$scratch"
 go -C "$scratch" install -p 2 -trimpath "github.com/astral-sh/actionlint/cmd/actionlint@$version"
 go version -m "$scratch/actionlint" |

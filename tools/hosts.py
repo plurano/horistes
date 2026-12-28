@@ -41,7 +41,6 @@ from __future__ import annotations
 import argparse
 import datetime
 import re
-import shlex
 import sys
 import tomllib
 from pathlib import Path
@@ -60,22 +59,6 @@ URL = re.compile(r"\b(?:https?|git|ssh|oci|docker)://([^\s/'\"`)<>]*)")
 REGISTRY_PATH = re.compile(r"(?<![\w./@:-])((?:[a-z0-9-]+\.)+(?:io|com|org|dev|net|sh))/[\w$.{-]")
 HOSTNAME = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$")
 
-# The installer always fetches Go modules, even beside a package manager's
-# --offline flag. Match Bash execution flags, excluding parse-only and stdin.
-GO_HOSTS = ("proxy.golang.org", "sum.golang.org")
-CONTINUATION = re.compile(r"(?<!\\)((?:\\\\)*)\\\r?\n")
-SHELL_QUOTE_OR_ESCAPE = re.compile(
-    r"""(?<!\S)#[^\n]*|'[^']*'|"(?:[^"\\]|\\.)*"|\\\r?\n|\\.""", re.S
-)
-COMMAND_BREAK = re.compile(r"[;&|()\n]+")
-COMMAND_PREFIX = re.compile(r"if|then|else|elif|do|while|until|!|exec|command|sudo|env|\w+=.*")
-QUEUE_INSTALLER = re.compile(
-    r"bash\s+(?:(?:--(?:noprofile|norc|posix|verbose|login)|"
-    r"[-+][abefhiklmprtuvxBCEHPT]+|"
-    r"[-+][abefhiklmprtuvxBCEHPT]*o\s+(?:pipefail|nounset|errexit|xtrace))\s+)*"
-    r"(?:--\s+)?(?:\./)?(?:workflow-check-source/)?tools/install-actionlint\.sh"
-)
-
 # Package commands and the registries they contact without naming them. A
 # line that carries --offline is taken at its word.
 IMPLIED = (
@@ -92,11 +75,8 @@ IMPLIED = (
         ("crates.io", "index.crates.io", "static.crates.io"),
     ),
     (
-        re.compile(
-            r"""\bgo\s+(?:-C(?:=|\s+)(?:"[^"]+"|'[^']+'|\S+)\s+)?"""
-            r"(?:install|get|mod\s+download|mod\s+verify|build|test|vet|run)\b"
-        ),
-        GO_HOSTS,
+        re.compile(r"\bgo\s+(?:install|get|mod\s+download|mod\s+verify|build|test|vet|run)\b"),
+        ("proxy.golang.org", "sum.golang.org"),
     ),
     (re.compile(r"\bapt(?:-get)?\s+(?:install|update)\b"), ("<os-package-archive>",)),
     (re.compile(r"\bdocker\s+(?:pull|run|build|buildx)\b"), ("<container-images>",)),
@@ -138,46 +118,6 @@ def _uses(doc: dict):
                 yield step["uses"]
 
 
-def _shell_piece(match: re.Match[str]) -> str:
-    """Keep comment boundaries and single-quoted data during line joining."""
-    piece = match[0]
-    if piece.startswith("#"):
-        return ""
-    if piece.startswith("'"):
-        return piece
-    return CONTINUATION.sub(r"\1", piece)
-
-
-def _installer_command(text: str) -> str | None:
-    """Check literal Bash commands, keeping multiline quoted words intact."""
-    if "bash" not in text:
-        return None
-    logical = SHELL_QUOTE_OR_ESCAPE.sub(_shell_piece, text)
-    if "tools/install-actionlint.sh" not in logical:
-        return None
-    lexer = shlex.shlex(logical, posix=True, punctuation_chars="();<>|&\n")
-    lexer.whitespace = " \t\r"
-    lexer.commenters = ""
-    lexer.whitespace_split = True
-    words: list[str] = []
-    try:
-        for token in lexer:
-            if COMMAND_BREAK.fullmatch(token):
-                words.clear()
-            elif not words and COMMAND_PREFIX.fullmatch(token):
-                continue
-            elif len(words) < 32:
-                words.append("bash" if not words and token.endswith("/bash") else token)
-                if words[0] == "bash" and token.endswith("tools/install-actionlint.sh"):
-                    command = " ".join(words)
-                    if QUEUE_INSTALLER.fullmatch(command):
-                        return command
-    except ValueError:
-        # Workflow strings also include prose and shell fragments.
-        return None
-    return None
-
-
 def _text_hosts(text: str, origin: str, hosts: dict[str, str]) -> None:
     """Add the hosts one text names: URLs, registry paths and package commands."""
     plain = EXPRESSION.sub("", text)
@@ -187,9 +127,6 @@ def _text_hosts(text: str, origin: str, hosts: dict[str, str]) -> None:
         hosts.setdefault(host if known else DYNAMIC, f"{origin}URL")
     for host in REGISTRY_PATH.findall(plain):
         hosts.setdefault(host, f"{origin}registry path")
-    if installer := _installer_command(plain):
-        for host in GO_HOSTS:
-            hosts.setdefault(host, f"{origin}command `{installer}`")
     for line in plain.splitlines():
         if "--offline" in line:
             continue

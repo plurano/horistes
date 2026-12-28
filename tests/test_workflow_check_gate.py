@@ -39,6 +39,9 @@ def test_workflow_actionlint_pins_match_ci() -> None:
     assert doc["env"]["ACTIONLINT_SHA256"] == ci_doc["env"]["ACTIONLINT_SHA256"]
 
 
+QUEUE_ENDPOINTS = ["https://proxy.golang.org", "https://sum.golang.org"]
+
+
 def test_queue_lint_uses_the_workflow_owners_locked_module() -> None:
     doc = ciwf.load(WORKFLOW)
     option = ciwf.triggers(doc)["workflow_call"]["inputs"]["queue-aware"]
@@ -49,13 +52,17 @@ def test_queue_lint_uses_the_workflow_owners_locked_module() -> None:
     assert "tools/actionlint.sum" in _sparse_paths()
     script = install["run"]
     assert 'if [ "$QUEUE_AWARE" = true ]; then' in script
-    assert 'bash workflow-check-source/tools/install-actionlint.sh "$RUNNER_TEMP/bin"' in script
+    urls = " ".join(QUEUE_ENDPOINTS)
+    assert (
+        f'bash workflow-check-source/tools/install-actionlint.sh "$RUNNER_TEMP/bin" {urls}'
+        in script
+    )
     ci = ciwf.load(ROOT / ".github/workflows/ci.yml")["jobs"]["verify"]["steps"]
     check = next(s for s in ci if s.get("name") == "Verify the queue-aware actionlint lock")
     scan = next(s for s in ci if s.get("name") == "Scan every commit for secrets")
     assert ci.index(scan) < ci.index(check)
     assert check["run"].splitlines() == [
-        'bash tools/install-actionlint.sh "$RUNNER_TEMP/queue-check"',
+        f'bash tools/install-actionlint.sh "$RUNNER_TEMP/queue-check" {urls}',
         'bash tools/check-actionlint-queue.sh "$RUNNER_TEMP/queue-check/actionlint"',
     ]
     assert "if" not in check and "continue-on-error" not in check
@@ -123,6 +130,36 @@ export -f go
     assert (tmp_path / "bin/actionlint").exists() == (expected == 0)
     if drift:
         assert "h1:wrong" in done.stdout
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Bash steps run on Linux/macOS only")
+@pytest.mark.parametrize(
+    "endpoints",
+    [
+        [],
+        QUEUE_ENDPOINTS[:1],
+        ["direct", QUEUE_ENDPOINTS[1]],
+        [QUEUE_ENDPOINTS[0], "off"],
+        [*QUEUE_ENDPOINTS, "extra"],
+    ],
+)
+def test_invalid_endpoints_stop_before_go(tmp_path: Path, endpoints: list[str]) -> None:
+    if shutil.which("bash") is None:
+        pytest.skip("Bash unavailable")
+    go = tmp_path / "go"
+    go.write_text("#!/bin/sh\ntouch invoked\nexit 99\n", encoding="utf-8")
+    go.chmod(0o755)
+    done = subprocess.run(
+        ["bash", str(ROOT / "tools/install-actionlint.sh"), "out", *endpoints],
+        cwd=tmp_path,
+        env=dict(os.environ, PATH=f"{tmp_path}:{os.environ['PATH']}"),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert done.returncode == 2, done.stderr
+    assert not (tmp_path / "invoked").exists()
+    assert not (tmp_path / "out").exists()
 
 
 def test_workflow_steps_guarded_after_draft_stop() -> None:

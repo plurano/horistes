@@ -128,7 +128,7 @@ jobs:
 
       - name: Verify the queue-aware actionlint lock
         run: |
-          bash tools/install-actionlint.sh "$RUNNER_TEMP/queue-check"
+          bash tools/install-actionlint.sh "$RUNNER_TEMP/queue-check" https://proxy.golang.org https://sum.golang.org
           bash tools/check-actionlint-queue.sh "$RUNNER_TEMP/queue-check/actionlint"
 
       # The interface is compared with the commit the change starts from.

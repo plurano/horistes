@@ -63,16 +63,18 @@ running it, Horistes compares every linked module and checksum in the
 binary against that file.
 All workflow files still pass through the same checks.
 
-For an offline lint container, build the binary from that Horistes revision
-in a Go build stage. Copy the executable and the upstream MIT licence into
-the final image, then pin the image by digest.
+For an offline lint container, use a networked Go build stage at that
+Horistes revision. The installer checks both URLs before calling Go.
+They must appear in the workflow so the host audit can check them.
+Copy the executable and the upstream MIT licence into the final image,
+pin the image by digest and run the linter with networking disabled.
 
 ```sh
-bash tools/install-actionlint.sh /out
+bash tools/install-actionlint.sh /out https://proxy.golang.org https://sum.golang.org
 ```
 
 When Renovate proposes a new actionlint version, review the source change,
-run `bash tools/install-actionlint.sh --refresh` and review the resulting
+replace `/out` with `--refresh` in the command above and review the resulting
 module checksums. The Horistes gate builds the pinned tool independently
 and rejects stale locks.
 

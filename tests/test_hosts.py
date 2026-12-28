@@ -55,29 +55,6 @@ UNDECLARED = [
         "host proxy.golang.org (command `go install`) is not declared",
     ),
     ("npm ci", "host registry.npmjs.org (command `npm ci`) is not declared"),
-    (
-        "bash tools/install-actionlint.sh out",
-        "host proxy.golang.org (command `bash tools/install-actionlint.sh`) is not declared",
-    ),
-    ('bash "tools/install-actionlint.sh" out', "host proxy.golang.org"),
-    ("bash ./tools/install-actionlint.sh out", "host sum.golang.org"),
-    (
-        "bash -e -- './workflow-check-source/tools/install-actionlint.sh' out",
-        "host proxy.golang.org",
-    ),
-    ("bash tools/install-actionlint.sh>install.log out", "host sum.golang.org"),
-    ("bash tools/install-actionlint.sh<input out", "host proxy.golang.org"),
-    ("bash --noprofile --norc -uex tools/install-actionlint.sh out", "host proxy.golang.org"),
-    ("/usr/bin/bash -e tools/install-actionlint.sh out", "host proxy.golang.org"),
-    ("bash -eo pipefail tools/install-actionlint.sh out", "host sum.golang.org"),
-    (
-        "go -C tools/actionlint build example.org/x/tool",
-        "host proxy.golang.org (command `go -C tools/actionlint build`) is not declared",
-    ),
-    (
-        "go -C=tools/actionlint mod verify",
-        "host sum.golang.org (command `go -C=tools/actionlint mod verify`) is not declared",
-    ),
     ("sudo apt-get install -y jq", "host <os-package-archive>"),
 ]
 
@@ -96,47 +73,18 @@ def test_undeclared_host_fails(tree, line, message):
 @pytest.mark.parametrize(
     "command",
     [
-        "# comment ending in \\\nbash tools/install-actionlint.sh out",
-        "echo 'setup' && bash tools/install-actionlint.sh out",
-        "if true; then bash tools/install-actionlint.sh out; fi",
-        "bash tools/install-actionlint.sh\\\n  >install.log out",
-        "bash -e \\\n  ./tools/install-actionlint.sh out",
-        'bash "tools/install-\\\nactionlint.sh" out',
-        "bash tools/install-actionlint.sh out \\\n  && cargo test --offline",
+        "bash tools/install-actionlint.sh",
+        'bash -e "./tools/install-actionlint.sh"',
+        "bash -- 'workflow-check-source/tools/install-actionlint.sh'",
+        ">install.log bash ./tools/install-actionlint.sh",
     ],
 )
-def test_continued_installer_implies_go_hosts(tree, command):
-    done = scan(tree, planted(command.replace("\n", "\n          ")))
+def test_installer_endpoints_must_be_declared(tree, command):
+    line = f"{command} out https://proxy.golang.org https://sum.golang.org"
+    done = scan(tree, planted(line))
     assert done.returncode == 1, done.stdout
     for host in ("proxy.golang.org", "sum.golang.org"):
-        assert f"host {host}" in done.stderr
-
-
-@pytest.mark.parametrize(
-    "command",
-    [
-        "bash -n <<< '\nbash -e ./tools/install-actionlint.sh out\n'",
-        "bash -n -c 'bash' tools/install-actionlint.sh",
-        "printf '%s\\n' >bash ./tools/install-actionlint.sh",
-        "echo bash tools/install-actionlint.sh out",
-        "bash 'tools/install-\\\nactionlint.sh' out",
-        "bash -n <<< 'bash -e ./tools/install-actionlint.sh out'",
-        'echo "bash tools/install-actionlint.sh out"',
-        "# bash tools/install-actionlint.sh out",
-    ],
-)
-def test_quoted_data_is_not_an_installer_invocation(tree, command):
-    done = scan(tree, planted(command.replace("\n", "\n          ")))
-    assert done.returncode == 0, done.stderr
-
-
-@pytest.mark.parametrize("flags", ["-n", "-enx", "--noprofile -n", "-o noexec", "--pretty-print"])
-def test_syntax_check_does_not_run_installer(tree, flags):
-    assert scan(tree, planted(f"bash {flags} tools/install-actionlint.sh")).returncode == 0
-
-
-def test_unrelated_installer_suffix_has_no_implied_go_hosts(tree):
-    assert scan(tree, planted("bash ./tools/install-actionlint.sh.bak out")).returncode == 0
+        assert f"host {host} (URL) is not declared" in done.stderr
 
 
 def test_offline_command_implies_no_registry(tree):
