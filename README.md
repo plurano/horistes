@@ -1,10 +1,38 @@
-# Horistes
+<div align="center">
 
-Shared GitHub Actions workflows, caller templates and Renovate presets for the
-Plurano projects. Keep each job in Horistes and call it from the repositories
-that need it. Consumers pick up workflow changes by updating a pinned commit.
+  # Horistes
 
-[Use a workflow](#use-a-workflow) · [Configure Renovate](#updates) · [Contribute](CONTRIBUTING.md) · [Discord](https://discord.gg/xrNmh56vb7)
+  Reuse GitHub Actions workflows and Renovate presets in your repository.
+
+  <!-- 1 release/version -->
+  [![Release](https://img.shields.io/badge/Release-first_one_in_preparation-3b82f6?style=for-the-badge&labelColor=111a35)](https://github.com/plurano/horistes/releases)
+  <!-- 2 CI/build -->
+  [![Verification gate](https://img.shields.io/github/actions/workflow/status/plurano/horistes/ci.yml?branch=main&event=push&style=for-the-badge&labelColor=111a35&label=Verification%20gate)](https://github.com/plurano/horistes/actions/workflows/ci.yml)
+  <!-- 5 licence -->
+  [![Licence](https://img.shields.io/badge/Licence-EUPL--1.2-3b82f6?style=for-the-badge&labelColor=111a35)](LICENSE)
+
+</div>
+
+**[Documentation](https://plurano.github.io/horistes/)** · [Adopt](docs/adoption.md) · [Workflows](#workflows) · [Actions](#actions) · [Updates](#updates) · [Contribute](CONTRIBUTING.md)
+
+## How it works
+
+```mermaid
+%%{init: {'theme': 'base', 'themeVariables': {'fontFamily': 'ui-sans-serif, Segoe UI, Helvetica, Arial, sans-serif', 'fontSize': '15px', 'primaryColor': '#111a35', 'primaryTextColor': '#e2e8f0', 'primaryBorderColor': '#3b82f6', 'lineColor': '#3b82f6', 'edgeLabelBackground': '#111a35', 'tertiaryColor': '#0b1020'}}}%%
+flowchart TD
+  classDef input fill:#0b1020,stroke:#06b6d4,stroke-width:2px,color:#e2e8f0
+  classDef step fill:#111a35,stroke:#3b82f6,stroke-width:2px,color:#e2e8f0
+  classDef decide fill:#111a35,stroke:#8b5cf6,stroke-width:2px,color:#e2e8f0
+
+  repo["Your repository<br/>push or pull request"]:::input
+  caller["Caller at a pinned commit<br/>thin workflow in .github/workflows"]:::step
+  shared["Horistes workflow<br/>plurano/horistes @ full commit SHA"]:::decide
+  check["Check on the pull request<br/>same code until the pin moves"]:::step
+  renovate["Renovate<br/>opens the update to the next pin"]:::decide
+
+  repo --> caller --> shared --> check
+  renovate -. "pull request" .-> caller
+```
 
 ## Use a workflow
 
@@ -12,13 +40,48 @@ Start with the [licence check](templates/callers/licence.yml.tmpl). It needs
 only `contents: read` and no secrets. A check rooted at `.` covers the whole
 repository.
 
-1. Choose a [caller template](templates/callers) and prepare its [context file](docs/adoption.md#caller-templates).
-2. Pin `plurano/horistes` to the full commit of a [release](https://github.com/plurano/horistes/releases). If none is listed, pin a full commit on `main`.
-3. Run `make tools` in the Horistes checkout, then render the caller. Save the output in the consumer’s `.github/workflows/` directory.
+1. From a reviewed checkout of Horistes `main`, write `context.toml` for the [caller template](templates/callers).
 
 ```sh
-.venv/bin/python tools/render.py render --template templates/callers/licence.yml.tmpl --context context.toml > licence-check.yml
+cat > context.toml <<'EOF'
+RunnerTag = "ubuntu-26.04"
+DefaultBranch = "main"
+
+[Shared]
+Repository = "plurano/horistes"
+Commit = "<full commit id>"
+Version = "main"
+
+[Licence]
+CopyrightText = "2026 Owner <owner@example.org>"
+Identifier = "EUPL-1.2"
+EOF
 ```
+
+2. Before rendering, edit `context.toml`. Replace `<full commit id>` with the output of `git rev-parse HEAD`. Keep `Version = "main"` for this checkout. Set `DefaultBranch` to your default branch so pushes trigger the check. Fill in `[Licence]` for your repository.
+
+3. Check that `python3` runs Python 3.12. Install the pinned tools into `.venv` and render the caller from the same checkout as shown in the [adoption guide](docs/adoption.md#caller-templates). To use a release instead, [check out the release commit and regenerate the caller](docs/adoption.md#upgrading-a-pinned-caller).
+
+```sh
+make tools
+.venv/bin/python tools/render.py render \
+  --template templates/callers/licence.yml.tmpl \
+  --context context.toml > licence-check.yml
+```
+
+The command prints nothing and writes `licence-check.yml` with your SPDX
+licence header, a `licence` job pinned to
+`plurano/horistes/.github/workflows/licence.yml@<commit> # main`, and a `result`
+job named `Licence`. Copy the file to your repository's `.github/workflows/`
+and keep the named licence in `LICENSES/`. For the shared workflow check
+(actionlint 1.7.12), add `ubuntu-26.04` to `self-hosted-runner.labels` in
+`.github/actionlint.yaml` as shown in [Caller templates](docs/adoption.md#caller-templates).
+If you create `.github/actionlint.yaml`, add your SPDX licence header or
+cover the file with a `REUSE.toml` annotation.
+
+On a ready pull request you see two checks: `Licence / REUSE lint` and
+`Licence`. On a draft, `Licence / REUSE lint` is skipped and `Licence` fails with
+`Gate not run on a draft`.
 
 Run the new check alongside the existing one. [Compare their verdicts](docs/adoption.md#switching-a-consumer)
 on a passing change and a planted failure before retiring the old job.
@@ -93,36 +156,55 @@ when a central service manages the repository settings.
 
 ## Maintenance
 
-| Task | Guide |
-| --- | --- |
-| Find a file or run `make verify-all` | [Layout](docs/maintenance.md#layout) · [Gate prerequisites](docs/maintenance.md#gate) |
-| Check a published release | [Reading a release back](docs/adoption.md#reading-a-release-back) |
-| Update CI dependencies | [Action pins](docs/pins.md#action-pins) · [Runner labels](docs/pins.md#runner-labels) |
-| Understand a design choice | [Decision records](docs/adr/README.md) |
+Repository layout, local gate prerequisites, release verification, dependency
+pin tools and decision records are in [Maintaining Horistes](docs/maintenance.md).
 
 ## Status
 
-Horistes is below version 1.0, so a minor version can break a caller. The
-[notes for 0.1.0](docs/releases/0.1.0.md) describe the first version and its
-known gaps. The [releases page](https://github.com/plurano/horistes/releases)
-lists what is published.
+<div align="center">
+
+  <!-- 2 CI/build -->
+  [![Licence check](https://img.shields.io/github/actions/workflow/status/plurano/horistes/licence-check.yml?branch=main&event=push&style=for-the-badge&labelColor=111a35&label=Licence%20check)](https://github.com/plurano/horistes/actions/workflows/licence-check.yml)
+  <!-- 3 security/scorecard -->
+  [![Code scanning](https://img.shields.io/github/actions/workflow/status/plurano/horistes/codeql.yml?branch=main&event=push&style=for-the-badge&logo=github&logoColor=white&labelColor=111a35&label=Code%20scanning)](https://github.com/plurano/horistes/actions/workflows/codeql.yml)
+  [![OSV scan check](https://img.shields.io/github/actions/workflow/status/plurano/horistes/osv-scan-check.yml?branch=main&event=push&style=for-the-badge&labelColor=111a35&label=OSV%20scan%20check)](https://github.com/plurano/horistes/actions/workflows/osv-scan-check.yml)
+  [![Scorecard check](https://img.shields.io/github/actions/workflow/status/plurano/horistes/scorecard-check.yml?branch=main&event=push&style=for-the-badge&labelColor=111a35&label=Scorecard%20check)](https://github.com/plurano/horistes/actions/workflows/scorecard-check.yml)
+  [![OpenSSF Scorecard](https://img.shields.io/ossf-scorecard/github.com/plurano/horistes?style=for-the-badge&labelColor=111a35&label=OpenSSF%20Scorecard)](https://scorecard.dev/viewer/?uri=github.com/plurano/horistes)
+  [![OpenSSF Best Practices](https://img.shields.io/cii/level/16453?style=for-the-badge&labelColor=111a35&label=OpenSSF%20Best%20Practices)](https://www.bestpractices.dev/projects/16453)
+  [![Codacy](https://img.shields.io/badge/Analysis-Codacy-8b5cf6?style=for-the-badge&logo=codacy&logoColor=white&labelColor=111a35)](https://app.codacy.com/gh/plurano/horistes/dashboard)
+  [![CodeRabbit](https://img.shields.io/badge/Reviews-CodeRabbit-8b5cf6?style=for-the-badge&logo=coderabbit&logoColor=white&labelColor=111a35)](https://coderabbit.ai)
+  <!-- 4 standards -->
+  [![HISS-21](https://img.shields.io/badge/Standards-HISS--21-06b6d4?style=for-the-badge&logo=nasa&labelColor=111a35)](AGENTS.md)
+  [![Power of 10](https://img.shields.io/badge/NASA_JPL-Power_of_10-3b82f6?style=for-the-badge&logo=nasa&labelColor=111a35)](CONTRIBUTING.md#modernized-nasa-jpl-power-of-10-rules)
+  [![Conventional Commits](https://img.shields.io/badge/Commits-Conventional-8b5cf6?style=for-the-badge&logo=conventionalcommits&logoColor=white&labelColor=111a35)](CONTRIBUTING.md#commit-messages)
+  [![REUSE](https://img.shields.io/badge/REUSE-compliant-06b6d4?style=for-the-badge&labelColor=111a35)](REUSE.toml)
+  <!-- 6 support -->
+  [![GitHub Sponsors](https://img.shields.io/badge/Sponsor-GitHub-8b5cf6?style=for-the-badge&logo=githubsponsors&logoColor=white&labelColor=111a35)](https://github.com/sponsors/lusoris)
+  [![Ko-fi](https://img.shields.io/badge/Support-Ko--fi-8b5cf6?style=for-the-badge&logo=kofi&logoColor=white&labelColor=111a35)](https://ko-fi.com/lusoris)
+  [![Discord](https://img.shields.io/badge/Discord-join-8b5cf6?style=for-the-badge&labelColor=111a35&logo=discord&logoColor=white)](https://discord.gg/xrNmh56vb7)
+
+</div>
+
+Horistes is below version 1.0, so a minor version can break a caller. No
+release is published yet; callers pin a full commit SHA on `main` until
+`v0.1.0` appears on the [releases page](https://github.com/plurano/horistes/releases).
+The [draft notes for 0.1.0](docs/releases/0.1.0.md) describe the first version
+and its known gaps, and
 [ADR-0069](docs/adr/0069-the-first-release-is-0-1-0-from-release-please.md)
 describes the release process.
 
 ## Name
 
-Horistes (ho-RIS-tees) comes from the Greek *horistes*, a boundary commissioner
-who fixes limits. Earlier records use the working name `shared-ci`.
-[ADR-0023](docs/adr/0023-the-name-is-horistes.md) explains the name and why
-callers depend on its spelling.
+Horistes (pronounced ho-RIS-tees) comes from the Greek *horistes*, a boundary
+commissioner who fixes limits. Earlier records use the working name
+`shared-ci`. [ADR-0023](docs/adr/0023-the-name-is-horistes.md) explains the
+name and why callers depend on its spelling.
 
 ## Licence
 
 EUPL-1.2, see [LICENSE](LICENSE).
 
 <!-- praetor:readme-governance:start -->
-[![HISS Adopted][praetor-hiss-badge]][praetor-hiss-agents]
-
 Praetor manages this repository's declared governance policy. This managed
 block records adoption state; it is not a verification certificate.
 
@@ -137,7 +219,4 @@ generated agent context against `AGENTS.md`.
 
 **Debt Baseline**: `.standards-baseline.json` anchors the debt ratchet at
 0 recorded infractions; audit forbids growth.
-
-[praetor-hiss-badge]: https://img.shields.io/badge/Standards-HISS%20Adopted-blue
-[praetor-hiss-agents]: https://github.com/plurano/horistes/blob/HEAD/AGENTS.md
 <!-- praetor:readme-governance:end -->
