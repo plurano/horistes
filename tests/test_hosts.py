@@ -92,6 +92,22 @@ def test_undeclared_host_fails(tree, line, message):
     assert message in done.stderr
 
 
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bash tools/install-actionlint.sh\\\n  >install.log out",
+        "bash -e \\\n  ./tools/install-actionlint.sh out",
+        'bash "tools/install-\\\nactionlint.sh" out',
+        "bash tools/install-actionlint.sh out \\\n  && cargo test --offline",
+    ],
+)
+def test_continued_installer_implies_go_hosts(tree, command):
+    done = scan(tree, planted(command.replace("\n", "\n          ")))
+    assert done.returncode == 1, done.stdout
+    for host in ("proxy.golang.org", "sum.golang.org"):
+        assert f"host {host}" in done.stderr
+
+
 @pytest.mark.parametrize("flags", ["-n", "-enx", "--noprofile -n", "-o noexec", "--pretty-print"])
 def test_syntax_check_does_not_run_installer(tree, flags):
     assert scan(tree, planted(f"bash {flags} tools/install-actionlint.sh")).returncode == 0

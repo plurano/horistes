@@ -59,6 +59,18 @@ URL = re.compile(r"\b(?:https?|git|ssh|oci|docker)://([^\s/'\"`)<>]*)")
 REGISTRY_PATH = re.compile(r"(?<![\w./@:-])((?:[a-z0-9-]+\.)+(?:io|com|org|dev|net|sh))/[\w$.{-]")
 HOSTNAME = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$")
 
+# The installer always fetches Go modules, even beside a package manager's
+# --offline flag. Match Bash execution flags, excluding parse-only and stdin.
+GO_HOSTS = ("proxy.golang.org", "sum.golang.org")
+CONTINUATION = re.compile(r"(?<!\\)((?:\\\\)*)\\\r?\n")
+QUEUE_INSTALLER = re.compile(
+    r"\bbash\s+(?:(?:--(?:noprofile|norc|posix|verbose|login)|"
+    r"[-+][abefhiklmprtuvxBCEHPT]+|"
+    r"[-+][abefhiklmprtuvxBCEHPT]*o\s+(?:pipefail|nounset|errexit|xtrace))\s+)*"
+    r"""(?:--\s+)?["']?(?:\./)?(?:workflow-check-source/)?"""
+    r"""tools/install-actionlint\.sh["']?(?=\s|$|[;&|)<>])"""
+)
+
 # Package commands and the registries they contact without naming them. A
 # line that carries --offline is taken at its word.
 IMPLIED = (
@@ -76,16 +88,10 @@ IMPLIED = (
     ),
     (
         re.compile(
-            # Match Bash execution flags, excluding parse-only (-n) and stdin (-s).
-            r"\bbash\s+(?:(?:--(?:noprofile|norc|posix|verbose|login)|"
-            r"[-+][abefhiklmprtuvxBCEHPT]+|"
-            r"[-+][abefhiklmprtuvxBCEHPT]*o\s+(?:pipefail|nounset|errexit|xtrace))\s+)*"
-            r"""(?:--\s+)?["']?(?:\./)?(?:workflow-check-source/)?"""
-            r"""tools/install-actionlint\.sh["']?(?=\s|$|[;&|)<>])|"""
             r"""\bgo\s+(?:-C(?:=|\s+)(?:"[^"]+"|'[^']+'|\S+)\s+)?"""
             r"(?:install|get|mod\s+download|mod\s+verify|build|test|vet|run)\b"
         ),
-        ("proxy.golang.org", "sum.golang.org"),
+        GO_HOSTS,
     ),
     (re.compile(r"\bapt(?:-get)?\s+(?:install|update)\b"), ("<os-package-archive>",)),
     (re.compile(r"\bdocker\s+(?:pull|run|build|buildx)\b"), ("<container-images>",)),
@@ -136,6 +142,10 @@ def _text_hosts(text: str, origin: str, hosts: dict[str, str]) -> None:
         hosts.setdefault(host if known else DYNAMIC, f"{origin}URL")
     for host in REGISTRY_PATH.findall(plain):
         hosts.setdefault(host, f"{origin}registry path")
+    for line in CONTINUATION.sub(r"\1", plain).splitlines():
+        if match := QUEUE_INSTALLER.search(line):
+            for host in GO_HOSTS:
+                hosts.setdefault(host, f"{origin}command `{match[0]}`")
     for line in plain.splitlines():
         if "--offline" in line:
             continue
