@@ -65,6 +65,9 @@ UNDECLARED = [
         "bash -e -- './workflow-check-source/tools/install-actionlint.sh' out",
         "host proxy.golang.org",
     ),
+    ("bash tools/install-actionlint.sh>install.log out", "host sum.golang.org"),
+    ("bash tools/install-actionlint.sh<input out", "host proxy.golang.org"),
+    ("bash --noprofile --norc -uex tools/install-actionlint.sh out", "host proxy.golang.org"),
     ("bash -eo pipefail tools/install-actionlint.sh out", "host sum.golang.org"),
     (
         "go -C tools/actionlint build example.org/x/tool",
@@ -87,6 +90,11 @@ def test_undeclared_host_fails(tree, line, message):
     done = scan(tree, planted(line))
     assert done.returncode == 1, done.stdout
     assert message in done.stderr
+
+
+@pytest.mark.parametrize("flags", ["-n", "-enx", "--noprofile -n", "-o noexec", "--pretty-print"])
+def test_syntax_check_does_not_run_installer(tree, flags):
+    assert scan(tree, planted(f"bash {flags} tools/install-actionlint.sh")).returncode == 0
 
 
 def test_unrelated_installer_suffix_has_no_implied_go_hosts(tree):

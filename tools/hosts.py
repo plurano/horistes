@@ -76,8 +76,12 @@ IMPLIED = (
     ),
     (
         re.compile(
-            r"""\bbash\s+(?:[-+]\S*\s+)*(?:pipefail\s+)?["']?(?:\./)?"""
-            r"""(?:workflow-check-source/)?tools/install-actionlint\.sh["']?(?=\s|$|[;&|)])|"""
+            # Match Bash execution flags, excluding parse-only (-n) and stdin (-s).
+            r"\bbash\s+(?:(?:--(?:noprofile|norc|posix|verbose|login)|"
+            r"[-+][abefhiklmprtuvxBCEHPT]+|"
+            r"[-+][abefhiklmprtuvxBCEHPT]*o\s+(?:pipefail|nounset|errexit|xtrace))\s+)*"
+            r"""(?:--\s+)?["']?(?:\./)?(?:workflow-check-source/)?"""
+            r"""tools/install-actionlint\.sh["']?(?=\s|$|[;&|)<>])|"""
             r"""\bgo\s+(?:-C(?:=|\s+)(?:"[^"]+"|'[^']+'|\S+)\s+)?"""
             r"(?:install|get|mod\s+download|mod\s+verify|build|test|vet|run)\b"
         ),
