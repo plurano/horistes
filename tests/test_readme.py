@@ -32,7 +32,6 @@ MAX_NODE_LINE_CHARS = 35
 GFM_NEWLINE = re.compile(r"\r\n|\r|\n")
 FENCE_OPEN = re.compile(r"^\s{0,3}(`{3,}|~{3,})([^\n]*)$")
 Fence = tuple[int, str, list[str]]
-GROUP_COMMENT = re.compile(r"^<!--\s*(\d+)\s+(.+?)\s*-->$")
 BADGE_LINE = re.compile(r"^\[!\[[^\]]*\]\(([^)\s]+)\)\]\(([^)\s]+)\)$")
 WORKFLOW_STATUS_URL = re.compile(
     r"^https://img\.shields\.io/github/actions/workflow/status/"
@@ -52,7 +51,7 @@ NODE_LABEL = re.compile(
     r")"
     r"(?::::([A-Za-z_][A-Za-z0-9_]*))?"
 )
-NODE_EDGE = re.compile(r'-->|-\.(?:\s+"[^"]+"\s+\.)?->')
+NODE_EDGE = re.compile(r'-->(?:\|[^|\n]+\|)?|-\.(?:\s+"[^"]+"\s+\.)?->')
 NODE_OR_EDGE = re.compile(rf"{NODE_LABEL.pattern}|{NODE_EDGE.pattern}")
 HEREDOC_OPEN = re.compile(r"^cat[ \t]*>[ \t]*context\.toml[ \t]*<<('?)([A-Za-z0-9_]+)\1$")
 COMMIT_PLACEHOLDER = "<full commit id>"
@@ -103,6 +102,9 @@ COMMIT_LEAD = f"Replace `{COMMIT_PLACEHOLDER}` with the output of "
 COMMIT_COMMAND = "git rev-parse HEAD"
 COMMIT_GUIDANCE = f"{COMMIT_LEAD}`{COMMIT_COMMAND}`."
 COMMIT_MARKER = f"\0{COMMIT_COMMAND}\0"
+ADOPTION_LINK = "docs/adoption.md#caller-templates"
+ADOPTION_MARKER = f"\0{ADOPTION_LINK}\0"
+TOOLS_GUIDANCE = f"Use Python 3.12. See the [adoption guide]({ADOPTION_LINK})."
 ACTIONLINT_LICENCE = (
     "If you create `.github/actionlint.yaml`, add your SPDX licence header or\n"
     "cover the file with a `REUSE.toml` annotation."
@@ -178,6 +180,8 @@ Set `DefaultBranch` to your default branch so pushes trigger the check. Fill in 
 For the shared workflow check, add `ubuntu-26.04` to `self-hosted-runner.labels`
 in `.github/actionlint.yaml`.
 {ACTIONLINT_LICENCE}
+
+{TOOLS_GUIDANCE}
 
 ```sh
 make tools
@@ -272,18 +276,33 @@ def header_lines(text: str) -> list[str] | None:
     return None
 
 
+def _comment_end(line: str, start: int) -> int | None:
+    """Return the position after the first HTML comment closer in one forward scan."""
+    for pos in range(start, len(line)):
+        if line.startswith("-->", pos):
+            return pos + 3
+        if line.startswith("--!>", pos):
+            return pos + 4
+    return None
+
+
 def _visible_prose(line: str, in_comment: bool) -> tuple[str, bool]:
     """Keep text outside HTML comments and carry an open comment to the next line."""
-    if in_comment:
-        line = "<!--" + line
     visible = []
     start = 0
-    for comment in re.finditer(r"<!--.*?(-->|$)", line):
-        visible.append(line[start : comment.start()])
-        if not comment[1]:
+    for _ in range(len(line) + 1):
+        if not in_comment:
+            opening = line.find("<!--", start)
+            if opening < 0:
+                visible.append(line[start:])
+                break
+            visible.append(line[start:opening])
+            start = opening + 4
+        end = _comment_end(line, start)
+        if end is None:
             return "".join(visible), True
-        start = comment.end()
-    visible.append(line[start:])
+        start = end
+        in_comment = False
     return "".join(visible), False
 
 
@@ -347,6 +366,22 @@ def _badge_style_problems(image_url: str) -> list[str]:
     return problems
 
 
+def _group_comment(line: str) -> tuple[int, str] | None:
+    """Read one complete numbered badge marker with its exact label."""
+    if not line.startswith("<!--") or not line.endswith("-->"):
+        return None
+    if _comment_end(line, 4) != len(line):
+        return None
+    fields = line[4:-3].strip().split(maxsplit=1)
+    if len(fields) != 2 or not fields[0].isdecimal():
+        return None
+    try:
+        return int(fields[0]), fields[1]
+    except ValueError:
+        # A decimal field can exceed Python's integer conversion limit.
+        return None
+
+
 def _badge_block_problems(block: list[str], expected_counts: dict[int, int]) -> list[str]:
     """Check group labels, order, membership counts and style within a single block."""
     problems: list[str] = []
@@ -354,9 +389,9 @@ def _badge_block_problems(block: list[str], expected_counts: dict[int, int]) -> 
     current_group: int | None = None
     for raw in block[:MAX_LINES]:
         line = raw.strip()
-        group_match = GROUP_COMMENT.match(line)
+        group_match = _group_comment(line)
         if group_match:
-            num, label = int(group_match.group(1)), group_match.group(2)
+            num, label = group_match
             if BADGE_GROUPS.get(num) != label:
                 problems.append(f"unknown or mislabelled badge group comment `{line}`")
             if current_group is not None and num <= current_group:
@@ -476,7 +511,8 @@ def _diagram_node_problems(body_lines: list[str]) -> list[str]:
                 problems.append(msg)
         return node_id
 
-    for line in body_lines[:MAX_LINES]:
+    for raw in body_lines[:MAX_LINES]:
+        line = raw.removesuffix(";").rstrip()
         comment = line.startswith("%%") and not line.startswith("%%{")
         if comment or line in REQUIRED_CLASSDEFS:
             continue
@@ -522,7 +558,7 @@ def opening_lines_problems(readme_text: str) -> list[str]:
     if len(lines) < 2 or not re.fullmatch(r"[A-Z][A-Za-z0-9 ,'-]{1,98}\.", lines[1]):
         return ["title must be followed by a short plain sentence"]
     problems: list[str] = []
-    if any(not (GROUP_COMMENT.match(line) or BADGE_LINE.match(line)) for line in lines[2:]):
+    if any(not (_group_comment(line) or BADGE_LINE.match(line)) for line in lines[2:]):
         problems.append("centred header must contain only one sentence before the badges")
     sentence = lines[1]
     if sum(term in sentence.lower() for term in WHAT_TERMS) < 2:
@@ -586,11 +622,16 @@ class _Document(Treeprocessor):
         self.blocks = tuple(root)
 
     def reader_text(self, node: Element) -> str:
-        """Distinguish exact command and version spans from ordinary prose."""
+        """Mark exact code spans and visible links to the caller instructions."""
         for code in node.iter("code"):
             if code.text in (COMMIT_COMMAND, VERSION_SETTING):
                 code.text = f"\0{code.text}\0"
         text = run_postprocessors("".join(node.itertext()), self.md)
+        if any(
+            link.get("href") == ADOPTION_LINK and "".join(link.itertext()).strip()
+            for link in node.iter("a")
+        ):
+            text += ADOPTION_MARKER
         return unescape(strip_tags(text))
 
 
@@ -747,15 +788,38 @@ def _same_file(path: str, expected: str) -> bool:
 
 
 def _render_argument_problems(tokens: list[str]) -> list[str]:
-    """Accept the two documented path options with separate or attached values."""
+    """Require each documented path option once, in either order."""
     args = []
     for token in tokens:
         args.extend(token.split("=", 1) if token.startswith("--") else [token])
-    if len(args) < 2 or args[0] != "--template" or not _same_file(args[1], LICENCE_TEMPLATE):
+    if len(args) != 4:
+        return [
+            (
+                f"render needs exactly `--template {LICENCE_TEMPLATE}` and `--context "
+                "context.toml` before `> licence-check.yml`"
+            )
+        ]
+    if args[0] == "--context":
+        args = args[2:] + args[:2]
+    if args[0] != "--template" or not _same_file(args[1], LICENCE_TEMPLATE):
         return [f"render must use `--template {LICENCE_TEMPLATE}`"]
-    if len(args) != 4 or args[2] != "--context" or not _same_file(args[3], "context.toml"):
-        return ["render must end with `--context context.toml > licence-check.yml`"]
+    if args[2] != "--context" or not _same_file(args[3], "context.toml"):
+        return ["render must use `--context context.toml`"]
     return []
+
+
+def _caller_redirect(target: str) -> bool:
+    """Read one shell word, then allow a comment only at the next word boundary."""
+    lexer = shlex.shlex(target, posix=True)
+    lexer.whitespace_split = True
+    lexer.commenters = ""
+    output = lexer.get_token()
+    remainder = lexer.instream.read().lstrip(" \t")
+    return (
+        output is not None
+        and _same_file(output, "licence-check.yml")
+        and (not remainder or remainder.startswith("#"))
+    )
 
 
 def _render_command_problems(step: str) -> list[str]:
@@ -763,53 +827,67 @@ def _render_command_problems(step: str) -> list[str]:
     command, _, target = step.partition(">")
     try:
         tokens = shlex.split(command)
-        output = shlex.split(target)
+        valid_redirect = _caller_redirect(target)
     except ValueError:
         return ["invalid quoting in render command or `> licence-check.yml`"]
-    if len(output) != 1 or not _same_file(output[0], "licence-check.yml"):
+    if not valid_redirect:
         return ["render must end with exactly one `> licence-check.yml`"]
     if tokens[:3] != [".venv/bin/python", "tools/render.py", "render"]:
         return ["README must render the caller with tools/render.py"]
     return _render_argument_problems(tokens[3:])
 
 
-def _command_problems(steps: list[str]) -> list[str]:
-    """Allow only tool installation before the write and one render afterwards."""
-    if steps.count(CONTEXT_STEP) != 1:
-        return ["README must write `context.toml` exactly once"]
-    write = steps.index(CONTEXT_STEP)
-    if any(step != "make tools" for step in steps[:write]):
-        return ["README reads `context.toml` before it writes it"]
-    commands = [step for step in steps if step != CONTEXT_STEP]
+def _install_and_render_problems(commands: list[str]) -> list[str]:
+    """Validate the shared command sequence independently of its shell spelling."""
     if len(commands) != 2 or commands[0] != "make tools":
         return ["README must run `make tools` and render the caller once"]
     return _render_command_problems(commands[1])
 
 
-def _shell_steps(blocks: list[Fence], problems: list[str]) -> tuple[list[str], list[str], slice]:
-    """Collect commands, context and the lines between the write and render fences."""
+def _context_write_problems(steps: list[str]) -> list[str]:
+    """Require one context write before any command that could read it."""
+    if steps.count(CONTEXT_STEP) != 1:
+        return ["README must write `context.toml` exactly once"]
+    write = steps.index(CONTEXT_STEP)
+    if any(step != "make tools" for step in steps[:write]):
+        return ["README reads `context.toml` before it writes it"]
+    return []
+
+
+def _shell_steps(
+    blocks: list[Fence], problems: list[str]
+) -> tuple[list[str], list[str], slice, int | None]:
+    """Collect commands, context, edit window and the first tool installation fence."""
     steps: list[str] = []
     heredoc_body: list[str] = []
     after_write = 0
+    install_at = None
     render_at = None
     for start, lang, lines in blocks:
         if lang not in ("sh", "bash", "shell"):
             continue
         commands, body = _logical_shell_commands(lines, problems)
+        if install_at is None and "make tools" in commands:
+            install_at = start
         if CONTEXT_STEP in commands:
             after_write = start + 1
         if render_at is None and any(cmd not in (CONTEXT_STEP, "make tools") for cmd in commands):
             render_at = start
         steps.extend(commands)
         heredoc_body.extend(body)
-    return steps, heredoc_body, slice(after_write, render_at)
+    return steps, heredoc_body, slice(after_write, render_at), install_at
 
 
-def _prerequisite_problems(lines: list[str], first_fence: int, guidance: str) -> list[str]:
+def _prerequisite_problems(
+    lines: list[str], first_fence: int, guidance: str, install_at: int | None
+) -> list[str]:
     """Context edits belong between creation and rendering. Actionlint setup can follow."""
     prose = " ".join(lines)
     before = " ".join(lines[:first_fence])
+    before_install = " ".join(lines[:install_at])
     problems: list[str] = []
+    if not re.search(r"\bPython 3\.12\b", before_install) or ADOPTION_MARKER not in before_install:
+        problems.append("Name Python 3.12 and link the adoption guide before make tools")
     if CHECKOUT_GUIDANCE.replace("`", "") not in before:
         problems.append("README must identify the Horistes checkout before writing context.toml")
     if "Before rendering, edit context.toml" not in guidance:
@@ -843,17 +921,21 @@ def start_command_problems(readme_text: str, adoption_text: str) -> list[str]:
     problems: list[str] = []
     prose, readme_blocks = readme_sec
     _, adoption_blocks = adoption_sec
-    readme_steps, heredoc_body, edit_lines = _shell_steps(readme_blocks, problems)
-    adoption_cmds, _, _ = _shell_steps(adoption_blocks, problems)
+    readme_steps, heredoc_body, edit_lines, install_at = _shell_steps(readme_blocks, problems)
+    adoption_cmds, _, _, _ = _shell_steps(adoption_blocks, problems)
     first_fence = readme_blocks[0][0] if readme_blocks else len(prose)
     guidance = " ".join(prose[edit_lines])
-    problems.extend(_prerequisite_problems(prose, first_fence, guidance))
-    problems.extend(_command_problems(readme_steps))
+    problems.extend(_prerequisite_problems(prose, first_fence, guidance, install_at))
+    problems.extend(_context_write_problems(readme_steps))
     problems.extend(_context_problems(heredoc_body, adoption_blocks, guidance))
     readme_cmds = [step for step in readme_steps if step != CONTEXT_STEP]
+    command_issues = _install_and_render_problems(readme_cmds)
+    problems.extend(command_issues)
     if not readme_cmds or not adoption_cmds:
         return [*problems, "README or docs/adoption.md holds no start shell commands"]
-    if readme_cmds != adoption_cmds:
+    if readme_cmds != adoption_cmds and (
+        command_issues or _install_and_render_problems(adoption_cmds)
+    ):
         problems.append(
             f"start commands differ: README has {readme_cmds!r}, "
             f"docs/adoption.md has {adoption_cmds!r}"
@@ -954,6 +1036,33 @@ def test_planted_badge_order_violations_refused(
     """Planted badge group ordering and styling defects are refused."""
     problems = badge_order_problems(mutation(GOOD_README))
     assert any(expected in item for item in problems), problems
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "<!-- 1release/version -->",
+        "<!-- +1 release/version -->",
+        "<!-- 1 release/version --> extra",
+        "<!-- 1 release/version --> <!-- extra -->",
+        "<!-- 1 release/version --!> extra -->",
+        pytest.param("<!-- 1 release/version" + " " * 4096 + "x", id="unterminated"),
+    ],
+)
+def test_badge_group_comment_grammar(marker: str) -> None:
+    """Only a standalone numbered marker may introduce the release badge."""
+    original = "<!-- 1 release/version -->"
+    edited = GOOD_README.replace(original, marker)
+    assert edited != GOOD_README
+    assert badge_order_problems(edited)
+    assert any("one sentence" in issue for issue in opening_lines_problems(edited))
+
+
+def test_badge_group_comment_spacing() -> None:
+    """Only the separator between the number and label is mandatory."""
+    compact = GOOD_README.replace("<!-- 1 release/version -->", "<!--1\trelease/version-->")
+    assert compact != GOOD_README
+    assert badge_order_problems(compact) == opening_lines_problems(compact) == []
 
 
 @pytest.mark.parametrize(
@@ -1065,6 +1174,35 @@ def test_unsupported_diagram_lines_refused(line: str) -> None:
     assert any("unsupported" in issue and line in issue for issue in problems), problems
 
 
+@pytest.mark.parametrize(
+    "edge",
+    ["repo -->|push| caller", "repo -->|push| caller;", "repo -->|update[bot]| caller --> check"],
+)
+def test_diagram_labelled_edge(edge: str) -> None:
+    """A pipe label belongs to its edge, including text that looks like a node."""
+    edited = GOOD_README.replace("repo --> caller --> shared --> check", edge)
+    assert edited != GOOD_README
+    assert diagram_problems(edited) == []
+
+
+def test_diagram_trailing_semicolon() -> None:
+    """Allow one terminator without swallowing a second statement."""
+    edge = "repo --> caller --> shared --> check"
+    assert edge in GOOD_README
+    assert diagram_problems(GOOD_README.replace(edge, f"{edge};")) == []
+    assert diagram_problems(GOOD_README.replace(edge, f"{edge}; repo --> missing"))
+
+
+@pytest.mark.parametrize(
+    "edge", ["missing -->|push| caller", "repo -->|push| missing;", "repo --> missing;"]
+)
+def test_diagram_unknown_edge_endpoints(edge: str) -> None:
+    """A label or terminator must leave both endpoints subject to declaration checks."""
+    edited = GOOD_README.replace("repo --> caller --> shared --> check", edge)
+    problems = diagram_problems(edited)
+    assert any("undeclared node `missing`" in issue for issue in problems), problems
+
+
 @pytest.mark.parametrize("node", ["repo", "caller", "shared", "check", "renovate"])
 def test_edge_requires_a_declared_node(node: str) -> None:
     """Keep the edges but remove a source, intermediate or destination declaration."""
@@ -1146,6 +1284,26 @@ def test_workflow_prerequisites_must_be_explained(guidance: str, expected: str) 
     assert GOOD_README.count(guidance) == 1
     problems = start_command_problems(GOOD_README.replace(guidance, ""), GOOD_ADOPTION)
     assert any(expected in issue for issue in problems), problems
+
+
+@pytest.mark.parametrize(
+    "replacement",
+    [
+        TOOLS_GUIDANCE.replace("Python 3.12", "Python 3.11"),
+        TOOLS_GUIDANCE.replace("Python 3.12", "Python 3.120"),
+        TOOLS_GUIDANCE.replace(ADOPTION_LINK, "docs/workflows.md"),
+        f"<!-- {TOOLS_GUIDANCE} -->",
+        "",
+    ],
+)
+def test_python_prerequisite_before_make_tools(replacement: str) -> None:
+    """Readers need the Python version and adoption link before installing tools."""
+    edited = GOOD_README.replace(TOOLS_GUIDANCE, replacement)
+    assert edited != GOOD_README
+    if not replacement:
+        edited = edited.replace("## Status", f"{TOOLS_GUIDANCE}\n\n## Status")
+    issues = start_command_problems(edited, GOOD_ADOPTION)
+    assert any("Python 3.12" in issue and "before make tools" in issue for issue in issues)
 
 
 @pytest.mark.parametrize("guidance", [CHECKOUT_GUIDANCE, COMMIT_GUIDANCE])
@@ -1242,6 +1400,20 @@ def test_workflow_heading_and_context_write_must_be_visible() -> None:
     assert GOOD_README.index(heading) < GOOD_README.index(end)
     changed = GOOD_README.replace(heading, f"<!--\n{heading}", 1).replace(end, f"{end}\n-->", 1)
     assert start_command_problems(changed, GOOD_ADOPTION) == ["README lacks `## Use a workflow`"]
+
+
+@pytest.mark.parametrize("closer", ["-->", "--!>"])
+def test_visible_comment_delimiters(closer: str) -> None:
+    """Preserve line numbers, text after each closer and literal shell content."""
+    text = (
+        "before<!-- hidden\n```sh\nsecret\n```\n"
+        f"{closer}after<!-- first --!> and <!-- second -->last\n"
+        "```sh\n<!-- literal --!>\n```\nend<!-- unfinished"
+    )
+    prose, fences = _visible_source(text)
+    assert prose == ["before", "", "", "", "after and last", "", "", "", "end"]
+    assert fences == [(5, "sh", ["<!-- literal --!>"])]
+    assert _visible_prose("<!--" * 4096, False) == ("", True)
 
 
 def test_comment_opener_in_context_is_literal() -> None:
@@ -1600,6 +1772,47 @@ def test_context_must_end_in_its_own_fence() -> None:
 
 
 @pytest.mark.parametrize(
+    "options",
+    [
+        f"--context context.toml --template {LICENCE_TEMPLATE}",
+        f'--context="./context.toml" --template={LICENCE_TEMPLATE}',
+        f"--template={LICENCE_TEMPLATE} --context=context.toml",
+    ],
+)
+def test_render_option_order(options: str) -> None:
+    """Equivalent option order and spelling can differ between the two documents."""
+    command = f".venv/bin/python tools/render.py render {options} > licence-check.yml"
+    readme = GOOD_README.replace(RENDER_COMMAND, command)
+    guide = GOOD_ADOPTION.replace(RENDER_COMMAND, command)
+    assert start_command_problems(readme, GOOD_ADOPTION) == []
+    assert start_command_problems(GOOD_README, guide) == []
+    assert start_command_problems(readme, guide) == []
+    issues = start_command_problems(context_after_render(readme), guide)
+    assert any("before it writes" in issue for issue in issues), issues
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        "--context=context.toml",
+        "--context=context.toml --template",
+        "--context=context.toml --template=wrong",
+        f"--context=wrong --template={LICENCE_TEMPLATE}",
+        f"--context=context.toml --context context.toml --template {LICENCE_TEMPLATE}",
+        f"--context context.toml --template {LICENCE_TEMPLATE} --template={LICENCE_TEMPLATE}",
+        f"--context=context.toml --template={LICENCE_TEMPLATE} --extra",
+    ],
+)
+def test_render_option_errors(options: str) -> None:
+    """Matching examples still need exactly one correct value for each option."""
+    command = f".venv/bin/python tools/render.py render {options} > licence-check.yml"
+    readme = GOOD_README.replace(RENDER_COMMAND, command)
+    guide = GOOD_ADOPTION.replace(RENDER_COMMAND, command)
+    issues = start_command_problems(readme, guide)
+    assert any("--template" in issue or "--context" in issue for issue in issues), issues
+
+
+@pytest.mark.parametrize(
     "reader",
     [
         "--context=context.toml > licence-check.yml",
@@ -1613,7 +1826,7 @@ def test_context_must_end_in_its_own_fence() -> None:
     ],
 )
 def test_context_order_with_quoted_and_attached_options(reader: str) -> None:
-    """Use matching documentation to isolate the ordering check."""
+    """The context write must precede its use for every supported path spelling."""
     original = "--context context.toml > licence-check.yml"
     assert GOOD_README.count(original) == GOOD_ADOPTION.count(original) == 1
     readme = GOOD_README.replace(original, reader)
@@ -1640,6 +1853,37 @@ def test_matching_commands_must_use_written_context(option: str) -> None:
     guide = GOOD_ADOPTION.replace(original, option)
     issues = start_command_problems(readme, guide)
     assert any("--context" in issue and "context.toml" in issue for issue in issues), issues
+
+
+@pytest.mark.parametrize(
+    "target",
+    ["licence-check.yml # caller", "'./licence-check.yml'\t# don't redirect > elsewhere"],
+)
+def test_redirect_trailing_comment(target: str) -> None:
+    """A shell comment can contain unmatched quotes or apparent redirects."""
+    command = RENDER_COMMAND.replace("licence-check.yml", target)
+    readme = GOOD_README.replace(RENDER_COMMAND, command)
+    assert start_command_problems(readme, GOOD_ADOPTION) == []
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        "licence-check.yml#attached",
+        "'licence-check.yml'#attached",
+        '"licence-check.yml # quoted"',
+        "licence-check.yml '#quoted'",
+        r"licence-check.yml \#escaped",
+        r"licence-check.yml\ #attached",
+    ],
+)
+def test_redirect_literal_hash(target: str) -> None:
+    """An attached, quoted or escaped hash remains part of a word."""
+    command = RENDER_COMMAND.replace("licence-check.yml", target)
+    readme = GOOD_README.replace(RENDER_COMMAND, command)
+    guide = GOOD_ADOPTION.replace(RENDER_COMMAND, command)
+    issues = start_command_problems(readme, guide)
+    assert any("licence-check.yml" in issue for issue in issues), issues
 
 
 @pytest.mark.parametrize(
