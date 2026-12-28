@@ -9,7 +9,6 @@ from pathlib import Path
 
 import ciwf
 import pytest
-import yaml
 
 FUNDING = Path(__file__).resolve().parents[1] / ".github" / "FUNDING.yml"
 # vidiko/vmafx .github/FUNDING.yml, commit 1750188f7c8d2b37c23740e5c010cd8344811cb0,
@@ -22,12 +21,9 @@ GFM_NEWLINE = re.compile(r"\r\n|\r|\n")
 def read_funding(path: Path) -> dict[str, object]:
     """Read a strict YAML mapping, giving the input path for read, syntax and shape errors."""
     try:
-        entries = yaml.load(path.read_text(encoding="utf-8"), Loader=ciwf.StrictLoader)
-    except (OSError, UnicodeError, yaml.YAMLError) as error:
+        return ciwf.load(path)
+    except ciwf.ReadError as error:
         raise ValueError(f"{path}: cannot read funding mapping: {error}") from error
-    if not isinstance(entries, dict):
-        raise ValueError(f"{path}: funding must be a mapping")
-    return entries
 
 
 @pytest.fixture
@@ -85,7 +81,7 @@ def test_planted_non_mapping_refused(tmp_path: Path, text: str) -> None:
     """Empty, sequence and scalar documents report the offending file path."""
     path = tmp_path / "FUNDING.yml"
     path.write_text(text, encoding="utf-8")
-    with pytest.raises(ValueError, match="funding must be a mapping") as caught:
+    with pytest.raises(ValueError, match="not a mapping") as caught:
         read_funding(path)
     assert str(path) in str(caught.value)
 
