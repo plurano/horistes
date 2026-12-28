@@ -7,6 +7,13 @@ SPDX-License-Identifier: EUPL-1.2
 
 [Horistes](../README.md) · [Workflows](../README.md#workflows) · [Actions](../README.md#actions) · [Updates](../README.md#updates)
 
+| Task | Guide |
+| :--- | :--- |
+| Find a file or run `make verify-all` | [Layout](#layout) · [Gate prerequisites](#gate) |
+| Check a published release | [Reading a release back](adoption.md#reading-a-release-back) |
+| Update CI dependencies | [Action pins](pins.md#action-pins) · [Runner labels](pins.md#runner-labels) |
+| Understand a design choice | [Decision records](adr/README.md) |
+
 ## Layout
 
 | Path | Content |
