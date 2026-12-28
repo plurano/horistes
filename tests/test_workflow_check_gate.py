@@ -37,6 +37,64 @@ def test_workflow_actionlint_pins_match_ci() -> None:
     assert doc["env"]["ACTIONLINT_SHA256"] == ci_doc["env"]["ACTIONLINT_SHA256"]
 
 
+def test_queue_lint_uses_the_workflow_owners_locked_module() -> None:
+    doc = ciwf.load(WORKFLOW)
+    option = ciwf.triggers(doc)["workflow_call"]["inputs"]["queue-aware"]
+    assert option["type"] == "boolean" and option["default"] is False
+    steps = doc["jobs"]["check"]["steps"]
+    install = next(s for s in steps if s.get("name") == "Install the pinned actionlint")
+    assert install["env"]["QUEUE_AWARE"] == "${{ inputs.queue-aware }}"
+    assert "tools/actionlint.sum" in _sparse_paths()
+    script = install["run"]
+    assert 'if [ "$QUEUE_AWARE" = true ]; then' in script
+    assert 'go -C "$RUNNER_TEMP" install -p 2 -trimpath' in script
+    assert "github.com/astral-sh/actionlint/cmd/actionlint@$version" in script
+    assert 'LC_ALL=C sort | diff -u "$lock" -' in script
+    assert script.index("exit 0") < script.index("fetch_verified")
+    lock = (ROOT / "tools/actionlint.sum").read_text(encoding="utf-8").splitlines()
+    assert lock == sorted(set(lock))
+    assert sum(line.startswith("github.com/astral-sh/actionlint ") for line in lock) == 1
+    assert all(re.fullmatch(r"\S+ v\S+ h1:[a-zA-Z0-9+/]{43}=", line) for line in lock)
+
+
+@pytest.mark.parametrize("drift", [False, True])
+def test_queue_lint_checks_the_installed_dependencies(tmp_path: Path, drift: bool) -> None:
+    steps = ciwf.load(WORKFLOW)["jobs"]["check"]["steps"]
+    script = next(s["run"] for s in steps if s.get("name") == "Install the pinned actionlint")
+    target = tmp_path / "workflow-check-source/tools/actionlint.sum"
+    target.parent.mkdir(parents=True)
+    lock = (ROOT / "tools/actionlint.sum").read_text(encoding="utf-8")
+    target.write_text(lock, encoding="utf-8")
+    rows = lock.splitlines()
+    if drift:
+        rows[-1] = rows[-1].split(" h1:")[0] + " h1:wrong"
+    (tmp_path / "modules").write_text(
+        "".join(f"{'mod' if i == 0 else 'dep'} {row}\n" for i, row in enumerate(rows)),
+        encoding="utf-8",
+    )
+    stub = """
+RUNNER_TEMP=$PWD
+QUEUE_AWARE=true
+go() {
+  case "$1" in
+    -C) test "$3" = install ;;
+    version) cat modules ;;
+    *) exit 5 ;;
+  esac
+}
+"""
+    done = subprocess.run(
+        ["bash", "-eo", "pipefail", "-c", stub + script],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert done.returncode == int(drift), done.stderr
+    if drift:
+        assert "h1:wrong" in done.stdout
+
+
 def test_workflow_steps_guarded_after_draft_stop() -> None:
     doc = ciwf.load(WORKFLOW)
     steps = doc["jobs"]["check"]["steps"]

@@ -75,7 +75,10 @@ IMPLIED = (
         ("crates.io", "index.crates.io", "static.crates.io"),
     ),
     (
-        re.compile(r"\bgo\s+(?:install|get|mod\s+download|mod\s+verify|build|test|vet|run)\b"),
+        re.compile(
+            r"""\bgo\s+(?:-C(?:=|\s+)(?:"[^"]+"|'[^']+'|\S+)\s+)?"""
+            r"(?:install|get|mod\s+download|mod\s+verify|build|test|vet|run)\b"
+        ),
         ("proxy.golang.org", "sum.golang.org"),
     ),
     (re.compile(r"\bapt(?:-get)?\s+(?:install|update)\b"), ("<os-package-archive>",)),

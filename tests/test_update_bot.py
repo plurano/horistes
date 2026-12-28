@@ -1077,6 +1077,18 @@ def test_only_the_three_managers_run():
     assert CONFIG["enabledManagers"] == ["github-actions", "pip-compile", "custom.regex"]
 
 
+def test_actionlint_source_pin_is_tracked():
+    path = "tools/actionlint.sum"
+    text = (ROOT / path).read_text(encoding="utf-8")
+    matches = manager_matches(CONFIG["customManagers"], path, text)
+    assert len(matches) == 1
+    manager, match = matches[0]
+    assert manager["datasourceTemplate"] == "go"
+    assert manager["depNameTemplate"] == "github.com/astral-sh/actionlint"
+    assert match["currentValue"] == text.splitlines()[0].split()[1]
+    assert not manager_matches([manager], "unrelated.sum", text)
+
+
 def test_lock_maintenance_syncs_the_age_without_exempting_any_manager():
     assert PRESET["minimumReleaseAgePackageManagerSync"] is True
     assert PRESET["minimumReleaseAge"] == "3 days"

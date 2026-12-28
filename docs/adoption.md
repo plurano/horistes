@@ -55,7 +55,28 @@ The OSV caller lists two requirements files as an example. Replace them with
 your own files, as [Python dependency scans](workflows.md#python-dependency-scans)
 describes.
 
-The workflow check reads every workflow in your repository with actionlint,
+If a job uses [`concurrency.queue`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idconcurrency),
+set `queue-aware: true` under the calling job's `with`. The runner needs Go
+1.26 or newer. This builds [Astral's MIT-licensed fork of actionlint](https://github.com/astral-sh/actionlint)
+at the version in the called workflow's `tools/actionlint.sum`. Before
+running it, Horistes compares every linked module and checksum in the
+binary against that file.
+All workflow files still pass through the same checks.
+
+For an offline lint container, build the binary from that Horistes revision
+in a Go build stage. Copy the executable and the upstream MIT licence into
+the final image, then pin the image by digest.
+
+```sh
+set -eo pipefail
+version=$(awk '$1 == "github.com/astral-sh/actionlint" { print $2 }' tools/actionlint.sum)
+GOBIN=/out GOWORK=off go install -trimpath "github.com/astral-sh/actionlint/cmd/actionlint@$version"
+go version -m /out/actionlint |
+  awk '$1 == "mod" || $1 == "dep" { print $2, $3, $4 }' |
+  LC_ALL=C sort | diff -u tools/actionlint.sum -
+```
+
+By default the workflow check reads every workflow in your repository with actionlint,
 and actionlint 1.7.12 does not know the runner label `ubuntu-26.04`. If you use
 that label, add `.github/actionlint.yaml` to your repository, or the check fails
 ([issue 365](https://github.com/plurano/horistes/issues/365)):

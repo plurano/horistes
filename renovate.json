@@ -80,6 +80,14 @@
       "autoReplaceStringTemplate": "  OSV_SCANNER_VERSION: \"{{{newValue}}}\"\n  # SHA-256 of osv-scanner_linux_amd64, from the release's checksum file.\n  OSV_SCANNER_SHA256: \"{{{newDigest}}}\"\n",
       "depNameTemplate": "google/osv-scanner",
       "datasourceTemplate": "github-release-attachments"
+    },
+    {
+      "customType": "regex",
+      "description": "Queue-aware actionlint. Verify the complete module checksum list before merging a revision.",
+      "managerFilePatterns": ["/^tools\\/actionlint\\.sum$/"],
+      "matchStrings": ["github\\.com/astral-sh/actionlint (?<currentValue>v[^ ]+) h1:"],
+      "depNameTemplate": "github.com/astral-sh/actionlint",
+      "datasourceTemplate": "go"
     }
   ],
   "packageRules": [

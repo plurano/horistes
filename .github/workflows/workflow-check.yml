@@ -11,6 +11,11 @@ name: Workflow check
 on:
   workflow_call:
     inputs:
+      queue-aware:
+        description: Use the Go 1.26+ source build for concurrency.queue syntax.
+        type: boolean
+        required: false
+        default: false
       runner:
         description: Label of the runner the job runs on.
         type: string
@@ -65,6 +70,7 @@ jobs:
             tools/ciwf.py
             tools/forge.py
             tools/results.py
+            tools/actionlint.sum
             requirements/tools.txt
           sparse-checkout-cone-mode: false
 
@@ -103,7 +109,21 @@ jobs:
         if: github.event.pull_request.draft != true
         env:
           GH_TOKEN: ${{ github.token }}
+          QUEUE_AWARE: ${{ inputs.queue-aware }}
         run: |
+          if [ "$QUEUE_AWARE" = true ]; then
+            unset GH_TOKEN
+            set -eo pipefail
+            export GOTOOLCHAIN=local GOPROXY=https://proxy.golang.org GOSUMDB=sum.golang.org
+            export GOWORK=off GOBIN="$RUNNER_TEMP/bin"
+            lock=workflow-check-source/tools/actionlint.sum
+            version=$(awk '$1 == "github.com/astral-sh/actionlint" { print $2 }' "$lock")
+            go -C "$RUNNER_TEMP" install -p 2 -trimpath "github.com/astral-sh/actionlint/cmd/actionlint@$version"
+            go version -m "$GOBIN/actionlint" |
+              awk '$1 == "mod" || $1 == "dep" { print $2, $3, $4 }' |
+              LC_ALL=C sort | diff -u "$lock" -
+            exit 0
+          fi
           archive="$RUNNER_TEMP/actionlint.tar.gz"
           asset="actionlint_${ACTIONLINT_VERSION#v}_linux_amd64.tar.gz"
           # shellcheck source=actions/verified-download/verified-download.sh

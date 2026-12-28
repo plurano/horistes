@@ -114,6 +114,14 @@ reason = "index of the hash-pinned tools in requirements/tools.txt, installed by
 [files.".github/workflows/pins.yml"."files.pythonhosted.org"]
 reason = "files of those tools"
 
+[files.".github/workflows/workflow-check.yml"."proxy.golang.org"]
+reason = "locked actionlint module and dependencies for job concurrency queues"
+input = "queue-aware"
+
+[files.".github/workflows/workflow-check.yml"."sum.golang.org"]
+reason = "checksum verification for the queue-aware actionlint module"
+input = "queue-aware"
+
 # The shared workflow check installs the hash-pinned zizmor and PyYAML wheels from PyPI
 # (decision record 0057). It has no off switch: it is an exception with a day
 # it ends (decision record 0005).
