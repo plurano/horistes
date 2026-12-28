@@ -42,6 +42,7 @@ NODE_LABEL = re.compile(
     r"(?::::([A-Za-z_][A-Za-z0-9_]*))?"
 )
 NODE_EDGE = re.compile(r'-->|-\.(?:\s+"[^"]+"\s+\.)?->')
+NODE_OR_EDGE = re.compile(rf"{NODE_LABEL.pattern}|{NODE_EDGE.pattern}")
 HEREDOC_OPEN = re.compile(r"^cat\s*>\s*context\.toml\s*<<('?)([A-Za-z0-9_]+)\1$")
 COMMIT_PLACEHOLDER = "<full commit id>"
 CONTEXT_STEP = "write context.toml"
@@ -82,6 +83,7 @@ RENDER_COMMAND = (
     "  --context context.toml > licence-check.yml"
 )
 TITLE = "# Horistes"
+COMMIT_GUIDANCE = f"Replace `{COMMIT_PLACEHOLDER}` with the output of `git rev-parse HEAD`."
 ACTIONLINT_LICENCE = (
     "If you create `.github/actionlint.yaml`, add your SPDX licence header or\n"
     "cover the file with a `REUSE.toml` annotation."
@@ -149,7 +151,7 @@ EOF
 ```
 
 Before rendering, edit `context.toml`.
-Replace `<full commit id>` with the output of `git rev-parse HEAD`.
+{COMMIT_GUIDANCE}
 Set `DefaultBranch` to your default branch so pushes trigger the check. Fill in `[Licence]`.
 For the shared workflow check, add `ubuntu-26.04` to `self-hosted-runner.labels`
 in `.github/actionlint.yaml`.
@@ -248,28 +250,37 @@ def header_lines(text: str) -> list[str] | None:
     return None
 
 
-def fenced_blocks(text: str, wanted_lang: str | None = None) -> list[tuple[str, list[str]]]:
-    """Extract fenced code blocks using GFM line endings."""
+def _indexed_fences(text: str) -> list[tuple[int, str, list[str]]]:
+    """Return each opening line index, language and body in GFM source order."""
     lines = gfm_lines(text)
-    blocks: list[tuple[str, list[str]]] = []
-    fence_char, fence_len, lang = "", 0, ""
+    blocks: list[tuple[int, str, list[str]]] = []
+    start, fence_char, fence_len, lang = 0, "", 0, ""
     current: list[str] | None = None
-    for line in lines[:MAX_LINES]:
+    for index, line in enumerate(lines[:MAX_LINES]):
         if current is None:
             match = FENCE_OPEN.match(line)
             if match:
+                start = index
                 fence_char = match.group(1)[0]
                 fence_len = len(match.group(1))
                 info = match.group(2).strip().split()
                 lang = info[0].lower() if info else ""
                 current = []
         elif re.match(rf"^\s{{0,3}}{re.escape(fence_char)}{{{fence_len},}}\s*$", line):
-            if wanted_lang is None or lang == wanted_lang:
-                blocks.append((lang, current))
+            blocks.append((start, lang, current))
             current = None
         else:
             current.append(line)
     return blocks
+
+
+def fenced_blocks(text: str, wanted_lang: str | None = None) -> list[tuple[str, list[str]]]:
+    """Extract fenced code blocks using GFM line endings."""
+    return [
+        (lang, body)
+        for _, lang, body in _indexed_fences(text)
+        if wanted_lang is None or lang == wanted_lang
+    ]
 
 
 def title_problems(readme_text: str) -> list[str]:
@@ -408,24 +419,29 @@ def _diagram_node_problems(body_lines: list[str]) -> list[str]:
     problems: list[str] = []
     declared: set[str] = set()
     referenced: set[str] = set()
+
+    def endpoint(match: re.Match[str]) -> str:
+        """Keep edges intact and reduce each checked declaration to its identifier."""
+        node_id = match.group(1)
+        if node_id is None:
+            return match.group()
+        declared.add(node_id)
+        label = next(part for part in match.group(2, 3, 4, 5, 6, 7) if part is not None)
+        if match.group(8) not in ("input", "step", "decide"):
+            problems.append(f"diagram node `{node_id}` lacks a standard `:::role` class")
+        for part in label.split("<br/>"):
+            if len(part) > MAX_NODE_LINE_CHARS:
+                msg = f"node `{node_id}` line `{part}` exceeds {MAX_NODE_LINE_CHARS} chars"
+                problems.append(msg)
+        return node_id
+
     for line in body_lines[:MAX_LINES]:
         comment = line.startswith("%%") and not line.startswith("%%{")
         if comment or line in REQUIRED_CLASSDEFS:
             continue
-        for match in NODE_LABEL.finditer(line):
-            node_id = match.group(1)
-            declared.add(node_id)
-            label = next(part for part in match.group(2, 3, 4, 5, 6, 7) if part is not None)
-            role = match.group(8)
-            if role not in ("input", "step", "decide"):
-                problems.append(f"diagram node `{node_id}` lacks a standard `:::role` class")
-            for part in label.split("<br/>"):
-                if len(part) > MAX_NODE_LINE_CHARS:
-                    msg = f"node `{node_id}` line `{part}` exceeds {MAX_NODE_LINE_CHARS} chars"
-                    problems.append(msg)
+        edge = NODE_OR_EDGE.sub(endpoint, line)
         if NODE_LABEL.fullmatch(line):
             continue
-        edge = NODE_LABEL.sub(r"\1", line)
         endpoints = [part.strip() for part in NODE_EDGE.split(edge)]
         if len(endpoints) < 2 or not all(NODE_ID.fullmatch(part) for part in endpoints):
             problems.append(f"unsupported Mermaid line `{line}`")
@@ -620,16 +636,34 @@ def _command_problems(steps: list[str]) -> list[str]:
     return _render_command_problems(commands[1])
 
 
-def _prerequisite_problems(section: str) -> list[str]:
-    """Check the consumer instructions independently of the sample TOML."""
+def _shell_steps(section: str, problems: list[str]) -> tuple[list[str], list[str], int | None]:
+    """Collect shell steps and context in source order, recording the first render fence."""
+    steps: list[str] = []
+    heredoc_body: list[str] = []
+    render_at = None
+    for start, lang, lines in _indexed_fences(section):
+        if lang not in ("sh", "bash", "shell"):
+            continue
+        commands, body = _logical_shell_commands(lines, problems)
+        if render_at is None and any(cmd not in (CONTEXT_STEP, "make tools") for cmd in commands):
+            render_at = start
+        steps.extend(commands)
+        heredoc_body.extend(body)
+    return steps, heredoc_body, render_at
+
+
+def _prerequisite_problems(section: str, render_at: int | None) -> list[str]:
+    """Context edits precede rendering. Actionlint setup can follow it."""
+    prefix = "\n".join(gfm_lines(section)[:render_at])
+    before_render = " ".join(links.unfenced_lines(prefix))
     prose = " ".join(links.unfenced_lines(section))
     problems: list[str] = []
-    if "Before rendering, edit `context.toml`" not in prose:
+    if "Before rendering, edit `context.toml`" not in before_render:
         problems.append("README must tell consumers to edit `context.toml` before rendering")
-    if f"Replace `{COMMIT_PLACEHOLDER}` with the output of `git rev-parse HEAD`" not in prose:
-        problems.append("README must explain how to replace the commit placeholder")
-    if "Set `DefaultBranch` to your default branch" not in prose:
-        problems.append("README must explain how to set `DefaultBranch`")
+    if COMMIT_GUIDANCE.removesuffix(".") not in before_render:
+        problems.append("README must explain commit placeholder replacement before rendering")
+    if "Set `DefaultBranch` to your default branch" not in before_render:
+        problems.append("README must explain how to set `DefaultBranch` before rendering")
     if not all(
         term in prose
         for term in (
@@ -652,17 +686,10 @@ def start_command_problems(readme_text: str, adoption_text: str) -> list[str]:
         return ["README lacks `## Use a workflow`"]
     if adoption_sec is None:
         return ["docs/adoption.md lacks `## Caller templates`"]
-    problems = _prerequisite_problems(readme_sec)
-    readme_steps: list[str] = []
-    heredoc_body: list[str] = []
-    for _, lines in fenced_blocks(readme_sec, "sh")[:MAX_LINES]:
-        cmds, body = _logical_shell_commands(lines, problems)
-        readme_steps.extend(cmds)
-        heredoc_body.extend(body)
-    adoption_cmds: list[str] = []
-    for _, lines in fenced_blocks(adoption_sec, "sh")[:MAX_LINES]:
-        cmds, _ = _logical_shell_commands(lines, problems)
-        adoption_cmds.extend(cmds)
+    problems: list[str] = []
+    readme_steps, heredoc_body, render_at = _shell_steps(readme_sec, problems)
+    adoption_cmds, _, _ = _shell_steps(adoption_sec, problems)
+    problems.extend(_prerequisite_problems(readme_sec, render_at))
     problems.extend(_command_problems(readme_steps))
     problems.extend(_context_problems(heredoc_body, adoption_sec))
     readme_cmds = [step for step in readme_steps if step != CONTEXT_STEP]
@@ -940,7 +967,7 @@ def test_unquoted_context_heredoc_refused() -> None:
     ("guidance", "expected"),
     [
         ("Before rendering, edit `context.toml`.", "edit"),
-        ("Replace `<full commit id>` with the output of `git rev-parse HEAD`.", "commit"),
+        (COMMIT_GUIDANCE, "commit"),
         (
             "Set `DefaultBranch` to your default branch so pushes trigger the check.",
             "DefaultBranch",
@@ -960,6 +987,14 @@ def test_workflow_prerequisites_must_be_explained(guidance: str, expected: str) 
     assert GOOD_README.count(guidance) == 1
     problems = start_command_problems(GOOD_README.replace(guidance, ""), GOOD_ADOPTION)
     assert any(expected in issue for issue in problems), problems
+
+
+def test_commit_guidance_must_precede_render() -> None:
+    """Moving just the commit instruction below the render fence is too late."""
+    end = f"{RENDER_COMMAND}\n```"
+    edited = GOOD_README.replace(COMMIT_GUIDANCE, "").replace(end, f"{end}\n\n{COMMIT_GUIDANCE}")
+    assert edited.index(RENDER_COMMAND) < edited.index(COMMIT_GUIDANCE)
+    assert any("commit" in issue for issue in start_command_problems(edited, GOOD_ADOPTION))
 
 
 @pytest.mark.parametrize(
@@ -1065,6 +1100,13 @@ def test_diagram_ignores_comment_lines() -> None:
     assert diagram_problems(edited) == []
 
 
+def test_dotted_edge_label_is_not_a_node() -> None:
+    """Brackets in a quoted edge label do not declare a node."""
+    edited = GOOD_README.replace('-. "pull request" .->', '-. "update[bot]" .->')
+    assert edited != GOOD_README
+    assert diagram_problems(edited) == []
+
+
 def test_diagram_arrows_are_not_nodes() -> None:
     """Both kinds of arrows can touch their endpoints."""
     lines = ['a["A"]:::input-->b>"B"]:::step', "b-.->a"]
@@ -1107,6 +1149,19 @@ def test_empty_second_heredoc_refused(separator: str) -> None:
     assert GOOD_README.count("\nEOF\n") == 1
     changed = GOOD_README.replace("\nEOF\n", f"\nEOF\n{separator}cat > context.toml <<'EOF'\nEOF\n")
     problems = start_command_problems(changed, GOOD_ADOPTION)
+    assert any("exactly once" in issue for issue in problems), problems
+
+
+def test_interleaved_shell_fences() -> None:
+    """Keep the install before render in both documents and catch a bash overwrite."""
+    install = "```sh\nmake tools"
+    readme = GOOD_README.replace(install, "```bash\nmake tools\n```\n\n```sh")
+    guide = GOOD_ADOPTION.replace("make tools\n", "make tools\n```\n\n```bash\n")
+    assert start_command_problems(readme, guide) == []
+
+    overwrite = "```bash\ncat > context.toml <<'EOF'\nEOF\n```"
+    edited = GOOD_README.replace(install, f"{overwrite}\n\n{install}")
+    problems = start_command_problems(edited, GOOD_ADOPTION)
     assert any("exactly once" in issue for issue in problems), problems
 
 
