@@ -40,16 +40,16 @@ Start with the [licence check](templates/callers/licence.yml.tmpl). It needs
 only `contents: read` and no secrets. A check rooted at `.` covers the whole
 repository.
 
-1. From a reviewed checkout of Horistes `main`, write `context.toml` for the [caller template](templates/callers). Set `DefaultBranch` to your default branch so pushes trigger the check. Fill in `[Licence]` for your repository. Once a [release](https://github.com/plurano/horistes/releases) is available, use its commit and tag for `Commit` and `Version`.
+1. From a reviewed checkout of Horistes `main`, write `context.toml` for the [caller template](templates/callers).
 
 ```sh
-cat > context.toml <<EOF
+cat > context.toml <<'EOF'
 RunnerTag = "ubuntu-26.04"
 DefaultBranch = "main"
 
 [Shared]
 Repository = "plurano/horistes"
-Commit = "$(git rev-parse HEAD)"
+Commit = "<full commit id>"
 Version = "main"
 
 [Licence]
@@ -58,7 +58,9 @@ Identifier = "EUPL-1.2"
 EOF
 ```
 
-2. Install the pinned tools into `.venv` and render the caller:
+2. Before rendering, edit `context.toml`. Replace `<full commit id>` with the output of `git rev-parse HEAD`. Once a [release](https://github.com/plurano/horistes/releases) is available, use its full commit ID and tag for `Commit` and `Version`. Set `DefaultBranch` to your default branch so pushes trigger the check. Fill in `[Licence]` for your repository.
+
+3. Install the pinned tools into `.venv` and render the caller.
 
 ```sh
 make tools

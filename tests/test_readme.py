@@ -9,7 +9,7 @@ import shlex
 import tomllib
 import urllib.parse
 from collections.abc import Callable
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import ciwf
 import links
@@ -33,17 +33,17 @@ NODE_LABEL = re.compile(
     r"(?:"
     r'\(\["([^"]+)"\]\)'
     r"|\(\[([^\]\"\n]+)\]\)"
-    r'|\["([^"]+)"\]'
-    r"|\[([^\]\"\n]+)\]"
+    r'|[\[>]"([^"]+)"\]'
+    r"|[\[>]([^\]\"\n]+)\]"
     r'|\("([^"]+)"\)'
     r"|\(([^)\"\n]+)\)"
     r")"
     r"(?::::([A-Za-z_][A-Za-z0-9_]*))?"
 )
-NODE_SHAPE_OPEN = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*[\[\(\{]")
+NODE_SHAPE_OPEN = re.compile(r"\b([A-Za-z_][A-Za-z0-9_]*)\s*[\[\(\{>]")
 NODE_EDGE = re.compile(r'-->|-\.(?:\s+"[^"]+"\s+\.)?->')
 HEREDOC_OPEN = re.compile(r"^cat\s*>\s*context\.toml\s*<<('?)([A-Za-z0-9_]+)\1$")
-HEAD_EXPRESSION = "$(git rev-parse HEAD)"
+COMMIT_PLACEHOLDER = "<full commit id>"
 CONTEXT_STEP = "write context.toml"
 FULL_COMMIT = re.compile(r"[0-9a-f]{40}")
 LICENCE_TEMPLATE = "templates/callers/licence.yml.tmpl"
@@ -128,18 +128,14 @@ flowchart TD
 
 ## Use a workflow
 
-Set `DefaultBranch` to your default branch so pushes trigger the check. Fill in `[Licence]`.
-For the shared workflow check, add `ubuntu-26.04` to `self-hosted-runner.labels`
-in `.github/actionlint.yaml`.
-
 ```sh
-cat > context.toml <<EOF
+cat > context.toml <<'EOF'
 RunnerTag = "ubuntu-26.04"
 DefaultBranch = "main"
 
 [Shared]
 Repository = "plurano/horistes"
-Commit = "$(git rev-parse HEAD)"
+Commit = "<full commit id>"
 Version = "main"
 
 [Licence]
@@ -147,6 +143,12 @@ CopyrightText = "2026 Owner <owner@example.org>"
 Identifier = "EUPL-1.2"
 EOF
 ```
+
+Before rendering, edit `context.toml`.
+Replace `<full commit id>` with the output of `git rev-parse HEAD`.
+Set `DefaultBranch` to your default branch so pushes trigger the check. Fill in `[Licence]`.
+For the shared workflow check, add `ubuntu-26.04` to `self-hosted-runner.labels`
+in `.github/actionlint.yaml`.
 
 ```sh
 make tools
@@ -402,6 +404,8 @@ def _diagram_node_problems(body_lines: list[str]) -> list[str]:
     declared: set[str] = set()
     referenced: set[str] = set()
     for line in body_lines[:MAX_LINES]:
+        if line.lstrip().startswith("%%"):
+            continue
         consumed = line
         for match in NODE_LABEL.finditer(line):
             node_id = match.group(1)
@@ -411,7 +415,7 @@ def _diagram_node_problems(body_lines: list[str]) -> list[str]:
             consumed = consumed.replace(match.group(0), node_id, 1)
             if role not in ("input", "step", "decide"):
                 problems.append(f"diagram node `{node_id}` lacks a standard `:::role` class")
-            for part in label.split("<br/>")[:16]:
+            for part in label.split("<br/>"):
                 if len(part) > MAX_NODE_LINE_CHARS:
                     msg = f"node `{node_id}` line `{part}` exceeds {MAX_NODE_LINE_CHARS} chars"
                     problems.append(msg)
@@ -488,22 +492,17 @@ def section_markdown(markdown: str, heading: str) -> str | None:
 def _logical_shell_commands(
     block_lines: list[str], problems: list[str]
 ) -> tuple[list[str], list[str]]:
-    """Split a shell block into its commands and the context.toml body as the shell writes it.
-
-    CONTEXT_STEP stands in the commands where the heredoc opens. The shell expands an unquoted
-    heredoc only, so a quoted one keeps the commit expression as text.
-    """
+    """Record the context write in command order and preserve its quoted body literally."""
     commands: list[str] = []
     heredoc_lines: list[str] = []
     heredoc_end = ""
-    commit = HEAD_EXPRESSION
     carry = ""
     for raw in block_lines[:MAX_LINES]:
         if heredoc_end:
             if raw == heredoc_end:
                 heredoc_end = ""
             else:
-                heredoc_lines.append(raw.replace(HEAD_EXPRESSION, commit))
+                heredoc_lines.append(raw)
             continue
         stripped = raw.strip()
         if not carry and (not stripped or stripped.startswith("#")):
@@ -511,7 +510,8 @@ def _logical_shell_commands(
         heredoc = HEREDOC_OPEN.match(stripped) if not carry else None
         if heredoc:
             quote, heredoc_end = heredoc.groups()
-            commit = HEAD_EXPRESSION if quote else render.SAMPLE["Shared"]["Commit"]
+            if not quote:
+                problems.append("write context.toml with a quoted heredoc to prevent expansion")
             commands.append(CONTEXT_STEP)
             continue
         if stripped.endswith("\\") and not raw.endswith("\\"):
@@ -556,8 +556,11 @@ def _context_problems(heredoc_lines: list[str], adoption_section: str) -> list[s
         return [f"context.toml example is not valid TOML: {err}"]
     if _toml_key_paths(readme_ctx) != _toml_key_paths(adoption_ctx):
         return ["README context.toml fields differ from docs/adoption.md Caller templates"]
-    if not FULL_COMMIT.fullmatch(str(readme_ctx["Shared"]["Commit"])):
-        return ["README context.toml does not hold a full commit after the shell wrote it"]
+    shared = readme_ctx["Shared"]
+    if shared["Commit"] == COMMIT_PLACEHOLDER:
+        shared["Commit"] = render.SAMPLE["Shared"]["Commit"]
+    if not FULL_COMMIT.fullmatch(str(shared["Commit"])):
+        return ["README context.toml does not hold a full commit after the documented edit"]
     template = (ROOT / LICENCE_TEMPLATE).read_text(encoding="utf-8")
     try:
         render.render(template, readme_ctx, LICENCE_TEMPLATE)
@@ -566,18 +569,40 @@ def _context_problems(heredoc_lines: list[str], adoption_section: str) -> list[s
     return []
 
 
-def _order_problems(steps: list[str]) -> list[str]:
-    """Require one context write and allow only tool installation before it."""
+def _uses_written_context(args: list[str]) -> bool:
+    """Require one --context argument naming the file written by the heredoc."""
+    paths = []
+    for index, arg in enumerate(args):
+        if arg == "--context":
+            if index + 1 == len(args):
+                return False
+            paths.append(PurePosixPath(args[index + 1]))
+        elif arg.startswith("--context="):
+            paths.append(PurePosixPath(arg.removeprefix("--context=")))
+    return paths == [PurePosixPath("context.toml")]
+
+
+def _command_problems(steps: list[str]) -> list[str]:
+    """Allow only tool installation before the write and verify the renderer's input."""
     if steps.count(CONTEXT_STEP) != 1:
         return ["README must write `context.toml` exactly once"]
     write = steps.index(CONTEXT_STEP)
+    rendered = False
     for at, step in enumerate(steps[:MAX_LINES]):
+        lexer = shlex.shlex(step, posix=True, punctuation_chars=">")
+        lexer.whitespace_split = True
         try:
-            tokens = shlex.split(step, comments=True)
+            tokens = list(lexer)
         except ValueError:
             return ["invalid quoting in start command"]
         if at < write and tokens != ["make", "tools"]:
             return ["README reads `context.toml` before it writes it"]
+        if tokens[:3] == [".venv/bin/python", "tools/render.py", "render"]:
+            rendered = True
+            if not _uses_written_context(tokens[3:]):
+                return ["render must use `--context context.toml` exactly once"]
+    if not rendered:
+        return ["README must render the caller with tools/render.py"]
     return []
 
 
@@ -585,6 +610,10 @@ def _prerequisite_problems(section: str) -> list[str]:
     """Check the consumer instructions independently of the sample TOML."""
     prose = " ".join(links.unfenced_lines(section))
     problems: list[str] = []
+    if "Before rendering, edit `context.toml`" not in prose:
+        problems.append("README must tell consumers to edit `context.toml` before rendering")
+    if f"Replace `{COMMIT_PLACEHOLDER}` with the output of `git rev-parse HEAD`" not in prose:
+        problems.append("README must explain how to replace the commit placeholder")
     if "Set `DefaultBranch` to your default branch" not in prose:
         problems.append("README must explain how to set `DefaultBranch`")
     if not all(
@@ -618,8 +647,7 @@ def start_command_problems(readme_text: str, adoption_text: str) -> list[str]:
     for _, lines in fenced_blocks(adoption_sec, "sh")[:MAX_LINES]:
         cmds, _ = _logical_shell_commands(lines, problems)
         adoption_cmds.extend(cmds)
-    if order_problems := _order_problems(readme_steps):
-        return [*problems, *order_problems]
+    problems.extend(_command_problems(readme_steps))
     problems.extend(_context_problems(heredoc_body, adoption_sec))
     readme_cmds = [step for step in readme_steps if step != CONTEXT_STEP]
     if not readme_cmds or not adoption_cmds:
@@ -854,12 +882,11 @@ def test_planted_opening_lines_violations_refused(before: str, after: str, expec
 def context_after_render(text: str) -> str:
     """Move the block that writes context.toml behind the block that reads it."""
     write, read = ("\n".join(["```sh", *body, "```"]) for _, body in fenced_blocks(text, "sh"))
-    both = f"{write}\n\n{read}"
-    assert text.count(both) == 1
-    return text.replace(both, f"{read}\n\n{write}")
+    assert text.index(write) < text.index(read)
+    return text.replace(write, "", 1).replace(read, f"{read}\n\n{write}", 1)
 
 
-@pytest.mark.parametrize("branch", ["trunk", "release/1.x", "dev!"])
+@pytest.mark.parametrize("branch", ["trunk", "release/1.x", "dev!", "release-$stable"])
 def test_a_custom_branch_name_in_the_start_passes(branch: str) -> None:
     """Every branch name the renderer takes is a valid start."""
     old = 'DefaultBranch = "main"'
@@ -868,9 +895,19 @@ def test_a_custom_branch_name_in_the_start_passes(branch: str) -> None:
     assert start_command_problems(edited, GOOD_ADOPTION) == []
 
 
+def test_unquoted_context_heredoc_refused() -> None:
+    """Shell expansion would silently change a branch containing a dollar sign."""
+    edited = GOOD_README.replace("<<'EOF'", "<<EOF").replace(
+        'DefaultBranch = "main"', 'DefaultBranch = "release-$stable"'
+    )
+    assert any("quoted heredoc" in p for p in start_command_problems(edited, GOOD_ADOPTION))
+
+
 @pytest.mark.parametrize(
     ("guidance", "expected"),
     [
+        ("Before rendering, edit `context.toml`.", "edit"),
+        ("Replace `<full commit id>` with the output of `git rev-parse HEAD`.", "commit"),
         (
             "Set `DefaultBranch` to your default branch so pushes trigger the check.",
             "DefaultBranch",
@@ -920,7 +957,7 @@ def test_workflow_prerequisites_must_be_explained(guidance: str, expected: str) 
             "before it writes it",
         ),
         (
-            lambda text: text.replace("<<EOF\n", "<<'EOF'\n", 1),
+            lambda text: text.replace(COMMIT_PLACEHOLDER, "$(git rev-parse HEAD)", 1),
             lambda text: text,
             "does not hold a full commit",
         ),
@@ -946,7 +983,7 @@ def test_workflow_prerequisites_must_be_explained(guidance: str, expected: str) 
         "missing-make-tools",
         "context-key-drift",
         "context-after-render",
-        "quoted-heredoc",
+        "literal-commit-expression",
         "indented-heredoc-end",
         "branch-is-a-list",
         "runner-is-a-list",
@@ -978,12 +1015,34 @@ def test_planted_pre_standard_readme_refused() -> None:
     assert start_command_problems(legacy, GOOD_ADOPTION) != []
 
 
-@pytest.mark.parametrize("node", ["ci[Build step]", 'ci(["Build step"])', "ci([Build step])"])
+@pytest.mark.parametrize(
+    "node", ["ci[Build step]", 'ci(["Build step"])', "ci([Build step])", "ci>Build step]"]
+)
 def test_diagram_role_on_alternative_shapes(node: str) -> None:
     """An unclassified node cannot hide beside a valid one."""
     lines = ['ok["Known"]:::step', node]
     assert any("lacks a standard" in issue for issue in _diagram_node_problems(lines))
     assert _diagram_node_problems([lines[0], f"{node}:::step"]) == []
+
+
+def test_diagram_ignores_comment_lines() -> None:
+    """A full-line comment cannot declare nodes or reference endpoints."""
+    edited = GOOD_README.replace("flowchart TD", "flowchart TD\n  %% helper(context) --> missing")
+    assert diagram_problems(edited) == []
+
+
+def test_diagram_arrows_are_not_nodes() -> None:
+    """Both kinds of arrows can touch their endpoints."""
+    lines = ['a["A"]:::input-->b>"B"]:::step', "b-.->a"]
+    assert _diagram_node_problems(lines) == []
+
+
+def test_diagram_checks_the_seventeenth_label_line() -> None:
+    """The width limit applies even after sixteen short lines."""
+    label = "short<br/>" * 16 + "x" * MAX_NODE_LINE_CHARS
+    assert _diagram_node_problems([f'ci["{label}"]:::step']) == []
+    issues = _diagram_node_problems([f'ci["{label}x"]:::step'])
+    assert any("exceeds 35 chars" in issue for issue in issues)
 
 
 @pytest.mark.parametrize("suffix", [" ", "\t"])
@@ -1012,7 +1071,7 @@ def test_continuation_preserves_only_existing_spaces(left: str, right: str) -> N
 def test_empty_second_heredoc_refused(separator: str) -> None:
     """A second write truncates the context even across shell fences."""
     assert GOOD_README.count("\nEOF\n") == 1
-    changed = GOOD_README.replace("\nEOF\n", f"\nEOF\n{separator}cat > context.toml <<EOF\nEOF\n")
+    changed = GOOD_README.replace("\nEOF\n", f"\nEOF\n{separator}cat > context.toml <<'EOF'\nEOF\n")
     problems = start_command_problems(changed, GOOD_ADOPTION)
     assert any("exactly once" in issue for issue in problems), problems
 
@@ -1028,6 +1087,8 @@ def test_context_must_end_in_its_own_fence() -> None:
     "reader",
     [
         "--context=context.toml > licence-check.yml",
+        "--context ./context.toml > licence-check.yml",
+        "--context=./context.toml > licence-check.yml",
         '--context "context.toml" > licence-check.yml',
         '--context="context.toml">licence-check.yml',
     ],
@@ -1041,3 +1102,28 @@ def test_context_order_with_quoted_and_attached_options(reader: str) -> None:
     assert not start_command_problems(readme, guide)
     issues = start_command_problems(context_after_render(readme), guide)
     assert any("before it writes" in issue for issue in issues)
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        '--context="missing.toml"',
+        "--context other.toml",
+        "",
+        "--context context.toml --context missing.toml",
+    ],
+)
+def test_matching_commands_must_use_written_context(option: str) -> None:
+    """Matching instructions can still pass a missing file or omit the option."""
+    original = "--context context.toml"
+    readme = GOOD_README.replace(original, option)
+    guide = GOOD_ADOPTION.replace(original, option)
+    issues = start_command_problems(readme, guide)
+    assert any("--context" in issue and "context.toml" in issue for issue in issues), issues
+
+
+def test_matching_commands_must_render() -> None:
+    """Tool installation alone cannot produce the caller."""
+    readme = GOOD_README.replace(RENDER_COMMAND, "")
+    guide = GOOD_ADOPTION.replace(RENDER_COMMAND, "")
+    assert any("render" in issue for issue in start_command_problems(readme, guide))
