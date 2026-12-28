@@ -225,7 +225,11 @@ def test_no_consumer_command_follows_a_builtin(tmp_path, order, refused):
 
 
 @pytest.mark.parametrize("passes", [1, 3])
-@pytest.mark.parametrize("rest", ["", "tracked\nadded"], ids=["shorter", "longer"])
+@pytest.mark.parametrize(
+    "rest",
+    ["", f"tracked\n{GENERATED}\nadded", "tracked\nadded"],
+    ids=["shorter", "longer", "swapped"],
+)
 def test_a_changed_declaration_refuses_the_artifact(tmp_path, passes, rest):
     """A command that edits the declared path set cannot have its other output packaged."""
     listed = f"{DECLARED}\n{rest}"
