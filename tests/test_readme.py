@@ -516,6 +516,17 @@ def section_markdown(markdown: str, heading: str) -> str | None:
     return "\n".join(lines[start:])
 
 
+def _can_continue(prefix: str) -> bool:
+    """A shell removes a backslash-newline outside single quotes unless escaped."""
+    for ending in ("", '"'):
+        try:
+            shlex.split(prefix + ending)
+        except ValueError:
+            continue
+        return True
+    return False
+
+
 def _logical_shell_commands(
     block_lines: list[str], problems: list[str]
 ) -> tuple[list[str], list[str]]:
@@ -544,9 +555,7 @@ def _logical_shell_commands(
         if stripped.endswith("\\") and not raw.endswith("\\"):
             problems.append("shell continuation backslash followed by trailing whitespace")
         if raw.endswith("\\"):
-            try:
-                shlex.split(raw[:-1])
-            except ValueError:
+            if not _can_continue(carry + raw[:-1]):
                 problems.append("shell continuation inside a quote or after an escape")
             carry += raw[:-1]
         else:
@@ -597,8 +606,9 @@ def _context_problems(heredoc_lines: list[str], adoption_section: str) -> list[s
 def _licence_caller_problems(readme_ctx: dict) -> list[str]:
     """Apply the documented commit edit and verify the rendered licence job's exact target."""
     shared = readme_ctx["Shared"]
-    if shared["Commit"] == COMMIT_PLACEHOLDER:
-        shared["Commit"] = render.SAMPLE["Shared"]["Commit"]
+    if shared["Commit"] != COMMIT_PLACEHOLDER:
+        return ["README does not hold a full commit placeholder for the documented edit"]
+    shared["Commit"] = render.SAMPLE["Shared"]["Commit"]
     if not FULL_COMMIT.fullmatch(str(shared["Commit"])):
         return ["README context.toml does not hold a full commit after the documented edit"]
     template = (ROOT / LICENCE_TEMPLATE).read_text(encoding="utf-8")
@@ -711,9 +721,7 @@ def _prerequisite_problems(section: str, edit_lines: slice) -> list[str]:
 
 def start_command_problems(readme_text: str, adoption_text: str) -> list[str]:
     """Verify that README start commands run from a fresh checkout and match docs/adoption.md."""
-    # Strip hidden instructions before locating headings and counting fence offsets.
-    visible = re.sub(r"<!--.*?(?:-->|\Z)", "", readme_text, flags=re.DOTALL)
-    readme_sec = section_markdown(visible, "Use a workflow")
+    readme_sec = section_markdown(readme_text, "Use a workflow")
     adoption_sec = section_markdown(adoption_text, "Caller templates")
     if readme_sec is None:
         return ["README lacks `## Use a workflow`"]
@@ -722,7 +730,14 @@ def start_command_problems(readme_text: str, adoption_text: str) -> list[str]:
     problems: list[str] = []
     readme_steps, heredoc_body, edit_lines = _shell_steps(readme_sec, problems)
     adoption_cmds, _, _ = _shell_steps(adoption_sec, problems)
-    problems.extend(_prerequisite_problems(readme_sec, edit_lines))
+    # Keep executable examples byte-exact. Mask hidden prose without moving the fences.
+    visible = re.sub(
+        r"<!--.*?(?:-->|\Z)",
+        lambda match: "\n" * match.group().count("\n"),
+        readme_sec,
+        flags=re.DOTALL,
+    )
+    problems.extend(_prerequisite_problems(visible, edit_lines))
     problems.extend(_command_problems(readme_steps))
     problems.extend(_context_problems(heredoc_body, adoption_sec))
     readme_cmds = [step for step in readme_steps if step != CONTEXT_STEP]
@@ -1233,6 +1248,26 @@ def test_context_filename_rejects_nonbreaking_space() -> None:
     changed = GOOD_README.replace("context.toml <<", "context.toml\N{NO-BREAK SPACE}<<")
     assert changed != GOOD_README
     assert start_command_problems(changed, GOOD_ADOPTION)
+
+
+def test_shell_comments_are_literal_in_heredoc() -> None:
+    """The shell must see the exact terminator, even when it resembles HTML."""
+    changed = GOOD_README.replace("\nEOF\n", "\nEOF<!-- end -->\n", 1)
+    assert start_command_problems(changed, GOOD_ADOPTION)
+
+
+def test_checkout_pin_is_editable() -> None:
+    """A fixed hash leaves the reader no placeholder to replace."""
+    changed = GOOD_README.replace(COMMIT_PLACEHOLDER, "0" * 40, 1)
+    assert start_command_problems(changed, GOOD_ADOPTION)
+
+
+def test_double_quoted_continuation() -> None:
+    """A double-quoted word can cross a backslash-newline pair."""
+    changed = RENDER_COMMAND.replace("context.toml", '"context.\\\ntoml"')
+    assert not start_command_problems(
+        GOOD_README.replace(RENDER_COMMAND, changed), GOOD_ADOPTION.replace(RENDER_COMMAND, changed)
+    )
 
 
 def test_quoted_context_continuation_refused() -> None:
