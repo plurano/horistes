@@ -36,9 +36,11 @@ flowchart TD
 
 ## Use a workflow
 
-Start with the [licence check](templates/callers/licence.yml.tmpl). It needs
-only `contents: read` and no secrets. A check rooted at `.` covers the whole
-repository.
+Start with the [licence check](templates/callers/licence.yml.tmpl). It needs no
+secrets. Its `licence` job only reads the repository (`contents: read`). Its
+`required-checks` job also reads checks and workflow runs (`checks: read`,
+`actions: read`) and writes one commit status (`statuses: write`). A check
+rooted at `.` covers the whole repository.
 
 1. From a reviewed checkout of Horistes `main`, write `context.toml` for the [caller template](templates/callers).
 
@@ -55,10 +57,15 @@ Version = "main"
 [Licence]
 CopyrightText = "2026 Owner <owner@example.org>"
 Identifier = "EUPL-1.2"
+
+[RequiredChecks]
+Required = '["Licence"]'
+NotOwed = "[]"
+Apps = "{}"
 EOF
 ```
 
-2. Before rendering, edit `context.toml`. Replace `<full commit id>` with the output of `git rev-parse HEAD`. Keep `Version = "main"` for this checkout. Set `DefaultBranch` to your default branch so pushes trigger the check. Fill in `[Licence]` for your repository.
+2. Before rendering, edit `context.toml`. Replace `<full commit id>` with the output of `git rev-parse HEAD`. Keep `Version = "main"` for this checkout. Set `DefaultBranch` to your default branch so pushes trigger the check. Fill in `[Licence]` for your repository. List in `Required` the check names your branch rules require.
 
 3. Check that `python3` runs Python 3.12. Install the pinned tools into `.venv` and render the caller from the same checkout as shown in the [adoption guide](docs/adoption.md#caller-templates). To use a release instead, [check out the release commit and regenerate the caller](docs/adoption.md#upgrading-a-pinned-caller).
 
@@ -71,17 +78,26 @@ make tools
 
 The command prints nothing and writes `licence-check.yml` with your SPDX
 licence header, a `licence` job pinned to
-`plurano/horistes/.github/workflows/licence.yml@<commit> # main`, and a `result`
-job named `Licence`. Copy the file to your repository's `.github/workflows/`
+`plurano/horistes/.github/workflows/licence.yml@<commit> # main`, a `result`
+job named `Licence` and a `required-checks` job pinned to
+`plurano/horistes/.github/workflows/required-checks.yml@<commit> # main`. Copy
+the file to your repository's `.github/workflows/`
 and keep the named licence in `LICENSES/`. For the shared workflow check
 (actionlint 1.7.12), add `ubuntu-26.04` to `self-hosted-runner.labels` in
 `.github/actionlint.yaml` as shown in [Caller templates](docs/adoption.md#caller-templates).
 If you create `.github/actionlint.yaml`, add your SPDX licence header or
 cover the file with a `REUSE.toml` annotation.
 
-On a ready pull request you see two checks: `Licence / REUSE lint` and
-`Licence`. On a draft, `Licence / REUSE lint` is skipped and `Licence` fails with
-`Gate not run on a draft`.
+On a ready pull request you see three checks: `Licence / REUSE lint`, `Licence`
+and `Required checks / Required checks`. The last one judges the checks in
+`Required` for the commit status `required-checks`. It runs once, right after
+`Licence`, and is skipped for a pull request from a fork. The status is a
+success only when every check it needs has succeeded. If `Required` names more
+than `Licence`, or you take pull requests from forks, also add the
+[scheduled sweep](docs/adoption.md#the-required-checks-status).
+
+On a draft, the `licence` and `required-checks` jobs are skipped and `Licence`
+fails with `Gate not run on a draft`.
 
 Run the new check alongside the existing one. [Compare their verdicts](docs/adoption.md#switching-a-consumer)
 on a passing change and a planted failure before retiring the old job.
@@ -102,6 +118,8 @@ secret scanning, dependency scans, releases and the merge train.
 | `.github/workflows/secret-scan.yml` | scan of the caller's full history with Gitleaks on fingerprint-scoped exceptions that expire (`.gitleaksignore`), self-tested on planted keys first ([ADR-0055](docs/adr/0055-a-shared-secret-scan-keeps-dated-exceptions.md)) | `runner` (label, default `ubuntu-26.04`, the newest working image) | `<calling job> / Secret scan` | none |
 | `.github/workflows/osv-scan.yml` | offline scan of pinned Python requirements only. Other lock formats are outside the scan ([ADR-0118](docs/adr/0118-a-shared-osv-scan-reads-lock-files-offline-with-dated-exceptions.md)) | `lockfiles` (required JSON array of paths, with `requirements.txt:` as the only parser prefix), `config` (default `osv-scanner.toml`), `outside_hosts` (boolean, default false, which fails the run), `runner` (Linux amd64 label, default `ubuntu-26.04`) | `<calling job> / OSV scan` | with `outside_hosts`, `osv-vulnerabilities.storage.googleapis.com` |
 | `.github/workflows/sign-off.yml` | checks each pull-request commit for tool credit and matches sign-offs to the author's name and email. Bot and clean merge exemptions apply only to sign-offs ([ADR-0095](docs/adr/0095-pull-requests-check-the-full-sign-off-ident.md), [ADR-0129](docs/adr/0129-the-pull-request-range-judges-credit.md)) | `runner` (label, default `ubuntu-26.04`) | `<calling job> / Sign-off` | none |
+| `.github/workflows/required-checks.yml` | one-shot tail: judges every owed check run and commit status on the head commit once, and sets the `required-checks` status ([when](docs/adoption.md#the-required-checks-status)), after the gate `result` job ([ADR-0108](docs/adr/0108-a-reusable-workflow-judges-the-required-checks.md)) | `runner` (label, default `ubuntu-26.04`); `required` (JSON list, required); `pull-request-only`, `not-owed` (JSON lists, default `[]`); `apps` (JSON object, default `{}`) | `<calling job> / Required checks` | commit status context `required-checks`; write scope `statuses` |
+| `.github/workflows/required-checks-sweep.yml` | scheduled sweep: judges open pull heads and the default branch head, also where no gating tail ran (forks, untailed producers) ([ADR-0108](docs/adr/0108-a-reusable-workflow-judges-the-required-checks.md)) | `runner` (label, default `ubuntu-26.04`); `required` (JSON list, required); `pull-request-only`, `not-owed` (JSON lists, default `[]`); `apps` (JSON object, default `{}`); the same inputs as the tail workflow | `Required checks / Required checks` from [required-checks-caller.yml](.github/workflows/required-checks-caller.yml) | commit status context `required-checks`; write scope `statuses` |
 | `.github/workflows/workflow-check.yml` | lint of the caller's workflows with actionlint and pin check of outside actions and called workflows with zizmor ([ADR-0057](docs/adr/0057-a-shared-workflow-check.md)) | `runner` (label, default `ubuntu-26.04`, the newest working image) | `<calling job> / Workflow check` | `pypi.org`, `files.pythonhosted.org` until 2027-01-20 ([ADR-0005](docs/adr/0005-host-exception-with-an-end.md), [ADR-0057](docs/adr/0057-a-shared-workflow-check.md)); the zizmor and PyYAML wheels are hash-pinned |
 | `.github/workflows/scorecard.yml` | the supply-chain checks of the OpenSSF Scorecard action, reported to code scanning and kept as the artifact `scorecard-result` | `outside_hosts` (boolean, default false: the run fails, [ADR-0026](docs/adr/0026-a-call-that-analyses-nothing-fails.md)); `publish` (boolean, default false). The repository's own caller and the consumer template enable both inputs for public repositories, publishing the result under the caller's name ([ADR-0115](docs/adr/0115-scorecard-callers-publish-by-visibility.md)) | `<calling job> / Public repository`, `<calling job> / Analysis`; with `outside_hosts` false, `Analysis` is the failed refusal and the analysis job reports as `Analysis (not started)` | with `outside_hosts`: `www.bestpractices.dev`, `api.deps.dev`, `api.osv.dev`, `oss-fuzz-build-logs.storage.googleapis.com`; with `publish`: `api.scorecard.dev`, `fulcio.sigstore.dev`, `rekor.sigstore.dev`, `tuf-repo-cdn.sigstore.dev` ([ADR-0013](docs/adr/0013-scorecard-behind-a-switch.md)) |
 | `.github/workflows/draft-release.yml` | creates a draft release for a pushed tag from an artifact holding the release files | `runner` (label, default `ubuntu-26.04`); `artifact` (name of the artifact holding the files, default `release-files`) | `<calling job> / Store the files in a draft release` | none |

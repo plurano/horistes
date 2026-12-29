@@ -41,7 +41,7 @@ The command reads `context.toml`; [write that file first](adoption.md#caller-tem
 
 <div class="vx-steps" markdown>
 
-1. [Render a caller](adoption.md#caller-templates) from `templates/callers/` with a full Horistes commit and your licence header. Start with the licence check: it needs only `contents: read` and no secrets.
+1. [Render a caller](adoption.md#caller-templates) from `templates/callers/` with a full Horistes commit and your licence header. Start with the licence check: it needs no secrets. It reads the repository, its checks and its workflow runs, and writes one commit status, `required-checks`, or `required-checks (push)` for a push.
 2. [Compare verdicts](adoption.md#switching-a-consumer) side by side on a passing change and a planted failure before retiring your old workflow.
 3. [Extend the Renovate preset](renovate.md#extending-the-preset) in `renovate.json` so Renovate opens a pull request for the next pinned commit. It merges minor, patch and digest updates of Horistes by itself once the checks are green; [turn that off](renovate.md#stop-a-merge-by-the-bot) to decide on each one.
 4. [Upgrade a pinned caller](adoption.md#upgrading-a-pinned-caller) by hand by checking the release notes and moving the commit pin in a pull request.

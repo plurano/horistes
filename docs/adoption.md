@@ -20,7 +20,8 @@ make tools
 
 Run this from a Horistes checkout after preparing the context below. Copy
 the resulting file into the consuming repository under `.github/workflows/`.
-On drafts the caller skips the licence job and reports the draft.
+On drafts the caller skips the licence and `required-checks` jobs and reports
+the draft.
 
 `context.toml` holds the values of the template's fields:
 
@@ -36,6 +37,11 @@ Version = "<the version that commit carries, written as a comment>"
 [Licence]
 CopyrightText = "2026 Owner <owner@example.org>"
 Identifier = "EUPL-1.2"
+
+[RequiredChecks]
+Required = '["Licence"]'
+NotOwed = "[]"
+Apps = "{}"
 ```
 
 Check out the commit of the [release](https://github.com/plurano/horistes/releases)
@@ -100,6 +106,50 @@ A caller that runs on pull requests or in a merge queue also holds the job
 the required check, and fails unless the call passed; the forge reports the
 calling job itself only as "<name> / <called job>"
 ([ADR-0030](adr/0030-a-result-job-reports-the-calling-jobs-name.md)).
+
+The `licence`, `secret-scan`, `sign-off` and `workflow-check` callers add a
+`required-checks` tail job after `result`, and `required-checks.yml.tmpl`
+renders the scheduled sweep caller
+([ADR-0108](adr/0108-a-reusable-workflow-judges-the-required-checks.md)).
+[What the status says](#the-required-checks-status) is below.
+All five templates read `[RequiredChecks]`, whose four fields hold JSON text:
+`Required` is a non-empty JSON list of required check-run and commit-status
+names; `PullRequestOnly` is an optional JSON list of names from `Required`
+owed only on `pull_request`, `pull_request_target` and `merge_group` events
+(when omitted, `tools/render.py` defaults it to `'["Sign-off"]'` if `Required`
+includes `"Sign-off"`, else `"[]"`); `NotOwed` is a JSON list of names from
+`Required` that the event does not owe; and `Apps` is a JSON object mapping
+names from `Required` to expected GitHub App slugs (check runs default to
+`github-actions` when a name is not in `Apps`).
+
+### The required-checks status
+
+The tail job reads the checks once, right after `result`, and does not wait.
+The sweep caller reads them again on a schedule, twice an hour, for the default
+branch and the open pull requests on the first page of the forge's list, at most
+100. With many of them it takes several runs. Both use the first rule that fits:
+
+- A check in `Required` ended without success: `failure`. Only a check the event
+  does not owe may be skipped.
+- Every check the event owes succeeded: `success`.
+- An owed check is missing or still runs, and the four-hour limit has not
+  passed: no new status, or `pending` in place of an earlier result.
+- The same after the limit: `failure`.
+
+A later reading can replace any of these, a `failure` by `pending` too, because
+the tail and the sweep can count the limit from different times. Each counts
+from the first workflow run it takes into account, or from the commit date when
+there is none, so a missing check on an old commit can fail at the first
+reading. The exact rules are in
+[ADR-0108](adr/0108-a-reusable-workflow-judges-the-required-checks.md).
+
+Add the sweep caller when a check in `Required` can end after the tail, and
+for pull requests from forks, where the tail is skipped.
+
+Do not require `required-checks` on a branch with a merge queue. The sweep does
+not read the commits of a merge queue, so an entry could wait until the queue
+gives up. Require each check directly there
+([ADR-0108](adr/0108-a-reusable-workflow-judges-the-required-checks.md)).
 
 ## Switching a consumer
 
@@ -293,6 +343,12 @@ If your caller is pinned to a commit from before 0.1.0, check these changes:
   with full paths, if yours is not `.github/workflows/regenerate.yml` or
   `.github/workflows/generated-files.yml`
   ([ADR-0130](adr/0130-the-train-checks-the-artifact-producer.md)).
+- **Required-checks tail on gating callers.** Rendering `licence.yml.tmpl`,
+  `secret-scan.yml.tmpl`, `sign-off.yml.tmpl` and `workflow-check.yml.tmpl`
+  now requires `[RequiredChecks]` in `context.toml`. Each rendered caller adds
+  a `required-checks` job that grants `contents: read`, `checks: read`,
+  `actions: read` and `statuses: write`
+  ([ADR-0108](adr/0108-a-reusable-workflow-judges-the-required-checks.md)).
 
 ## Reading a release back
 

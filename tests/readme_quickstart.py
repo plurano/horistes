@@ -183,6 +183,22 @@ def _toml_key_paths(mapping: dict[str, object]) -> set[str]:
     return keys
 
 
+def _context_agreement_problems(readme_ctx: dict, adoption_ctx: dict, guidance: str) -> list[str]:
+    """Check rendered caller fields and shared settings between README and docs/adoption.md."""
+    for source, ctx in (("README", readme_ctx), ("docs/adoption.md", adoption_ctx)):
+        shared = ctx.get("Shared")
+        if not isinstance(shared, dict) or shared.get("Repository") != PROJECT_REPO:
+            return [f"{source} must set Shared.Repository to `{PROJECT_REPO}`"]
+    problems = _licence_caller_problems(readme_ctx)
+    version = readme_ctx["Shared"].get("Version")
+    if f'Keep \0Version = "{version}"\0 for this checkout' not in guidance:
+        problems.append(f"README context.toml and 'Keep `{VERSION_SETTING}`' must agree")
+    for field in ("RunnerTag", "RequiredChecks"):
+        if readme_ctx.get(field) != adoption_ctx.get(field):
+            problems.append(f"README {field} differs from docs/adoption.md Caller templates")
+    return problems
+
+
 def _context_problems(
     heredoc_lines: list[str], adoption_blocks: list[Fence], guidance: str
 ) -> list[str]:
@@ -199,17 +215,7 @@ def _context_problems(
         return [f"context.toml example is not valid TOML: {err}"]
     if _toml_key_paths(readme_ctx) != _toml_key_paths(adoption_ctx):
         return ["README context.toml fields differ from docs/adoption.md Caller templates"]
-    for source, ctx in (("README", readme_ctx), ("docs/adoption.md", adoption_ctx)):
-        shared = ctx.get("Shared")
-        if not isinstance(shared, dict) or shared.get("Repository") != PROJECT_REPO:
-            return [f"{source} must set Shared.Repository to `{PROJECT_REPO}`"]
-    problems = _licence_caller_problems(readme_ctx)
-    version = readme_ctx["Shared"].get("Version")
-    if f'Keep \0Version = "{version}"\0 for this checkout' not in guidance:
-        problems.append(f"README context.toml and 'Keep `{VERSION_SETTING}`' must agree")
-    if readme_ctx.get("RunnerTag") != adoption_ctx.get("RunnerTag"):
-        problems.append("README RunnerTag differs from docs/adoption.md Caller templates")
-    return problems
+    return _context_agreement_problems(readme_ctx, adoption_ctx, guidance)
 
 
 def _licence_caller_problems(readme_ctx: dict) -> list[str]:

@@ -12,6 +12,7 @@ rules:
       - ci.yml # expires 2027-04-23 category D: actionlint refuses the `$/` form
       - licence-check.yml # expires 2027-04-23 category D: actionlint refuses the `$/` form
       - osv-scan-check.yml # expires 2027-04-23 category D: actionlint refuses the `$/` form
+      - required-checks-caller.yml # expires 2027-04-23 category D: actionlint refuses the `$/` form
       - scorecard-check.yml # expires 2027-04-23 category D: actionlint refuses the `$/` form
       - secret-scan.yml # expires 2027-04-23 category D: actionlint refuses the `$/` form
       - sign-off-check.yml # expires 2027-04-23 category D: actionlint refuses the `$/` form

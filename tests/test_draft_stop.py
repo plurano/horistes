@@ -40,6 +40,7 @@ COPIES = [
     (".github/workflows/osv-scan.yml", "scan"),
     (".github/workflows/pins.yml", "pins"),
     (".github/workflows/renovate-defaults.yml", "renovate-defaults"),
+    (".github/workflows/required-checks.yml", "required-checks"),
     (".github/workflows/secret-scan.yml", "scan"),
     (".github/workflows/sign-off.yml", "sign-off"),
     (".github/workflows/workflow-check.yml", "check"),
