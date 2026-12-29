@@ -205,8 +205,15 @@ def test_workflow_steps_guarded_after_draft_stop() -> None:
     assert steps[0]["if"] == "github.event.pull_request.draft == true"
     for step in steps[1:]:
         guard = "github.event.pull_request.draft != true"
-        if step["name"] == "Check action pins and comments":
-            guard = "${{ !cancelled() && " + guard + " && steps.pin_tools.outcome == 'success' }}"
+        needs = {
+            "Install the pinned actionlint": "pin_tools",
+            "Run actionlint on caller workflows": "lint_install",
+        }
+        if step["name"] in needs:
+            required = needs[step["name"]]
+            guard = (
+                "${{ !cancelled() && " + guard + f" && steps.{required}.outcome == 'success' }}}}"
+            )
         assert step.get("if") == guard
 
 
@@ -333,7 +340,10 @@ def test_workflow_pins_check_invocation() -> None:
     step = check_step[0]
     tools = next(s for s in steps if s.get("name") == "Install the pinned zizmor and PyYAML")
     install = next(s for s in steps if s.get("name") == "Install the pinned actionlint")
-    assert steps.index(tools) < steps.index(install) < steps.index(step)
+    lint = next(s for s in steps if s.get("name") == "Run actionlint on caller workflows")
+    assert steps.index(tools) < steps.index(step) < steps.index(install) < steps.index(lint)
+    assert install["id"] == "lint_install"
+    assert all("continue-on-error" not in check for check in (install, lint))
     assert tools["id"] == "pin_tools"
     assert "continue-on-error" not in step
     assert step["env"]["GH_TOKEN"] == "${{ github.token }}"
