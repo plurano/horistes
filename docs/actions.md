@@ -130,6 +130,15 @@ for each direct shared module. Use the untagged name. If both root and core are
 direct, extend only the root preset (`test_wrong_or_missing_preset`,
 `test_root_includes_core`, `test_no_direct_shared_module`).
 
+Renovate has one configuration for the whole repository. The action therefore
+derives the presets from every tracked `go.mod`, while it judges pins only in
+the selected one. It skips links and the folders Go ignores: `testdata`,
+`vendor` and names that start with `_` or `.`. A hub preset in `ignorePresets`
+is a finding because it switches the preset off
+(`test_modules_with_different_shared_modules`,
+`test_module_beside_one_with_a_preset`, `test_folders_go_ignores`,
+`test_tracked_link_and_deleted_module`, `test_ignored_preset`).
+
 The action checks only names in the hub lists that the `go.mod` of a shared
 release in use requires. It does not look up the newest version. When two shared
 releases carry a package, the higher version decides (`test_scope`,
@@ -145,8 +154,9 @@ marked `// indirect` is judged in the same way. A `replace` of a carried package
 (`test_another_module_needs_the_version`, `test_pins_that_only_need_each_other`,
 `test_own_local_module`, `test_indirect_pin`, `test_package_replacement`).
 
-Without a direct shared module, the action checks no pin and only refuses a
-leftover hub preset (`test_no_direct_shared_module`).
+Without a direct shared module in the selected `go.mod`, the action checks no
+pin, only the presets (`test_no_direct_shared_module`,
+`test_module_beside_one_with_a_preset`).
 
 An unchanged pin is reported and passes. An empty `base` or a new module
 makes every pin count as new. An OSV advisory on the shared version allows

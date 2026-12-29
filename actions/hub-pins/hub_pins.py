@@ -39,6 +39,7 @@ MAX_PAGES = 10
 OSV_TIMEOUT = 15
 MAX_PAGE_BYTES = 1024 * 1024
 MAX_ENTRIES = 16_384
+MAX_MODULES = 200
 # "none" matches no module, so an exemption for private modules does not apply.
 CHECKED = {"GOSUMDB": "sum.golang.org", "GONOSUMDB": "none"}
 HISTORY = "use a full base commit id and check out with enough history (fetch-depth: 0)"
@@ -174,12 +175,38 @@ def base_module(root: Path, rel: str, base: str) -> Module:
         return read_module(path)
 
 
-def config(root: Path) -> tuple[str, dict]:
-    """Use lock-cutoff's tracked configuration selection and strict reader."""
+def tracked(root: Path) -> list[str]:
+    """List the tracked files of the checkout up to a fixed limit."""
     listing = run(root, "git", "ls-files", "-z")
     names = listing.split("\0", lock_cutoff.MAX_TRACKED_FILES + 1)
     if len(names) > lock_cutoff.MAX_TRACKED_FILES + 1:
         raise CheckError("too many tracked files")
+    return names
+
+
+def repository_direct(root: Path, names: list[str], head: Module) -> set[str]:
+    """Collect the direct requirements of every module that shares the Renovate configuration.
+
+    Go ignores the folders skipped here. A link is skipped because its target, when tracked,
+    is read on its own.
+    """
+    files = []
+    for name in names:
+        *folders, last = name.split("/")
+        ignored = any(f in ("testdata", "vendor") or f.startswith(("_", ".")) for f in folders)
+        path = root / name
+        if last == "go.mod" and not ignored and path.resolve() == path and path.is_file():
+            files.append(path)
+    if len(files) > MAX_MODULES:
+        raise CheckError(f"more than {MAX_MODULES} tracked go.mod files")
+    direct = set(head.direct)
+    for path in files:
+        direct.update(read_module(path).direct)
+    return direct
+
+
+def config(root: Path, names: list[str]) -> tuple[str, dict]:
+    """Use lock-cutoff's tracked configuration selection and strict reader."""
     candidates = lock_cutoff.ALLOWED_LOWER | lock_cutoff.REFUSED_LOWER
     if not any(n.lower() in candidates for n in names):
         return "renovate.json", {}
@@ -189,9 +216,9 @@ def config(root: Path) -> tuple[str, dict]:
     return name, lock_cutoff.parse_json_object(name, lock_cutoff.read_utf8(root, name))
 
 
-def required_presets(pins: tuple, head: Module) -> set[str]:
+def required_presets(pins: tuple, modules: set[str]) -> set[str]:
     """Remove presets covered transitively by another direct shared module."""
-    direct = {pin.name for pin in pins if pin.module in head.direct}
+    direct = {pin.name for pin in pins if pin.module in modules}
     covered: set[str] = set()
     for _ in range(len(pins)):
         before = len(covered)
@@ -203,7 +230,17 @@ def required_presets(pins: tuple, head: Module) -> set[str]:
     return direct - covered
 
 
-def preset_problems(root: Path, pins: tuple, required: set[str]) -> list[str]:
+def strings(name: str, table: dict, key: str) -> list[str]:
+    """Read a bounded list of preset names from one part of the configuration."""
+    values = table.get(key, [])
+    if not isinstance(values, list) or len(values) > lock_cutoff.MAX_EXTENDS:
+        raise CheckError(f"{name}: invalid {key}")
+    if not all(isinstance(value, str) for value in values):
+        raise CheckError(f"{name}: invalid {key} entry")
+    return values
+
+
+def preset_problems(name: str, doc: dict, pins: tuple, required: set[str]) -> list[str]:
     """Check exact top-level entries and catch variants, duplicates and nested uses.
 
     A configuration this reader does not support raises. It is no finding.
@@ -212,14 +249,11 @@ def preset_problems(root: Path, pins: tuple, required: set[str]) -> list[str]:
     hint = ", ".join(sorted(wanted)) or "remove the hub preset"
     seen: set[str] = set()
     problems = []
-    name, doc = config(root)
     for table in lock_cutoff.tables(doc):
-        values = table.get("extends", [])
-        if not isinstance(values, list) or len(values) > lock_cutoff.MAX_EXTENDS:
-            raise CheckError(f"{name}: invalid extends")
-        for value in values:
-            if not isinstance(value, str):
-                raise CheckError(f"{name}: invalid extends entry")
+        for value in strings(name, table, "ignorePresets"):
+            if is_hub(value, pins):
+                problems.append(f"{name}: remove {value!r} from ignorePresets")
+        for value in strings(name, table, "extends"):
             if table is doc and value in wanted and value not in seen:
                 seen.add(value)
             elif is_hub(value, pins):
@@ -480,9 +514,10 @@ def refuse(package: str, pin: str, carried_by: tuple[str, str]) -> None:
     """Name the shared version and both ways out."""
     version, release = carried_by
     module = release.partition("@")[0]
+    start = "Remove the replace line, then run" if pin.startswith("replace ") else "Run"
     report(
         f"{pin}: {release} carries {package}@{version}. "
-        f"Run go get {package}@{version} or raise {package} in {module} first.",
+        f"{start} go get {package}@{version} or raise {package} in {module} first.",
         error=True,
     )
 
@@ -574,13 +609,14 @@ def check(root: Path, rel: str, base: str) -> int:
         if name in shared:
             raise CheckError(f"cannot compare the shared release with a replace of {name}")
     old = base_module(root, path.relative_to(root).as_posix(), base)
-    required = required_presets(pins, head)
-    problems = preset_problems(root, pins, required)
+    names = tracked(root)
+    required = required_presets(pins, repository_direct(root, names, head))
+    problems = preset_problems(*config(root, names), pins, required)
     for problem in problems:
         report(problem, error=True)
-    if not required:
+    if not shared & head.direct.keys():
         if not problems:
-            report("No direct shared module or hub preset. There is nothing to check.")
+            report(f"{rel}: no direct shared module. There is nothing to check.")
         return int(bool(problems))
     edges = graph(path.parent)
     drop_own_pins(root, path, base, head, edges)

@@ -404,7 +404,8 @@ def test_package_replacement(repo, version):
     repo.head["Replace"] = [replacement(PKG, version)]
     repo.graph = GRAPH.replace(PIN, CARRIED)
     code, text = repo.run()
-    assert code == 1 and (version or "../local") in text and "replace" in text
+    assert code == 1 and (version or "../local") in text
+    assert "Remove the replace line, then run go get" in text
 
 
 def test_replacement_vs_base(repo):
@@ -842,6 +843,98 @@ def test_unrelated_presets(repo):
     repo.extends("github>github/recommended", "github>org/teamhub/default", PRESET + "-core")
     repo.head["Require"].pop()
     assert repo.run()[0] == 0
+
+
+@pytest.mark.parametrize("part", [{"packageRules": [{}]}, {"golang": {}}])
+def test_nested_wanted_preset(repo, part):
+    """The wanted entry below the top level neither counts nor passes as harmless."""
+    (key, value), *_ = part.items()
+    table = {"extends": [PRESET + "-core"]}
+    config = {key: [table] if isinstance(value, list) else table}
+    (repo.root / "renovate.json").write_text(json.dumps(config))
+    repo.head["Require"].pop()
+    code, text = repo.run()
+    assert code == 1 and "unexpected preset" in text and "to extends" in text
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_ignored_preset(repo, nested):
+    """An ignored preset has no effect, so its extends entry proves nothing."""
+    ignored = {"ignorePresets": [PRESET + "-core"]}
+    config = {"extends": [PRESET + "-core"], **({"golang": ignored} if nested else ignored)}
+    (repo.root / "renovate.json").write_text(json.dumps(config))
+    repo.head["Require"].pop()
+    code, text = repo.run()
+    assert code == 1 and "from ignorePresets" in text
+    for value, reason in ('"x"', "invalid ignorePresets"), ("[1]", "invalid ignorePresets entry"):
+        (repo.root / "renovate.json").write_text(f'{{"ignorePresets": {value}}}')
+        code, text = repo.run()
+        assert code == 3 and reason in text
+
+
+def track(repo, path, *modules):
+    """Add a go.mod that requires these shared modules to the tracked files."""
+    file = repo.root / path
+    file.parent.mkdir(parents=True, exist_ok=True)
+    file.write_text(json.dumps({"Require": [requirement(name, "v0.9.0") for name in modules]}))
+    git(repo.root, "add", path)
+
+
+def test_module_beside_one_with_a_preset(repo):
+    """The preset of the root module is right although this module needs none."""
+    track(repo, "go.mod", CORE)
+    repo.head["Require"] = []
+    code, text = repo.run(path="cmd/go.mod")
+    assert code == 0 and "nothing to check" in text and not repo.queries
+    repo.extends()
+    code, text = repo.run(path="cmd/go.mod")
+    assert code == 1 and f'add "{PRESET}-core"' in text
+
+
+def test_modules_with_different_shared_modules(repo):
+    """One preset satisfies the check of the root module and of a nested one."""
+    track(repo, "go.mod", CORE)
+    track(repo, "cmd/go.mod", SHARED)
+    repo.extends(PRESET)
+    repo.head["Require"].pop()
+    assert repo.run()[0] == 0
+    repo.head["Require"] = [requirement(SHARED, "v0.9.0")]
+    repo.graph = f"app {SHARED}@v0.9.0\n{SHARED}@v0.9.0 {CORE}@v0.9.0\n"
+    assert repo.run(path="cmd/go.mod")[0] == 0
+    repo.extends(PRESET + "-core")
+    assert repo.run(path="cmd/go.mod")[0] == 1
+
+
+@pytest.mark.parametrize("folder", ["testdata", "vendor", "_old", ".cache", "a/testdata/b"])
+def test_folders_go_ignores(repo, folder):
+    """A go.mod in a folder Go ignores asks for no preset."""
+    track(repo, f"{folder}/go.mod", SHARED)
+    repo.head["Require"].pop()
+    assert repo.run()[0] == 0
+
+
+def test_tracked_link_and_deleted_module(repo):
+    """Neither a link out of the checkout nor a deleted file is read as a module."""
+    track(repo, "gone/go.mod", SHARED)
+    (repo.root / "gone/go.mod").unlink()
+    outside = repo.root.parent / "go.mod"
+    outside.write_text(json.dumps({"Require": [requirement(SHARED, "v0.9.0")]}))
+    (repo.root / "link").mkdir()
+    (repo.root / "link/go.mod").symlink_to(outside)
+    git(repo.root, "add", "link/go.mod")
+    repo.head["Require"].pop()
+    assert repo.run()[0] == 0
+
+
+def test_too_many_modules(repo, monkeypatch):
+    """The number of modules read has a limit, and the limit itself still passes."""
+    track(repo, "cmd/go.mod", CORE)
+    repo.head["Require"].pop()
+    monkeypatch.setattr(hub_pins, "MAX_MODULES", 2)
+    assert repo.run()[0] == 0
+    monkeypatch.setattr(hub_pins, "MAX_MODULES", 1)
+    code, text = repo.run()
+    assert code == 3 and "more than 1 tracked go.mod" in text
 
 
 def test_nested_hub_preset(repo):

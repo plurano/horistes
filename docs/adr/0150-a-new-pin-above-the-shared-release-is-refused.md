@@ -29,6 +29,12 @@ the history (`test_composite_step`, `test_bad_base`).
   preset of this repository fails; other presets do not matter
   (`test_wrong_or_missing_preset`, `test_extra_preset`, `test_root_includes_core`,
   `test_no_direct_shared_module`).
+- Derive the presets from every tracked `go.mod`, because Renovate has one
+  configuration for the whole repository. Judged by one module alone, a preset
+  that another module needs would be refused
+  (`test_module_beside_one_with_a_preset`,
+  `test_modules_with_different_shared_modules`). Refuse a hub preset in
+  `ignorePresets`, which would switch it off (`test_ignored_preset`).
 - Read the carried versions from the published `go.mod` of each shared
   release in use, away from the consumer's `exclude` and `replace` lines. Go
   checks the file at `sum.golang.org`; if it cannot, the check stops. This
