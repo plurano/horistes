@@ -111,6 +111,9 @@ The `licence`, `secret-scan`, `sign-off` and `workflow-check` callers add a
 `required-checks` tail job after `result`, and `required-checks.yml.tmpl`
 renders the scheduled sweep caller
 ([ADR-0108](adr/0108-a-reusable-workflow-judges-the-required-checks.md)).
+The tail reads the checks once and does not wait; use the sweep caller as well
+when `Required` names a check that can finish later, or for pull requests from
+forks.
 All five templates read `[RequiredChecks]`, whose four fields hold JSON text:
 `Required` is a non-empty JSON list of required check-run and commit-status
 names; `PullRequestOnly` is an optional JSON list of names from `Required`

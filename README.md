@@ -89,11 +89,17 @@ If you create `.github/actionlint.yaml`, add your SPDX licence header or
 cover the file with a `REUSE.toml` annotation.
 
 On a ready pull request you see three checks: `Licence / REUSE lint`, `Licence`
-and `Required checks / Required checks`. The last one sets the commit status
-`required-checks` once the checks in `Required` have passed or failed; it is
-skipped for a pull request from a fork. On a draft, the `licence` and
-`required-checks` jobs are skipped and `Licence` fails with
-`Gate not run on a draft`.
+and `Required checks / Required checks`. The last one reads the checks in
+`Required` once, right after `Licence`, and sets the commit status
+`required-checks` when all have passed or one has failed. It does not wait: if
+one is missing or still runs, the status stays unset or goes back to pending.
+When `Required` names more than `Licence`, or pull requests come from forks,
+where this job is skipped, also render
+`templates/callers/required-checks.yml.tmpl`. That caller looks again twice an
+hour and sets the status then.
+
+On a draft, the `licence` and `required-checks` jobs are skipped and `Licence`
+fails with `Gate not run on a draft`.
 
 Run the new check alongside the existing one. [Compare their verdicts](docs/adoption.md#switching-a-consumer)
 on a passing change and a planted failure before retiring the old job.
