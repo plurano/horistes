@@ -157,6 +157,10 @@ marked `// indirect` is judged in the same way. A `replace` of a carried package
 If two lines require one module, the higher version counts, as in Go
 (`test_two_lines_for_a_package`, `test_two_lines_for_a_shared_module`).
 
+Do not run the action in the repository that publishes a shared module. That
+repository [keeps updating those packages](renovate.md#the-preset-for-a-repository-on-a-shared-go-module)
+and must not extend the preset.
+
 Without a direct shared module in the selected `go.mod`, the action checks no
 pin, only the presets (`test_no_direct_shared_module`,
 `test_module_beside_one_with_a_preset`).

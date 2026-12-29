@@ -408,7 +408,9 @@ def drop_own_pins(root: Path, path: Path, base: str, head: Module, edges: Graph)
         if file.is_relative_to(root):
             old = base_module(root, file.relative_to(root).as_posix(), base)
         for source, targets in edges.edges.items():
-            if source[0] != name or version not in ("", source[1]):
+            # A line for one version has precedence over the line for every version.
+            applies = source[1] if source in head.replacements else ""
+            if source[0] != name or version != applies:
                 continue
             targets.intersection_update(old.requires.items())
 

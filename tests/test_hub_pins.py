@@ -885,6 +885,29 @@ def test_a_local_module_of_another_version_is_not_in_use(repo):
     assert repo.run()[0] == 0
 
 
+@pytest.mark.parametrize("own", ["./old", "example.org/fork"])
+@pytest.mark.parametrize("order", [1, -1])
+def test_a_line_for_one_version_overrides_the_general_one(repo, own, order):
+    """Only the module Go uses for this version decides which requests are new."""
+    (repo.root / "old").mkdir()
+    (repo.root / "old/go.mod").write_text(json.dumps({"Require": [requirement(PKG, PIN)]}))
+    (repo.root / "go.mod").write_text(json.dumps({"Require": repo.head["Require"][:-1]}))
+    git(repo.root, "add", "old/go.mod", "go.mod")
+    git(repo.root, "commit", "-m", "module that already needs the version")
+    (repo.root / "new").mkdir()
+    (repo.root / "new/go.mod").write_text("{}")
+    sib = "example.org/sib"
+    repo.head["Require"].append(requirement(sib, "v1.0.0"))
+    new = {"Path": own, **({} if own.startswith(".") else {"Version": "v1.0.0"})}
+    lines = [
+        {"Old": {"Path": sib, "Version": "v1.0.0"}, "New": new},
+        {"Old": {"Path": sib}, "New": {"Path": "./new"}},
+    ]
+    repo.head["Replace"] = lines[::order]
+    repo.graph += f"{sib}@v1.0.0 {PKG}@{PIN}\n"
+    assert repo.run("--base", git(repo.root, "rev-parse", "HEAD"))[0] == 0 and not repo.queries
+
+
 def test_missing_config(repo):
     """With no tracked configuration, report the exact line only if a module needs it."""
     git(repo.root, "mv", "renovate.json", "other.json")
