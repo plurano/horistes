@@ -126,14 +126,31 @@ jobs:
           done
           gitleaks git --no-banner --verbose --redact --exit-code 1 --ignore-gitleaks-allow --timeout 300 .
 
-      # The interface is compared with the commit the change starts from.
+      # The test merge's first parent is the main commit the pull request
+      # merges with. The event's base can lag behind it.
       - name: Verification gate
+        shell: bash
         env:
-          BASE_REF: >-
-            ${{ github.event.pull_request.base.sha
-            || github.event.merge_group.base_sha
-            || github.event.before }}
-        run: make verify-all BASE_REF="$BASE_REF"
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          if [[ "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            if ! parent_shas=$(git log -1 --format=%P HEAD); then
+              echo "::error::Cannot read the parents of HEAD"
+              exit 1
+            fi
+            read -r -a parents <<< "$parent_shas"
+            if (( ${#parents[@]} != 2 )); then
+              echo "::error::Expected exactly 2 parents of HEAD, found ${#parents[@]}"
+              exit 1
+            fi
+            if [[ "${parents[1]}" != "$HEAD_SHA" ]]; then
+              echo "::error::Expected parent 2 of HEAD to be $HEAD_SHA, found ${parents[1]}"
+              exit 1
+            fi
+            BASE_REF=${parents[0]}
+          fi
+          make verify-all BASE_REF="$BASE_REF"
 
   # Stated Python floor (ADR-0048): consumer-facing tools promise Python 3.12,
   # so their tests run on that floor in addition to the runner's Python.
