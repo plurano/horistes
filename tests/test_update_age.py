@@ -27,7 +27,12 @@ OWN = next(row for row in TABLE["changes"] if row["change"] == "a reusable workf
 
 def test_git_blob_name():
     # git hash-object --stdin </dev/null in a Git repository using SHA-1.
-    assert taken_over_age.git_sha(b"blob", b"") == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+    assert update_age.git_object_id("blob", b"") == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
+
+
+def test_reject_unknown_object_type():
+    with pytest.raises(ValueError, match="unsupported Git object type"):
+        update_age.git_object_id("other", b"")
 
 
 def test_reject_unknown_yaml_tag():
@@ -360,3 +365,16 @@ def test_another_form_of_archive_is_refused(stream):
 def test_another_form_of_stream_is_refused(packed):
     with pytest.raises(update_age.OtherChangeError):
         taken_over_age.unpacked(packed)
+
+
+def test_go_imports_ignore_parentheses_and_paths_in_comments():
+    source = """import (
+    "app/first" // "app/ignored"
+    /*
+    ) "app/skipped"
+    */
+    alias "app/last"
+)
+import "app/single"
+"""
+    assert taken_over_age.imported(source, "app") == ["first", "last", "single"]

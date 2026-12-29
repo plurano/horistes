@@ -76,12 +76,15 @@ from train_rules import (
 )
 from update_age import (
     CONFIG,
+    SHARED,
     STATUS_PAGE,
     commit_gap,
     config_gap,
     content_gap,
     is_renovate,
     own_rules,
+    pinned_gap,
+    preset_change_gap,
     pushed,
     status_gap,
 )
@@ -2725,10 +2728,20 @@ def validate_artifact(env, pull, data, allowlist):
     return manifest, file_bytes
 
 
+# Only release-age reads carry this key. No workflow environment entry can set it.
+AGE_DEADLINE = object()
+
+
+def age_options(env):
+    """Keep the original sweep deadline on each direct forge read."""
+    deadline = env.get(AGE_DEADLINE)
+    return {} if deadline is None else {"deadline": deadline}
+
+
 def contents_at(env, path, revision):
     """Read one repository file at a caller-selected immutable commit."""
     url = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/contents/{path}?ref={revision}"
-    return call(url, env["TRAIN_TOKEN"], "GET")
+    return call(url, env["TRAIN_TOKEN"], "GET", **age_options(env))
 
 
 def filter_changed_files(env, pull, file_bytes):
@@ -3681,7 +3694,7 @@ def completed_attempt(commit):
 def compare_at(env, base, head):
     """Read the repository comparison at the two caller-selected commits."""
     url = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/compare/{base}...{head}"
-    return call(url, env["TRAIN_TOKEN"], "GET")
+    return call(url, env["TRAIN_TOKEN"], "GET", **age_options(env))
 
 
 def own_diff(env, base, head):
@@ -3922,20 +3935,22 @@ def newest_push(env, branch):
     """The newest push of one branch as a list of at most one REST row; needs Contents read."""
     repo = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
     ref = urllib.parse.quote(branch, safe="/")
-    return call(f"{repo}/activity?ref=refs/heads/{ref}&per_page=1", env["TRAIN_TOKEN"], "GET")
+    url = f"{repo}/activity?ref=refs/heads/{ref}&per_page=1"
+    return call(url, env["TRAIN_TOKEN"], "GET", **age_options(env))
 
 
 def opening_commits(env, number):
     """The first two commits of a pull request as REST rows: one row means it holds one commit."""
     repo = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
-    return call(f"{repo}/pulls/{number}/commits?per_page=2", env["TRAIN_TOKEN"], "GET")
+    url = f"{repo}/pulls/{number}/commits?per_page=2"
+    return call(url, env["TRAIN_TOKEN"], "GET", **age_options(env))
 
 
 def head_statuses(env, sha):
     """The newest commit statuses of one head; a public repository needs no right for this read."""
     repo = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
     url = f"{repo}/commits/{sha}/statuses?per_page={STATUS_PAGE}"
-    return call(url, env["TRAIN_TOKEN"], "GET")
+    return call(url, env["TRAIN_TOKEN"], "GET", **age_options(env))
 
 
 def base_ref(pull):
@@ -3956,7 +3971,21 @@ def has_commit(env, owner, name, commit, revision):
     repo = f"{env['GITHUB_API_URL']}/repos/{owner}/{name}"
     # The first page carries every changed file, a later one the relation alone.
     url = f"{repo}/compare/{commit}...{revision}?per_page=1&page=2"
-    return call(url, env["TRAIN_TOKEN"], "GET")["status"] in ("ahead", "identical")
+    result = call(url, env["TRAIN_TOKEN"], "GET", **age_options(env))
+    return result["status"] in ("ahead", "identical")
+
+
+def latest_file_change(env, query):
+    """Return the newest commit touching the requested path and optional branch."""
+    repo = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
+    url = f"{repo}/commits?{query}&per_page=1"
+    return call(url, env["TRAIN_TOKEN"], "GET", **age_options(env))[0]
+
+
+def pinned_change(env, revision):
+    """Read the commit that supplied the pinned preset."""
+    url = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/commits/{revision}"
+    return call(url, env["TRAIN_TOKEN"], "GET", **age_options(env))
 
 
 def changed_gap(env, pull):
@@ -3965,12 +3994,25 @@ def changed_gap(env, pull):
     Renovate builds a head on the tip of the base branch. So the newest commit that touches the
     file is part of the head, unless the file changed later. Read after the file itself.
     """
-    repo = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
-    url = f"{repo}/commits?sha={base_ref(pull)}&path={CONFIG}&per_page=1"
-    newest = call(url, env["TRAIN_TOKEN"], "GET")[0]["sha"]
+    newest = latest_file_change(env, f"sha={base_ref(pull)}&path={CONFIG}")["sha"]
     if has_commit(env, *env["GITHUB_REPOSITORY"].split("/"), newest, pull["headRefOid"]):
         return ""
     return f"{CONFIG} changed after Renovate made this head, so nothing it wrote counts"
+
+
+def preset_gap(env, pushed_at):
+    """Require the settled default-branch preset to match the one whose rules we used."""
+    repo = SHARED.removeprefix("github>")
+    source = {**env, "GITHUB_REPOSITORY": repo}
+    change = latest_file_change(source, f"path={PRESET.name}")
+    if gap := preset_change_gap(change, pushed_at):
+        return gap
+    revision = change["sha"]
+    if not re.fullmatch(r"[a-f0-9]{40}", revision):
+        return "the shared preset has no exact revision"
+    if file_text(source, PRESET.name, revision) != preset_text():
+        return "the shared preset differs from the one used by the train"
+    return ""
 
 
 def status_proof(env, conf, pull):
@@ -3982,11 +4024,27 @@ def status_proof(env, conf, pull):
     if gap := status_gap(head_statuses(env, pull["headRefOid"])):
         return gap
     given = renovate_settings(file_text(env, CONFIG, base_ref(pull)))
-    preset, days = renovate_settings(preset_text()), conf["min_age"].days
+    days = conf["min_age"].days
     if gap := changed_gap(env, pull):
         return gap
     files = compare_at(env, pull["baseRefOid"], pull["headRefOid"])["files"]
-    return config_gap(given, preset, preset_rules(), days, files)
+    repo = SHARED.removeprefix("github>")
+    source = {**env, "GITHUB_REPOSITORY": repo}
+    gap = pinned_gap(
+        given,
+        days,
+        files,
+        conf["pushed_at"],
+        lambda ref: pinned_change(source, ref),
+        lambda ref: has_commit(env, *repo.split("/"), ref, "HEAD"),
+        lambda ref: file_text(source, PRESET.name, ref),
+    )
+    if gap is not None:
+        return gap
+    preset = renovate_settings(preset_text())
+    return config_gap(given, preset, preset_rules(), days, files) or preset_gap(
+        env, conf["pushed_at"]
+    )
 
 
 def content_proof(env, _, pull):
@@ -4036,8 +4094,14 @@ def release_age_left(env, conf, pull):
         return ""
     if budget_spent(conf.get("sweep_started")):
         return f"; {AGE_NOT_READ}: sweep budget exhausted"
+    started = conf.get("sweep_started")
+    if started is not None:
+        env = {**env, AGE_DEADLINE: started + SWEEP_SECONDS}
     try:
-        ours = pushed(newest_push(env, pull["headRefName"]), pull["headRefOid"])
+        pushes = newest_push(env, pull["headRefName"])
+        ours = pushed(pushes, pull["headRefOid"])
+        if ours:
+            conf = {**conf, "pushed_at": pushes[0].get("timestamp")}
     except Exception as err:
         return f"; {AGE_NOT_READ}: {unread_cause(err)}"
     gaps = proof_gaps(env, conf, pull) if ours else [NOT_PUSHED]

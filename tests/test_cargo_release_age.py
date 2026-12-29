@@ -11,6 +11,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "tools"))
 import cargo_release_age as age
+import update_age
 
 BASE = "a" * 40
 MERGE_BASE = "b" * 40
@@ -184,13 +185,13 @@ def test_registry_read_has_a_fixed_host_deadline_and_size_bound(monkeypatch):
 def test_git_blob_reader_matches_the_known_empty_blob_and_fails_closed(monkeypatch):
     assert age.git_blob_id(b"") == "e69de29bb2d1d6434b8b29ae775ad8c2e48c5391"
     with monkeypatch.context() as patch:
-        patch.setattr(age.shutil, "which", lambda _: None)
+        patch.setattr(update_age.shutil, "which", lambda _: None)
         with pytest.raises(ValueError, match="unavailable"):
             age.git_blob_id(b"")
 
     def timed_out(*_args, **_kwargs):
-        raise age.subprocess.TimeoutExpired("git", 5)
+        raise update_age.subprocess.TimeoutExpired("git", 5)
 
-    monkeypatch.setattr(age.subprocess, "run", timed_out)
+    monkeypatch.setattr(update_age.subprocess, "run", timed_out)
     with pytest.raises(ValueError, match="could not verify"):
         age.git_blob_id(b"")

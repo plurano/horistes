@@ -36,6 +36,7 @@ from update_age import (
     OtherChangeError,
     check_moves,
     forge_signed,
+    git_object_id,
     is_renovate,
     no_number,
     own_moves,
@@ -101,6 +102,8 @@ TAR_SIZE = re.compile(rb"[0-7]{11}\x00")
 BUILD_PACKAGE = "cmd/standardsctl"
 MODULE_FILES = frozenset({"go.mod", "go.sum", "LICENSE"})
 GO_MODULE = re.compile(r"^module[ \t]+(\S+)", re.MULTILINE)
+# Keep quoted strings intact. A closing parenthesis in a comment cannot end the import block.
+GO_TOKEN = re.compile(r'//[^\n]*|/\*.*?\*/|"(?:\\.|[^"\\])*"|`[^`]*`', re.DOTALL)
 GO_IMPORTS = re.compile(
     r'^import[ \t]*\((.*?)^[ \t]*\)|^import[ \t]+(?:[\w.]+[ \t]+)?("[^"\n]*")',
     re.MULTILINE | re.DOTALL,
@@ -122,11 +125,6 @@ class Forge(NamedTuple):
     signed: object  # (payload, signature) -> whether the fleet's key made the signature
 
 
-def git_sha(kind, body):
-    """Reproduce the Git object ID. The separate signature check authenticates the commit."""
-    return hashlib.sha1(b"%s %d\0" % (kind, len(body)) + body, usedforsecurity=False).hexdigest()
-
-
 def fleet_signed(row, signed):
     """Whether the fleet's key signed this very commit. The commit is rebuilt from what was
     signed and the signature, so a signature of another commit does not count.
@@ -138,7 +136,11 @@ def fleet_signed(row, signed):
     headers, gap, message = payload.partition("\n\n")
     block = signature.removesuffix("\n").replace("\n", "\n ")
     body = f"{headers}\ngpgsig {block}{gap}{message}".encode()
-    return git_sha(b"commit", body) == row["sha"] and signed(payload, signature) is True
+    try:
+        commit = git_object_id("commit", body)
+    except ValueError:
+        return False
+    return commit == row["sha"] and signed(payload, signature) is True
 
 
 def branch_gap(head, pull, pushes):
@@ -162,12 +164,14 @@ def commits_gap(head, pull, commits, pushes, signed):
     """Why some commit of the pull request is neither Renovate's nor the fleet's, or ""."""
     if not isinstance(commits, list):
         raise ValueError("the commits of the pull request are no list")
-    if len(commits) != pull["commits"] or head not in {row["sha"] for row in commits}:
+    ids = [row.get("sha") for row in commits]
+    valid = all(isinstance(sha, str) and re.fullmatch(r"[a-f0-9]{40}", sha) for sha in ids)
+    if not valid or len(ids) != pull["commits"] or len(set(ids)) != len(ids) or head not in ids:
         return "the forge does not list every commit of the pull request"
     ours = {
         push.get("after")
         for push in pushes
-        if isinstance(push, dict) and is_renovate(push.get("actor"))
+        if isinstance(push, dict) and push.get("after") and is_renovate(push.get("actor"))
     }
     for row in commits:
         if not (forge_signed(row) and row["sha"] in ours or fleet_signed(row, signed)):
@@ -290,6 +294,7 @@ def embedded(folder, source, tree):
 
 def imported(source, module):
     """The folders of the module's packages that one Go file imports."""
+    source = GO_TOKEN.sub(lambda hit: " " if hit[0].startswith("/") else hit[0], source)
     names = [
         name
         for block, single in GO_IMPORTS.findall(source)
@@ -342,14 +347,14 @@ def check_archive(forge, head, commit, dockerfile, total, count):
         if part not in names:
             raise OtherChangeError(f".devcontainer/{part} is missing at the head, {STAY}")
         framed.append(forge.blob(names[part]))
-        if git_sha(b"blob", framed[-1]) != names[part]:
+        if git_object_id("blob", framed[-1]) != names[part]:
             raise OtherChangeError(f"{part} was not read as the head holds it, {STAY}")
     packed = base64.b64decode(b"".join(framed), validate=True)
     if hashlib.sha256(packed).hexdigest() != total:
         raise OtherChangeError(f"the source archive does not have the sum {DOCKERFILE} checks")
     tree, held = forge.tree(commit), {}
     for name, content in members(unpacked(packed)):
-        if name in held or tree.get(name) != git_sha(b"blob", content):
+        if name in held or tree.get(name) != git_object_id("blob", content):
             where = f"no file of {ENGINE} at {commit[:12]}"
             raise OtherChangeError(f"the source archive holds {name}, which is {where}")
         held[name] = content
@@ -439,7 +444,11 @@ def without_exceptions(source):
 
     Unique.add_constructor("tag:yaml.org,2002:map", mapping)
     try:
-        body = yaml.load(source, Loader=Unique)
+        reader = Unique(source)
+        try:
+            body = reader.get_single_data()
+        finally:
+            reader.dispose()
     except yaml.YAMLError as err:
         raise ValueError(f"not plain YAML ({type(err).__name__})") from err
     if not isinstance(body, dict):
@@ -505,7 +514,7 @@ def check_onboarding(file, forge, head):
     with reading(CONFIG):
         text = forge.text(CONFIG, head)
         raw = text.encode()
-        if len(raw) > MAX_BYTES or file.get("sha") != git_sha(b"blob", raw):
+        if len(raw) > MAX_BYTES or file.get("sha") != git_object_id("blob", raw):
             raise OtherChangeError(f"{CONFIG} does not match the added blob, {STAY}")
         body = json.loads(text, object_pairs_hook=unique, parse_constant=no_number)
         if body != {

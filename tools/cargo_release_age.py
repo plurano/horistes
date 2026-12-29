@@ -5,11 +5,11 @@
 import base64
 import json
 import re
-import shutil
-import subprocess
 import tomllib
 import urllib.request
 from datetime import UTC, datetime
+
+from update_age import git_object_id
 
 SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
 OID = re.compile(r"[0-9a-f]{40}")
@@ -21,22 +21,8 @@ MAX_LOCK_BYTES = 1024 * 1024
 
 
 def git_blob_id(data):
-    """Use Git's native object format for comparison with forge blob IDs."""
-    git = shutil.which("git")
-    if not git:
-        raise ValueError("Git is unavailable for blob verification")
-    try:
-        result = subprocess.run(
-            ["git", "hash-object", "--stdin", "--no-filters"],
-            executable=git,
-            input=data,
-            capture_output=True,
-            timeout=5,
-            check=True,
-        )
-    except subprocess.SubprocessError as err:
-        raise ValueError("Git could not verify the blob ID") from err
-    return result.stdout.decode("ascii").strip()
+    """Compare Cargo lockfile bytes with the immutable forge blob."""
+    return git_object_id("blob", data)
 
 
 def read_lock(contents, revision, expected_blob=None):

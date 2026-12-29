@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
-"""Which dependency updates have no release age left to wait for (decision record 0141 of
+"""Which dependency updates have no release age left to wait for (decision record 0151 of
 plurano/horistes, order engine-renovate-double-age-wait-20261224).
 
 The merge train and the landing helper ask here before they hold an update of Renovate for the
@@ -28,6 +28,9 @@ a title, a message or a configuration. Each answers "" or the cause that keeps t
 
 import json
 import re
+import shutil
+import subprocess
+from datetime import datetime, timedelta
 
 CONTEXT = "renovate/stability-days"
 BOT = "renovate"
@@ -152,6 +155,30 @@ class OtherChangeError(Exception):
     """A change that is not the move of an own project; the text says which."""
 
 
+def git_object_id(kind, data):
+    """Use Git's native object format for comparison with forge IDs."""
+    if kind not in ("blob", "commit"):
+        raise ValueError("unsupported Git object type")
+    git = shutil.which("git")
+    if not git:
+        raise ValueError("Git is unavailable for object verification")
+    try:
+        result = subprocess.run(
+            ["git", "hash-object", "-t", kind, "--stdin", "--no-filters"],
+            executable=git,
+            input=data,
+            capture_output=True,
+            timeout=5,
+            check=True,
+        )
+    except (OSError, subprocess.SubprocessError) as err:
+        raise ValueError("Git could not verify the object ID") from err
+    oid = result.stdout.decode("ascii").strip()
+    if not re.fullmatch(r"[a-f0-9]{40}", oid):
+        raise ValueError("Git returned an invalid object ID")
+    return oid
+
+
 def is_names(value):
     """Whether a value is one string or a list of strings."""
     listing = isinstance(value, list) and all(isinstance(name, str) for name in value)
@@ -195,6 +222,24 @@ def pushed(rows, head):
         raise ValueError("the pushes of the branch are no list")
     newest = rows[0] if rows and isinstance(rows[0], dict) else {}
     return bool(head) and newest.get("after") == head and is_renovate(newest.get("actor"))
+
+
+def preset_change_gap(change, pushed_at):
+    """Whether the latest forge change to the shared preset had settled before the push."""
+    landed = datetime.fromisoformat(change["commit"]["committer"]["date"])
+    pushed_at = datetime.fromisoformat(pushed_at)
+    trusted = (change["committer"] or {}).get("login") == FORGE_COMMITTER
+    if (
+        not trusted
+        or not landed.tzinfo
+        or not pushed_at.tzinfo
+        or pushed_at < landed + timedelta(hours=1)
+    ):
+        return (
+            "the shared preset changed after Renovate made this head, or less than an hour "
+            "before, so nothing it wrote counts"
+        )
+    return ""
 
 
 def status_gap(statuses):
@@ -331,11 +376,11 @@ def package_waits(name, rules, sources=None):
     return waits
 
 
-def own_name(name, rules):
+def own_name(name, rules, source):
     """Whether a rule's package name is one own project, or all that lies under one."""
     plain = name.removesuffix("/**")
     pattern = plain.startswith("/") or GLOB.search(plain)
-    return not pattern and not package_waits(plain, rules)
+    return not pattern and not package_waits(plain, rules, {source})
 
 
 def own_rule(given, rules, lock_files_alone):
@@ -346,9 +391,12 @@ def own_rule(given, rules, lock_files_alone):
         return False
     if listed(given.get("matchUpdateTypes")) == [LOCK_FILES]:
         return lock_files_alone
+    sources = listed(given.get("matchDatasources"))
     if pins:
-        return pins == [ENGINE_PIN]
-    return bool(names) and all(own_name(entry, rules) for entry in names)
+        return pins == [ENGINE_PIN] and sources in (None, ["git-refs"])
+    return bool(names and sources) and all(
+        own_name(entry, rules, source) for entry in names for source in sources
+    )
 
 
 def frees_outside(name, given, rules, lock_files_alone):
@@ -417,6 +465,28 @@ def ageless_gap(preset, files, rules):
         if image := next(filter(None, (outside_digest(line[1:], rules) for line in lines)), ""):
             return f"{file['filename']} holds a digest of the image {image}, which has no age"
     return ""
+
+
+def pinned_gap(given, days, files, pushed_at, change, contains, read):
+    """Check an immutable shared preset. None leaves the floating path in charge."""
+    names = listed(given.get("extends", []))
+    pins = [name for name in names if name.startswith(SHARED + "#")]
+    if not pins:
+        return None
+    revision = pins[0].removeprefix(SHARED + "#")
+    if len(pins) != 1 or SHARED in names or not re.fullmatch(r"[a-f0-9]{40}", revision):
+        return "the shared preset needs one full commit ID"
+    commit = change(revision)
+    if commit["sha"] != revision or not contains(revision):
+        return "the shared preset commit is not verified on the default branch"
+    if gap := preset_change_gap(commit, pushed_at):
+        return gap
+    text = read(revision)
+    preset = settings(text)
+    if not preset.get("minimumReleaseAge"):
+        return "the pinned preset sets no minimum release age"
+    resolved = [SHARED if name == pins[0] else name for name in names]
+    return config_gap({**given, "extends": resolved}, preset, own_rules(text), days, files)
 
 
 def config_gap(given, preset, rules, days, files):

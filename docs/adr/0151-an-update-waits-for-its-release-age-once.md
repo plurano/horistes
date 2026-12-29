@@ -80,8 +80,10 @@ Nor does it where `renovate.json` leaves a package without a wait. A part
 without one passes at once, so in a group it gets the success of the others:
 
 - it sets `minimumReleaseAge` to `null`, in any block such as `major` or `npm`.
-  Three rules may: one whose `matchPackageNames` are own projects by the shared
-  preset, one for the engine pin alone, and one for lock file maintenance alone
+  Three rules may do so. The first names only projects the shared preset
+  exempts for **every** listed datasource. Without an explicit datasource,
+  a GitHub name can also name an outside image on Docker Hub. The second
+  covers the engine pin alone. The third covers only lock file maintenance
   while nothing in the file sets `groupName`, `branchName` or `branchTopic`.
   Beside that they hold only settings that cannot bring in another package.
   `vulnerabilityAlerts` may too, since the train asks no age of a security
@@ -99,7 +101,9 @@ A success covers the packages an update names. It says nothing of these:
   direct upgrade alone. The train did not judge them before either; the second
   wait only gave them three more days.
 - **Digests of container images.** The shared preset gives a new digest no age,
-  since a re-pushed tag restarts it. It passes with its group.
+  since a re-pushed tag restarts it. An outside image digest therefore
+  invalidates the status for the whole group. An own image digest can pass
+  with a qualifying status.
 
 ### A head the fleet repaired
 
@@ -195,7 +199,12 @@ Three limits stay:
   the newest change. A success from the time between could land. That takes the
   right to merge into the base branch, and a repository that only squashes has
   no such history.
-- The train does not look for a change of the shared preset.
+- Renovate does not publish the effective preset revision in a status. The
+  train checks the newest change of `default.json` on the preset repository's
+  default branch. The forge must have committed it at least one hour before
+  the push. Its contents at that exact commit must match the checkout used
+  by the train. Missing evidence keeps the wait. This assumes a Renovate run
+  does not keep an older preset for more than an hour.
 - It does not see settings that Renovate's host or an organisation adds to every
   repository.
 
@@ -216,8 +225,9 @@ the same form:
 Which owners are own ones, and which of their repositories are forks that keep
 the wait, stands in the rules of `default.json` alone. The train reads that file
 at its own commit. The two keys of the engine pin are those its adoption gives
-Renovate. The commit of a `uses:` line is not looked up: Renovate resolved it in
-the repository the line names.
+Renovate. For every moved workflow pin, including a `uses:` line, the train
+requires the commit in the default branch history of the named repository.
+Even an own project keeps the wait if that check fails.
 
 Everything else waits: a package of npm, a container, a renamed, new, removed or
 binary file, a file without a diff, a list of 300 files and any other line. A
@@ -232,8 +242,9 @@ raises keeps that one update waiting, and the sweep goes on to the next.
 The train asks only for an update Renovate opened that the opening time holds.
 It reads the newest push and the statuses, behind a success `renovate.json`, its
 newest commit and one comparison, and where that proves nothing the first two
-commits and the change. Behind own lines it reads the engine's history once for
-each new commit and each changed `go.mod` once. The forge's REST description
+commits and the change. It also checks the latest preset change and its contents by commit. For own
+projects it checks each new pin in the corresponding repository's history and
+reads each changed `go.mod` once. The forge's REST description
 asks for Contents, Pull requests and Commit statuses read, and for none of them
 on a public repository. The token now carries Commit statuses read wherever the
 installation has accepted it, also without `required_status`. Where it has not,
@@ -275,8 +286,9 @@ second one beside it.
 
 ## Consequences
 
-- An own project with a pending or missing status lands. An own container image
-  or npm package waits from the opening.
+- An own project can land without a successful status when the content
+  proof covers the change. Own container images and npm packages require a
+  qualifying status or wait from the opening.
 - An update the train has updated but not armed is held again, an own project's
   too, until Renovate rebases the branch or its opening is old enough.
 - On 2026-12-25 eighteen of the fleet's 78 settings files take the proof from a
@@ -290,8 +302,8 @@ second one beside it.
 - Where Renovate runs with a person's account instead of the app, its pushes
   cannot be told from that person's. Every update there keeps the old wait.
 - A group of many Go modules costs one read for each `go.mod`; one of
-  golusoris/goenvoy with 43 took 47 reads. The train looks at the sweep's time
-  budget once, before the first of them.
+  golusoris/goenvoy with 43 took 47 reads. Each read and retry shares the same
+  absolute sweep deadline. Once it expires the train keeps the wait.
 - The landing helper uses the same Renovate policy as the train. Its separate
   signed-branch module runs only in the landing helper. Both test suites
   read the same table of expected results
