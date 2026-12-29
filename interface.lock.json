@@ -28,6 +28,10 @@
         "path"
       ]
     },
+    "actions/lock-cutoff/action.yml": {
+      "inputs": {},
+      "outputs": []
+    },
     "actions/regenerate/action.yml": {
       "inputs": {
         "config": {

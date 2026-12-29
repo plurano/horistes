@@ -1,7 +1,8 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": [
-    "github>plurano/horistes"
+    "github>plurano/horistes",
+    "github>plurano/horistes:lock-cutoff"
   ],
   "enabledManagers": [
     "github-actions",
@@ -116,16 +117,6 @@
         ".github/workflows/ci.yml"
       ],
       "enabled": false
-    },
-    {
-      "description": "The lock refresh has no release date to wait for; its own uv command leaves out releases younger than three days.",
-      "matchManagers": [
-        "pip-compile"
-      ],
-      "matchUpdateTypes": [
-        "lockFileMaintenance"
-      ],
-      "minimumReleaseAge": null
     }
   ]
 }
