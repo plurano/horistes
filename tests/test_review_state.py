@@ -12,7 +12,9 @@ from conftest import (
     REVIEW_COUNT_ZERO,
     REVIEW_GENERATED,
     REVIEW_STATUS,
+    REVIEW_SUMMARIZE,
     completed_head_summary,
+    review_body,
     review_range_block,
 )
 from review_state import (
@@ -804,7 +806,7 @@ def adr92_reader_cases():
 
 def adr92_time_cases():
     cases = []
-    allowance = (
+    allowance = review_body(
         "Reviewing files that changed from the base of the PR and between "
         + "0" * 40
         + " and "
@@ -903,13 +905,7 @@ def test_adr92_unfinished_allowance_review_keeps_notice(state):
         "author": {"login": "coderabbitai"},
         "state": state,
         "submittedAt": ADR92_NOTICE,
-        "body": (
-            "Reviewing files that changed from the base of the PR and between "
-            + "a" * 40
-            + " and "
-            + ADR92_HEAD
-            + ".\n0 remain after this review"
-        ),
+        "body": completed_head_summary() + "\n0 remain after this review",
     }
     assert adr92_reader().review_incomplete(adr92_pull(reviews=[review]))
 
@@ -1406,7 +1402,10 @@ def test_completed_head_summary_ranges(variant):
     elif variant == "duplicate":
         body += "\n" + review_range_block(ADR92_HEAD)
     else:
-        body = "\n".join("> " + line for line in body.split("\n")[:MAX_LINES])
+        block = review_range_block(ADR92_HEAD)
+        quoted = "\n".join("> " + line for line in block.split("\n")[:MAX_LINES])
+        body = body.replace(block, quoted)
+        assert adr92_reader()._summary_shape(body).unmatched == ("range block layout",)
     assert review_incomplete(completed_head_pull(summary=body))
 
 
@@ -1669,7 +1668,8 @@ def test_notice_on_line_2001_holds():
 @pytest.mark.parametrize("line", [MAX_LINES, MAX_LINES + 1, 5000])
 def test_notice_line_detection_boundary(line):
     """Detect notices through line 5000; only the first 2000 lines are readable."""
-    body = "Prose.\n" * (line - 1) + "Review limit reached."
+    body = review_body("Prose.\n" * (line - 4) + "Review limit reached.")
+    assert len(body.splitlines()) == line
     assert len(body) < MAX_SUMMARY_CHARS
     reason = review_incomplete(adr92_pull(adr92_comment(body)))
     if line <= MAX_LINES:
@@ -1816,7 +1816,7 @@ def adr93_paused_cases():
     }
     pr["comments"]["nodes"].append(summary)
     cases.append(_case("later-table", pr, True))
-    summary["body"] += "\n" + review_range_block(pr["headRefOid"])
+    summary["body"] = completed_head_summary(pr["headRefOid"], summary["body"])
     cases.append(_case("head-range", pr, False))
     pr["comments"]["nodes"] = [notice]
     cases.extend(adr93_second_summary_cases(pr, notice))
@@ -2589,7 +2589,7 @@ def test_read_body_mixed_notices(case, expected):
     """A read body mixing allowance with another notice holds while either part holds."""
     reader = adr92_reader()
     old = "2026-11-16T16:00:00Z"
-    mixed = "0 remain after this review\nRate limit reached."
+    mixed = review_body("0 remain after this review\nRate limit reached.")
     pr = completed_head_pull()
     pr["comments"]["nodes"] = [adr92_comment(mixed, old)]
     if case in {"check-run", "short-suite-oid", "fresh-check-run"}:
@@ -2611,14 +2611,14 @@ def test_read_body_mixed_notices(case, expected):
             )
         ]
     elif case == "pause-names-head":
-        pause_mixed = (
+        pause_mixed = review_body(
             f"## Reviews paused\nLast reviewed commit: {ADR92_HEAD}\n0 remain after this review"
         )
         pr["comments"]["nodes"] = [adr92_comment(pause_mixed, old)]
     verdict = reader.review_incomplete(pr)
     if case == "fresh-check-run":
         pure = completed_head_pull(completed_head_run())
-        pure["comments"]["nodes"] = [adr92_comment("Rate limit reached.", ADR92_NOTICE)]
+        pure["comments"]["nodes"] = [adr92_comment(review_body("Rate limit reached."))]
         pure_verdict = reader.review_incomplete(pure)
         assert verdict == pure_verdict == expected
     assert verdict == expected
@@ -2630,7 +2630,8 @@ SHAPE_BLOCK = review_range_block(SHAPE_HEAD)
 
 def _shape_body(statement=None, tail=""):
     summary = completed_head_summary(SHAPE_HEAD, statement)
-    return summary + "\n\n" + tail if tail else summary
+    separator = "\n" if statement is None else "\n\n"
+    return summary + separator + tail if tail else summary
 
 
 def _planted_shape_cases():
@@ -2670,7 +2671,7 @@ def _planted_shape_cases():
             id="p5-marker-line-fence-4690487425",
         ),
         pytest.param(
-            REVIEW_GENERATED + "\u2028\u2028" + REVIEW_COUNT_ZERO + "\n\n" + SHAPE_BLOCK,
+            _shape_body(REVIEW_GENERATED + "\u2028\u2028" + REVIEW_COUNT_ZERO),
             False,
             misplaced,
             id="p6-u2028-count-line",
@@ -2681,7 +2682,7 @@ def _planted_shape_cases():
 def _shape_controls():
     one = "**Actionable comments posted: 1**"
     other = _shape_body(REVIEW_COUNT_ZERO).replace("<picture>x</picture> Commits", "Review details")
-    synthetic = SHAPE_BLOCK.split("\n")[6] + "\nActionable comments posted: 0"
+    synthetic = review_body(SHAPE_BLOCK.split("\n")[6] + "\nActionable comments posted: 0")
     return [
         pytest.param(_shape_body(REVIEW_COUNT_ZERO), True, (), id="ok-count-zero"),
         pytest.param(_shape_body(tail=REVIEW_STATUS), True, (), id="ok-status-none"),
@@ -2784,6 +2785,146 @@ def test_completed_head_summary_shapes(body, expected, names):
         for name in names
     )
     assert shape.range_end == ("" if whole_shape_failed else SHAPE_HEAD)
+
+
+REVIEW_REPLY = "<!-- This is an auto-generated reply by CodeRabbit -->"
+REVIEW_STATUS_KIND = "<!-- This is an auto-generated comment by CodeRabbit for review status -->"
+ALLOWANCE = "0 remain after this review"
+
+
+@pytest.mark.parametrize("when", ["2026-11-15T19:45:04Z", ADR92_NOTICE, "2026-11-16T17:00:00Z"])
+@pytest.mark.parametrize("reply", [False, True], ids=["summary", "chat-echo"])
+def test_summary_age_and_reply(when, reply):
+    """Only the summary proves the full head, on either side of the notice."""
+    reader = adr92_reader()
+    body = completed_head_summary(statement=REVIEW_STATUS)
+    if reply:
+        body = body.replace(REVIEW_SUMMARIZE, REVIEW_REPLY)
+        assert reader._summary_shape(body) == reader.SummaryShape(False, "", ("summary start",))
+    pr = adr92_pull(adr92_comment(review_body(ALLOWANCE)), adr92_comment(body, when))
+    assert bool(reader.review_incomplete(pr)) is reply
+
+
+@pytest.mark.parametrize(
+    "start",
+    [
+        "",
+        "\n" + REVIEW_GENERATED + "\n\n" + REVIEW_SUMMARIZE,
+        " " + REVIEW_GENERATED + "\n\n" + REVIEW_SUMMARIZE,
+        REVIEW_GENERATED.upper() + "\n\n" + REVIEW_SUMMARIZE,
+        REVIEW_GENERATED + "\n \n" + REVIEW_SUMMARIZE,
+        REVIEW_GENERATED + "\n\n" + REVIEW_SUMMARIZE.upper(),
+        REVIEW_GENERATED + "\n\n" + REVIEW_SUMMARIZE + " ",
+        REVIEW_GENERATED + "\n\n" + REVIEW_COUNT_ZERO + " ",
+        REVIEW_GENERATED + "\n\n**Actionable comments posted: 0000000000**",
+    ],
+)
+def test_summary_start(start):
+    """An unrecognized start rejects all evidence in the notice body."""
+    reader = adr92_reader()
+    body = "\n".join([start, REVIEW_STATUS, review_range_block(ADR92_HEAD), ALLOWANCE])
+    assert reader._summary_shape(body) == reader.SummaryShape(False, "", ("summary start",))
+    assert reader.review_incomplete(adr92_pull(adr92_comment(body))).endswith(
+        "; summary shape unmatched: summary start"
+    )
+
+
+@pytest.mark.parametrize("ending", ["\n", "\r", "\r\n"])
+@pytest.mark.parametrize("statement", [REVIEW_STATUS, "**Actionable comments posted: 000000000**"])
+def test_summary_start_line_endings(ending, statement):
+    """Both measured starts accept all three line endings and the largest count width."""
+    body = completed_head_summary(statement=statement).replace("\n", ending)
+    assert adr92_reader()._zero_action_summary(body, ADR92_HEAD)
+
+
+@pytest.mark.parametrize(
+    "marker",
+    [
+        "<!-- This is an auto-generated comment: skip review by coderabbit.ai -->",
+        (
+            "<!-- This is an auto-generated comment: review failed by coderabbit.ai -->"
+            "\n## Review failed"
+        ),
+        "<!-- This is an auto-generated comment: review in progress by coderabbit.ai -->",
+        "<!-- This is an auto-generated comment: unknown by coderabbit.ai -->",
+        REVIEW_REPLY,
+        REVIEW_SUMMARIZE.upper(),
+        REVIEW_SUMMARIZE.removesuffix(" -->"),
+        REVIEW_STATUS_KIND.upper(),
+        REVIEW_STATUS_KIND.removesuffix(" -->"),
+        "inline <!-- THIS IS AN AUTO-GENERATED",
+    ],
+)
+@pytest.mark.parametrize("statement", [REVIEW_STATUS, REVIEW_COUNT_ZERO])
+def test_summary_kind(marker, statement):
+    """One foreign marker anywhere invalidates both kinds of body."""
+    reader = adr92_reader()
+    body = completed_head_summary(statement=statement) + "\n" + marker
+    assert reader._summary_shape(body) == reader.SummaryShape(False, "", ("summary kind",))
+    assert reader.review_incomplete(completed_head_pull(summary=body))
+    pr = adr92_pull(adr92_comment(body + "\n" + ALLOWANCE))
+    assert reader.review_incomplete(pr).endswith("; summary shape unmatched: summary kind")
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "summarize",
+        "rate limited",
+        "review paused",
+        "fix attribution related PRs",
+        "release notes",
+        "all tool run failures",
+    ],
+)
+def test_summary_allowed_kinds(kind):
+    """Allowed markers and end markers leave the finished review intact."""
+    body = completed_head_summary(statement=REVIEW_STATUS)
+    body += f"\n<!-- This is an auto-generated comment: {kind} by coderabbit.ai -->"
+    body += "\n<!-- end of auto-generated comment: skip review by coderabbit.ai -->"
+    assert adr92_reader().review_incomplete(completed_head_pull(summary=body)) == ""
+
+
+@pytest.mark.parametrize(
+    ("opening", "closing"),
+    [("<!--", "-->"), ("<pre>", "</pre>"), ('<PRE class="log">', "</PRE>")],
+)
+@pytest.mark.parametrize("block", ["status", "range"])
+def test_summary_hidden_block(opening, closing, block):
+    """Only the enclosed block loses its evidence and gets its layout diagnostic."""
+    reader = adr92_reader()
+    body = completed_head_summary(statement=REVIEW_STATUS)
+    target = REVIEW_STATUS if block == "status" else review_range_block(ADR92_HEAD)
+    hidden = body.replace(target, f"{opening}\n{target}\n{closing}")
+    expected_head = ADR92_HEAD if block == "status" else ""
+    assert reader._summary_shape(hidden) == reader.SummaryShape(
+        block == "range", expected_head, (f"{block} block layout",)
+    )
+    assert reader.review_incomplete(completed_head_pull(summary=hidden))
+    visible = body.replace(target, f"{opening}example{closing}\n{target}")
+    assert reader._summary_shape(visible) == reader.SummaryShape(True, ADR92_HEAD, ())
+
+
+@pytest.mark.parametrize(
+    ("opening", "closing"),
+    [("<!--", "-->"), ("<pre>", "</pre>"), ("<pre><pre></pre>", ""), ("<pre", "")],
+)
+def test_summary_hidden_pair(opening, closing):
+    """A wrapper around both copied blocks cannot prove a finished review."""
+    content = "\n".join([opening, review_range_block(ADR92_HEAD), REVIEW_STATUS, closing])
+    body = review_body(content)
+    reader = adr92_reader()
+    assert reader._summary_shape(body) == reader.SummaryShape(
+        False, "", ("status block layout", "range block layout")
+    )
+    assert reader.review_incomplete(completed_head_pull(summary=body))
+
+
+def test_summary_formal_review_kind():
+    """A counted formal review carries the review status marker and stays evidence."""
+    body = completed_head_summary(statement=REVIEW_COUNT_ZERO) + "\n" + REVIEW_STATUS_KIND
+    reader = adr92_reader()
+    assert reader._summary_shape(body) == reader.SummaryShape(True, ADR92_HEAD, ())
 
 
 @pytest.mark.parametrize("size", [65536, 65537])

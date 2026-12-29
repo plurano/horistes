@@ -77,19 +77,30 @@ run on the head, read through the headChecks reader of ADR-0114.
 A body that mixes an allowance notice with another notice holds while either
 part holds under its own rule, checked by `test_read_body_mixed_notices`.
 A later formal review clears an allowance using its submission time, as
-`test_formal_evidence_submission_time` checks. A mixed pause and allowance
-body also requires zero-action evidence. The
-summary reader parses no Markdown. It reads the count only on line 3 as
-`**Actionable comments posted: N**`, after the generated marker and an empty
-line. It reads the no-action sentence only inside its five-line status block
-and the reviewed range only inside the Commits details block. Each phrase
-used as evidence must occur exactly once. Lines end only at LF, CR or CRLF
+`test_formal_evidence_submission_time` checks. A summary clears an allowance
+only with zero actions and a range ending at the full head ID. Its age does
+not matter because the bot reviewed that head. A range alone clears no
+allowance, including one paired with a pause.
+
+The first line must be `<!-- coderabbit-ai-generated:v1 -->` and the second
+must be empty. Line 3 must be `**Actionable comments posted: N**` or
+`<!-- This is an auto-generated comment: summarize by coderabbit.ai -->`.
+The reader finds every `<!-- This is an auto-generated` prefix regardless of
+case. It accepts only exact comment markers for `summarize`, `rate limited`,
+`review paused`, `fix attribution related PRs`, `release notes` and
+`all tool run failures` (a linter failed inside a finished review), and the
+`review status` marker that every formal review carries. End markers do not
+count. The reader accepts the no-action sentence only in its five-line
+status block and the range only in the Commits details block. Fences, open
+HTML comments and unclosed `<pre>` tags hide these blocks. Each phrase used
+as evidence must occur exactly once. Lines end only at LF, CR or CRLF
 (GitHub Flavored Markdown 0.29 section 2.1). Any other layout for a phrase
-proves nothing for that evidence family. As `test_notice_after_line_separator`
-and `test_paused_head_separator_proves_nothing` check, limit notices are found
-at every line start Python's `str.splitlines()` reports, a superset of GFM line
-ends, so a notice never hides behind a separator and a body containing a
-non-GFM line separator proves no paused head.
+proves nothing for that evidence family. As
+`test_notice_after_line_separator` and
+`test_paused_head_separator_proves_nothing` check, limit notices are found
+at every line start Python's `str.splitlines()` reports, a superset of GFM
+line ends, so a notice never hides behind a separator and a body containing
+a non-GFM line separator proves no paused head.
 
 The ADR-0090 hold line ends with `; summary shape unmatched: <names>` when
 the body carrying the limit notice contains an unmatched phrase or marker.

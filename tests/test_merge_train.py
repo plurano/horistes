@@ -49,7 +49,7 @@ from urllib.parse import parse_qs, unquote, urldefrag, urljoin, urlsplit
 
 import pytest
 import yaml
-from conftest import REVIEW_STATUS, ROOT, completed_head_summary, measured, review_range_block
+from conftest import REVIEW_STATUS, ROOT, completed_head_summary, measured
 
 sys.path.insert(0, str(ROOT / "tools"))
 import ciwf
@@ -20717,7 +20717,7 @@ def test_completed_review_clears_incomplete_hold(tmp_path, monkeypatch):
     for login in ("coderabbitai", "sourcery-ai"):
         summary = _completed_review_summary("2026-11-16T17:00:00Z")
         summary["author"]["login"] = login
-        summary["body"] += "\n" + review_range_block(p["headRefOid"])
+        summary["body"] = completed_head_summary(p["headRefOid"], summary["body"])
         detail["comments"]["nodes"].append(summary)
     detail["comments"]["totalCount"] = len(detail["comments"]["nodes"])
     assert merge_train.review_body_hold(p, detail) is None

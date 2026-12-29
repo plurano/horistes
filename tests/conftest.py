@@ -77,6 +77,7 @@ def uses_lines(path: Path, job_id: str) -> dict[int, str]:
 
 
 REVIEW_GENERATED = "<!-- coderabbit-ai-generated:v1 -->"
+REVIEW_SUMMARIZE = "<!-- This is an auto-generated comment: summarize by coderabbit.ai -->"
 REVIEW_COUNT_ZERO = "**Actionable comments posted: 0**"
 REVIEW_STATUS = "\n".join(
     [
@@ -110,13 +111,19 @@ def review_range_block(head):
     )
 
 
+def review_body(statement):
+    """Put a review count or the summary marker on line three."""
+    header = REVIEW_GENERATED + "\n\n"
+    first = statement.partition("\n")[0]
+    if re.fullmatch(r"\*\*Actionable comments posted: [0-9]{1,9}\*\*", first):
+        return header + statement
+    return header + REVIEW_SUMMARIZE + "\n" + statement
+
+
 def completed_head_summary(head="b" * 40, statement=REVIEW_COUNT_ZERO):
-    """Build the generated header and Commits block as they appear in CodeRabbit reviews."""
-    lines = [REVIEW_GENERATED, ""]
-    if statement is not None:
-        lines.extend([statement, ""])
-    lines.append(review_range_block(head))
-    return "\n".join(lines)
+    """Build a CodeRabbit body with a Commits block."""
+    content = statement + "\n\n" if statement is not None else ""
+    return review_body(content + review_range_block(head))
 
 
 # The consumer path each template's header names.

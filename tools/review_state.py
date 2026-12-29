@@ -31,6 +31,19 @@ FENCE_OPENERS = ("```", "```mermaid")
 FENCE_CLOSER = "```"
 # Layouts from tests/fixtures/review-state: cr1976, cr234, and the pr216, pr257, pr264 reviews.
 CR_GENERATED = "<!-- coderabbit-ai-generated:v1 -->"
+SUMMARY_START = "<!-- This is an auto-generated comment: summarize by coderabbit.ai -->"
+PAUSED_START = "<!-- This is an auto-generated comment: review paused by coderabbit.ai -->"
+GENERATED_KIND_RE = re.compile(r"<!-- This is an auto-generated", re.IGNORECASE)
+SUMMARY_KINDS = (
+    SUMMARY_START,
+    PAUSED_START,
+    "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->",
+    "<!-- This is an auto-generated comment: fix attribution related PRs by coderabbit.ai -->",
+    "<!-- This is an auto-generated comment: release notes by coderabbit.ai -->",
+    "<!-- This is an auto-generated comment: all tool run failures by coderabbit.ai -->",
+    "<!-- This is an auto-generated comment by CodeRabbit for review status -->",
+)
+PRE_TAG_RE = re.compile(r"<pre(?=[\s/>]|$)|</pre\s*>", re.IGNORECASE)
 COUNT_WORDS = "actionable comments posted"
 COUNT_LINE_RE = re.compile(r"\*\*Actionable comments posted: ([0-9]{1,9})\*\*")
 STATUS_START = "<!-- recent_review_status_start -->"
@@ -79,7 +92,6 @@ LIMIT_NOTICE_RE = re.compile(
     rf"|(?P<quota>{re.escape(COPILOT_QUOTA)}))"
     r"(?:\*\*)?(?:[.!:](?:[ \t]|\r?$)|[ \t]*\r?$)"
 )
-PAUSED_START = "<!-- This is an auto-generated comment: review paused by coderabbit.ai -->"
 PAUSED_END = "<!-- end of auto-generated comment: review paused by coderabbit.ai -->"
 PAUSED_HEADING_RE = re.compile(
     r"^[ \t]*(?P<quote>>[ \t]*)?#{1,6}[ \t]+(?:\*\*)?reviews[ \t]+paused(?:\*\*)?[.!:]?[ \t]*$",
@@ -340,18 +352,40 @@ def _fence_mask(lines: list[str]) -> tuple[tuple[bool, ...], str]:
     return tuple(mask), ""
 
 
-def _summary_count(lines: list[str], lower: str, mask: tuple[bool, ...]) -> tuple[int | None, str]:
+def _summary_start(lines: list[str]) -> bool:
+    """Accept only the first three lines of a summary or a counted review."""
+    return (
+        len(lines) >= 3
+        and lines[:2] == [CR_GENERATED, ""]
+        and (lines[2] == SUMMARY_START or COUNT_LINE_RE.fullmatch(lines[2]) is not None)
+    )
+
+
+def _summary_kinds(body: str) -> bool:
+    """Find every generated marker regardless of case and require its exact spelling."""
+    markers = list(GENERATED_KIND_RE.finditer(body))
+    return all(body.startswith(SUMMARY_KINDS, m.start()) for m in markers[:MAX_SUMMARY_CHARS])
+
+
+def _hidden_before(lines: list[str], start: int) -> bool:
+    """Check the text before the block so its own markers cannot close an outer comment."""
+    prefix = "\n".join(lines[:start])
+    if prefix.rfind("<!--") > prefix.rfind("-->"):
+        return True
+    depth = 0
+    for tag in PRE_TAG_RE.findall(prefix)[:MAX_SUMMARY_CHARS]:
+        depth = max(0, depth - 1) if tag.startswith("</") else depth + 1
+    return depth > 0
+
+
+def _summary_count(lines: list[str], lower: str) -> tuple[int | None, str]:
+    """Read the unique count from the verified review start."""
     occurrences = lower.count(COUNT_WORDS)
     if occurrences == 0:
         return None, ""
     if occurrences != 1:
         return None, "count line count"
-    if (
-        len(lines) >= 3
-        and lines[:2] == [CR_GENERATED, ""]
-        and not mask[2]
-        and (match := COUNT_LINE_RE.fullmatch(lines[2]))
-    ):
+    if match := COUNT_LINE_RE.fullmatch(lines[2]):
         return int(match[1]), ""
     return None, "count line position"
 
@@ -366,7 +400,12 @@ def _summary_status(
         return False, "status block markers"
     block = [STATUS_START, "", NO_ACTION_SENTENCE, "", STATUS_END]
     for i, line in enumerate(lines[:MAX_LINES]):
-        if line == STATUS_START and lines[i : i + 5] == block and not any(mask[i : i + 5]):
+        if (
+            line == STATUS_START
+            and lines[i : i + 5] == block
+            and not any(mask[i : i + 5])
+            and not _hidden_before(lines, i)
+        ):
             return True, ""
     return False, "status block layout"
 
@@ -386,6 +425,7 @@ def _summary_range(lines: list[str], lower: str, mask: tuple[bool, ...]) -> tupl
             and lines[i - 4 : i] == ["<dl>", "<dd>", "<br>", ""]
             and lines[i + 1 : i + 5] == ["", "</dd>", "</dl>", "</details>"]
             and not any(mask[i - 6 : i + 5])
+            and not _hidden_before(lines, i - 6)
         ):
             return match[2], ""
     return "", "range block layout"
@@ -398,11 +438,15 @@ def _summary_shape(body: str) -> SummaryShape:
     lines = _lines(body)
     if len(lines) > MAX_LINES:
         return SummaryShape(False, "", ())
+    if not _summary_start(lines):
+        return SummaryShape(False, "", ("summary start",))
+    if not _summary_kinds(body):
+        return SummaryShape(False, "", ("summary kind",))
     mask, fence_name = _fence_mask(lines)
     if fence_name:
         return SummaryShape(False, "", (fence_name,))
     lower = body.lower()
-    count, count_name = _summary_count(lines, lower, mask)
+    count, count_name = _summary_count(lines, lower)
     status, status_name = _summary_status(lines, body, lower, mask)
     range_end, range_name = _summary_range(lines, lower, mask)
     zero = not count_name and not status_name and (count == 0 or (status and count in (None, 0)))
