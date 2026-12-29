@@ -51,9 +51,9 @@ REFUSED_LOWER = frozenset(item.lower() for item in REFUSED_CONFIGS)
 # One spelling per meaning: what these forms leave out is refused, not interpreted.
 LITERAL_PATH = re.compile(r"[A-Za-z0-9._-]+(?:/[A-Za-z0-9._-]+)*")
 DOT_SEGMENTS = frozenset({".", ".."})
-# At most one `[^/]+` or `[^/]*` in a path segment, so a match cannot backtrack for long.
-_SEGMENT = r"(?:[A-Za-z0-9_-]|\\\.)*(?:\[\^/\][+*](?:[A-Za-z0-9_-]|\\\.)*)?"
-PATH_REGEX = re.compile(rf"/(\^|\(\^\|/\))({_SEGMENT}(?:/{_SEGMENT})*)\$/")
+# One flat loop: at each position only one alternative can start, so a match is linear.
+PATH_REGEX = re.compile(r"/(\^|\(\^\|/\))((?:[A-Za-z0-9_/-]|\\\.|\[\^/\][+*])*)\$/")
+SEGMENT_WILDCARD = "[^/]"
 PATTERN_FORMS = (
     "a plain path, /^path$/ or /(^|/)path$/ with letters, digits, '_', '-', '\\.' "
     "and one [^/]+ or [^/]* in a path segment"
@@ -449,6 +449,10 @@ def _regex_matches(names: list[str], entry: str) -> list[str] | None:
     """Return the names a `/^path$/` or `/(^|/)path$/` entry matches, None for another form."""
     found = PATH_REGEX.fullmatch(entry)
     if not found or found[2].endswith(r"\.in"):
+        return None
+    # Two wildcards in one path segment would let the entry's own match backtrack for long.
+    segments = found[2].replace(SEGMENT_WILDCARD, "[").split("/")
+    if any(segment.count("[") > 1 for segment in segments):
         return None
     compiled = re.compile(rf"{found[1]}{found[2]}\Z")
     return [name for name in names if compiled.search(name)]
