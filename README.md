@@ -5,7 +5,7 @@
   Reuse GitHub Actions workflows and Renovate presets in your repository.
 
   <!-- 1 release/version -->
-  [![Release](https://img.shields.io/badge/Release-first_one_in_preparation-3b82f6?style=for-the-badge&labelColor=111a35)](https://github.com/plurano/horistes/releases)
+  [![Release](https://img.shields.io/github/v/release/plurano/horistes?style=for-the-badge&labelColor=111a35&color=3b82f6&label=release)](https://github.com/plurano/horistes/releases)
   <!-- 2 CI/build -->
   [![Verification gate](https://img.shields.io/github/actions/workflow/status/plurano/horistes/ci.yml?branch=main&event=push&style=for-the-badge&labelColor=111a35&label=Verification%20gate)](https://github.com/plurano/horistes/actions/workflows/ci.yml)
   <!-- 5 licence -->
@@ -40,7 +40,7 @@ Start with the [licence check](templates/callers/licence.yml.tmpl). It needs
 only `contents: read` and no secrets. A check rooted at `.` covers the whole
 repository.
 
-1. From a reviewed checkout of Horistes `main`, write `context.toml` for the [caller template](templates/callers).
+1. Pick the newest tag on the [releases page](https://github.com/plurano/horistes/releases). Clone Horistes, run `git checkout <tag>`, and write `context.toml` for the [caller template](templates/callers).
 
 ```sh
 cat > context.toml <<'EOF'
@@ -50,7 +50,7 @@ DefaultBranch = "main"
 [Shared]
 Repository = "plurano/horistes"
 Commit = "<full commit id>"
-Version = "main"
+Version = "<tag, such as v0.1.0>"
 
 [Licence]
 CopyrightText = "2026 Owner <owner@example.org>"
@@ -58,9 +58,9 @@ Identifier = "EUPL-1.2"
 EOF
 ```
 
-2. Before rendering, edit `context.toml`. Replace `<full commit id>` with the output of `git rev-parse HEAD`. Keep `Version = "main"` for this checkout. Set `DefaultBranch` to your default branch so pushes trigger the check. Fill in `[Licence]` for your repository.
+2. Before rendering, edit `context.toml`. Replace `<full commit id>` with the output of `git rev-parse HEAD` in that checkout. Replace `<tag, such as v0.1.0>` in `Version` with its tag. Set `DefaultBranch` to your default branch so pushes trigger the check. Fill in `[Licence]` for your repository.
 
-3. Check that `python3` runs Python 3.12. Install the pinned tools into `.venv` and render the caller from the same checkout as shown in the [adoption guide](docs/adoption.md#caller-templates). To use a release instead, [check out the release commit and regenerate the caller](docs/adoption.md#upgrading-a-pinned-caller).
+3. Check that `python3` runs Python 3.12. Install the pinned tools into `.venv` and render the caller from the same checkout as shown in the [adoption guide](docs/adoption.md#caller-templates). For a newer release later, [regenerate the caller](docs/adoption.md#upgrading-a-pinned-caller).
 
 ```sh
 make tools
@@ -71,7 +71,7 @@ make tools
 
 The command prints nothing and writes `licence-check.yml` with your SPDX
 licence header, a `licence` job pinned to
-`plurano/horistes/.github/workflows/licence.yml@<commit> # main`, and a `result`
+`plurano/horistes/.github/workflows/licence.yml@<commit> # <tag>`, and a `result`
 job named `Licence`. Copy the file to your repository's `.github/workflows/`
 and keep the named licence in `LICENSES/`. For the shared workflow check
 (actionlint 1.7.12), add `ubuntu-26.04` to `self-hosted-runner.labels` in
@@ -183,11 +183,12 @@ pin tools and decision records are in [Maintaining Horistes](docs/maintenance.md
 
 </div>
 
-Horistes is below version 1.0, so a minor version can break a caller. No
-release is published yet; callers pin a full commit SHA on `main` until
-`v0.1.0` appears on the [releases page](https://github.com/plurano/horistes/releases).
-The [draft notes for 0.1.0](docs/releases/0.1.0.md) describe the first version
-and its known gaps, and
+Horistes is below version 1.0, so a minor version can break a caller.
+Releases and their notes are on the
+[releases page](https://github.com/plurano/horistes/releases), and a caller
+pins the full commit of a release. The
+[0.1.0 release notes](docs/releases/0.1.0.md) list the initial scope and
+known gaps, and
 [ADR-0069](docs/adr/0069-the-first-release-is-0-1-0-from-release-please.md)
 describes the release process.
 

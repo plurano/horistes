@@ -285,7 +285,7 @@ none of its values.
 
 - As the repository is public, any repository can extend the preset
   ([ADR-0024](adr/0024-public-before-the-first-release.md)).
-- From the first release on, a consumer names the release
+- A consumer names the release
   (`github><owner>/<this repository>#<release tag>`) and adds
   `renovate-config` to its `enabledManagers`: Renovate then proposes the
   next release of the preset like any other update. A reference without a
