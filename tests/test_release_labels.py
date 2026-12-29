@@ -71,6 +71,8 @@ def check_release_checkout(path: Path) -> None:
         "sparse-checkout": "tools/release_labels.py\ntools/release_workflows.py\n",
         "sparse-checkout-cone-mode": False,
     }
+    settings_step = next(step for step in steps if step.get("id") == "settings")
+    assert settings_step["env"]["APP_SLUG"] == "${{ steps.token.outputs.app-slug }}"
     positions = {}
     release_index = next(index for index, step in enumerate(steps) if step.get("id") == "release")
     for command in ("settings", "after"):
@@ -258,6 +260,8 @@ class Forge:
             ]
         closed = [node(p) for p in closed_pulls[:first]]
         repo = {"closed": {"nodes": closed}, "open": {"nodes": opened}}
+        if "candidate: pullRequests" in request["query"]:
+            repo.update(getattr(self, "proof", {}))
         body = json.dumps({"data": {"repository": repo}}).encode()
         return 200, body[: self.cut.pop(0)] if self.cut else body
 
@@ -407,6 +411,7 @@ def settings(
         "GITHUB_GRAPHQL_URL": f"{forge.url}/graphql",
         "GITHUB_OUTPUT": str(out),
         "HOLD_LABELS": HOLD,
+        "APP_SLUG": "train",
     }
     done = run(tmp_path, "settings", env, source, workflow_source)
     return done, out.read_text(encoding="utf-8")
@@ -2496,3 +2501,78 @@ def test_plan_identified_empty_list_is_valid(tmp_path, forge):
     env = plan_env(tmp_path, forge, plan_payload([])) | {"ARTIFACT_ID": "1"}
     assert run_plan(env) == 0
     assert plan_output(env)["releases"] == "[]"
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        "current",
+        "new-base",
+        "fork",
+        "head",
+        "parent",
+        "unsigned",
+        "author",
+        "signer",
+        "multiple",
+        "other-package",
+        "component",
+        "branch",
+        "pending",
+        "no-parent",
+    ],
+)
+def test_current_release_reuses_only_verified_single_package(tmp_path, forge, change):
+    """Preserve edits and checks when a train repeats on the same default branch tip."""
+    base, head = "a" * 40, "b" * 40
+    forge.config = {"packages": {".": {"package-name": "app"}}}
+    branch = "release-please--branches--main--components--app"
+    forge.pulls = [open_release_pull(11, (PENDING,), branch)]
+    commit = {
+        "oid": head,
+        "parents": {"nodes": [{"oid": base}]},
+        "author": {"user": {"login": "train[bot]"}},
+        "signature": {"isValid": True, "signer": {"login": "web-flow"}},
+    }
+    candidate = {
+        "number": 11,
+        "headRefOid": head,
+        "baseRefOid": base,
+        "isCrossRepository": False,
+        "commits": {"nodes": [{"commit": commit}]},
+    }
+    tip = {"name": "main", "target": {"oid": base}}
+    nodes = [candidate]
+    forge.proof = {"defaultBranchRef": tip, "candidate": {"nodes": nodes}}
+    match change:
+        case "new-base":
+            tip["target"]["oid"] = "c" * 40
+        case "fork":
+            candidate["isCrossRepository"] = True
+        case "head":
+            candidate["headRefOid"] = "c" * 40
+        case "parent":
+            commit["parents"]["nodes"].append({"oid": head})
+        case "unsigned":
+            commit["signature"]["isValid"] = False
+        case "author":
+            commit["author"] = None
+        case "signer":
+            commit["signature"]["signer"] = None
+        case "multiple":
+            nodes.append(candidate)
+        case "other-package":
+            forge.config["packages"]["lib"] = {}
+        case "component":
+            forge.pulls[0]["head"]["ref"] = branch + "-old"
+        case "branch":
+            tip["name"] = "other"
+        case "pending":
+            forge.pulls[0]["labels"] = []
+        case "no-parent":
+            commit["parents"]["nodes"] = []
+    done, outputs = settings(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    reuse = change == "current"
+    assert outputs == f"skip=false\npending=[]\nfrozen={str(reuse).lower()}\n"
+    assert ("already current" in done.stdout) == reuse

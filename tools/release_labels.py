@@ -31,6 +31,17 @@ READ_BACKOFF = 1
 PULLS_QUERY = """
 query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
+    defaultBranchRef { name target { oid } }
+    candidate: pullRequests(states: [OPEN], labels: ["autorelease: pending"], first: 2) {
+      nodes {
+        number headRefOid baseRefOid isCrossRepository
+        commits(last: 1) { nodes { commit {
+          oid parents(first: 2) { nodes { oid } }
+          author { user { login } }
+          signature { isValid signer { login } }
+        } } }
+      }
+    }
     closed: pullRequests(
       states: [MERGED], labels: ["autorelease: pending"], first: 100
     ) { nodes { ...release } }
@@ -310,7 +321,7 @@ def read_pulls(graphql_url, repo, token):
         if not isinstance(nodes, list):
             raise CallError(f"POST {graphql_url}: expected list of {key} pulls")
         lists[key] = [as_rest_pull(node) for node in nodes[:limit] if isinstance(node, dict)]
-    return lists["closed"], lists["open"]
+    return lists["closed"], lists["open"], found
 
 
 def read_pending(pulls, config):
@@ -339,6 +350,52 @@ def read_frozen(pulls, hold):
     return frozen
 
 
+def current_train_head(candidate, base, slug):
+    """Require one GitHub-signed app commit directly on the default branch tip."""
+    commits = (candidate.get("commits") or {}).get("nodes") or []
+    if len(commits) != 1 or not base or not slug:
+        return False
+    commit = (commits[0] or {}).get("commit") or {}
+    signature = commit.get("signature") or {}
+    author = (commit.get("author") or {}).get("user") or {}
+    return (
+        candidate.get("isCrossRepository") is False
+        and candidate.get("baseRefOid") == base
+        and bool(commit.get("oid"))
+        and commit.get("oid") == candidate.get("headRefOid")
+        and (commit.get("parents") or {}).get("nodes") == [{"oid": base}]
+        and author.get("login") == f"{slug}[bot]"
+        and signature.get("isValid") is True
+        and (signature.get("signer") or {}).get("login") == "web-flow"
+    )
+
+
+def current_release(found, opened, config, slug):
+    """Reuse only an unambiguous single-root release. Otherwise let release-please decide."""
+    packages = config.get("packages") or {}
+    candidates = (found.get("candidate") or {}).get("nodes") or []
+    if not isinstance(packages, dict) or set(packages) != {"."}:
+        return None
+    if len(candidates) != 1 or not candidates[0] or not isinstance(packages["."], dict):
+        return None
+    package = packages["."]
+    component = package.get("component") or package.get("package-name")
+    tip = found.get("defaultBranchRef") or {}
+    base = (tip.get("target") or {}).get("oid")
+    candidate = candidates[0]
+    if not component or not current_train_head(candidate, base, slug):
+        return None
+    branch = tip.get("name")
+    for pull in opened[:100]:
+        if pull["number"] != candidate.get("number") or pull["base"]["ref"] != branch:
+            continue
+        if pull["head"]["ref"] != f"release-please--branches--{branch}--components--{component}":
+            continue
+        if release_tag(pull, config) and {"name": PENDING_LABEL} in pull["labels"]:
+            return pull["number"]
+    return None
+
+
 def cmd_settings(env):
     """Read release settings and emit skip and pending outputs."""
     api_url = env.get("GITHUB_API_URL", "https://api.github.com").rstrip("/")
@@ -355,17 +412,26 @@ def cmd_settings(env):
             f"::notice::{repo} runs release-please in its own workflow {skip}; "
             "the train creates no release\n"
         )
-    closed, opened = read_pulls(env.get("GITHUB_GRAPHQL_URL", f"{api_url}/graphql"), repo, token)
+    closed, opened, found = read_pulls(
+        env.get("GITHUB_GRAPHQL_URL", f"{api_url}/graphql"), repo, token
+    )
     pending = read_pending(closed, config)
     hold = frozenset(name for name in env.get("HOLD_LABELS", "").split(",") if name)
     frozen = read_frozen(opened, hold)
     for item in frozen:
         sys.stdout.write(f"::notice::release pull request {item} is frozen; not updated\n")
+    current = (
+        None if frozen or closed else current_release(found, opened, config, env.get("APP_SLUG"))
+    )
+    if current:
+        sys.stdout.write(
+            f"::notice::release pull request #{current} already current; not updated\n"
+        )
     out_file = env.get("GITHUB_OUTPUT")
     if out_file:
         skip_str = "true" if skip else "false"
         pending_str = json.dumps(pending, separators=(",", ":"))
-        frozen_str = "true" if frozen else "false"
+        frozen_str = "true" if frozen or current else "false"
         with open(out_file, "a", encoding="utf-8") as f:
             f.write(f"skip={skip_str}\npending={pending_str}\nfrozen={frozen_str}\n")
     return 0

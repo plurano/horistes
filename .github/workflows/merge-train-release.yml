@@ -173,6 +173,7 @@ jobs:
         env:
           TOKEN: ${{ steps.token.outputs.token }}
           REPO: ${{ matrix.repository.owner }}/${{ matrix.repository.name }}
+          APP_SLUG: ${{ steps.token.outputs.app-slug }}
           HOLD_LABELS: ${{ needs.plan.outputs.hold_labels }}
         run: python3 "$GITHUB_WORKSPACE/merge-train-source/tools/release_labels.py" settings
 
