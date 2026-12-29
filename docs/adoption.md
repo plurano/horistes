@@ -137,10 +137,12 @@ branch and the open pull requests on the first page of the forge's list, at most
 - The same after the limit: `failure`, until a later reading finds the checks
   done.
 
-The limit counts from the first workflow run on that commit. Runs of the workflow
-file that calls the judge do not count, nor do runs of another event or branch.
-If no run is left, the limit counts from the commit date, so a missing check on
-an old commit fails at the first reading.
+The limit counts from the first workflow run on that commit, without the runs of
+the workflow file that calls the judge. For a pull request, only `pull_request`
+and `pull_request_target` runs count, from any branch. For a branch, runs of
+another event or another branch do not count. If no run is left, the limit
+counts from the commit date, so a missing check on an old commit fails at the
+first reading.
 
 Add the sweep caller when a check in `Required` can end after the tail, and
 for pull requests from forks, where the tail is skipped.
