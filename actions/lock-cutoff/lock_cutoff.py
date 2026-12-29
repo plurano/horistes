@@ -134,6 +134,40 @@ CONFIG_KEYS = frozenset(
 )
 COMMAND = re.compile(r"[A-Za-z0-9._/=:,+@-]+(?: [A-Za-z0-9._/=:,+@-]+)*")
 CUTOFF_ARG = re.compile(r"--exclude-newer=P([0-9]{1,3})D")
+# The options Renovate 45 accepts in a `uv pip compile` header (its pip-compile manager,
+# `common.ts`), without `--exclude-newer-package`. An option outside the two lists is refused:
+# `--config-file` names a file that can lift the cutoff for one package.
+PLAIN_OPTIONS = frozenset(
+    {
+        "--all-extras",
+        "--emit-index-url",
+        "--generate-hashes",
+        "--no-strip-extras",
+        "--universal",
+        "-v",
+    }
+)
+VALUED_OPTIONS = frozenset(
+    {
+        "--constraint",
+        "--constraints",
+        "--exclude-newer",
+        "--extra",
+        "--extra-index-url",
+        "--fork-strategy",
+        "--format",
+        "--group",
+        "--index-url",
+        "--no-emit-package",
+        "--output-file",
+        "--override",
+        "--overrides",
+        "--prerelease",
+        "--python-version",
+        "--resolution",
+    }
+)
+CUTOFF_OPTIONS = frozenset({"--exclude-newer", "--exclude-newer-package"})
 CUTOFF_HINT = f"needs one --exclude-newer=P<days>D, {LOCK_AGE_DAYS} days or more"
 WORKFLOW_ESCAPES = str.maketrans({"%": "%25", "\r": "%0D", "\n": "%0A"})
 
@@ -548,6 +582,20 @@ def _flags_named(args: list[str], flag: str) -> list[str]:
     return [arg for arg in args if arg.split("=", 1)[0] == flag]
 
 
+def refused_options(argv: list[str]) -> list[str]:
+    """Return the options of a lock command outside `PLAIN_OPTIONS` and `VALUED_OPTIONS`.
+
+    A value stands behind `=`; behind a space it would read like an input file.
+    """
+    out: list[str] = []
+    for arg in argv[3:]:
+        name, joined, _ = arg.partition("=")
+        accepted = VALUED_OPTIONS if joined else PLAIN_OPTIONS
+        if arg.startswith("-") and name not in accepted:
+            out.append(arg)
+    return out
+
+
 def cutoff_problems(argv: list[str]) -> list[str]:
     """Why a lock command could take a release younger than three days.
 
@@ -560,6 +608,11 @@ def cutoff_problems(argv: list[str]) -> list[str]:
         return ["the end mark '--' is not supported"]
     cutoffs = _flags_named(argv[3:], "--exclude-newer")
     out = _flags_named(argv[3:], "--exclude-newer-package")
+    out += [
+        f"option {arg!r} is not on the list of accepted options"
+        for arg in refused_options(argv)
+        if arg.partition("=")[0] not in CUTOFF_OPTIONS
+    ]
     if len(cutoffs) != 1:
         return [*out, f"{len(cutoffs)} cutoffs"]
     found = CUTOFF_ARG.fullmatch(cutoffs[0])

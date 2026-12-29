@@ -51,7 +51,9 @@ command sets no cutoff.
   files of another branch are not in the checkout. It requires each
   lock header to be plain words that start with `uv pip compile` and carry
   `--exclude-newer=P<days>D` of at least the preset release age without
-  `--exclude-newer-package`, refuses any
+  `--exclude-newer-package`, refuses every option outside two lists that follow
+  the options Renovate accepts there, so `--config-file` cannot name a file that
+  lifts the cutoff, refuses any
   `exclude-newer*` key or broken TOML in tracked `uv.toml` or `pyproject.toml`,
   refuses any `UV_*` entry in Renovate `env` blocks, and reports its findings
   on standard error and as escaped `::error` workflow commands. No name or key
@@ -125,6 +127,7 @@ command sets no cutoff.
   `test_a_hostile_document_is_a_named_problem`,
   `test_missing_or_unmatched_manager_patterns_fail`,
   `test_refused_lock_header_fails_even_under_python_optimize`,
+  `test_every_accepted_header_option_passes`,
   `test_tracked_uv_and_pyproject_toml_files_are_checked`,
   `test_renovate_env_uv_variable_is_refused_at_any_depth`,
   `test_multiple_problems_are_all_reported_on_stderr_and_as_workflow_errors`,

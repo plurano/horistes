@@ -919,6 +919,31 @@ def test_accepted_lock_headers_pass(tmp_path: Path, lock_text: str) -> None:
         (GOOD_LOCK.replace("=P3D", "=P3D --exclude-\\newer=P0D"), "malformed command"),
         (GOOD_LOCK.replace("=P3D ", "=P3D  "), "malformed command"),
         (GOOD_LOCK.replace("=P3D ", "=P3D\t"), "malformed command"),
+        (
+            GOOD_LOCK.replace("=P3D", "=P3D --config-file=other.toml"),
+            "option '--config-file=other.toml' is not on the list",
+        ),
+        (
+            GOOD_LOCK.replace("=P3D", "=P3D --config-file other.toml"),
+            "option '--config-file' is not on the list",
+        ),
+        (GOOD_LOCK.replace("=P3D", "=P3D --no-build"), "option '--no-build' is not on the list"),
+        (
+            GOOD_LOCK.replace("=P3D", "=P3D --exclude-newer-group=a=P0D"),
+            "option '--exclude-newer-group=a=P0D' is not on the list",
+        ),
+        (
+            GOOD_LOCK.replace("=P3D", "=P3D --python-version 3.12"),
+            "option '--python-version' is not on the list",
+        ),
+        (
+            GOOD_LOCK.replace("=P3D", "=P3D --index-url https://example.org/simple"),
+            "option '--index-url' is not on the list",
+        ),
+        (
+            GOOD_LOCK.replace("=P3D", "=P3D --universal=yes"),
+            "option '--universal=yes' is not on the list",
+        ),
     ],
     ids=[
         "no-header",
@@ -942,6 +967,13 @@ def test_accepted_lock_headers_pass(tmp_path: Path, lock_text: str) -> None:
         "escape",
         "two-spaces",
         "tab",
+        "second-configuration-file",
+        "second-configuration-file-behind-a-space",
+        "unknown-plain-option",
+        "unknown-cutoff-option",
+        "value-behind-a-space",
+        "index-behind-a-space",
+        "value-on-a-plain-option",
     ],
 )
 def test_refused_lock_header_fails_even_under_python_optimize(
@@ -958,6 +990,26 @@ def test_refused_lock_header_fails_even_under_python_optimize(
     done = invoke(str(repo), optimize=True)
     assert done.returncode == 1
     assert "requirements/tools.txt:" in done.stderr and expected in done.stderr
+
+
+ACCEPTED_OPTIONS = (
+    "--all-extras --emit-index-url --generate-hashes --no-strip-extras --universal -v "
+    "--constraint=c.txt --constraints=c.txt --extra=docs --extra-index-url=https://example.org/b "
+    "--fork-strategy=fewest --format=requirements.txt --group=dev "
+    "--index-url=https://example.org/simple --no-emit-package=pip --output-file=o.txt "
+    "--override=o.in --overrides=o.in --prerelease=allow --python-version=3.12 "
+    "--resolution=highest"
+)
+
+
+def test_every_accepted_header_option_passes(tmp_path: Path) -> None:
+    """Each option in the form uv takes, written out: an entry in the wrong list fails here."""
+    lists = (lock_cutoff.PLAIN_OPTIONS | lock_cutoff.VALUED_OPTIONS) - lock_cutoff.CUTOFF_OPTIONS
+    assert {option.partition("=")[0] for option in ACCEPTED_OPTIONS.split()} == lists
+    lock = GOOD_LOCK.replace("--generate-hashes", ACCEPTED_OPTIONS)
+    repo = make_repo(tmp_path, {"renovate.json": renovate_config(), "requirements/tools.txt": lock})
+    done = invoke(str(repo))
+    assert (done.returncode, done.stderr) == (0, "")
 
 
 def test_header_command_raises_named_error_not_assertion() -> None:
