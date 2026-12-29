@@ -1947,6 +1947,16 @@ def test_adr114_h3_other_skip_text_holds(body):
     assert adr92_reader().review_incomplete(pr) != ""
 
 
+@pytest.mark.parametrize("separator", NOTICE_SEPARATORS.values(), ids=NOTICE_SEPARATORS)
+def test_budget_exemption_after_separator(separator):
+    """A second notice behind any line separator keeps the budget line from clearing it."""
+    pr = adr114_budget_pull(
+        adr114_sourcery_comment(ADR114_BUDGET + separator + "Rate limit exceeded."),
+        head_checks=adr114_head_checks(),
+    )
+    assert adr92_reader().review_incomplete(pr) != ""
+
+
 @pytest.mark.parametrize(
     "summary",
     [
@@ -2907,7 +2917,13 @@ def test_summary_hidden_block(opening, closing, block):
 
 @pytest.mark.parametrize(
     ("opening", "closing"),
-    [("<!--", "-->"), ("<pre>", "</pre>"), ("<pre><pre></pre>", ""), ("<pre", "")],
+    [
+        ("<!--", "-->"),
+        ("<pre>", "</pre>"),
+        ("<pre><pre></pre>", ""),
+        ("<pre", ""),
+        ("<pre><!-- </pre> -->", ""),
+    ],
 )
 def test_summary_hidden_pair(opening, closing):
     """A wrapper around both copied blocks cannot prove a finished review."""

@@ -92,7 +92,8 @@ case. It accepts only exact comment markers for `summarize`, `rate limited`,
 `review status` marker that every formal review carries. End markers do not
 count. The reader accepts the no-action sentence only in its five-line
 status block and the range only in the Commits details block. Fences, open
-HTML comments and unclosed `<pre>` tags hide these blocks. Each phrase used
+HTML comments and unclosed `<pre>` tags hide these blocks; a closing tag inside
+an HTML comment closes nothing. Each phrase used
 as evidence must occur exactly once. Lines end only at LF, CR or CRLF
 (GitHub Flavored Markdown 0.29 section 2.1). Any other layout for a phrase
 proves nothing for that evidence family. As
@@ -103,7 +104,10 @@ line ends, so a notice never hides behind a separator and a body containing
 a non-GFM line separator proves no paused head.
 
 The ADR-0090 hold line ends with `; summary shape unmatched: <names>` when
-the body carrying the limit notice contains an unmatched phrase or marker.
+the body carrying the limit notice contains an unmatched phrase or marker, or
+does not start as a summary (`summary start`). The name says why the body is no
+evidence; a plain notice of any reviewer gets it too. The hold line of a body
+beyond the read bound names nothing.
 A summary in a separate comment adds no name. The layouts come from the
 `cr1976` and `cr234` summaries and the `pr216-review-6051970050`,
 `pr257-review-6050460861` and `pr264-review-6049769524` review bodies in

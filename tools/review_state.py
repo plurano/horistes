@@ -44,6 +44,7 @@ SUMMARY_KINDS = (
     "<!-- This is an auto-generated comment by CodeRabbit for review status -->",
 )
 PRE_TAG_RE = re.compile(r"<pre(?=[\s/>]|$)|</pre\s*>", re.IGNORECASE)
+HTML_COMMENT_RE = re.compile(r"<!--.*?--!?>", re.DOTALL)
 COUNT_WORDS = "actionable comments posted"
 COUNT_LINE_RE = re.compile(r"\*\*Actionable comments posted: ([0-9]{1,9})\*\*")
 STATUS_START = "<!-- recent_review_status_start -->"
@@ -182,6 +183,11 @@ def _notice_lines(body: str) -> list[str]:
     These boundaries include all GFM line endings. Evidence readers use _lines.
     """
     return body.splitlines()
+
+
+def _limit_notices(body: str) -> list[re.Match]:
+    """Find limit notices at every line start; every whole-body reader uses this one."""
+    return list(LIMIT_NOTICE_RE.finditer("\n".join(_notice_lines(body))))
 
 
 def _lines(body: str) -> list[str]:
@@ -372,8 +378,14 @@ def _hidden_before(lines: list[str], start: int) -> bool:
     prefix = "\n".join(lines[:start])
     if prefix.rfind("<!--") > prefix.rfind("-->"):
         return True
+    # A browser ignores a closing tag inside a comment, so read the tags both ways.
+    return _pre_open(prefix) or _pre_open(HTML_COMMENT_RE.sub("", prefix))
+
+
+def _pre_open(text: str) -> bool:
+    """Whether an opening pre tag in the text has no closing tag after it."""
     depth = 0
-    for tag in PRE_TAG_RE.findall(prefix)[:MAX_SUMMARY_CHARS]:
+    for tag in PRE_TAG_RE.findall(text)[:MAX_SUMMARY_CHARS]:
         depth = max(0, depth - 1) if tag.startswith("</") else depth + 1
     return depth > 0
 
@@ -500,7 +512,7 @@ def _bounded_connection(conn, bound: int) -> tuple[list[dict], bool]:
 
 def _budget_notice_only(body: str) -> bool:
     """Every limit notice in the body is the Sourcery budget line."""
-    notices = list(LIMIT_NOTICE_RE.finditer(body))[:MAX_LINES]
+    notices = _limit_notices(body)[:MAX_LINES]
     return bool(notices) and all(match.group("budget") for match in notices[:MAX_LINES])
 
 
@@ -684,7 +696,7 @@ def _non_allowance_notice(body: str) -> bool:
     """A skipped review cannot also prove completed review evidence."""
     if len(body) > MAX_SUMMARY_CHARS:
         return True
-    notices = list(LIMIT_NOTICE_RE.finditer("\n".join(_notice_lines(body))))
+    notices = _limit_notices(body)
     return any(not match.group("allowance") for match in notices[:MAX_LINES])
 
 
@@ -770,7 +782,7 @@ def _unread_notice_holds(comment: dict, head: str, last_commit) -> bool:
     body = str(comment.get("body") or "")
     if len(body) > MAX_SUMMARY_CHARS:
         return True
-    notices = list(LIMIT_NOTICE_RE.finditer("\n".join(_notice_lines(body))))
+    notices = _limit_notices(body)
     if not notices:
         return False
     when = _body_at(comment)
@@ -823,7 +835,7 @@ def _notice_holds(comment: dict, head: str, last_commit, evidence: tuple, node: 
     """Apply head coverage, reviewer scope, and ordering to notices in the read prefix."""
     body = str(comment.get("body") or "")
     prefix, _cut = _notice_read(body)
-    notices = list(LIMIT_NOTICE_RE.finditer(prefix))[:MAX_LINES]
+    notices = _limit_notices(prefix)[:MAX_LINES]
     if not notices:
         return False
     any_allowance = any(notice.group("allowance") for notice in notices[:MAX_LINES])
