@@ -1014,6 +1014,25 @@ def test_foreign_workflow_runs_excluded_across_events(
     assert f"Posted success for {context} on {SHA}" in out
 
 
+@pytest.mark.parametrize(
+    ("apps", "state"),
+    [({"Scan": "scan-app"}, "failure"), ({}, "success")],
+    ids=["bound-to-an-app", "not-bound"],
+)
+def test_commit_status_never_stands_in_for_a_check_bound_to_an_app(
+    tree: Tree, monkeypatch: pytest.MonkeyPatch, apps: dict[str, str], state: str
+) -> None:
+    rc, out, err, _ = invoke_with_forge(
+        tree,
+        monkeypatch,
+        base_answers(statuses=[status_item(1, "Scan", "success")]),
+        options=JudgeOptions(required=["Scan"], apps=apps, bound_minutes=1),
+    )
+    assert rc == 0, err
+    sent = [value for post in _forge_post_records(tree) for value in post]
+    assert [value for value in sent if value.startswith("state=")] == [f"state={state}"], out
+
+
 def test_commit_statuses_3d(tree: Tree, monkeypatch: pytest.MonkeyPatch) -> None:
     statuses = [
         status_item(1, "ext/ci", "pending", updated_at="2026-11-21T12:00:00Z"),

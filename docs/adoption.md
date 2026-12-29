@@ -125,18 +125,22 @@ names from `Required` to expected GitHub App slugs (check runs default to
 ### The required-checks status
 
 The tail job reads the checks once, right after `result`, and does not wait.
-The sweep caller reads them again on a schedule, twice an hour, for open pull
-requests and the default branch; with many open pull requests it takes several
-runs to reach them all. Both use the first rule that fits:
+The sweep caller reads them again on a schedule, twice an hour, for the default
+branch and the open pull requests on the first page of the forge's list, at most
+100. With many of them it takes several runs. Both use the first rule that fits:
 
 - A check in `Required` ended without success: `failure`. Only a check the event
   does not owe may be skipped.
 - Every check the event owes succeeded: `success`.
-- An owed check is missing or still runs, up to four hours after the first
-  workflow run on that commit: no new status, or `pending` in place of an
-  earlier result.
-- The same after four hours: `failure`, until a later reading finds the checks
+- An owed check is missing or still runs, and the four-hour limit has not
+  passed: no new status, or `pending` in place of an earlier result.
+- The same after the limit: `failure`, until a later reading finds the checks
   done.
+
+The limit counts from the first workflow run on that commit. Runs of the workflow
+file that calls the judge do not count, nor do runs of another event or branch.
+If no run is left, the limit counts from the commit date, so a missing check on
+an old commit fails at the first reading.
 
 Add the sweep caller when a check in `Required` can end after the tail, and
 for pull requests from forks, where the tail is skipped.
