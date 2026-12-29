@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.2.0](https://github.com/plurano/horistes/compare/v0.1.0...v0.2.0) (2026-12-29)
+
+
+### Features
+
+* **preset:** let a lock refresh with its own cutoff skip the age wait ([#384](https://github.com/plurano/horistes/issues/384)) ([5fbda76](https://github.com/plurano/horistes/commit/5fbda7689da9854b27989dad7f99b77a782580f2))
+
 ## 0.1.0 (2026-12-29)
 
 

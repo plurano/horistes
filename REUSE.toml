@@ -19,6 +19,7 @@ path = [
     "apps/merge-train.json",
     "default.json",
     "interface.lock.json",
+    "lock-cutoff.json",
     "release-please-config.json",
     "renovate.json",
     "requirements/fuzz.txt",

@@ -74,14 +74,15 @@ RENDER_COMMAND = (
     "  --context context.toml > licence-check.yml"
 )
 TITLE = "# Horistes"
-# docs/adoption.md fills Shared.Version with the reviewed checkout's ref before a release.
-CHECKOUT_REF = "main"
-CHECKOUT_GUIDANCE = f"From a reviewed checkout of Horistes `{CHECKOUT_REF}`, write `context.toml`"
-VERSION_SETTING = f'Version = "{CHECKOUT_REF}"'
+EXAMPLE_TAG = "v0.1.0"
+VERSION_PLACEHOLDER = f"<tag, such as {EXAMPLE_TAG}>"
+CHECKOUT_GUIDANCE = "Clone Horistes, run `git checkout <tag>`, and write `context.toml`"
+VERSION_SETTING = f'Version = "{VERSION_PLACEHOLDER}"'
 COMMIT_LEAD = f"Replace `{COMMIT_PLACEHOLDER}` with the output of "
 COMMIT_COMMAND = "git rev-parse HEAD"
-COMMIT_GUIDANCE = f"{COMMIT_LEAD}`{COMMIT_COMMAND}`."
+COMMIT_GUIDANCE = f"{COMMIT_LEAD}`{COMMIT_COMMAND}` in that checkout."
 COMMIT_MARKER = f"\0{COMMIT_COMMAND}\0"
+VERSION_GUIDANCE = f"Replace `{VERSION_PLACEHOLDER}` in `Version` with its tag."
 ADOPTION_LINK = "docs/adoption.md#caller-templates"
 ADOPTION_MARKER = f"\0{ADOPTION_LINK}\0"
 TOOLS_GUIDANCE = f"Use Python 3.12. See the [adoption guide]({ADOPTION_LINK})."
@@ -135,6 +136,7 @@ flowchart TD
 
 ## Use a workflow
 
+Pick the newest tag on the [releases page](https://github.com/plurano/horistes/releases).
 {CHECKOUT_GUIDANCE}.
 
 ```sh
@@ -155,7 +157,7 @@ EOF
 
 Before rendering, edit `context.toml`.
 {COMMIT_GUIDANCE}
-Keep `{VERSION_SETTING}` for this checkout.
+{VERSION_GUIDANCE}
 Set `DefaultBranch` to your default branch so pushes trigger the check. Fill in `[Licence]`.
 For the shared workflow check, add `ubuntu-26.04` to `self-hosted-runner.labels`
 in `.github/actionlint.yaml`.

@@ -86,7 +86,7 @@ nav:
       - Composite actions: actions.md
   - Status:
       - Status and roadmap: status.md
-      - 0.1.0 (draft): releases/0.1.0.md
+      - 0.1.0: releases/0.1.0.md
   - Development:
       - Maintaining Horistes: maintenance.md
       - Decision records: adr/README.md

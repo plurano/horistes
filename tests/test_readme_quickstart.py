@@ -22,11 +22,13 @@ from readme_examples import (
     COMMIT_COMMAND,
     COMMIT_GUIDANCE,
     COMMIT_PLACEHOLDER,
+    EXAMPLE_TAG,
     GOOD_ADOPTION,
     GOOD_README,
     PROJECT_REPO,
     RENDER_COMMAND,
     TOOLS_GUIDANCE,
+    VERSION_GUIDANCE,
     VERSION_SETTING,
 )
 from readme_quickstart import start_command_problems
@@ -131,7 +133,7 @@ def test_link_titles_cannot_supply_instructions(
 )
 def test_visible_checkout_link_and_emphasis(definition: str) -> None:
     """A visible link can have its definition on either side of the next heading."""
-    linked = CHECKOUT_GUIDANCE.replace("reviewed checkout", "**reviewed** [checkout][guide]")
+    linked = CHECKOUT_GUIDANCE.replace("Clone Horistes", "**Clone** [Horistes][guide]")
     changed = GOOD_README.replace(CHECKOUT_GUIDANCE, linked)
     changed = changed.replace("## Status", definition)
     assert start_command_problems(changed, GOOD_ADOPTION) == []
@@ -286,9 +288,9 @@ def test_context_runner_must_match_adoption() -> None:
 
 def test_version_guidance_must_match_reviewed_checkout() -> None:
     """Changing only the edit instruction would leave readers with the wrong update ref."""
-    changed = GOOD_README.replace(f"Keep `{VERSION_SETTING}`", 'Keep `Version = "unrelated"`')
+    changed = GOOD_README.replace(VERSION_GUIDANCE, "Replace `<other>` in `Version` with its tag.")
     issues = start_command_problems(changed, GOOD_ADOPTION)
-    assert any("Keep" in issue and VERSION_SETTING in issue for issue in issues), issues
+    assert any(VERSION_GUIDANCE in issue for issue in issues), issues
 
 
 def test_empty_licence_pin_comment_refused() -> None:
@@ -304,17 +306,17 @@ def test_licence_pin_must_match_reviewed_checkout() -> None:
     """An unrelated bare ref points Renovate at a different checkout."""
     changed = GOOD_README.replace(f"{VERSION_SETTING}\n", 'Version = "unrelated"\n', 1)
     issues = start_command_problems(changed, GOOD_ADOPTION)
-    assert any("version comment" in issue and "main" in issue for issue in issues), issues
+    assert any("version comment" in issue and EXAMPLE_TAG in issue for issue in issues), issues
 
 
 def test_rendered_licence_pin_must_match_checkout(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Check the effective job comment even when the context says main."""
+    """Check the effective job comment even when the context holds the tag placeholder."""
     commit = render.SAMPLE["Shared"]["Commit"]
     target = f"{PROJECT_REPO}/.github/workflows/licence.yml@{commit}"
     caller = f"jobs:\n  licence:\n    uses: {target} # unrelated\n"
     monkeypatch.setattr(render, "render", lambda *_: caller)
     issues = start_command_problems(GOOD_README, GOOD_ADOPTION)
-    assert any("version comment" in issue and "main" in issue for issue in issues), issues
+    assert any("version comment" in issue and EXAMPLE_TAG in issue for issue in issues), issues
 
 
 def test_rendered_licence_job_must_call_the_project(monkeypatch: pytest.MonkeyPatch) -> None:
