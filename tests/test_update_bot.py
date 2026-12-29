@@ -43,6 +43,7 @@ from lock_cutoff import (
     cutoff_problems,
     header_command,
     refreshed_locks,
+    refused_options,
     tables,
     uv_cutoffs,
 )
@@ -198,52 +199,6 @@ WORKFLOW_CHECK = ".github/workflows/workflow-check.yml"
 MAKEFILE = "Makefile"
 ACTIONLINT_SHA = "8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8"
 GITLEAKS_SHA = "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"
-
-# The options Renovate 44 accepts in a `uv pip compile` header (its
-# pip-compile manager, `common.ts`); it refuses the update on any other.
-# An allow-list on purpose: a new option fails here before it fails there.
-PLAIN = {
-    "--no-strip-extras",
-    "--universal",
-    "-v",
-    "--generate-hashes",
-    "--emit-index-url",
-    "--index-url",
-    "--all-extras",
-}
-VALUED = {
-    "--constraints",
-    "--constraint",
-    "--python-version",
-    "--no-emit-package",
-    "--prerelease",
-    "--format",
-    "--resolution",
-    "--fork-strategy",
-    "--exclude-newer",
-    "--exclude-newer-package",
-    "--group",
-    "--override",
-    "--overrides",
-    "--output-file",
-    "--extra",
-    "--extra-index-url",
-}
-
-
-def refused(argv: list[str]) -> list[str]:
-    """The arguments of a header command Renovate would stop on."""
-    out = []
-    for arg in argv[3:]:
-        if not arg.startswith("-"):
-            continue
-        name, joined, _ = arg.partition("=")
-        if name in VALUED and joined:
-            continue
-        if name in PLAIN and not joined:
-            continue
-        out.append(arg)
-    return out
 
 
 def age_changes(config: dict) -> list[dict]:
@@ -1681,7 +1636,7 @@ def test_the_compiled_file_is_the_one_the_bot_is_pointed_at():
 def test_header_of_the_compiled_file_is_one_the_bot_accepts():
     argv = header_command((ROOT / TOOLS).read_text(encoding="utf-8"))
     assert argv[:3] == ["uv", "pip", "compile"]
-    assert refused(argv) == []
+    assert refused_options(argv) == []
     assert f"--output-file={TOOLS}" in argv
     assert [arg for arg in argv[3:] if not arg.startswith("-")] == ["requirements/tools.in"]
 
@@ -1842,7 +1797,7 @@ def test_header_is_the_command_of_the_makefile():
 )
 def test_planted_header_option_is_refused(option):
     text = f"# made by uv:\n#    uv pip compile --universal {option} requirements/tools.in\n"
-    assert refused(header_command(text)) == [option.split()[0]]
+    assert refused_options(header_command(text)) == [option.split()[0]]
 
 
 def test_planted_file_without_header_has_no_command():

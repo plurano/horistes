@@ -919,6 +919,27 @@ def test_accepted_lock_headers_pass(tmp_path: Path, lock_text: str) -> None:
         (GOOD_LOCK.replace("=P3D", "=P3D --exclude-\\newer=P0D"), "malformed command"),
         (GOOD_LOCK.replace("=P3D ", "=P3D  "), "malformed command"),
         (GOOD_LOCK.replace("=P3D ", "=P3D\t"), "malformed command"),
+        (
+            GOOD_LOCK.replace("=P3D", "=P3D --config-file=other.toml"),
+            "option '--config-file=other.toml' is not on the list",
+        ),
+        (
+            GOOD_LOCK.replace("=P3D", "=P3D --config-file other.toml"),
+            "option '--config-file' is not on the list",
+        ),
+        (GOOD_LOCK.replace("=P3D", "=P3D --no-build"), "option '--no-build' is not on the list"),
+        (
+            GOOD_LOCK.replace("=P3D", "=P3D --exclude-newer-group=a=P0D"),
+            "option '--exclude-newer-group=a=P0D' is not on the list",
+        ),
+        (
+            GOOD_LOCK.replace("=P3D", "=P3D --python-version 3.12"),
+            "option '--python-version' is not on the list",
+        ),
+        (
+            GOOD_LOCK.replace("=P3D", "=P3D --universal=yes"),
+            "option '--universal=yes' is not on the list",
+        ),
     ],
     ids=[
         "no-header",
@@ -942,6 +963,12 @@ def test_accepted_lock_headers_pass(tmp_path: Path, lock_text: str) -> None:
         "escape",
         "two-spaces",
         "tab",
+        "second-configuration-file",
+        "second-configuration-file-behind-a-space",
+        "unknown-plain-option",
+        "unknown-cutoff-option",
+        "value-behind-a-space",
+        "value-on-a-plain-option",
     ],
 )
 def test_refused_lock_header_fails_even_under_python_optimize(
@@ -958,6 +985,17 @@ def test_refused_lock_header_fails_even_under_python_optimize(
     done = invoke(str(repo), optimize=True)
     assert done.returncode == 1
     assert "requirements/tools.txt:" in done.stderr and expected in done.stderr
+
+
+def test_every_accepted_header_option_passes(tmp_path: Path) -> None:
+    """The two lists pass as a whole, so a dropped entry is seen here."""
+    valued = lock_cutoff.VALUED_OPTIONS - lock_cutoff.CUTOFF_OPTIONS
+    options = sorted(lock_cutoff.PLAIN_OPTIONS) + [f"{name}=x" for name in sorted(valued)]
+    assert len(options) == 21
+    lock = GOOD_LOCK.replace("--generate-hashes", " ".join(options))
+    repo = make_repo(tmp_path, {"renovate.json": renovate_config(), "requirements/tools.txt": lock})
+    done = invoke(str(repo))
+    assert (done.returncode, done.stderr) == (0, "")
 
 
 def test_header_command_raises_named_error_not_assertion() -> None:

@@ -148,7 +148,10 @@ extends the preset, the step reads the lock files named by
 - each lock header starts with `uv pip compile`, records
   `--exclude-newer=P<days>D` once with 3 days or more and sets no
   `--exclude-newer-package`. The command is plain words with one space between
-  them, without quotes, escapes or the end mark `--`;
+  them, without quotes, escapes or the end mark `--`, and holds only options of
+  two lists in the script (`PLAIN_OPTIONS`, `VALUED_OPTIONS`). A value stands
+  behind `=`. `--config-file` is on neither list, because the file it names can
+  lift the cutoff for one package;
 - no tracked `uv.toml` or `pyproject.toml` sets an `exclude-newer*` key, and
   every such file parses as valid TOML;
 - no `env` block in the Renovate configuration sets a `UV_*` variable, since uv
