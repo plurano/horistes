@@ -35,9 +35,10 @@ or Dependabot security update in Renovate 45.50.3.
   library only. `write` fetches each `go.mod` from `proxy.golang.org` and its
   checksum record from `sum.golang.org`. Each wait for the server lasts at most
   15 seconds, and a piece of the body that arrives later than 15 seconds after
-  the start ends the attempt. The header lines have no time limit as a whole.
-  Each fetch has a 1 MiB size cap and is retried once. A redirect counts as a
-  failure: both services answer directly. `write` verifies
+  the start ends the attempt. The lines around the body (status, headers, chunk
+  sizes) have no time limit as a whole. A body may hold 1 MiB. A lost or broken
+  answer and the statuses 408, 429 and 5xx are retried once. A redirect counts
+  as a failure: both services answer directly. `write` verifies
   the `h1:` digest before parsing, parses `go.mod` with an allow-list of the ten
   Go module directives (`module`, `go`, `toolchain`, `godebug`, `tool`,
   `exclude`, `retract`, `replace`, `ignore`, `require`) in single-line and

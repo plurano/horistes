@@ -380,7 +380,10 @@ def fetch_url(
     max_bytes: int = MAX_URL_BYTES,
     opener_factory: Callable[[], urllib.request.OpenerDirector] | None = None,
 ) -> bytes:
-    """Fetch an HTTPS URL with a 1 MiB cap and one retry; a redirect is a failure.
+    """Fetch an HTTPS URL; every failure is a ReadError.
+
+    A lost or broken answer and the statuses 408, 429 and 5xx are retried once.
+    A redirect is a failure. The body may hold 1 MiB.
 
     `timeout` (15 s) bounds each wait for the server. It is also the deadline of
     an attempt, looked at after every piece of the body.
@@ -402,10 +405,12 @@ def fetch_url(
             if attempt + 1 < MAX_ATTEMPTS and retryable:
                 continue
             raise ReadError(f"{url}: HTTP {code}: {reason}") from err
-        except (OSError, ValueError, http.client.HTTPException) as err:
+        # The standard library raises many types on a broken answer, some of them
+        # by accident: whatever ends an attempt means that the read failed.
+        except Exception as err:
             if attempt + 1 < MAX_ATTEMPTS:
                 continue
-            raise ReadError(f"{url}: request failed: {err}") from err
+            raise ReadError(f"{url}: request failed: {type(err).__name__}: {err}") from err
     raise ReadError(f"{url}: request failed")
 
 

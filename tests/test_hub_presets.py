@@ -395,6 +395,18 @@ class _FakeHTTPResponse:
         self._stream.close()
 
 
+def test_conflicting_sum_lines_are_refused() -> None:
+    """Two digests for one go.mod are refused; the same line twice is one digest."""
+    first, second = (hub_presets.gomod_hash(text) for text in (b"module a\n", b"module b\n"))
+    line = f"{CORE_MOD} v0.14.1/go.mod "
+    same = f"{line}{first}\n{line}{first}\n".encode()
+    assert hub_presets.extract_sum_hash(same, CORE_MOD, "v0.14.1") == first
+    with pytest.raises(hub_presets.ReadError, match="conflicting sum lines"):
+        hub_presets.extract_sum_hash(
+            f"{line}{first}\n{line}{second}\n".encode(), CORE_MOD, "v0.14.1"
+        )
+
+
 def test_fetch_url_deadline_and_size_limit() -> None:
     """fetch_url enforces a 15 s timeout and accepts 1 MiB while refusing 1 MiB + 1 byte."""
     seen_timeouts: list[float] = []
@@ -636,7 +648,7 @@ def test_fetch_url_404_urlerror_and_non_https() -> None:
             raise failures[-1]
 
     failures: list[Exception] = []
-    for failure in (TimeoutError("deadline exceeded"), ValueError("bad address")):
+    for failure in (TimeoutError("late"), ValueError("bad address"), OverflowError("bad size")):
         failures.append(failure)
         url_attempts = 0
         with pytest.raises(hub_presets.ReadError, match="request failed"):
