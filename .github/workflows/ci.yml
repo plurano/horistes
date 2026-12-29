@@ -34,7 +34,8 @@ jobs:
   verify:
     name: Verification gate
     runs-on: ubuntu-26.04
-    timeout-minutes: 25
+    # 20 minutes for the suite, 5 for the queue probe, 5 for the setup.
+    timeout-minutes: 30
     permissions:
       contents: read
     steps:
@@ -129,6 +130,7 @@ jobs:
 
       # The interface is compared with the commit the change starts from.
       - name: Verification gate
+        timeout-minutes: 20
         env:
           BASE_REF: >-
             ${{ github.event.pull_request.base.sha

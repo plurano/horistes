@@ -57,13 +57,16 @@ def test_queue_lint_uses_the_workflow_owners_locked_module() -> None:
         f'bash workflow-check-source/tools/install-actionlint.sh "$RUNNER_TEMP/bin" \\\n    {urls}'
         in script
     )
-    ci = ciwf.load(ROOT / ".github/workflows/ci.yml")["jobs"]["verify"]["steps"]
+    verify = ciwf.load(ROOT / ".github/workflows/ci.yml")["jobs"]["verify"]
+    ci = verify["steps"]
     check = next(s for s in ci if s.get("name") == "Verify the queue-aware actionlint lock")
     scan = next(s for s in ci if s.get("name") == "Scan every commit for secrets")
     gate = next(s for s in ci if s.get("name") == "Verification gate")
     assert ci.index(scan) < ci.index(gate) < ci.index(check)
     assert scan["id"] == "history_scan"
     assert check["timeout-minutes"] == 5
+    # The suite cannot use up the minutes of the probe: 5 more are left for the setup.
+    assert verify["timeout-minutes"] >= gate["timeout-minutes"] + check["timeout-minutes"] + 5
     assert check["if"] == "${{ !cancelled() && steps.history_scan.outcome == 'success' }}"
     assert "continue-on-error" not in gate
     assert check["run"].splitlines() == [

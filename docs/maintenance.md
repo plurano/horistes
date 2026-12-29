@@ -7,6 +7,13 @@ SPDX-License-Identifier: EUPL-1.2
 
 [Horistes](../README.md) · [Workflows](../README.md#workflows) · [Actions](../README.md#actions) · [Updates](../README.md#updates)
 
+| Task | Guide |
+| :--- | :--- |
+| Find a file or run `make verify-all` | [Layout](#layout) · [Gate prerequisites](#gate) |
+| Check a published release | [Reading a release back](adoption.md#reading-a-release-back) |
+| Update CI dependencies | [Action pins](pins.md#action-pins) · [Runner labels](pins.md#runner-labels) |
+| Understand a design choice | [Decision records](adr/README.md) |
+
 ## Layout
 
 | Path | Content |
@@ -34,7 +41,7 @@ hashes.
 CI also builds the queue-aware linter, compares its actual module checksums
 with the lock and runs the queue examples. The local suite uses simulated Go
 metadata for installer tests. To repeat the extra check before pushing,
-run the two [installation and probe commands](adoption.md#caller-templates) with Go 1.26 or
+run the two [installation and probe commands](adoption.md#queue-aware-workflow-lint) with Go 1.26 or
 newer and network access.
 
 - `make verify` runs this repository's own checks without the engine: YAML and

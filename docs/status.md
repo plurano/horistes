@@ -5,21 +5,21 @@ SPDX-License-Identifier: EUPL-1.2
 
 # Status and roadmap
 
-Horistes is below version 1.0, and no release has been published yet. Until the first release is published on the [releases page](https://github.com/plurano/horistes/releases), callers pin a full commit on `main` ([ADR-0024](adr/0024-public-before-the-first-release.md)). Below version 1.0, a minor version update can break a caller ([ADR-0069](adr/0069-the-first-release-is-0-1-0-from-release-please.md)).
+Horistes is below version 1.0, so a minor version update can break a caller ([ADR-0069](adr/0069-the-first-release-is-0-1-0-from-release-please.md)). Releases and their notes are on the [releases page](https://github.com/plurano/horistes/releases), and callers pin the full commit of a release.
 
-Draft release notes for the initial release are kept in [Horistes 0.1.0](releases/0.1.0.md) ([ADR-0069](adr/0069-the-first-release-is-0-1-0-from-release-please.md)).
+Release notes for the initial release are in [Horistes 0.1.0](releases/0.1.0.md) ([ADR-0069](adr/0069-the-first-release-is-0-1-0-from-release-please.md)).
 
 ## What works today
 
 - **Pull-request and repository checks:** reusable workflows for REUSE licence verification, Gitleaks secret scanning across Git history with expiring fingerprint exceptions, offline OSV vulnerability scans of pinned Python requirements, commit sign-off and credit verification, workflow linting and action pin verification (`actionlint` and `zizmor`), commit-msg hook copy verification, and OpenSSF Scorecard reporting for public repositories ([Workflow behaviour and permissions](workflows.md)).
 - **Release and merge automation:** reusable workflows for `release-please` release pull requests, draft releases from tag artifacts, and a GitHub App merge train with a separate release fan-out workflow ([Workflow behaviour and permissions](workflows.md)).
-- **Composite actions:** digest-verified HTTPS downloads with GitHub API fallback, Gitleaks binary installation, Rust mutation runs on changed lines, Docker Hub pull-through mirror setup, release pull-request CI approval, and declared generated-file packaging ([Using composite actions](actions.md)).
+- **Composite actions:** digest-verified HTTPS downloads with GitHub API fallback, Gitleaks binary installation, Rust mutation runs on changed lines, Docker Hub pull-through mirror setup, release pull-request CI approval, declared generated-file packaging, and a release cutoff check of `uv pip compile` lock files ([Using composite actions](actions.md)).
 - **Adoption and verification tooling:** caller template rendering, side-by-side verdict checks before retiring an existing job, stranger release read-back without credentials, and action pin and floating runner-label checks ([Adopting shared workflows](adoption.md), [Keeping actions and runners current](pins.md)).
-- **Renovate presets:** `default.json` for shared release waiting rules, vulnerability fast paths, batching, tool-archive and engine pins, and bot merges of aged non-major updates, alongside `settings-sync.json` for repositories with synced Rust toolchains ([Renovate presets](renovate.md)).
+- **Renovate presets:** `default.json` for shared release waiting rules, vulnerability fast paths, batching, tool-archive and engine pins, and bot merges of aged non-major updates, alongside `settings-sync.json` for repositories with synced Rust toolchains and `lock-cutoff.json` for repositories whose lock command carries its own release cutoff ([Renovate presets](renovate.md)).
 
 ## Known gaps
 
-These limits come from the draft [0.1.0 release notes](releases/0.1.0.md) and the guides in this tree:
+These limits come from the [0.1.0 release notes](releases/0.1.0.md) and the guides in this tree:
 
 - **Unsigned release files.** Files published by the release workflows do not yet carry signatures or provenance attestations ([issue 133](https://github.com/plurano/horistes/issues/133)).
 - **Docker Hub in the licence check.** The licence workflow pulls its REUSE container image from Docker Hub by digest under a dated host exception and fails when Docker Hub cannot be reached ([issue 104](https://github.com/plurano/horistes/issues/104)).
