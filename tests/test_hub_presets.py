@@ -545,18 +545,28 @@ def test_fetch_url_retry_and_http_errors() -> None:
     assert last_err is not None and last_err.closed
 
 
+class _UnreadBody(io.BytesIO):
+    """A body that fails the test when anything reads it."""
+
+    def read(self, _size: int | None = -1) -> bytes:
+        """Refuse the read."""
+        raise AssertionError("the body of a failed answer was read")
+
+
 @pytest.mark.parametrize(
-    ("status", "location", "visited", "failure"),
+    ("status", "location", "requests", "failure"),
     [
-        (503, None, ["a", "a"], None),
-        (404, None, ["a"], "HTTP 404"),
-        (302, "https://proxy.golang.org/b", ["a", "b"], None),
-        (302, "https://example.org/b", ["a"], "refused redirect to example.org"),
+        (503, None, 2, None),
+        (404, None, 1, "HTTP 404"),
+        (302, "https://proxy.golang.org/b", 1, "HTTP 302"),
+        (301, "https://example.org/b", 1, "HTTP 301"),
+        (307, "https://[", 1, "HTTP 307"),
+        (308, "https://proxy.golang.org:abc/b", 1, "HTTP 308"),
     ],
-    ids=["server-error-retried", "missing", "same-host-redirect", "other-host-redirect"],
+    ids=["error-retried", "missing", "same-host", "other-host", "bad-address", "bad-port"],
 )
-def test_the_real_opener_retries_and_redirects(
-    status: int, location: str | None, visited: list[str], failure: str | None
+def test_the_real_opener_retries_and_follows_no_redirect(
+    status: int, location: str | None, requests: int, failure: str | None
 ) -> None:
     """The opener fetch_url builds itself acts on the status; only the network is replaced."""
     calls: list[str] = []
@@ -572,9 +582,11 @@ def test_the_real_opener_retries_and_redirects(
             first = not calls
             if first and location:
                 headers["Location"] = location
-            calls.append(req.full_url.rpartition("/")[2])
-            code = status if first else 200
-            answer = urllib.response.addinfourl(io.BytesIO(b"ok"), headers, req.full_url, code)
+            calls.append(req.full_url)
+            body = _UnreadBody(b"no") if first else io.BytesIO(b"ok")
+            answer = urllib.response.addinfourl(
+                body, headers, req.full_url, status if first else 200
+            )
             answer.msg = "answer"
             answer.length = 0
             return answer
@@ -590,7 +602,7 @@ def test_the_real_opener_retries_and_redirects(
     else:
         with pytest.raises(hub_presets.ReadError, match=failure):
             hub_presets.fetch_url("https://proxy.golang.org/a", opener_factory=build)
-    assert calls == visited
+    assert calls == ["https://proxy.golang.org/a"] * requests
 
 
 def test_fetch_url_404_urlerror_and_non_https() -> None:
@@ -615,53 +627,24 @@ def test_fetch_url_404_urlerror_and_non_https() -> None:
     url_attempts = 0
 
     class TimeoutOpener:
-        """Opener raising TimeoutError on every attempt."""
+        """Opener raising the same error on every attempt."""
 
         def open(self, req: urllib.request.Request, timeout: float) -> _FakeHTTPResponse:
-            """Raise TimeoutError."""
+            """Raise the error of this round."""
             nonlocal url_attempts
             url_attempts += 1
-            raise TimeoutError("deadline exceeded")
+            raise failures[-1]
 
-    with pytest.raises(hub_presets.ReadError, match="request failed"):
-        hub_presets.fetch_url("https://proxy.golang.org/a", opener_factory=TimeoutOpener)
-    assert url_attempts == 2
+    failures: list[Exception] = []
+    for failure in (TimeoutError("deadline exceeded"), ValueError("bad address")):
+        failures.append(failure)
+        url_attempts = 0
+        with pytest.raises(hub_presets.ReadError, match="request failed"):
+            hub_presets.fetch_url("https://proxy.golang.org/a", opener_factory=TimeoutOpener)
+        assert url_attempts == 2
 
     with pytest.raises(hub_presets.ReadError, match="only HTTPS"):
         hub_presets.fetch_url("http://proxy.golang.org/a")
-
-
-@pytest.mark.parametrize(
-    ("location", "allowed"),
-    [
-        ("https://proxy.golang.org/v2/mod", True),
-        ("/relative/mod", True),
-        ("https://evil.example.com/mod", False),
-        ("http://proxy.golang.org/mod", False),
-        ("https://proxy.golang.org:8443/mod", False),
-    ],
-)
-def test_redirect_handler_refuses_other_host_scheme_or_port(location: str, allowed: bool) -> None:
-    """_SameHostRedirectHandler permits same-origin HTTPS redirects and refuses any other."""
-    handler = hub_presets._SameHostRedirectHandler()
-    req = urllib.request.Request("https://proxy.golang.org/orig")
-    headers = email.message.Message()
-    headers["Location"] = location
-    stream = io.BytesIO(b"redirect")
-    if allowed:
-        redirected = handler.redirect_request(req, stream, 302, "Found", headers, location)
-        assert redirected is not None
-        assert url_host(redirected.full_url) == "proxy.golang.org"
-        stream.close()
-    else:
-        with pytest.raises(hub_presets.ReadError, match="refused redirect"):
-            handler.redirect_request(req, stream, 302, "Found", headers, location)
-        assert stream.closed
-
-
-def url_host(url: str) -> str | None:
-    """Return parsed hostname of url for assertions."""
-    return urllib.parse.urlsplit(url).hostname
 
 
 def test_stale_and_unknown_files_refused_with_repair_command(

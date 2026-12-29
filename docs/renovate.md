@@ -402,9 +402,7 @@ The preset sets `vulnerabilityAlerts` to `{"enabled": true}`
 `enabled: true`, Renovate opens no update when an advisory hits a package that
 a rule disables. With `enabled: true`, an OSV or Dependabot advisory reopens
 the direct update while the advisory applies; this also reopens security
-updates for packages that `default.json` switches off
-(`test_planted_switch_in_a_vulnerability_block_is_refused` in
-[`tests/test_update_bot.py`](../tests/test_update_bot.py)).
+updates for packages that `default.json` switches off.
 
 - Renovate cannot express "direct only while no fixed shared release exists",
   so both the direct vulnerability proposal and the shared module release

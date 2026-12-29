@@ -35,9 +35,9 @@ or Dependabot security update in Renovate 45.50.3.
   library only. `write` fetches each `go.mod` from `proxy.golang.org` and its
   checksum record from `sum.golang.org`. Each wait for the server lasts at most
   15 seconds, and a piece of the body that arrives later than 15 seconds after
-  the start ends the attempt. The time for the header lines is bounded only by
-  the time limit of the workflow job. Each fetch has a 1 MiB size cap, follows
-  HTTPS redirects on the same host only, and is retried once. `write` verifies
+  the start ends the attempt. The header lines have no time limit as a whole.
+  Each fetch has a 1 MiB size cap and is retried once. A redirect counts as a
+  failure: both services answer directly. `write` verifies
   the `h1:` digest before parsing, parses `go.mod` with an allow-list of the ten
   Go module directives (`module`, `go`, `toolchain`, `godebug`, `tool`,
   `exclude`, `retract`, `replace`, `ignore`, `require`) in single-line and
@@ -116,9 +116,8 @@ or Dependabot security update in Renovate 45.50.3.
   `test_a_slow_body_ends_at_the_deadline`,
   `test_a_broken_answer_is_retried_and_then_not_checked`,
   `test_fetch_url_retry_and_http_errors`,
-  `test_the_real_opener_retries_and_redirects`,
+  `test_the_real_opener_retries_and_follows_no_redirect`,
   `test_fetch_url_404_urlerror_and_non_https`,
-  `test_redirect_handler_refuses_other_host_scheme_or_port`,
   `test_stale_and_unknown_files_refused_with_repair_command`,
   `test_offline_check_refuses_moved_pin_missing_and_noncanonical`,
   `test_offline_check_refuses_own_pkg_duplicates_and_unsorted`,
