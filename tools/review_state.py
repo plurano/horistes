@@ -700,6 +700,15 @@ def _non_allowance_notice(body: str) -> bool:
     return any(not match.group("allowance") for match in notices[:MAX_LINES])
 
 
+def _completed_review(comment: dict) -> bool:
+    """Thread replies appear as COMMENTED reviews with no review text."""
+    state = comment.get("state")
+    if not isinstance(state, str) or state not in COMPLETED_STATES:
+        return False
+    body = comment.get("body")
+    return state != "COMMENTED" or (isinstance(body, str) and bool(body.strip()))
+
+
 def _head_evidence(
     comment: dict, head: str, formal_only: bool = False, *, paused_head: bool = False
 ) -> bool:
@@ -707,7 +716,7 @@ def _head_evidence(
     if not _is_full_head(head):
         return False
     commit = comment.get("commit")
-    formal = comment.get("state") in COMPLETED_STATES and isinstance(commit, dict)
+    formal = _completed_review(comment) and isinstance(commit, dict)
     return bool(formal and commit.get("oid") == head) or (
         not formal_only
         and (paused_head or _allowance_head_reviewed(str(comment.get("body") or ""), head))
@@ -715,11 +724,8 @@ def _head_evidence(
 
 
 def _can_complete(comment: dict) -> bool:
-    """Issue comments or known completed review states may carry completion evidence."""
-    if "state" not in comment:
-        return True
-    state = comment["state"]
-    return isinstance(state, str) and state in COMPLETED_STATES
+    """Issue comments and completed reviews may carry completion evidence."""
+    return "state" not in comment or _completed_review(comment)
 
 
 def review_evidence(
@@ -739,7 +745,7 @@ def review_evidence(
             continue
         # A paused block proving the head clears a pause notice (ADR-0093), never an allowance.
         on_head = _head_evidence(comment, head, formal_only, paused_head=paused_head)
-        if comment.get("state") in COMPLETED_STATES or pre_merge_rows(body) or on_head:
+        if "state" in comment or pre_merge_rows(body) or on_head:
             when = _instant(comment.get("submittedAt")) if formal_only else _body_at(comment)
             evidence.append((login, when, on_head))
     return evidence

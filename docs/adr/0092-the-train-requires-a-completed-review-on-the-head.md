@@ -28,8 +28,12 @@ A. The optional `review_bots` workflow input lists comma-separated logins. The
 train lowercases them and removes a `[bot]` suffix, rejecting malformed logins.
 At least one listed reviewer must supply a completed formal review with
 `commit.oid` equal to the head, or a summary containing exactly one reviewed
-range ending at the full head. Only COMMENTED, APPROVED, and CHANGES_REQUESTED
-formal reviews qualify. The PR author cannot supply its own review evidence.
+range ending at the full head. APPROVED and CHANGES_REQUESTED count even
+without a body. COMMENTED requires text beyond whitespace, even when a review
+counts by time alone. The forge records each thread reply as a COMMENTED review
+with an empty body and the head ID at the time of the reply. The train's detail
+query does not fetch the review's thread comments. The PR author cannot supply
+its own review evidence.
 `test_adr92_head_evidence`, `test_adr92_zero_review`,
 `test_adr92_allowance_head_evidence`, `test_adr92_invalid_review_bots`, and
 `test_adr92_zero_review_train` cover admission and the served train.
@@ -76,8 +80,10 @@ head evidence. The check-run completion form is CodeRabbit's successful check
 run on the head, read through the headChecks reader of ADR-0114.
 A body that mixes an allowance notice with another notice holds while either
 part holds under its own rule, checked by `test_read_body_mixed_notices`.
-A later formal review clears an allowance using its submission time, as
-`test_formal_evidence_submission_time` checks. A summary clears an allowance
+To clear an allowance with a formal review, the same reviewer must submit a
+qualifying review on the head after the notice and at or after the last commit.
+An edit does not change the submission time. `test_formal_evidence_submission_time`
+and `test_thread_reply_keeps_notice` cover these rules. A summary clears an allowance
 only with zero actions and a range ending at the full head ID. Its age does
 not matter because the bot reviewed that head. A range alone clears no
 allowance, including one paired with a pause.
@@ -89,8 +95,8 @@ The reader finds every `<!-- This is an auto-generated` prefix regardless of
 case. It accepts only exact comment markers for `summarize`, `rate limited`,
 `review paused`, `fix attribution related PRs`, `release notes` and
 `all tool run failures` (a linter failed inside a finished review), and the
-`review status` marker that every formal review carries. End markers do not
-count. The reader accepts the no-action sentence only in its five-line
+`review status` marker when present. End markers do not count.
+The reader accepts the no-action sentence only in its five-line
 status block and the range only in the Commits details block. Fences, open
 HTML comments and unclosed `<pre>` tags hide these blocks; a closing tag inside
 an HTML comment closes nothing. Each phrase used

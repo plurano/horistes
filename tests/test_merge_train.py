@@ -20807,11 +20807,12 @@ def adr92_train(tmp_path, monkeypatch):
     return load_train(tmp_path, monkeypatch)
 
 
-def adr92_head_detail(p, state="COMMENTED", login="coderabbitai", oid=None):
+def adr92_head_detail(p, state="COMMENTED", login="coderabbitai", oid=None, body="Reviewed."):
+    """Build the train's review detail without thread comments."""
     review = {
         "author": {"login": login},
         "state": state,
-        "body": "",
+        "body": body,
         "submittedAt": "2026-11-16T17:00:00Z",
         "commit": {"oid": p["headRefOid"] if oid is None else oid},
     }
@@ -20819,22 +20820,33 @@ def adr92_head_detail(p, state="COMMENTED", login="coderabbitai", oid=None):
 
 
 @pytest.mark.parametrize(
-    ("state", "login", "oid", "holds"),
+    ("state", "login", "oid", "body", "holds"),
     [
-        ("COMMENTED", "coderabbitai", "a" * 40, True),
-        ("COMMENTED", "coderabbitai", None, False),
-        ("APPROVED", "coderabbitai", None, False),
-        ("CHANGES_REQUESTED", "coderabbitai", None, False),
-        ("DISMISSED", "coderabbitai", None, True),
-        ("PENDING", "coderabbitai", None, True),
-        ("COMMENTED", "other", None, True),
+        ("COMMENTED", "coderabbitai", "a" * 40, "Reviewed.", True),
+        ("COMMENTED", "coderabbitai", None, "Reviewed.", False),
+        ("COMMENTED", "coderabbitai", None, "", True),
+        ("APPROVED", "coderabbitai", None, "", False),
+        ("CHANGES_REQUESTED", "coderabbitai", None, "", False),
+        ("DISMISSED", "coderabbitai", None, "Reviewed.", True),
+        ("PENDING", "coderabbitai", None, "Reviewed.", True),
+        ("COMMENTED", "other", None, "Reviewed.", True),
     ],
-    ids=["A-old", "A-head", "A-approved", "A-changes", "A-dismissed", "A-pending", "A-other"],
+    ids=[
+        "A-old",
+        "A-head",
+        "A-reply",
+        "A-approved",
+        "A-changes",
+        "A-dismissed",
+        "A-pending",
+        "A-other",
+    ],
 )
-def test_adr92_head_evidence(tmp_path, monkeypatch, state, login, oid, holds):
+def test_adr92_head_evidence(tmp_path, monkeypatch, state, login, oid, body, holds):
+    """Only a listed reviewer's completed review on the head satisfies the train."""
     mod = adr92_train(tmp_path, monkeypatch)
     p = pull(1, "CLEAN", author={"login": "person"})
-    detail = adr92_head_detail(p, state, login, oid)
+    detail = adr92_head_detail(p, state, login, oid, body)
     reason = adr92_body_hold(mod, p, detail, frozenset({"coderabbitai"}))
     assert bool(reason) is holds
     if holds:

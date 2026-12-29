@@ -396,11 +396,14 @@ def _allowance_cases():
         "author": {"login": "coderabbitai"},
         "state": "COMMENTED",
         "submittedAt": "2026-11-14T20:49:00Z",
-        "body": "",
+        "body": "Review completed.",
     }
     pr["reviews"]["nodes"] = [reviewed]
     cases.append(_case("allowance-later-review-without-head-oid-holds", pr, True))
     reviewed["commit"] = {"oid": pr["headRefOid"]}
+    reviewed["body"] = ""
+    cases.append(_case("allowance-empty-review-on-head-holds", pr, True))
+    reviewed["body"] = "Review completed."
     cases.append(_case("allowance-later-review-on-head-clears", pr, False))
     reviewed["author"] = {"login": "copilot"}
     cases.append(_case("allowance-later-review-other-login-on-head-holds", pr, True))
@@ -420,7 +423,7 @@ def _allowance_cases():
     reviewed["author"] = {"login": "coderabbitai"}
     reviewed["body"] = "Rate limit exceeded. Review skipped."
     cases.append(_case("allowance-skipped-review-insufficient", pr, True))
-    reviewed["body"] = ""
+    reviewed["body"] = "Review completed."
     reviewed["submittedAt"] = "2026-11-14T20:47:30Z"
     cases.append(_case("allowance-review-before-push-insufficient", pr, True))
     pr["reviews"]["nodes"] = []
@@ -724,7 +727,7 @@ def adr92_pull(*comments, commits=None, reviews=()):
     "later_review",
     [
         pytest.param(False, id="edited-earlier-review-holds"),
-        pytest.param(True, id="later-empty-review-clears"),
+        pytest.param(True, id="later-empty-approval-clears"),
     ],
 )
 def test_formal_evidence_submission_time(later_review):
@@ -742,7 +745,7 @@ def test_formal_evidence_submission_time(later_review):
         reviews.append(
             {
                 "author": earlier["author"],
-                "state": "COMMENTED",
+                "state": "APPROVED",
                 "commit": {"oid": ADR92_HEAD},
                 "body": "",
                 "submittedAt": "2026-11-16T18:00:00Z",
@@ -1798,7 +1801,7 @@ def adr93_paused_cases():
         "author": {"login": "coderabbitai"},
         "state": "COMMENTED",
         "submittedAt": "2026-11-17T03:00:00Z",
-        "body": "",
+        "body": "Review completed.",
         "commit": {"oid": pr["headRefOid"]},
     }
     pr["reviews"] = {"totalCount": 1, "nodes": [formal]}
@@ -2056,6 +2059,25 @@ COPILOT_BILLING = (
     "(https://docs.github.com/en/copilot/concepts/agents/code-review#code-review-usage)."
 )
 COPILOT_LIVE_QUOTA = COPILOT_QUOTA + "\n\n" + COPILOT_BILLING
+
+
+@pytest.mark.parametrize(
+    "notice, body",
+    [
+        pytest.param(adr92_comment("0 remain after this review"), " \t\n", id="allowance-spaces"),
+        pytest.param(adr92_comment("Review limit reached."), "", id="ordinary"),
+        pytest.param(adr92_comment(f"Review limit hit for commit {ADR92_HEAD}."), "", id="head"),
+        pytest.param(adr114_sourcery_comment(), "", id="sourcery"),
+        pytest.param(adr92_comment(COPILOT_QUOTA, login=COPILOT_REVIEWER), "", id="copilot"),
+    ],
+)
+def test_thread_reply_keeps_notice(notice, body):
+    """A later CodeRabbit thread reply cannot clear a notice or grant a quota exemption."""
+    review = adr114_coderabbit_head_review() | {"body": body}
+    pr = adr114_budget_pull(
+        notice, reviews=[review], head_checks=adr114_head_checks(coderabbit_runs=[])
+    )
+    assert adr92_reader().review_incomplete(pr)
 
 
 @pytest.mark.parametrize("suffix", ["", COPILOT_RETRY])
@@ -2611,15 +2633,7 @@ def test_read_body_mixed_notices(case, expected):
         when = ADR92_NOTICE if case == "fresh-check-run" else old
         pr["comments"]["nodes"] = [adr92_comment(mixed, when)]
     elif case == "formal-review":
-        pr["reviews"]["nodes"] = [
-            adr92_comment(
-                "",
-                "2026-11-16T17:00:00Z",
-                state="COMMENTED",
-                submittedAt="2026-11-16T17:00:00Z",
-                commit={"oid": ADR92_HEAD},
-            )
-        ]
+        pr["reviews"]["nodes"] = [adr114_coderabbit_head_review()]
     elif case == "pause-names-head":
         pause_mixed = review_body(
             f"## Reviews paused\nLast reviewed commit: {ADR92_HEAD}\n0 remain after this review"
@@ -2963,11 +2977,18 @@ def test_summary_shape_character_bound(size):
         pytest.param({"body": "x"}, False, True, True, id="ordinary-paused"),
         pytest.param({"body": "x"}, True, True, False, id="formal-only-paused"),
         pytest.param(
-            {"state": "COMMENTED", "commit": {"oid": SHAPE_HEAD}},
+            {"state": "COMMENTED", "body": "Review completed.", "commit": {"oid": SHAPE_HEAD}},
             True,
             False,
             True,
             id="formal-only-formal-on-head",
+        ),
+        pytest.param(
+            {"state": "COMMENTED", "commit": {"oid": SHAPE_HEAD}},
+            True,
+            False,
+            False,
+            id="formal-only-missing-body",
         ),
     ],
 )
