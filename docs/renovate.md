@@ -83,6 +83,14 @@ time never counts as over, so the bot does not merge it
 Fork image digests still keep three days through the last package rule.
 The digest rule adds a `prBodyNotes` explanation to the proposal.
 
+For a hashed Python lock, run
+`python3 tools/uv_release_age.py requirements/tools.txt` from a trusted checkout.
+The verifier checks every pinned file against PyPI, including wheels for other
+platforms. It rejects missing, yanked and underage files. For a historical
+comparison, pass the trusted evaluation time with `--as-of` in ISO 8601 format
+with a timezone. Compare the printed SHA-256 with the exact lock under review.
+This command reports evidence locally and leaves forge checks unchanged.
+
 The weekly refresh of this repository's own lock file skips Renovate's waiting
 time, because its `uv` command already leaves out releases younger than three
 days. A test fails when the command loses that cutoff or shortens it
