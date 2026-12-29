@@ -48,6 +48,9 @@ elif sys.argv[1:] == ["mod", "graph"]:
     sys.stdout.buffer.write(Path("graph").read_bytes())
 elif sys.argv[1:4] == ["list", "-m", "-json"]:
     assert Path("go.mod").read_text() == "module hub-pins.invalid\\n"
+    assert os.environ["GOSUMDB"] == "sum.golang.org"
+    assert os.environ["GONOSUMDB"] == "none"
+    assert os.environ["GOMODCACHE"] == str(Path.cwd() / "cache")
     path = Path(os.environ["HUB_RELEASES"], sys.argv[4].replace("/", "_"))
     print(json.dumps({"GoMod": str(path)} if path.is_file() else {}))
 else:
@@ -438,6 +441,21 @@ def test_bad_path(repo, path):
     assert hub_pins.main([str(repo.root), path]) == 3
 
 
+@pytest.mark.parametrize("link", ["file", "folder"])
+def test_symlinked_go_mod(repo, link):
+    """A link could lead the check to a file outside the module under judgement."""
+    real = repo.root / "real"
+    real.mkdir()
+    (real / "go.mod").write_text(json.dumps(module()))
+    if link == "folder":
+        (repo.root / "link").symlink_to(real)
+    else:
+        (repo.root / "link").mkdir()
+        (repo.root / "link/go.mod").symlink_to(real / "go.mod")
+    assert hub_pins.main([str(repo.root), "link/go.mod"]) == 3
+    assert "without symlinks" in repo.capture.readouterr().err
+
+
 def test_unexpected_exception_is_not_a_finding(repo, monkeypatch):
     """An error no part of the action expects ends with exit 3 and its type."""
 
@@ -672,6 +690,14 @@ def test_the_list_of_core_counts_beside_the_root_preset(repo, monkeypatch, tmp_p
     monkeypatch.setattr(hub_pins, "ROOT", tmp_path)
     repo.head["Require"].append(requirement(SHARED, "v0.8.0"))
     repo.extends(PRESET)
+    code, text = repo.run()
+    assert code == 1 and f"go get {PKG}@{CARRIED}" in text
+
+
+def test_settings_of_the_runner_do_not_lift_the_checksum(repo, monkeypatch):
+    """The Go stub refuses a release read that keeps an exemption or a cache of the runner."""
+    for name, value in (("GOSUMDB", "off"), ("GONOSUMDB", "*"), ("GOMODCACHE", "/cache")):
+        monkeypatch.setenv(name, value)
     code, text = repo.run()
     assert code == 1 and f"go get {PKG}@{CARRIED}" in text
 

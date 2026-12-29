@@ -4,7 +4,8 @@
 name: Hub pins
 description: >-
   Check Go pins and Renovate hub presets. Go reads module files from
-  https://proxy.golang.org and checks them at https://sum.golang.org when go.sum lacks an entry.
+  https://proxy.golang.org and checks shared releases at https://sum.golang.org always, other
+  module files when go.sum lacks an entry.
   The action checks shared versions at https://api.osv.dev/v1/query.
 inputs:
   go-mod:

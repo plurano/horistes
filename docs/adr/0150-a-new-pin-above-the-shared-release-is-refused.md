@@ -31,9 +31,12 @@ the history (`test_composite_step`, `test_bad_base`).
   `test_no_direct_shared_module`).
 - Read the carried versions from the published `go.mod` of each shared
   release in use, away from the consumer's `exclude` and `replace` lines. Go
-  checks the file against its checksum; without that, the check stops
+  checks the file at `sum.golang.org`; if it cannot, the check stops. This
+  read ignores exemptions such as `GOSUMDB=off` or `GOPRIVATE` and uses an
+  empty module cache, because Go trusts a cached file
   (`test_an_exclude_does_not_hide_the_carried_version`,
-  `test_a_release_go_cannot_verify`). An included release can be missing from
+  `test_a_release_go_cannot_verify`,
+  `test_settings_of_the_runner_do_not_lift_the_checksum`). An included release can be missing from
   the consumer's `go.mod`. If the consumer and the including release name
   different versions of it, take the higher one
   (`test_included_release_from_the_shared_release`,

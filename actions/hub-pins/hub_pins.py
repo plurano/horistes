@@ -39,6 +39,8 @@ MAX_PAGES = 10
 OSV_TIMEOUT = 15
 MAX_PAGE_BYTES = 1024 * 1024
 MAX_ENTRIES = 16_384
+# "none" matches no module, so an exemption for private modules does not apply.
+CHECKED = {"GOSUMDB": "sum.golang.org", "GONOSUMDB": "none"}
 HISTORY = "use a full base commit id and check out with enough history (fetch-depth: 0)"
 NODE = re.compile(r"([^@\s]+)@([^@\s]+)")
 VERSION = re.compile(r"v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?")
@@ -78,9 +80,10 @@ def read_pipe(process: subprocess.Popen, stream) -> bytes:
     return data
 
 
-def run(root: Path, *args: str) -> str:
+def run(root: Path, *args: str, extra: dict[str, str] | None = None) -> str:
     """Drain both pipes concurrently under one process deadline."""
-    env = {**os.environ, "GOTOOLCHAIN": "local", "GOWORK": "off", "GOFLAGS": "-mod=readonly"}
+    fixed = {"GOTOOLCHAIN": "local", "GOWORK": "off", "GOFLAGS": "-mod=readonly"}
+    env = {**os.environ, **fixed, **(extra or {})}
     label = " ".join(args[:3])
     try:
         with (
@@ -300,16 +303,19 @@ def release_module(module: str, version: str) -> Module:
     """Read the go.mod of a published release, which Go checks against its checksum.
 
     The empty module in the temporary directory keeps every exclude and replace of the
-    consumer away. Go exits with 0 and names no file if it cannot check the sum.
+    consumer away. Settings of the runner can turn the checksum off, and Go trusts a file
+    that is already in its cache, so this read has settings and a cache of its own.
+    Go exits with 0 and names no file if it cannot check the sum.
     """
     with tempfile.TemporaryDirectory() as tmp:
         directory = Path(tmp).resolve()
         (directory / "go.mod").write_text("module hub-pins.invalid\n", encoding="utf-8")
-        raw = run(directory, "go", "list", "-m", "-json", f"{module}@{version}")
-    path = lock_cutoff.parse_json_object("go list", raw).get("GoMod")
-    if not isinstance(path, str) or not path:
-        raise CheckError(f"go list: no verified go.mod for {module}@{version}")
-    return read_module(Path(path))
+        extra = {**CHECKED, "GOMODCACHE": str(directory / "cache")}
+        raw = run(directory, "go", "list", "-m", "-json", f"{module}@{version}", extra=extra)
+        path = lock_cutoff.parse_json_object("go list", raw).get("GoMod")
+        if not isinstance(path, str) or not path:
+            raise CheckError(f"go list: no verified go.mod for {module}@{version}")
+        return read_module(Path(path))
 
 
 def shared_releases(head: Module, pins: tuple) -> dict[str, tuple[str, Module]]:
