@@ -101,6 +101,8 @@ def test_installer_endpoints_must_be_declared(tree, command):
         "bash tools/install-actionlint.sh",
         'bash -e "./tools/install-actionlint.sh"',
         "bash -- 'workflow-check-source/tools/install-actionlint.sh'",
+        'bash "${INSTALLER:-tools/install-actionlint.sh}"',
+        "bash ${{ inputs.installer || 'tools/install-actionlint.sh' }}",
         "other --offline && bash ./tools/install-actionlint.sh",
         "bash tools/install-\\\nactionlint.sh",
     ],

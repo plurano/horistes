@@ -73,12 +73,14 @@ pin the image by digest and run the linter with networking disabled.
 
 ```sh
 bash tools/install-actionlint.sh /out https://proxy.golang.org https://sum.golang.org
+bash tools/check-actionlint-queue.sh /out/actionlint
 ```
 
 When Renovate proposes a new actionlint version, review the source change,
 replace `/out` with `--refresh` in the command above and review the resulting
-module checksums. The Horistes gate builds the pinned tool independently
-and rejects stale locks.
+module checksums. CI runs both commands separately from `make verify-all`
+and rejects stale locks. To check locally, use a writable directory instead
+of `/out` in both commands.
 
 By default the workflow check reads every workflow in your repository with actionlint,
 and actionlint 1.7.12 does not know the runner label `ubuntu-26.04`. If you use

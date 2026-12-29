@@ -63,7 +63,7 @@ HOSTNAME = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z
 GO_HOSTS = ("proxy.golang.org", "sum.golang.org")
 # Treat a literal installer reference as a dependency, just like a URL.
 # Its runtime arguments can come from variables. Do not interpret shell syntax.
-ACTIONLINT_INSTALLER = re.compile(r"""(?<![\w.-])install-actionlint\.sh(?=$|[\s'"<>;&|)])""")
+ACTIONLINT_INSTALLER = re.compile(r"""(?<![\w.-])install-actionlint\.sh(?=$|[\s'"<>;&|)}])""")
 
 # Package commands and the registries they contact without naming them. A
 # line that carries --offline is taken at its word.
@@ -136,7 +136,8 @@ def _text_hosts(text: str, origin: str, hosts: dict[str, str]) -> None:
         hosts.setdefault(host if known else DYNAMIC, f"{origin}URL")
     for host in REGISTRY_PATH.findall(plain):
         hosts.setdefault(host, f"{origin}registry path")
-    if ACTIONLINT_INSTALLER.search(plain.replace("\\\n", "")):
+    # Keep literal installer paths inside expressions and shell defaults.
+    if ACTIONLINT_INSTALLER.search(text.replace("\\\n", "")):
         for host in GO_HOSTS:
             hosts.setdefault(host, f"{origin}installer reference")
     for line in plain.splitlines():
