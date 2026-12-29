@@ -407,6 +407,10 @@ updates for packages that `default.json` switches off
   so both the direct vulnerability proposal and the shared module release
   proposal can be open for a while
   ([ADR-0149](adr/0149-shared-modules-carry-their-dependencies.md)).
+- The list holds exact module names. A companion module that the shared module
+  does not require itself, such as `github.com/redis/rueidis/mock` beside
+  `github.com/redis/rueidis`, still gets its own proposal, and `go mod tidy`
+  can raise the carried package with it.
 - `renovate.json` moves the pins in [`hub/modules.toml`](../hub/modules.toml)
   (`test_hub_module_manager_reads_every_pin` in
   [`tests/test_update_bot.py`](../tests/test_update_bot.py)). A moved pin turns
