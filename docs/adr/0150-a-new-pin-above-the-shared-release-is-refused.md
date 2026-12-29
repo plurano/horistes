@@ -58,7 +58,9 @@ the history (`test_composite_step`, `test_bad_base`).
   package replacement as a pin. A shared module replacement prevents
   comparison (`test_indirect_pin`, `test_another_module_needs_the_version`,
   `test_pins_that_only_need_each_other`, `test_own_local_module`,
-  `test_package_replacement`, `test_shared_replacement`).
+  `test_package_replacement`, `test_shared_replacement`). Of two lines for one
+  module, take the higher version, as Go does
+  (`test_two_lines_for_a_package`, `test_two_lines_for_a_shared_module`).
 - Report an unchanged base pin and let it pass. Judge a changed version,
   every pin in a new file and every pin when the base is empty
   (`test_standing_pin`, `test_changed_pin`, `test_new_module_in_subdirectory`,

@@ -56,7 +56,7 @@ class Module:
     """Requirements, direct requirements, replacements and local directories in one go.mod."""
 
     requires: dict[str, str] = field(default_factory=dict)
-    direct: dict[str, str] = field(default_factory=dict)
+    direct: set[str] = field(default_factory=set)
     replacements: dict[tuple[str, str], str] = field(default_factory=dict)
     local: dict[tuple[str, str], str] = field(default_factory=dict)
 
@@ -134,7 +134,11 @@ def coordinate(item: dict) -> tuple[str, str]:
 
 
 def read_module(path: Path) -> Module:
-    """Ask Go to read either the checkout or a temporary copy of the base file."""
+    """Ask Go to read either the checkout or a temporary copy of the base file.
+
+    Two lines may require one module. Go then uses the higher version and counts the module
+    as direct if either line does. Go itself refuses two replacements that differ.
+    """
     raw = run(path.parent, "go", "mod", "edit", "-json", str(path))
     doc = lock_cutoff.parse_json_object("go mod edit", raw)
     module = Module()
@@ -142,9 +146,11 @@ def read_module(path: Path) -> Module:
         name, version = coordinate(item)
         if not version or not isinstance(item.get("Indirect", False), bool):
             raise CheckError(f"go mod edit: invalid requirement for {name}")
+        if name in module.requires:
+            version = max(module.requires[name], version, key=rank)
         module.requires[name] = version
         if not item.get("Indirect"):
-            module.direct[name] = version
+            module.direct.add(name)
     for item in entries(doc, "Replace"):
         name, version = coordinate(item["New"])
         old = coordinate(item["Old"])
@@ -614,7 +620,7 @@ def check(root: Path, rel: str, base: str) -> int:
     problems = preset_problems(*config(root, names), pins, required)
     for problem in problems:
         report(problem, error=True)
-    if not shared & head.direct.keys():
+    if not shared & head.direct:
         if not problems:
             report(f"{rel}: no direct shared module. There is nothing to check.")
         return int(bool(problems))

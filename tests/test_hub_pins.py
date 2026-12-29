@@ -408,6 +408,43 @@ def test_package_replacement(repo, version):
     assert "Remove the replace line, then run go get" in text
 
 
+@pytest.mark.parametrize("order", [1, -1])
+@pytest.mark.parametrize("indirect", [None, PIN, CARRIED])
+def test_two_lines_for_a_package(repo, order, indirect):
+    """Go uses the higher of two required versions, whatever their order or marks."""
+    lines = [requirement(PKG, version, version == indirect) for version in (PIN, CARRIED)]
+    repo.head["Require"] = [requirement(CORE, "v0.9.0"), *lines[::order]]
+    code, text = repo.run()
+    assert code == 1 and f"{PKG}@{PIN}: " in text
+
+
+@pytest.mark.parametrize("order", [1, -1])
+@pytest.mark.parametrize("indirect", [None, "v0.8.0", "v0.10.0"])
+def test_two_lines_for_a_shared_module(repo, order, indirect):
+    """The higher shared release decides, and one direct line makes the module direct."""
+    lines = [requirement(CORE, version, version == indirect) for version in ("v0.8.0", "v0.10.0")]
+    repo.head["Require"] = [*lines[::order], requirement(PKG, PIN)]
+    repo.releases = {
+        f"{CORE}@v0.8.0": [requirement(PKG, CARRIED)],
+        f"{CORE}@v0.10.0": [requirement(PKG, PIN)],
+    }
+    repo.graph = f"app {CORE}@v0.10.0\napp {PKG}@{PIN}\n{CORE}@v0.10.0 {PKG}@{PIN}\n"
+    code, text = repo.run()
+    assert code == 0 and "nothing to check" not in text
+
+
+def test_two_lines_in_the_base(repo):
+    """A base with two lines stays readable, and its higher version is the standing pin."""
+    repo.head["Require"].append(requirement(PKG, CARRIED))
+    repo.run()
+    git(repo.root, "add", "go.mod")
+    git(repo.root, "commit", "-m", "two lines")
+    base = git(repo.root, "rev-parse", "HEAD")
+    repo.head = module()
+    code, text = repo.run("--base", base)
+    assert code == 0 and "stands since the base" in text
+
+
 def test_replacement_vs_base(repo):
     """An old require cannot hide a new replace. Only the same replacement stands."""
     repo.head["Replace"] = [replacement(PKG)]
