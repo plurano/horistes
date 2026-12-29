@@ -30,19 +30,20 @@ or Dependabot security update in Renovate 45.50.3.
   for `github.com/golusoris/golusoris/core`), with `includes` naming entries
   whose direct requirements the module carries too. `golusoris` includes
   `golusoris-core` at the version that the pinned `golusoris` `go.mod`
-  requires, not the standalone pin of `golusoris-core`.
+  requires, not the standalone pin of `golusoris-core`. When the pinned module
+  does not require an included one itself and two others ask for different
+  versions of it, the tool stops instead of choosing.
 - [`tools/hub_presets.py`](../../tools/hub_presets.py) uses the Python standard
-  library only. `write` fetches each `go.mod` from `proxy.golang.org` and its
+  library and the `go` command. `write` fetches each `go.mod` from `proxy.golang.org` and its
   checksum record from `sum.golang.org`. Each wait for the server lasts at most
   15 seconds, and a piece of the body that arrives later than 15 seconds after
   the start ends the attempt. The lines around the body (status, headers, chunk
   sizes) have no time limit as a whole. A body may hold 1 MiB. A lost or broken
   answer and the statuses 408, 429 and 5xx are retried once. A redirect counts
   as a failure: both services answer directly. `write` verifies
-  the `h1:` digest before parsing, parses `go.mod` with an allow-list of the ten
-  Go module directives (`module`, `go`, `toolchain`, `godebug`, `tool`,
-  `exclude`, `retract`, `replace`, `ignore`, `require`) in single-line and
-  block form without applying `replace`, filters out packages of own
+  the `h1:` digest before parsing, has Go read the file with
+  `go mod edit -json`, takes the direct requirements without applying
+  `replace`, filters out packages of own
   organisations read from the `"Own Go modules wait for no release age"` rule
   in [`default.json`](../../default.json), fetches every module before writing
   any output, and writes canonical 2-space JSON to `hub/<name>.json`.
@@ -57,7 +58,8 @@ or Dependabot security update in Renovate 45.50.3.
   names `python3 -B tools/hub_presets.py write` on drift. `check --offline`
   verifies file presence, canonical JSON form, pinned module and version,
   `h1:` digest format, absence of own-organisation packages and duplicates, and
-  sort order without network calls.
+  sort order without network calls and without `go`. It does not compare the
+  digest with the published one.
 - [`renovate.json`](../../renovate.json) adds a custom `regex` manager on the
   `go` datasource for `hub/modules.toml`. [`Makefile`](../../Makefile) runs
   `check --offline` in `make verify`,
@@ -100,6 +102,10 @@ or Dependabot security update in Renovate 45.50.3.
   disabled by `enabled: false` opens no direct security fix before a new
   shared release ships.
 
+- **Parse `go.mod` in Python.** A first version did. Its reviews kept finding
+  lines that it read differently from Go, so Go reads the file now, as it does
+  in the consumer check.
+
 ## Verification
 
 - [`tests/test_hub_presets.py`](../../tests/test_hub_presets.py):
@@ -107,7 +113,10 @@ or Dependabot security update in Renovate 45.50.3.
   `test_parse_gomod_positive_all_directives_single_and_block`,
   `test_parse_gomod_boundary_empty_and_limits`,
   `test_indirect_marker_follows_the_rule_of_go`,
-  `test_parse_gomod_negative_refuses_unknown_or_malformed_lines`,
+  `test_parse_gomod_negative_refuses_what_go_refuses`,
+  `test_a_missing_or_hanging_go_is_not_a_finding`,
+  `test_shared_includes_are_all_read`,
+  `test_the_pinned_module_decides_the_version_of_an_include`,
   `test_write_generates_expected_presets_and_excludes_own_orgs`,
   `test_generated_rule_leaves_go_and_toolchain_untouched`,
   `test_uppercase_module_path_uses_go_proxy_bang_encoding`,

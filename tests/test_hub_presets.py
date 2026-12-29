@@ -9,6 +9,7 @@ import email.message
 import http.client
 import io
 import json
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -116,11 +117,9 @@ retract v0.1.0 // broken tag
 retract [v0.2.0, v0.2.5] // range
 replace example.com/replaced => example.com/fork v1.9.0
 replace example.com/local v1.0.0 => ./local
-require `example.com/single` v1.2.3 // kept: not indirect
+require "example.com/single" v1.2.3 // kept: not indirect
 require example.com/ind-single v0.3.0 // indirect
 
-go ( 1.24.2 )
-toolchain ()
 godebug (
     tlsrsakex=1
 )
@@ -129,7 +128,7 @@ tool (
 )
 ignore (
     vendor_tmp
-    "quoted\\x2fpath\\u002fa\\U0000002fb\\057c\\n\\t\\\\\\""
+    "quoted\\x2fpath"
 )
 exclude (
     example.com/bad-two v2.0.0+incompatible
@@ -148,13 +147,13 @@ require (
     example.com/alpha v1.0.0
     example.com/replaced v1.1.0
     example.com/single v1.2.3
-    example.com/ind-block v2.1.0 //\tindirect; transitive
+    example.com/ind-block v1.4.0 //\tindirect; transitive
 )
 """
 
 
 def test_parse_gomod_positive_all_directives_single_and_block() -> None:
-    """Allow-list parser accepts all 10 directives in single-line and block forms."""
+    """All ten directives in line and block form leave the direct requirements unchanged."""
     reqs = hub_presets.parse_gomod(FULL_GOMOD_SAMPLE)
     assert reqs == {
         "example.com/alpha": "v1.0.0",
@@ -182,68 +181,111 @@ def test_indirect_marker_follows_the_rule_of_go(comment: str, indirect: bool) ->
     assert reqs == ({} if indirect else {"example.com/a": "v1.0.0"})
 
 
-def test_parse_gomod_boundary_empty_and_limits() -> None:
-    """Boundary: zero requirements pass; exact line and file caps pass, +1 fails."""
+def test_parse_gomod_boundary_empty_and_limits(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Zero requirements pass; the cap on requirements passes, one more is refused."""
     minimal = "module example.com/empty\ngo 1.24\nrequire (\n)\n"
     assert hub_presets.parse_gomod(minimal) == {}
-
-    exact_lines = ["module example.com/m"] + ["// pad"] * (hub_presets.MAX_GOMOD_LINES - 1)
-    assert hub_presets.parse_gomod("\n".join(exact_lines)) == {}
-    with pytest.raises(hub_presets.ReadError, match="exceeds"):
-        hub_presets.parse_gomod("\n".join([*exact_lines, "// overflow"]))
-
-    pad_len = hub_presets.MAX_LINE_CHARS - 3
-    max_comment = "module example.com/m\n// " + ("x" * pad_len)
-    assert len(max_comment.splitlines()[1]) == hub_presets.MAX_LINE_CHARS
-    assert hub_presets.parse_gomod(max_comment) == {}
-    with pytest.raises(hub_presets.ReadError, match="line exceeds"):
-        hub_presets.parse_gomod(max_comment + "x")
+    monkeypatch.setattr(hub_presets, "MAX_PACKAGES", 2)
+    lines = [f"require example.com/m{index} v1.0.0" for index in range(3)]
+    assert len(hub_presets.parse_gomod("\n".join(["module a.com/x", *lines[:2]]))) == 2
+    with pytest.raises(hub_presets.ReadError, match="at most 2"):
+        hub_presets.parse_gomod("\n".join(["module a.com/x", *lines]))
 
 
 @pytest.mark.parametrize(
     ("bad_gomod", "expected"),
     [
-        ("go 1.24\n", "expected one module directive"),
-        ("module a.com/x\nmodule a.com/y\n", "expected one module directive"),
-        ("module a.com/x\nunknown_dir foo\n", "unsupported directive"),
-        ("module a.com/x\n/* block comment */\n", "unsupported directive"),
-        ("module a.com/x\nrequire (\n  b.com/y v1.0.0\n", "unclosed require block"),
-        ("module a.com/x\n)\n", "unsupported directive"),
-        ("module a.com/x\nrequire\n", "missing arguments"),
-        ("module a.com/x\ngo v1.24\n", "invalid go specification"),
-        ("module a.com/x\ntoolchain 1.24\n", "invalid toolchain specification"),
-        ("module a.com/x\ngodebug missing_equals\n", "invalid godebug specification"),
-        ("module a.com/x\nexclude nodot v1.0.0\n", "invalid exclude specification"),
-        ("module a.com/x\nretract [v1.0.0, v1.0.1\n", "invalid retract specification"),
-        ("module a.com/x\nreplace b.com/y => c.com/z\n", "invalid replace specification"),
-        ("module a.com/x\nreplace b.com/y v1.0.0\n", "exactly one '=>'"),
-        ("module a.com/x\nrequire go v1.24.0\n", "invalid require specification"),
-        ("module a.com/x\nrequire toolchain v1.24.0\n", "invalid require specification"),
+        ("go 1.24\n", "names no module"),
+        ("", "names no module"),
+        ("module a.com/x\nmodule a.com/y\n", "Go refuses this file"),
+        ("module a.com/x\nunknown_dir foo\n", "unknown directive"),
+        ("module a.com/x\nrequire (\n  b.com/y v1.0.0\n", "Go refuses this file"),
+        ("module a.com/x\nrequire ( b.com/y v1.0.0 )\n", "Go refuses this file"),
+        ("module a.com/x\nrequire b.com/y\n", "Go refuses this file"),
+        ("module a.com/x\nrequire go v1.24.0\n", "invalid requirement"),
+        ("module a.com/x\nrequire b.com/y v\u0661.0.0\n", "Go refuses this file"),
         (
             "module a.com/x\nrequire b.com/y v1.0.0\nrequire b.com/y v1.1.0\n",
-            "conflicting require entry",
+            "conflicting requirements for b.com/y",
         ),
-        ('module "a.com/unclosed\n', "unclosed double-quoted string"),
-        ("module `a.com/unclosed\n", "unclosed raw string"),
-        ('module "a.com/bad\\q"\n', "unsupported string escape"),
-        ('module "a.com/bad\\uD800"\n', "invalid Unicode scalar"),
-        ('module "a.com/bad\\x-1"\n', "invalid .x escape"),
-        ('module "a.com/bad\\u-001"\n', "invalid .u escape"),
-        ('module "a.com/bad\\x+5"\n', "invalid .x escape"),
-        ('module "a.com/bad\\u1_00"\n', "invalid .u escape"),
-        ('module "a.com/bad\\x\u0661\u0661"\n', "invalid .x escape"),
-        ("module a.com/x\nrequire b.com/y v\u0661.0.0\n", "invalid require specification"),
-        ('module "a.com/x"extra\n', "missing separator after quoted string"),
-        ('module a.com/mid"quote\n', "unexpected quote inside token"),
-        ("module a.com/x\nrequire ( (\n)\n", "unexpected punctuation"),
+        ('module "a.com/unclosed\n', "Go refuses this file"),
+        ('module "a.com/bad\\x-1"\n', "Go refuses this file"),
+        ('module "a.com/bad\\u-001"\n', "Go refuses this file"),
     ],
 )
-def test_parse_gomod_negative_refuses_unknown_or_malformed_lines(
-    bad_gomod: str, expected: str
-) -> None:
-    """Any unrecognised or malformed go.mod line raises ReadError (exit 3, never skipped)."""
+def test_parse_gomod_negative_refuses_what_go_refuses(bad_gomod: str, expected: str) -> None:
+    """A file Go refuses, or one without a clear answer, is a ReadError (exit 3)."""
     with pytest.raises(hub_presets.ReadError, match=expected):
         hub_presets.parse_gomod(bad_gomod)
+
+
+def test_a_missing_or_hanging_go_is_not_a_finding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without Go, or when Go does not end in time, nothing was read."""
+
+    def hang(argv: list[str], **options: object) -> None:
+        """End like a command that ran into its time limit."""
+        assert options["timeout"] == hub_presets.GO_TIMEOUT_SECONDS
+        raise subprocess.TimeoutExpired(argv, 60)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(subprocess, "run", hang)
+        with pytest.raises(hub_presets.ReadError, match="timed out"):
+            hub_presets.parse_gomod("module a.com/x\n")
+    monkeypatch.setenv("PATH", str(tmp_path))
+    with pytest.raises(hub_presets.ReadError, match="cannot run `go mod edit -json`"):
+        hub_presets.parse_gomod("module a.com/x\n")
+
+
+def _include_graph(edges: dict[str, dict[str, str]]) -> dict[str, hub_presets.ModulePin]:
+    """Build pins named after the graph nodes, each at version v1.0.0."""
+    return {
+        name: hub_presets.ModulePin(name, f"ex.org/{name}", "v1.0.0", tuple(children))
+        for name, children in edges.items()
+    }
+
+
+def _packages_of_a(edges: dict[str, dict[str, str]]) -> list[str]:
+    """Resolve pin `a` of a graph whose modules each require one package of their own."""
+    pins = _include_graph(edges)
+
+    def get_mod(module: str, version: str) -> tuple[dict[str, str], str]:
+        """Serve the requirements of one graph node; the package name holds the version."""
+        name = module.removeprefix("ex.org/")
+        reqs = {f"ex.org/{child}": wanted for child, wanted in edges[name].items()}
+        return {**reqs, f"ex.org/only-{name}-{version}": "v1.0.0"}, "h1:x"
+
+    _, packages = hub_presets._resolve_pin_packages(pins["a"], pins, frozenset(), get_mod)
+    return [package for package in packages if "only-" in package]
+
+
+def test_shared_includes_are_all_read() -> None:
+    """A module reached on several ways does not push another one out of the preset."""
+    one = "v1.0.0"
+    edges = {
+        "a": {"b": one, "c": one, "d": one},
+        "b": {"c": one, "d": one},
+        "c": {"d": one},
+        "d": {"e": one},
+        "e": {},
+    }
+    assert _packages_of_a(edges) == [f"ex.org/only-{name}-v1.0.0" for name in "abcde"]
+
+
+def test_the_pinned_module_decides_the_version_of_an_include() -> None:
+    """The root requirement wins; without one, two different versions are refused."""
+    edges = {"a": {"b": "v1.0.0", "c": "v1.2.0"}, "b": {"c": "v1.1.0"}, "c": {}}
+    assert "ex.org/only-c-v1.2.0" in _packages_of_a(edges)
+    assert "ex.org/only-c-v1.1.0" not in _packages_of_a(edges)
+    split = {
+        "a": {"b": "v1.0.0", "c": "v1.0.0"},
+        "b": {"d": "v1.0.0"},
+        "c": {"d": "v1.1.0"},
+        "d": {},
+    }
+    with pytest.raises(hub_presets.ReadError, match=r"required at v1\.0\.0 and at v1\.1\.0"):
+        _packages_of_a(split)
 
 
 def test_write_generates_expected_presets_and_excludes_own_orgs(
@@ -691,6 +733,8 @@ def test_fetch_url_404_urlerror_and_non_https() -> None:
 
     with pytest.raises(hub_presets.ReadError, match="only HTTPS"):
         hub_presets.fetch_url("http://proxy.golang.org/a")
+    with pytest.raises(hub_presets.ReadError, match="IPv6"):
+        hub_presets.fetch_url("https://[bad")
 
 
 def test_stale_and_unknown_files_refused_with_repair_command(
