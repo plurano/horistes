@@ -1,0 +1,551 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+"""Offline checks for the hub-pins composite action."""
+
+from __future__ import annotations
+
+import http.client
+import json
+import os
+import subprocess
+import sys
+from dataclasses import dataclass, field
+from pathlib import Path
+
+import ciwf
+import pytest
+from conftest import ROOT
+from test_lock_cutoff import git, isolated_env, make_repo
+
+sys.path.insert(0, str(ROOT / "actions/hub-pins"))
+import hub_pins
+
+ACTION = ROOT / "actions/hub-pins/action.yml"
+SHARED = "github.com/golusoris/golusoris"
+CORE = f"{SHARED}/core"
+PKG = "github.com/google/uuid"
+PRESET = "github>plurano/horistes//hub/golusoris"
+CARRIED = "v1.4.0"
+PIN = "v1.6.0"
+GRAPH = f"""app {CORE}@v0.9.0
+app {PKG}@{PIN}
+{CORE}@v0.9.0 {PKG}@{CARRIED}
+app go@1.25
+go@1.25 toolchain@go1.25
+"""
+GO = """import os, sys
+from pathlib import Path
+assert os.environ["GOTOOLCHAIN"] == "local"
+assert os.environ["GOWORK"] == "off"
+assert os.environ["GOFLAGS"] == "-mod=readonly"
+assert os.environ["HUB_TEST"] == "preserved"
+if sys.argv[1:4] == ["mod", "edit", "-json"]:
+    path = Path(sys.argv[4]) if len(sys.argv) > 4 else Path("go.mod")
+    sys.stdout.buffer.write(path.read_bytes())
+elif sys.argv[1:] == ["mod", "graph"]:
+    sys.stdout.buffer.write(Path("graph").read_bytes())
+else:
+    sys.exit("unexpected go command")
+"""
+
+
+def requirement(path: str, version: str, indirect: bool = False) -> dict:
+    """One go mod edit requirement."""
+    return {"Path": path, "Version": version, "Indirect": indirect}
+
+
+def module(version: str = PIN) -> dict:
+    """A consumer whose direct version exceeds the shared release."""
+    return {
+        "Module": {"Path": "app"},
+        "Go": "1.25",
+        "Require": [requirement(CORE, "v0.9.0"), requirement(PKG, version)],
+        "Replace": None,
+    }
+
+
+@dataclass
+class Consumer:
+    """A checkout with prepared go mod edit and graph answers."""
+
+    root: Path
+    go: Path
+    capture: pytest.CaptureFixture[str]
+    head: dict = field(default_factory=module)
+    graph: str = GRAPH
+    answers: list = field(default_factory=lambda: [(200, b"{}")])
+    queries: list = field(default_factory=list)
+
+    def extends(self, *values: str) -> None:
+        """Write the consumer's Renovate configuration."""
+        (self.root / "renovate.json").write_text(json.dumps({"extends": values}))
+
+    def run(self, *args: str, path: str = "go.mod") -> tuple[int, str]:
+        """Run the CLI against both real Git and the isolated go stub."""
+        target = self.root / path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(json.dumps(self.head))
+        target.with_name("graph").write_text(self.graph)
+        argv = [str(self.root), *([] if path == "go.mod" else [path]), *args]
+        code = hub_pins.main(argv)
+        out = self.capture.readouterr()
+        return code, out.out + out.err
+
+    def connection(self, host: str, timeout: int):
+        """Stand in for HTTPS without opening a socket."""
+        assert host == "api.osv.dev" and timeout == 15
+        return Connection(self)
+
+
+class Connection:
+    """Record the exact OSV request and play back one answer."""
+
+    length = None
+
+    def __init__(self, consumer: Consumer):
+        """Keep all request state on the fixture."""
+        self.consumer = consumer
+
+    def request(self, method, url, body, headers):
+        """Check the method, path and JSON type before recording the query."""
+        assert (method, url) == ("POST", "/v1/query")
+        assert headers["Content-Type"] == "application/json"
+        self.consumer.queries.append(json.loads(body))
+
+    def getresponse(self):
+        """Return a bounded body, or raise the prepared connection error."""
+        answer = self.consumer.answers.pop(0)
+        if isinstance(answer, Exception):
+            raise answer
+        self.status, self.body = answer
+        return self
+
+    def read(self, limit):
+        """The caller must bound the read, including the oversize sentinel."""
+        assert limit == 1024 * 1024 + 1
+        return self.body[:limit]
+
+    def close(self):
+        """No socket to close."""
+
+
+@pytest.fixture
+def repo(tmp_path, monkeypatch, capsys) -> Consumer:
+    """Isolate Git, serve Go answers from files and replace all OSV connections."""
+    root = make_repo(tmp_path, {"go.mod": json.dumps(module()), "renovate.json": "{}"})
+    go = tmp_path / "go"
+    go.write_text(f"#!{sys.executable} -I\n{GO}")
+    go.chmod(0o755)
+    monkeypatch.setattr(os, "environ", isolated_env())
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("HUB_TEST", "preserved")
+    consumer = Consumer(root, go, capsys)
+    consumer.extends(PRESET + "-core")
+    monkeypatch.setattr(http.client, "HTTPSConnection", consumer.connection)
+    return consumer
+
+
+def test_planted_new_pin_with_committed_hub(repo):
+    """The committed core list and the graph together expose a planted direct pin."""
+    code, text = repo.run("--base", "")
+    assert code == 1
+    assert all(value in text for value in (CORE, f"{PKG}@{PIN}", f"go get {PKG}@{CARRIED}"))
+    assert repo.queries == [{"package": {"name": PKG, "ecosystem": "Go"}, "version": CARRIED}]
+
+
+def test_standing_pin(repo):
+    """No OSV call for an unchanged pin."""
+    code, text = repo.run("--base", git(repo.root, "rev-parse", "HEAD"))
+    assert code == 0 and "stands since the base" in text and not repo.queries
+
+
+def test_changed_pin(repo):
+    """A different direct version at the base does not cover the new pin."""
+    repo.head = module("v1.7.0")
+    repo.graph = GRAPH.replace(PIN, "v1.7.0")
+    code, text = repo.run("--base", git(repo.root, "rev-parse", "HEAD"))
+    assert code == 1 and "v1.7.0" in text and "stands" not in text
+
+
+def test_new_module_in_subdirectory(repo):
+    """A missing base file means the whole module is new."""
+    code, text = repo.run("--base", git(repo.root, "rev-parse", "HEAD"), path="cmd/app/go.mod")
+    assert code == 1 and f"go get {PKG}" in text
+
+
+@pytest.mark.parametrize("base", ["a" * 40, "123abc", "--help", "HEAD", "0" * 64])
+def test_bad_base(repo, base):
+    """Unresolved or abbreviated commits stop the check with a checkout hint."""
+    code, text = repo.run(f"--base={base}")
+    assert code == 3 and "enough history" in text and not repo.queries
+
+
+def test_another_module_needs_the_version(repo):
+    """A non-main edge ending at the pin makes it necessary."""
+    repo.graph += f"example.org/other@v1.0.0 {PKG}@{PIN}\n"
+    assert repo.run()[0] == 0 and not repo.queries
+
+
+@pytest.mark.parametrize("case", ["indirect", "unlisted", "absent", "old-release", "same"])
+def test_scope(repo, case):
+    """Both the preset and the selected release must carry a direct consumer package."""
+    if case == "indirect":
+        repo.head["Require"][1]["Indirect"] = True
+    elif case == "unlisted":
+        repo.head["Require"][1]["Path"] = PKG + "/child"
+        repo.graph = GRAPH.replace(PKG, PKG + "/child")
+    elif case == "absent":
+        repo.graph = GRAPH.replace(f"{CORE}@v0.9.0 {PKG}@{CARRIED}\n", "")
+    elif case == "old-release":
+        repo.graph = GRAPH.replace(f"{CORE}@v0.9.0 {PKG}", f"{CORE}@v0.8.0 {PKG}")
+    else:
+        repo.head = module(CARRIED)
+        repo.graph = GRAPH.replace(PIN, CARRIED)
+    assert repo.run()[0] == 0 and not repo.queries
+
+
+def replacement(path, version=PIN):
+    """A version replacement or a local directory."""
+    new = {"Path": path, "Version": version} if version else {"Path": "../local"}
+    return {"Old": {"Path": path}, "New": new}
+
+
+def test_shared_replacement(repo):
+    """A shared replacement has no comparable release even if indirect."""
+    repo.head["Replace"] = [replacement(CORE)]
+    repo.head["Require"][0]["Indirect"] = True
+    repo.extends()
+    code, text = repo.run()
+    assert code == 3 and CORE in text and "replace" in text and not repo.queries
+
+
+@pytest.mark.parametrize("version", [PIN, None])
+def test_package_replacement(repo, version):
+    """Replacing a carried package is a pin even when the requirement is indirect."""
+    repo.head = module(CARRIED)
+    repo.head["Require"][1]["Indirect"] = True
+    repo.head["Replace"] = [replacement(PKG, version)]
+    repo.graph = GRAPH.replace(PIN, CARRIED)
+    code, text = repo.run()
+    assert code == 1 and (version or "../local") in text and "replace" in text
+
+
+def test_replacement_vs_base(repo):
+    """An old require cannot hide a new replace. Only the same replacement stands."""
+    repo.head["Replace"] = [replacement(PKG)]
+    assert repo.run("--base", git(repo.root, "rev-parse", "HEAD"))[0] == 1
+    git(repo.root, "add", "go.mod")
+    git(repo.root, "commit", "-m", "base replacement")
+    code, text = repo.run("--base", git(repo.root, "rev-parse", "HEAD"))
+    assert code == 0 and "stands since the base" in text
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        "",
+        PRESET,
+        PRESET + "-core#v1",
+        PRESET + "-core.json",
+        PRESET.replace("//", ":") + "-core",
+        "local>org/repo//hub/x",
+    ],
+)
+def test_wrong_or_missing_preset(repo, entry):
+    """Only the exact untagged top-level entry counts."""
+    repo.extends(*([entry] if entry else []))
+    repo.head["Require"].pop()
+    code, text = repo.run()
+    assert code == 1 and PRESET + "-core" in text and not repo.queries
+
+
+@pytest.mark.parametrize("entry", [PRESET, PRESET + "-core#v2", PRESET + "-core"])
+def test_extra_preset(repo, entry):
+    """Another hub spelling or a duplicate cannot hide beside the correct one."""
+    repo.extends(PRESET + "-core", entry)
+    repo.head["Require"].pop()
+    assert repo.run()[0] == 1
+
+
+def test_root_includes_core(repo):
+    """Root alone covers both direct modules, including edges from core."""
+    repo.head["Require"].append(requirement(SHARED, "v0.8.0"))
+    repo.graph += f"app {SHARED}@v0.8.0\n{SHARED}@v0.8.0 {CORE}@v0.9.0\n"
+    repo.extends(PRESET)
+    code, text = repo.run()
+    assert code == 1 and CORE in text and "renovate.json" not in text and repo.queries
+    repo.head["Require"].pop(1)
+    assert repo.run()[0] == 0
+    repo.extends(PRESET + "-core")
+    assert repo.run()[0] == 1
+
+
+@pytest.mark.parametrize("indirect", [True, False])
+def test_no_direct_shared_module(repo, indirect):
+    """Neither an absent module nor an indirect one asks for a preset or a graph."""
+    if indirect:
+        repo.head["Require"][0]["Indirect"] = True
+    else:
+        repo.head["Require"].pop(0)
+    repo.graph = "invalid"
+    repo.extends("github>plurano/horistes")
+    code, text = repo.run()
+    assert code == 0 and "nothing to check" in text and not repo.queries
+    repo.extends(PRESET + "-core")
+    assert repo.run()[0] == 1
+
+
+def test_config_reader(repo):
+    """The shared reader rejects ambiguous keys and accepts another tracked location."""
+    config = repo.root / "renovate.json"
+    config.write_text('{"extends":[],"extends":[]}')
+    code, text = repo.run()
+    assert code == 1 and "duplicate" in text
+    repo.extends(PRESET + "-core")
+    git(repo.root, "mv", "renovate.json", ".renovaterc")
+    repo.head["Require"].pop()
+    assert repo.run()[0] == 0
+
+
+@pytest.mark.parametrize("line", ["extra", "one two three", "app path", "a@b@c x@y", "a@ x@y"])
+def test_malformed_graph(repo, line):
+    """Malformed edges cannot conceal a necessary version."""
+    repo.graph += line + "\n"
+    code, text = repo.run()
+    assert code == 3 and "graph" in text and not repo.queries
+
+
+@pytest.mark.parametrize("path", ["-go.mod", "../go.mod", "/go.mod", "go.sum"])
+def test_bad_path(repo, path):
+    """An input cannot become an option or select a file outside the checkout."""
+    assert hub_pins.main([str(repo.root), path]) == 3
+
+
+def test_unexpected_exception_is_not_a_finding(repo, monkeypatch):
+    """An error no part of the action expects ends with exit 3 and its type."""
+
+    def broken(*_args):
+        """Fail in an unplanned way."""
+        raise ZeroDivisionError("planted")
+
+    monkeypatch.setattr(hub_pins, "read_module", broken)
+    code, text = repo.run()
+    assert code == 3 and "ZeroDivisionError: planted" in text
+
+
+def test_missing_go(repo, monkeypatch):
+    """An empty tool path gives a named error."""
+    monkeypatch.setenv("PATH", str(repo.root))
+    code, text = repo.run()
+    assert code == 3 and "go" in text
+
+
+def test_go_failure(repo):
+    """Keep the useful tail, escaping workflow and terminal control sequences."""
+    repo.go.write_text(f"#!{sys.executable}\nimport sys\nsys.exit('bad\\n::error::tail\\x1b')\n")
+    code, text = repo.run()
+    assert code == 3 and "tail" in text and "::" not in text and "\\x1b" in text
+
+
+def test_too_much_output(repo):
+    """A valid graph prefix does not excuse a response over the cap."""
+    repo.graph += " " * (17 * 1024 * 1024)
+    code, text = repo.run()
+    assert code == 3 and "exceeds" in text
+
+
+def test_escaped_name(repo):
+    """Names with a newline and command prefix stay on one line."""
+    repo.head["Replace"] = [{"Old": {"Path": PKG}, "New": {"Path": "::error::\n\x1b"}}]
+    code, text = repo.run()
+    assert code == 1 and "::" not in text and "\\n" in text and "\\x1b" in text
+
+
+def test_osv_pages(repo):
+    """The advisory on page two allows the pin and names every id."""
+    repo.answers = [
+        (200, b'{"next_page_token":"next"}'),
+        (200, b'{"vulns":[{"id":"GO-1"},{"id":"GO-2"}]}'),
+    ]
+    code, text = repo.run()
+    assert code == 0 and "GO-1" in text and "GO-2" in text
+    assert repo.queries[1] == {**repo.queries[0], "page_token": "next"}
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [
+        ConnectionError("offline"),
+        http.client.BadStatusLine("x"),
+        OverflowError("negative chunk size"),
+        (503, b""),
+    ],
+    ids=["connection", "protocol", "unexpected", "server"],
+)
+def test_retry(repo, failure):
+    """Retry a transient failure once, then fail closed."""
+    repo.answers = [failure, failure]
+    code, text = repo.run()
+    assert code == 3 and "OSV" in text and len(repo.queries) == 2
+    repo.answers = [failure, (200, b'{"vulns":[{"id":"GO-123"}]}')]
+    assert repo.run()[0] == 0 and len(repo.queries) == 4
+
+
+@pytest.mark.parametrize(
+    "status,body",
+    [
+        (302, b"{}"),
+        (400, b"{}"),
+        (429, b"{}"),
+        (200, b"x" * 1048577),
+        (200, b"[]"),
+        (200, b'{"error":"bad"}'),
+        (200, b'{"vulns":null}'),
+        (200, b'{"vulns":[{}]}'),
+        (200, b'{"vulns":[{"id":42}]}'),
+        (200, b'{"next_page_token":3}'),
+        (200, b"\xff"),
+        (200, b"{"),
+    ],
+    ids=[
+        "redirect",
+        "bad-request",
+        "rate-limit",
+        "oversize",
+        "array",
+        "error",
+        "null",
+        "no-id",
+        "numeric-id",
+        "bad-token",
+        "encoding",
+        "invalid-json",
+    ],
+)
+def test_bad_osv_response(repo, status, body):
+    """No redirect, client error, oversize or malformed response authorizes a pin."""
+    repo.answers = [(status, body)]
+    code, text = repo.run()
+    assert code == 3 and "OSV" in text and len(repo.queries) == 1
+
+
+def test_osv_page_limit(repo):
+    """A partial result cannot authorize a pin."""
+    repo.answers = [(200, b'{"vulns":[{"id":"GO-1"}],"next_page_token":"more"}')] * 10
+    assert repo.run()[0] == 3 and len(repo.queries) == 10
+
+
+def test_composite_step(repo):
+    """Run the actual isolated step with a nested module, a standing pin and a bad base."""
+    doc = ciwf.load(ACTION)
+    assert doc["runs"]["using"] == "composite"
+    assert {key: opt["default"] for key, opt in doc["inputs"].items()} == {
+        "go-mod": "go.mod",
+        "base": "",
+    }
+    (step,) = doc["runs"]["steps"]
+    assert step["env"] == {"BASE": "${{ inputs.base }}", "GO_MOD": "${{ inputs.go-mod }}"}
+    assert "${{" not in step["run"] and "python3 -I -B" in step["run"]
+    path = "nested dir/go.mod"
+    target = repo.root / path
+    target.parent.mkdir()
+    target.write_text(json.dumps(module()))
+    target.with_name("graph").write_text(GRAPH)
+    git(repo.root, "add", path)
+    git(repo.root, "commit", "-m", "nested")
+    (repo.go.parent / "python3").symlink_to(sys.executable)
+    env = {
+        **os.environ,
+        "GITHUB_WORKSPACE": str(repo.root),
+        "GITHUB_ACTION_PATH": str(ACTION.parent),
+        "GO_MOD": path,
+    }
+    for base, expected in [(git(repo.root, "rev-parse", "HEAD"), 0), ("--help", 3)]:
+        result = subprocess.run(
+            ["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", step["run"]],
+            cwd=repo.root,
+            env={**env, "BASE": base},
+            capture_output=True,
+            timeout=15,
+            text=True,
+        )
+        assert result.returncode == expected, result.stderr
+        if expected == 0:
+            assert "stands since the base" in result.stdout
+
+
+def test_included_release_from_graph(repo):
+    """The root can pull in core at a version absent from the consumer file."""
+    repo.head["Require"][0] = requirement(SHARED, "v0.8.0")
+    repo.extends(PRESET)
+    repo.graph = GRAPH.replace(f"app {CORE}", f"app {SHARED}@v0.8.0\n{SHARED}@v0.8.0 {CORE}")
+    code, text = repo.run()
+    assert code == 1 and f"{CORE}@v0.9.0" in text and repo.queries
+
+
+def test_missing_config(repo):
+    """With no tracked configuration, report the exact line only if a module needs it."""
+    git(repo.root, "mv", "renovate.json", "other.json")
+    repo.head["Require"].pop()
+    code, text = repo.run()
+    assert code == 1 and PRESET + "-core" in text
+    repo.head["Require"].clear()
+    assert repo.run()[0] == 0
+
+
+def test_unrelated_presets(repo):
+    """An unrelated owner or path ending in hub does not select a hub preset."""
+    repo.extends("github>github/recommended", "github>org/teamhub/default", PRESET + "-core")
+    repo.head["Require"].pop()
+    assert repo.run()[0] == 0
+
+
+def test_nested_hub_preset(repo):
+    """A nested extra preset is still a finding."""
+    config = {"extends": [PRESET + "-core"], "packageRules": [{"extends": [PRESET]}]}
+    (repo.root / "renovate.json").write_text(json.dumps(config))
+    repo.head["Require"].pop()
+    assert repo.run()[0] == 1
+
+
+def test_normalized_dash_path(repo):
+    """A dot prefix cannot turn the path passed to Git into an option."""
+    assert repo.run("--base", git(repo.root, "rev-parse", "HEAD"), path="./-dir/go.mod")[0] == 3
+
+
+def test_host_declarations():
+    """Both outside hosts in the action description have a reason in the host list."""
+    import tomllib
+
+    hosts = tomllib.loads((ROOT / "hosts.toml").read_text())["files"]["actions/hub-pins/action.yml"]
+    assert set(hosts) == {"api.osv.dev", "proxy.golang.org"}
+    description = ciwf.load(ACTION)["description"]
+    assert all(
+        f"https://{host}" in description and entry["reason"] for host, entry in hosts.items()
+    )
+
+
+def test_standing_replace_does_not_hide_changed_requirement(repo):
+    """The base comparison applies separately to the replacement and direct version."""
+    repo.head["Replace"] = [replacement(PKG, "v1.7.0")]
+    (repo.root / "go.mod").write_text(json.dumps(repo.head))
+    git(repo.root, "add", "go.mod")
+    git(repo.root, "commit", "-m", "old replace")
+    repo.head["Require"][1]["Version"] = "v1.8.0"
+    repo.graph = GRAPH.replace(PIN, "v1.8.0")
+    code, text = repo.run("--base", git(repo.root, "rev-parse", "HEAD"))
+    assert code == 1 and "stands since the base" in text and "v1.8.0" in text
+
+
+def test_partial_osv_body(repo, monkeypatch):
+    """Even a valid object is incomplete if the response still owes bytes."""
+    monkeypatch.setattr(Connection, "length", 20)
+    repo.answers = [(200, b'{"vulns":[{"id":"GO-1"}]}')] * 2
+    code, text = repo.run()
+    assert code == 3 and "OSV" in text and len(repo.queries) == 2
+
+
+def test_osv_at_page_limit(repo):
+    """The tenth page may conclude the query."""
+    repo.answers = [(200, b'{"next_page_token":"next"}')] * 9 + [(200, b"{}")]
+    assert repo.run()[0] == 1 and len(repo.queries) == 10

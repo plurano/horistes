@@ -9,6 +9,19 @@
       },
       "outputs": []
     },
+    "actions/hub-pins/action.yml": {
+      "inputs": {
+        "base": {
+          "default": "",
+          "required": false
+        },
+        "go-mod": {
+          "default": "go.mod",
+          "required": false
+        }
+      },
+      "outputs": []
+    },
     "actions/install-gitleaks/action.yml": {
       "inputs": {
         "install-dir": {

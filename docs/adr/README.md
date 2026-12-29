@@ -136,3 +136,4 @@ record that supersedes it.
 | [0146](0146-the-lock-refresh-waiver-is-a-preset-of-its-own.md) | 2026-12-26 | The lock refresh waiver is a preset of its own | Accepted |
 | [0147](0147-the-documentation-site-is-built-from-docs.md) | 2026-12-26 | The documentation site is built from docs | Accepted |
 | [0149](0149-shared-modules-carry-their-dependencies.md) | 2026-12-29 | Shared modules carry their dependencies | Accepted |
+| [0150](0150-a-new-pin-above-the-shared-release-is-refused.md) | 2026-12-29 | A new pin above the shared release is refused | Accepted |

@@ -151,6 +151,12 @@ reason = "go.mod files of the pinned shared Go modules"
 [files.".github/workflows/renovate-defaults.yml"."sum.golang.org"]
 reason = "checksum database entries for those go.mod files"
 
+[files."actions/hub-pins/action.yml"."proxy.golang.org"]
+reason = "go.mod files for the consumer's module graph"
+
+[files."actions/hub-pins/action.yml"."api.osv.dev"]
+reason = "advisories for the version a shared release carries when a new pin would fail"
+
 # The shared OSV scan downloads the full PyPI database before scanning offline.
 [files.".github/workflows/osv-scan.yml"."osv-vulnerabilities.storage.googleapis.com"]
 reason = "public PyPI vulnerability database archive"

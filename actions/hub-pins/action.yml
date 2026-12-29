@@ -1,0 +1,27 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+---
+name: Hub pins
+description: >-
+  Check Go pins and Renovate hub presets. Go reads module files from
+  https://proxy.golang.org and the action checks shared versions at https://api.osv.dev/v1/query.
+inputs:
+  go-mod:
+    description: Path to go.mod from the repository root
+    required: false
+    default: go.mod
+  base:
+    description: Full base commit id. Leave empty to judge every pin.
+    required: false
+    default: ''
+runs:
+  using: composite
+  steps:
+    - name: Check shared Go dependencies
+      shell: bash
+      env:
+        GO_MOD: ${{ inputs.go-mod }}
+        BASE: ${{ inputs.base }}
+      run: >-
+        python3 -I -B "$GITHUB_ACTION_PATH/hub_pins.py"
+        --base="$BASE" -- "$GITHUB_WORKSPACE" "$GO_MOD"

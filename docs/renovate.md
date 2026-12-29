@@ -397,6 +397,12 @@ only `github.com/golusoris/golusoris/core`. The repository that publishes a
 shared module must not extend that module's preset: it would switch off the
 updates that every other repository waits for.
 
+Run [`actions/hub-pins`](actions.md#hub-pins) in pull requests to check the
+preset and new pins against the shared release. A pin unchanged since the
+base is reported and passes (`test_root_includes_core`, `test_standing_pin`
+and `test_planted_new_pin_with_committed_hub` in
+[`tests/test_hub_pins.py`](../tests/test_hub_pins.py)).
+
 The preset sets `vulnerabilityAlerts` to `{"enabled": true}`
 (`test_write_generates_expected_presets_and_excludes_own_orgs`). Without
 `enabled: true`, Renovate opens no update when an advisory hits a package that

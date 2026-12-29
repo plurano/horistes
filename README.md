@@ -115,7 +115,7 @@ secret scanning, dependency scans, releases and the merge train.
 ## Actions
 
 [Composite action examples](docs/actions.md) cover verified downloads,
-Gitleaks, Rust mutation testing, Docker mirrors, lock cutoffs and release
+Gitleaks, Rust mutation testing, Docker mirrors, lock cutoffs, Go pins and release
 automation.
 
 <details>
@@ -130,6 +130,7 @@ automation.
 | `actions/release-pr-ci/action.yml` | approves waiting CI runs on release PR heads ([ADR-0128](docs/adr/0128-shared-release-pr-ci-and-regenerate-actions.md)) | `repository` (current repository), `token` (job token), `expected` (`false`), `expected-branches` (empty), `tries` (`18`), `wait` (`10` seconds), `list-backoff` (`2` seconds) | none | none |
 | `actions/regenerate/action.yml` | runs consumer generators and packages declared changes for the merge train ([ADR-0128](docs/adr/0128-shared-release-pr-ci-and-regenerate-actions.md)) | `config` (`.github/regenerate.json`), `out` (`${{ runner.temp }}/regenerated`), `upload` (`true`), `retention-days` (`7`) | `regenerated` (`true` or `false`), `manifest` (path or empty) | artifact storage and hosts used by consumer commands |
 | `actions/lock-cutoff/action.yml` | checks that the lock files named by `pip-compile.managerFilePatterns` record a `uv pip compile --exclude-newer=P<days>D` cutoff of 3 days or more when the repository extends `lock-cutoff.json` ([ADR-0146](docs/adr/0146-the-lock-refresh-waiver-is-a-preset-of-its-own.md)) | none | none | none |
+| `actions/hub-pins/action.yml` | checks [Go pins and Renovate hub presets](docs/actions.md#hub-pins) in pull requests ([ADR-0150](docs/adr/0150-a-new-pin-above-the-shared-release-is-refused.md), [`test_composite_step`](tests/test_hub_pins.py)) | `go-mod` (default `go.mod`), `base` (default empty) | none | `proxy.golang.org`, `api.osv.dev` |
 
 </details>
 

@@ -20,6 +20,7 @@ Inputs, outputs and hosts of each action are in the
 | `docker-hub-mirror` | adds a pull-through mirror for Docker Hub to the Docker daemon of the runner |
 | `release-pr-ci` | approves waiting runs on release pull requests ([details](#release-pull-requests)) |
 | `regenerate` | runs generators and hands their changes to the merge train ([details](#regenerating-files)) |
+| `hub-pins` | checks new Go pins and the Renovate preset for a shared module ([details](#hub-pins)) |
 
 ## Release pull requests
 
@@ -105,6 +106,48 @@ The manifest and files must fit the 16 MiB download limit
 with room for ZIP headers, names and compression overhead.
 An unchanged checkout produces no artifact. Set `upload: 'false'` to keep
 the manifest and files on the runner only.
+
+## Hub pins
+
+Run this step on pull requests with Git, Python 3.12 or newer and the
+consumer's Go toolchain on `PATH`. Pin the action to a full commit.
+For a nested module, set `go-mod` to its path from the checkout root,
+such as `cmd/server/go.mod` (`test_composite_step` in
+[`tests/test_hub_pins.py`](../tests/test_hub_pins.py)).
+
+```yaml
+- uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+  with:
+    fetch-depth: 0
+    persist-credentials: false
+- uses: plurano/horistes/actions/hub-pins@<sha> # vX.Y.Z
+  with:
+    base: ${{ github.event.pull_request.base.sha }}
+```
+
+Extend the [hub preset](renovate.md#the-preset-for-a-repository-on-a-shared-go-module)
+for each direct shared module. Use the untagged name. The root preset covers
+core when both are direct (`test_wrong_or_missing_preset`,
+`test_root_includes_core`, `test_no_direct_shared_module`).
+
+The action checks only names in the hub list that the shared release in
+the graph requests. It does not look up the newest version. A direct pin
+passes if another module requests that exact version. A `replace` of a
+carried package counts as a pin (`test_scope`, `test_another_module_needs_the_version`,
+`test_package_replacement`).
+
+An unchanged pin is reported and passes. An empty `base` or a new module
+makes every pin count as new. An OSV advisory on the shared version allows
+a new pin and prints the advisory ids. Otherwise, run the suggested
+`go get` command or raise the package in the shared module first
+(`test_standing_pin`, `test_new_module_in_subdirectory`, `test_osv_pages`,
+`test_planted_new_pin_with_committed_hub`).
+
+Exit 1 means a finding. Exit 3 means the check could not finish, for
+example because the base commit is missing, a shared module is replaced,
+or OSV returned an unreadable answer (`test_bad_base`,
+`test_shared_replacement`, `test_bad_osv_response`).
+See [ADR-0150](adr/0150-a-new-pin-above-the-shared-release-is-refused.md).
 
 ## Lock cutoff
 
