@@ -4,6 +4,8 @@
 
 from __future__ import annotations
 
+from time import perf_counter
+
 import ciwf
 import hosts
 import pytest
@@ -63,6 +65,14 @@ UNDECLARED = [
         "go -C=tools/actionlint mod verify",
         "host sum.golang.org (command `go -C=tools/actionlint mod verify`) is not declared",
     ),
+    (
+        "go -C ${{ github.workspace }} build ./...",
+        "host proxy.golang.org (command `go -C ${{ github.workspace }} build`) is not declared",
+    ),
+    (
+        "go -C=${{ github.workspace }}/sub test ./...",
+        "host sum.golang.org (command `go -C=${{ github.workspace }}/sub test`) is not declared",
+    ),
     ("sudo apt-get install -y jq", "host <os-package-archive>"),
 ]
 
@@ -76,6 +86,44 @@ def test_undeclared_host_fails(tree, line, message):
     done = scan(tree, planted(line))
     assert done.returncode == 1, done.stdout
     assert message in done.stderr
+
+
+@pytest.mark.parametrize(
+    "directory",
+    [
+        "${{ github.workspace }}",
+        "src/${{ matrix.os }}-${{ matrix.arch }}/sub",
+        "${{ inputs.base }}${{ inputs.subdir }}",
+        '"${{ github.workspace }}/with spaces"',
+    ],
+)
+@pytest.mark.parametrize("separator", [" ", "="])
+def test_go_directory_expressions(directory, separator):
+    """The directory can mix literal text and workflow expressions."""
+    command = f"go -C{separator}{directory} build ./..."
+    found, _ = hosts.found_hosts({"run": command}, {})
+    assert set(found) == {"proxy.golang.org", "sum.golang.org"}
+
+
+@pytest.mark.parametrize(
+    "line",
+    [
+        "go -C ${{ github.workspace }} extra build ./...",
+        "go -C ${{ github.workspace }} build --offline",
+        "${{ inputs.command || 'go -C src build' }}",
+    ],
+)
+def test_go_directory_requires_a_visible_online_command(line):
+    """A stray argument, offline flag or command inside an expression implies no hosts."""
+    assert hosts.found_hosts({"run": line}, {}) == ({}, [])
+
+
+def test_long_go_directory_without_a_subcommand():
+    """A long directory with no matching command takes less than a second to scan."""
+    line = "go -C ${{ github.workspace }}/".ljust(100_000, "a")
+    start = perf_counter()
+    assert hosts.found_hosts({"run": line}, {}) == ({}, [])
+    assert perf_counter() - start < 1
 
 
 @pytest.mark.parametrize(
@@ -102,6 +150,12 @@ def test_installer_endpoints_must_be_declared(tree, command):
         'bash -e "./tools/install-actionlint.sh"',
         "bash -- 'workflow-check-source/tools/install-actionlint.sh'",
         'bash "${INSTALLER:-tools/install-actionlint.sh}"',
+        'bash "tools/${INSTALLER:-install-actionlint.sh}"',
+        'bash "tools/${INSTALLER-install-actionlint.sh}"',
+        'bash "tools/${INSTALLER:=install-actionlint.sh}"',
+        'bash "tools/${INSTALLER=install-actionlint.sh}"',
+        'bash "tools/${INSTALLER:+install-actionlint.sh}"',
+        'bash "tools/${INSTALLER+install-actionlint.sh}"',
         "bash ${{ inputs.installer || 'tools/install-actionlint.sh' }}",
         "other --offline && bash ./tools/install-actionlint.sh",
         "bash tools/install-\\\nactionlint.sh",
@@ -115,9 +169,21 @@ def test_installer_reference_declares_hosts_even_with_variable_inputs(tree, comm
         assert f"host {host} (installer reference) is not declared" in done.stderr
 
 
-@pytest.mark.parametrize("suffix", [".bak", "~", ".orig", "+"])
-def test_unrelated_installer_suffix_has_no_implied_go_hosts(tree, suffix):
-    line = f"bash ./tools/install-actionlint.sh{suffix} out"
+@pytest.mark.parametrize(
+    "name",
+    [
+        "install-actionlint.sh.bak",
+        "install-actionlint.sh~",
+        "install-actionlint.sh.orig",
+        "install-actionlint.sh+",
+        "my-install-actionlint.sh",
+        "x.install-actionlint.sh",
+        "${INSTALLER:-my-install-actionlint.sh}",
+    ],
+)
+def test_unrelated_installer_name_has_no_implied_go_hosts(tree, name):
+    """Only the complete installer name implies Go hosts."""
+    line = f"bash ./tools/{name} out"
     assert scan(tree, planted(line)).returncode == 0
 
 
