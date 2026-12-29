@@ -5,7 +5,7 @@
   ],
   "packageRules": [
     {
-      "description": "The lock refresh has no release date to wait for; its own uv command leaves out releases younger than 3 days.",
+      "description": "The lock refresh has no release date to wait for; its own uv command leaves out package index releases younger than 3 days. Git, URL and --find-links sources have no cutoff.",
       "matchManagers": [
         "pip-compile"
       ],

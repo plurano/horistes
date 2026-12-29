@@ -77,6 +77,9 @@ command sets no cutoff.
 - **Negative**: as in [ADR-0139](0139-the-lock-refresh-waits-by-its-own-command.md),
   the check reads the recorded command in the lock header rather than package
   upload timestamps on the index.
+- **Negative**: uv applies the cutoff only to packages from a package index. A
+  Git or URL dependency and a `--find-links` package have none, and the check
+  does not look for them; a refresh can take a commit made a minute ago.
 - **Negative**: the check does not read other presets, so lock files or
   variables that such a preset adds stay unseen, whether it stands in the
   repository or outside it.

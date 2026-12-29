@@ -363,6 +363,9 @@ does nothing else.
 - The action accepts only the exact top-level entry
   `github>plurano/horistes:lock-cutoff` and refuses any other `lock-cutoff`
   reference and any `{{` template in an `extends` list at any depth.
+- The cutoff covers packages from a package index only. Git, URL and
+  `--find-links` sources
+  [have none](actions.md#lock-cutoff), and the action does not look for them.
 - If a lock file has no cutoff yet, add `--exclude-newer=P3D` to its
   `uv pip compile` command and compile again before extending this preset.
 
