@@ -83,8 +83,11 @@ time never counts as over, so the bot does not merge it
 Fork image digests still keep three days through the last package rule.
 The digest rule adds a `prBodyNotes` explanation to the proposal.
 
-For a hashed Python lock, run
-`python3 tools/uv_release_age.py requirements/tools.txt` from a trusted checkout.
+`tools/uv_release_age.py` reads only universal, hashed Python locks that
+`uv pip compile` wrote with `--exclude-newer=P3D`. It refuses a lock made for
+one platform, such as `requirements/fuzz.txt`, with `missing --universal`
+and skips the registry check. From a trusted checkout, run
+`python3 tools/uv_release_age.py requirements/tools.txt`.
 The verifier checks every pinned file against PyPI, including wheels for other
 platforms. It rejects missing, yanked and underage files. For a historical
 comparison, pass the trusted evaluation time with `--as-of` in ISO 8601 format
