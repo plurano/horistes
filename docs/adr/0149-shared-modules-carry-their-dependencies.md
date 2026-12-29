@@ -112,6 +112,7 @@ or Dependabot security update in Renovate 45.50.3.
   `test_generated_rule_leaves_go_and_toolchain_untouched`,
   `test_uppercase_module_path_uses_go_proxy_bang_encoding`,
   `test_hash_mismatch_and_missing_sum_line_exit_3_without_writing`,
+  `test_an_unexpected_exception_is_not_a_finding`,
   `test_nothing_overwritten_when_second_module_fails`,
   `test_fetch_url_deadline_and_size_limit`,
   `test_a_slow_body_ends_at_the_deadline`,

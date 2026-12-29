@@ -27,6 +27,7 @@ import http.client
 import json
 import os
 import re
+import string
 import sys
 import tempfile
 import time
@@ -90,10 +91,11 @@ OWN_RULE_KEYS = frozenset(
 PRESET_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 MODULE_PATH_RE = re.compile(r"^[A-Za-z0-9_~-]+(?:\.[A-Za-z0-9_~-]+)+(?:/[A-Za-z0-9._~-]+)*$")
 MODULE_DECL_RE = re.compile(r"^[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*$")
-GO_VERSION_RE = re.compile(r"^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+incompatible)?$")
-GO_LANG_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?(?:(?:rc|beta|alpha)\d+)?$")
+GO_VERSION_RE = re.compile(r"^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+incompatible)?$", re.ASCII)
+GO_LANG_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?(?:(?:rc|beta|alpha)\d+)?$", re.ASCII)
 TOOLCHAIN_RE = re.compile(
-    r"^(?:default|go\d+\.\d+(?:\.\d+)?(?:(?:rc|beta|alpha)\d+)?(?:-[A-Za-z0-9._-]+)?)$"
+    r"^(?:default|go\d+\.\d+(?:\.\d+)?(?:(?:rc|beta|alpha)\d+)?(?:-[A-Za-z0-9._-]+)?)$",
+    re.ASCII,
 )
 GODEBUG_RE = re.compile(r"^[A-Za-z0-9_]+=[^\s]+$")
 H1_HASH_RE = re.compile(r"^h1:[A-Za-z0-9+/]{43}=$")
@@ -136,6 +138,16 @@ def say(line: str) -> None:
 def complain(line: str) -> None:
     """Write one finding or error line to standard error."""
     sys.stderr.write(line + "\n")
+
+
+def _not_checked(err: Exception) -> int:
+    """Report why a command could not finish and return exit code 3.
+
+    An uncaught exception ends Python with exit code 1, which means a finding here.
+    """
+    known = isinstance(err, ReadError | OSError)
+    complain(f"ERROR: {err}" if known else f"ERROR: {type(err).__name__}: {err}")
+    return 3
 
 
 def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -493,16 +505,16 @@ def _decode_escape(line: str, pos: int, where: str) -> tuple[str, int]:
     code = line[pos]
     if code in SIMPLE_ESCAPES:
         return SIMPLE_ESCAPES[code], pos + 1
-    widths = {"x": (2, 16), "u": (4, 16), "U": (8, 16)}
+    widths = {"x": 2, "u": 4, "U": 8}
     if code in widths:
-        width, base = widths[code]
+        width = widths[code]
         digits = line[pos + 1 : pos + 1 + width]
         if len(digits) != width:
             raise ReadError(f"{where}: incomplete \\{code} escape")
-        try:
-            scalar = int(digits, base)
-        except ValueError as err:
-            raise ReadError(f"{where}: invalid \\{code} escape") from err
+        # int() alone also takes a sign, a space, an underscore and digits of other scripts.
+        if not all(ch in string.hexdigits for ch in digits):
+            raise ReadError(f"{where}: invalid \\{code} escape")
+        scalar = int(digits, 16)
         if scalar > 0x10FFFF or 0xD800 <= scalar <= 0xDFFF:
             raise ReadError(f"{where}: invalid Unicode scalar in escape")
         return chr(scalar), pos + 1 + width
@@ -889,9 +901,8 @@ def write_presets(
         hub_dir = root / HUB_DIR
         for pin in pins:
             _write_atomic(hub_dir / f"{pin.name}.json", rendered[pin.name])
-    except (ReadError, OSError) as err:
-        complain(f"ERROR: {err}")
-        return 3
+    except Exception as err:
+        return _not_checked(err)
     say(f"PASS: wrote {len(pins)} preset(s) in {HUB_DIR}/.")
     return 0
 
@@ -938,9 +949,8 @@ def check_online(
             if actual != rendered[pin.name]:
                 reason = _describe_diff(pin, actual, rendered[pin.name])
                 problems.append(f"hub/{pin.name}.json: {reason}; run `{REPAIR_COMMAND}`")
-    except (ReadError, OSError) as err:
-        complain(f"ERROR: {err}")
-        return 3
+    except Exception as err:
+        return _not_checked(err)
     if problems:
         for problem in problems:
             complain(f"FAIL: {problem}")
@@ -1021,9 +1031,8 @@ def check_offline(root: Path = Path(".")) -> int:
         problems = _unknown_hub_files(hub_dir, {pin.name for pin in pins})
         for pin in pins:
             problems.extend(_offline_file_problems(pin, hub_dir / f"{pin.name}.json", own_orgs))
-    except (ReadError, OSError) as err:
-        complain(f"ERROR: {err}")
-        return 3
+    except Exception as err:
+        return _not_checked(err)
     if problems:
         for problem in problems:
             complain(f"FAIL: {problem}")

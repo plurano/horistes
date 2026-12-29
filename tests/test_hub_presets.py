@@ -227,6 +227,12 @@ def test_parse_gomod_boundary_empty_and_limits() -> None:
         ("module `a.com/unclosed\n", "unclosed raw string"),
         ('module "a.com/bad\\q"\n', "unsupported string escape"),
         ('module "a.com/bad\\uD800"\n', "invalid Unicode scalar"),
+        ('module "a.com/bad\\x-1"\n', "invalid .x escape"),
+        ('module "a.com/bad\\u-001"\n', "invalid .u escape"),
+        ('module "a.com/bad\\x+5"\n', "invalid .x escape"),
+        ('module "a.com/bad\\u1_00"\n', "invalid .u escape"),
+        ('module "a.com/bad\\x\u0661\u0661"\n', "invalid .x escape"),
+        ("module a.com/x\nrequire b.com/y v\u0661.0.0\n", "invalid require specification"),
         ('module "a.com/x"extra\n', "missing separator after quoted string"),
         ('module a.com/mid"quote\n', "unexpected quote inside token"),
         ("module a.com/x\nrequire ( (\n)\n", "unexpected punctuation"),
@@ -354,6 +360,34 @@ def test_hash_mismatch_and_missing_sum_line_exit_3_without_writing(
     assert hub_presets.main(["write", "--root", str(repo)]) == 3
     assert "missing sum line" in capsys.readouterr().err
     assert not (repo / "hub/golusoris.json").exists()
+
+
+@pytest.mark.parametrize(
+    "command,step",
+    [
+        (["write"], "generate_all"),
+        (["check"], "generate_all"),
+        (["check", "--offline"], "read_pins"),
+    ],
+    ids=["write", "check", "offline"],
+)
+def test_an_unexpected_exception_is_not_a_finding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: list[str],
+    step: str,
+) -> None:
+    """Every command ends with exit 3 and names the exception, never with a traceback."""
+
+    def broken(*_args: object, **_kwargs: object) -> None:
+        """Fail in a way no part of the tool expects."""
+        raise LookupError("planted")
+
+    repo = _stage_repo(tmp_path)
+    monkeypatch.setattr(hub_presets, step, broken)
+    assert hub_presets.main([*command, "--root", str(repo)]) == 3
+    assert "ERROR: LookupError: planted" in capsys.readouterr().err
 
 
 def test_nothing_overwritten_when_second_module_fails(
