@@ -132,10 +132,11 @@ runs to reach them all. Both use the first rule that fits:
 - A check in `Required` ended without success: `failure`. Only a check the event
   does not owe may be skipped.
 - Every check the event owes succeeded: `success`.
-- An owed check is missing or still runs: no new status, or `pending` in place of an
+- An owed check is missing or still runs, up to four hours after the first
+  workflow run on that commit: no new status, or `pending` in place of an
   earlier result.
-- The same, more than four hours after the first workflow run on that commit:
-  `failure`, until a later reading finds the checks done.
+- The same after four hours: `failure`, until a later reading finds the checks
+  done.
 
 Add the sweep caller when a check in `Required` can end after the tail, and
 for pull requests from forks, where the tail is skipped.
