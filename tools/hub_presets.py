@@ -97,9 +97,18 @@ class ModulePin:
     includes: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class Requirements:
+    """What one go.mod requires: the direct modules, and all with the indirect ones."""
+
+    direct: dict[str, str]
+    every: dict[str, str]
+
+
 def say(line: str) -> None:
     """Write one status line to standard output."""
     sys.stdout.write(line + "\n")
+    sys.stdout.flush()
 
 
 def complain(line: str) -> None:
@@ -291,6 +300,8 @@ def read_pins(root: Path) -> tuple[ModulePin, ...]:
         pin = _parse_pin_entry(item, index)
         if pin.name in seen_names:
             raise ReadError(f"{path}: duplicate preset name {pin.name!r}")
+        if any(pin.module == other.module for other in pins):
+            raise ReadError(f"{path}: two presets for module {pin.module}")
         seen_names.add(pin.name)
         pins.append(pin)
     result = tuple(pins)
@@ -485,8 +496,8 @@ def _go_module_json(text: str, origin: str) -> object:
     return _loads_strict_json(done.stdout, f"{origin} as read by Go")
 
 
-def parse_gomod(text: str, origin: str = "go.mod") -> dict[str, str]:
-    """Return the direct requirements of a go.mod file as Go reads them."""
+def parse_gomod(text: str, origin: str = "go.mod") -> Requirements:
+    """Return the requirements of a go.mod file as Go reads them."""
     doc = _go_module_json(text, origin)
     module = doc.get("Module") if isinstance(doc, dict) else None
     if not isinstance(module, dict) or not module.get("Path"):
@@ -502,7 +513,10 @@ def parse_gomod(text: str, origin: str = "go.mod") -> dict[str, str]:
         entry = (version, item.get("Indirect", False) is True)
         if seen.setdefault(name, entry) != entry:
             raise ReadError(f"{origin}: conflicting requirements for {name}")
-    return {name: version for name, (version, indirect) in seen.items() if not indirect}
+    return Requirements(
+        direct={name: version for name, (version, indirect) in seen.items() if not indirect},
+        every={name: version for name, (version, _) in seen.items()},
+    )
 
 
 def _rule_description(module: str) -> str:
@@ -539,31 +553,33 @@ def _resolve_pin_packages(
     pin: ModulePin,
     pins_by_name: dict[str, ModulePin],
     own_orgs: frozenset[str],
-    get_mod: Callable[[str, str], tuple[dict[str, str], str]],
+    get_mod: Callable[[str, str], tuple[Requirements, str]],
 ) -> tuple[str, list[str]]:
     """Resolve direct external packages carried by pin and its included modules.
 
-    The version that the pinned go.mod itself requires decides. Two included
-    modules that ask for different versions of a third one are refused.
+    The version that the pinned go.mod itself names decides, for a direct and
+    an indirect requirement: it is the version Go builds that module with. Only
+    when the pinned go.mod names none do the included modules decide, and then
+    two different versions are refused.
     """
     root_reqs, root_digest = get_mod(pin.module, pin.version)
-    carried = set(root_reqs)
+    carried = set(root_reqs.direct)
     versions: dict[str, str] = {}
     edges = [(name, pin.module, root_reqs) for name in pin.includes]
     for name, parent, parent_reqs in edges:  # grows: every module adds its includes once
         module = pins_by_name[name].module
-        version = parent_reqs.get(module)
-        if version is None:
+        if module not in parent_reqs.direct:
             raise ReadError(f"{pin.name}: {parent} does not directly require {module}")
+        version = root_reqs.every.get(module, parent_reqs.direct[module])
         if name in versions:
-            if version != versions[name] and name not in pin.includes:
+            if version != versions[name]:
                 raise ReadError(
                     f"{pin.name}: {module} is required at {versions[name]} and at {version}"
                 )
             continue
         versions[name] = version
         reqs, _ = get_mod(module, version)
-        carried.update(reqs)
+        carried.update(reqs.direct)
         edges.extend((child, module, reqs) for child in pins_by_name[name].includes)
     packages = sorted(pkg for pkg in carried if not is_own_module(pkg, own_orgs))
     return root_digest, packages
@@ -581,9 +597,9 @@ def generate_all(
     own_orgs = read_own_orgs(root)
     pins_by_name = {pin.name: pin for pin in pins}
     fetcher = fetch_fn or fetch_url
-    cache: dict[tuple[str, str], tuple[dict[str, str], str]] = {}
+    cache: dict[tuple[str, str], tuple[Requirements, str]] = {}
 
-    def get_mod(module: str, version: str) -> tuple[dict[str, str], str]:
+    def get_mod(module: str, version: str) -> tuple[Requirements, str]:
         """Fetch and parse one (module, version) go.mod once per run."""
         key = (module, version)
         if key not in cache:
@@ -801,13 +817,16 @@ def main(argv: list[str] | None = None) -> int:
     check_parser.add_argument("--sum-url", default=DEFAULT_SUM_URL)
 
     args = parser.parse_args(argv)
-    if args.command == "write":
-        return write_presets(root=args.root, proxy_url=args.proxy_url, sum_url=args.sum_url)
-    if args.command == "check":
+    try:
+        if args.command == "write":
+            return write_presets(root=args.root, proxy_url=args.proxy_url, sum_url=args.sum_url)
         if args.offline:
             return check_offline(root=args.root)
         return check_online(root=args.root, proxy_url=args.proxy_url, sum_url=args.sum_url)
-    return 3
+    except OSError as err:  # the result could not be written
+        # What is still buffered goes nowhere; else Python fails again at its end (exit 120).
+        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+        return _not_checked(err)
 
 
 if __name__ == "__main__":

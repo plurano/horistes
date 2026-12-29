@@ -30,9 +30,11 @@ or Dependabot security update in Renovate 45.50.3.
   for `github.com/golusoris/golusoris/core`), with `includes` naming entries
   whose direct requirements the module carries too. `golusoris` includes
   `golusoris-core` at the version that the pinned `golusoris` `go.mod`
-  requires, not the standalone pin of `golusoris-core`. When the pinned module
-  does not require an included one itself and two others ask for different
-  versions of it, the tool stops instead of choosing.
+  names, not the standalone pin of `golusoris-core`. That holds for a direct
+  and an indirect requirement, and for a module that only another included one
+  includes: it is the version Go builds the pinned module with. When the pinned
+  `go.mod` names no version of an included module and two others ask for
+  different ones, the tool stops instead of choosing. One module has one entry.
 - [`tools/hub_presets.py`](../../tools/hub_presets.py) uses the Python standard
   library and the `go` command. `write` fetches each `go.mod` from `proxy.golang.org` and its
   checksum record from `sum.golang.org`. Each wait for the server lasts at most
@@ -117,6 +119,7 @@ or Dependabot security update in Renovate 45.50.3.
   `test_a_missing_or_hanging_go_is_not_a_finding`,
   `test_shared_includes_are_all_read`,
   `test_the_pinned_module_decides_the_version_of_an_include`,
+  `test_a_result_that_cannot_be_written_is_not_a_finding`,
   `test_write_generates_expected_presets_and_excludes_own_orgs`,
   `test_generated_rule_leaves_go_and_toolchain_untouched`,
   `test_uppercase_module_path_uses_go_proxy_bang_encoding`,

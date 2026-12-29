@@ -155,7 +155,7 @@ require (
 def test_parse_gomod_positive_all_directives_single_and_block() -> None:
     """All ten directives in line and block form leave the direct requirements unchanged."""
     reqs = hub_presets.parse_gomod(FULL_GOMOD_SAMPLE)
-    assert reqs == {
+    assert reqs.direct == {
         "example.com/alpha": "v1.0.0",
         "example.com/replaced": "v1.1.0",
         "example.com/single": "v1.2.3",
@@ -178,16 +178,17 @@ def test_indirect_marker_follows_the_rule_of_go(comment: str, indirect: bool) ->
     """A requirement counts as indirect only for the two comment forms Go accepts."""
     line = f"require example.com/a v1.0.0 {comment}"
     reqs = hub_presets.parse_gomod(f"module example.com/m\n{line}\n")
-    assert reqs == ({} if indirect else {"example.com/a": "v1.0.0"})
+    assert reqs.every == {"example.com/a": "v1.0.0"}
+    assert reqs.direct == ({} if indirect else {"example.com/a": "v1.0.0"})
 
 
 def test_parse_gomod_boundary_empty_and_limits(monkeypatch: pytest.MonkeyPatch) -> None:
     """Zero requirements pass; the cap on requirements passes, one more is refused."""
     minimal = "module example.com/empty\ngo 1.24\nrequire (\n)\n"
-    assert hub_presets.parse_gomod(minimal) == {}
+    assert hub_presets.parse_gomod(minimal) == hub_presets.Requirements({}, {})
     monkeypatch.setattr(hub_presets, "MAX_PACKAGES", 2)
     lines = [f"require example.com/m{index} v1.0.0" for index in range(3)]
-    assert len(hub_presets.parse_gomod("\n".join(["module a.com/x", *lines[:2]]))) == 2
+    assert len(hub_presets.parse_gomod("\n".join(["module a.com/x", *lines[:2]])).every) == 2
     with pytest.raises(hub_presets.ReadError, match="at most 2"):
         hub_presets.parse_gomod("\n".join(["module a.com/x", *lines]))
 
@@ -246,15 +247,27 @@ def _include_graph(edges: dict[str, dict[str, str]]) -> dict[str, hub_presets.Mo
     }
 
 
-def _packages_of_a(edges: dict[str, dict[str, str]]) -> list[str]:
-    """Resolve pin `a` of a graph whose modules each require one package of their own."""
+def _packages_of_a(
+    edges: dict[str, dict[str, str]],
+    direct: dict[str, str] | None = None,
+    indirect: dict[str, str] | None = None,
+) -> list[str]:
+    """Resolve pin `a` of a graph whose modules each require one package of their own.
+
+    An edge is an include and a direct requirement. `direct` and `indirect` add
+    requirements of `a` that its pin does not include.
+    """
     pins = _include_graph(edges)
 
-    def get_mod(module: str, version: str) -> tuple[dict[str, str], str]:
+    def get_mod(module: str, version: str) -> tuple[hub_presets.Requirements, str]:
         """Serve the requirements of one graph node; the package name holds the version."""
         name = module.removeprefix("ex.org/")
         reqs = {f"ex.org/{child}": wanted for child, wanted in edges[name].items()}
-        return {**reqs, f"ex.org/only-{name}-{version}": "v1.0.0"}, "h1:x"
+        reqs[f"ex.org/only-{name}-{version}"] = "v1.0.0"
+        more = [direct or {}, indirect or {}] if name == "a" else [{}, {}]
+        reqs.update({f"ex.org/{child}": wanted for child, wanted in more[0].items()})
+        late = {f"ex.org/{child}": wanted for child, wanted in more[1].items()}
+        return hub_presets.Requirements(reqs, {**reqs, **late}), "h1:x"
 
     _, packages = hub_presets._resolve_pin_packages(pins["a"], pins, frozenset(), get_mod)
     return [package for package in packages if "only-" in package]
@@ -274,7 +287,7 @@ def test_shared_includes_are_all_read() -> None:
 
 
 def test_the_pinned_module_decides_the_version_of_an_include() -> None:
-    """The root requirement wins; without one, two different versions are refused."""
+    """What the pinned go.mod names wins; if it names none, two versions are refused."""
     edges = {"a": {"b": "v1.0.0", "c": "v1.2.0"}, "b": {"c": "v1.1.0"}, "c": {}}
     assert "ex.org/only-c-v1.2.0" in _packages_of_a(edges)
     assert "ex.org/only-c-v1.1.0" not in _packages_of_a(edges)
@@ -286,6 +299,13 @@ def test_the_pinned_module_decides_the_version_of_an_include() -> None:
     }
     with pytest.raises(hub_presets.ReadError, match=r"required at v1\.0\.0 and at v1\.1\.0"):
         _packages_of_a(split)
+    for listed in ({"direct": {"d": "v1.2.0"}}, {"indirect": {"d": "v1.2.0"}}):
+        assert _packages_of_a(split, **listed) == [
+            "ex.org/only-a-v1.0.0",
+            "ex.org/only-b-v1.0.0",
+            "ex.org/only-c-v1.0.0",
+            "ex.org/only-d-v1.2.0",
+        ]
 
 
 def test_write_generates_expected_presets_and_excludes_own_orgs(
@@ -899,6 +919,15 @@ def test_missing_or_changed_default_json_rule_exits_3(
             ),
             "cycle in includes",
         ),
+        (
+            (
+                '[[modules]]\nname = "a"\nmodule = "a.com/x"\n'
+                'version = "v1.0.0"\nincludes = []\n'
+                '[[modules]]\nname = "b"\nmodule = "a.com/x"\n'
+                'version = "v1.1.0"\nincludes = []\n'
+            ),
+            "two presets for module a.com/x",
+        ),
     ],
 )
 def test_invalid_modules_toml_exits_3(tmp_path: Path, bad_toml: str, expected: str) -> None:
@@ -907,6 +936,20 @@ def test_invalid_modules_toml_exits_3(tmp_path: Path, bad_toml: str, expected: s
     with pytest.raises(hub_presets.ReadError, match=expected):
         hub_presets.read_pins(repo)
     assert hub_presets.main(["check", "--offline", "--root", str(repo)]) == 3
+
+
+def test_a_result_that_cannot_be_written_is_not_a_finding() -> None:
+    """A full or closed standard output ends with 3, not with 1."""
+    with Path("/dev/full").open("wb") as full:
+        done = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "tools/hub_presets.py"), "check", "--offline"],
+            cwd=ROOT,
+            stdout=full,
+            stderr=subprocess.PIPE,
+            timeout=60,
+            check=False,
+        )
+    assert done.returncode == 3, done.stderr
 
 
 def test_included_module_missing_from_parent_direct_requires_exits_3(
