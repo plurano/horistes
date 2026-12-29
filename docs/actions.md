@@ -23,11 +23,8 @@ Inputs, outputs and hosts of each action are in the
 
 ## Release pull requests
 
-Pin each action to a full commit. Until the first release, pin a commit of
-`main` and leave the version comment out
-([ADR-0024](adr/0024-public-before-the-first-release.md)); afterwards pin
-the release commit and record the tag in the comment.
-After the `release-please` job, run this step in a dependent job with
+Pin each action to the full commit of a release and record the tag in the
+comment. After the `release-please` job, run this step in a dependent job with
 `actions: write`, `pull-requests: read` and the GitHub CLI available.
 
 ```yaml
