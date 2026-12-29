@@ -937,6 +937,10 @@ def test_accepted_lock_headers_pass(tmp_path: Path, lock_text: str) -> None:
             "option '--python-version' is not on the list",
         ),
         (
+            GOOD_LOCK.replace("=P3D", "=P3D --index-url https://example.org/simple"),
+            "option '--index-url' is not on the list",
+        ),
+        (
             GOOD_LOCK.replace("=P3D", "=P3D --universal=yes"),
             "option '--universal=yes' is not on the list",
         ),
@@ -968,6 +972,7 @@ def test_accepted_lock_headers_pass(tmp_path: Path, lock_text: str) -> None:
         "unknown-plain-option",
         "unknown-cutoff-option",
         "value-behind-a-space",
+        "index-behind-a-space",
         "value-on-a-plain-option",
     ],
 )
@@ -987,12 +992,21 @@ def test_refused_lock_header_fails_even_under_python_optimize(
     assert "requirements/tools.txt:" in done.stderr and expected in done.stderr
 
 
+ACCEPTED_OPTIONS = (
+    "--all-extras --emit-index-url --generate-hashes --no-strip-extras --universal -v "
+    "--constraint=c.txt --constraints=c.txt --extra=docs --extra-index-url=https://example.org/b "
+    "--fork-strategy=fewest --format=requirements.txt --group=dev "
+    "--index-url=https://example.org/simple --no-emit-package=pip --output-file=o.txt "
+    "--override=o.in --overrides=o.in --prerelease=allow --python-version=3.12 "
+    "--resolution=highest"
+)
+
+
 def test_every_accepted_header_option_passes(tmp_path: Path) -> None:
-    """The two lists pass as a whole, so a dropped entry is seen here."""
-    valued = lock_cutoff.VALUED_OPTIONS - lock_cutoff.CUTOFF_OPTIONS
-    options = sorted(lock_cutoff.PLAIN_OPTIONS) + [f"{name}=x" for name in sorted(valued)]
-    assert len(options) == 21
-    lock = GOOD_LOCK.replace("--generate-hashes", " ".join(options))
+    """Each option in the form uv takes, written out: an entry in the wrong list fails here."""
+    lists = (lock_cutoff.PLAIN_OPTIONS | lock_cutoff.VALUED_OPTIONS) - lock_cutoff.CUTOFF_OPTIONS
+    assert {option.partition("=")[0] for option in ACCEPTED_OPTIONS.split()} == lists
+    lock = GOOD_LOCK.replace("--generate-hashes", ACCEPTED_OPTIONS)
     repo = make_repo(tmp_path, {"renovate.json": renovate_config(), "requirements/tools.txt": lock})
     done = invoke(str(repo))
     assert (done.returncode, done.stderr) == (0, "")
