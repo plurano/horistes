@@ -23,7 +23,7 @@ MAX_TRACKED_BYTES = 16 * 1024 * 1024
 MAX_LOCK_BYTES = 64 * 1024 * 1024
 
 
-# OSV-Scanner v2.8.0 pkg/osvscanner/internal/scanners/lockfile.go:47-79.
+# OSV-Scanner v2.8.1 pkg/osvscanner/internal/scanners/lockfile.go:47-79.
 # Block parser overrides on known names. Discovery uses only is_requirements.
 KNOWN_LOCKS = {
     "go.mod",
