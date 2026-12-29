@@ -15,8 +15,9 @@ SPDX-License-Identifier: EUPL-1.2
 turns off auto-merge on a pull request with a hold label. It did not cover the
 merge queue that public organisation repositories use since
 [ADR-0107](0107-public-organisation-repositories-land-through-the-merge-queue.md). The
-train took an entry out of the queue only for a required status or a release age.
-An entry that got a hold label stayed and landed once its checks passed.
+train took an entry out of the queue for a required status, a release age or a
+hold from a review, but not for a label. An entry that got a hold label stayed
+and landed once its checks passed.
 
 ## Decision
 
