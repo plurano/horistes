@@ -476,7 +476,7 @@ def fetch_verified_gomod(
 
 
 def _go_module_json(text: str, origin: str) -> object:
-    """Have Go parse go.mod text; Go refuses what it would refuse in a build."""
+    """Have Go parse go.mod text, by the rules for the go.mod of a main module."""
     env = {**os.environ, "GOTOOLCHAIN": "local", "GOWORK": "off", "GOFLAGS": "-mod=readonly"}
     with tempfile.TemporaryDirectory() as tmp:
         path = Path(tmp).resolve() / "go.mod"
@@ -560,28 +560,24 @@ def _resolve_pin_packages(
 ) -> tuple[str, list[str]]:
     """Resolve direct external packages carried by pin and its included modules.
 
-    The version that the pinned go.mod itself names decides, for a direct and
-    an indirect requirement: a consumer gets at least that version with it. Only
-    when the pinned go.mod names none do the included modules decide, and then
-    two different versions are refused.
+    Every included module is read at the version that the pinned go.mod itself
+    names, as a direct or an indirect requirement. One that it does not name is
+    refused, so no version is worked out from the other modules.
     """
     root_reqs, root_digest = get_mod(pin.module, pin.version)
     carried = set(root_reqs.direct)
-    versions: dict[str, str] = {}
+    seen: set[str] = set()
     edges = [(name, pin.module, root_reqs) for name in pin.includes]
     for name, parent, parent_reqs in edges:  # grows: every module adds its includes once
         module = pins_by_name[name].module
         if module not in parent_reqs.direct:
             raise ReadError(f"{pin.name}: {parent} does not directly require {module}")
-        version = root_reqs.every.get(module, parent_reqs.direct[module])
-        if name in versions:
-            if version != versions[name]:
-                raise ReadError(
-                    f"{pin.name}: {module} is required at {versions[name]} and at {version}"
-                )
+        if module not in root_reqs.every:
+            raise ReadError(f"{pin.name}: the go.mod of {pin.module} names no version of {module}")
+        if name in seen:
             continue
-        versions[name] = version
-        reqs, _ = get_mod(module, version)
+        seen.add(name)
+        reqs, _ = get_mod(module, root_reqs.every[module])
         carried.update(reqs.direct)
         edges.extend((child, module, reqs) for child in pins_by_name[name].includes)
     packages = sorted(pkg for pkg in carried if not is_own_module(pkg, own_orgs))

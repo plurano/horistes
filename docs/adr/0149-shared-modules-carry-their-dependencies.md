@@ -30,12 +30,11 @@ or Dependabot security update in Renovate 45.50.3.
   `github.com/golusoris/golusoris/core`), with `includes` naming entries whose
   direct requirements the module carries too. `golusoris` includes
   `golusoris-core` at the version that the pinned `golusoris` `go.mod` names,
-  not the standalone pin of `golusoris-core`. That holds for a direct and an
-  indirect requirement, and for a module that only another included one
-  includes: a consumer gets at least that version with the pinned module. When
-  the pinned `go.mod` names no version of an included module and two others ask
-  for different ones, the tool stops instead of choosing. One module has one
-  entry.
+  not the standalone pin of `golusoris-core`. That holds for every included
+  module, also for one that only another included module includes. The pinned
+  `go.mod` must name it, directly or as an indirect requirement; the tool
+  refuses one that it does not name and works out no version itself. A consumer
+  gets at least the named version. One module has one entry.
 - [`tools/hub_presets.py`](../../tools/hub_presets.py) uses the Python standard
   library and the `go` command. `write` fetches each `go.mod` from
   `proxy.golang.org` and its checksum record from `sum.golang.org`. Each wait on
@@ -107,8 +106,11 @@ or Dependabot security update in Renovate 45.50.3.
   shared release ships.
 
 - **Parse `go.mod` in Python.** A first version did. Its reviews kept finding
-  lines that it read differently from Go, so Go reads the file now, as it does
-  in the consumer check.
+  lines that it read differently from Go, so Go reads the file now.
+- **Work out the version of an included module.** Earlier versions compared what
+  the other included modules ask for. Their reviews kept finding graphs in which
+  that differs from the version Go selects. A `go.mod` for Go 1.17 or later lists
+  every module that its packages need, so the tool reads the version there.
 
 ## Verification
 
@@ -120,7 +122,7 @@ or Dependabot security update in Renovate 45.50.3.
   `test_parse_gomod_negative_refuses_what_go_refuses`,
   `test_a_missing_or_hanging_go_is_not_a_finding`,
   `test_shared_includes_are_all_read`,
-  `test_the_pinned_module_decides_the_version_of_an_include`,
+  `test_the_pinned_module_names_the_version_of_every_include`,
   `test_a_result_that_cannot_be_written_is_neither_pass_nor_finding`,
   `test_write_generates_expected_presets_and_excludes_own_orgs`,
   `test_generated_rule_leaves_go_and_toolchain_untouched`,

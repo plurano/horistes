@@ -285,27 +285,24 @@ def test_shared_includes_are_all_read() -> None:
         "d": {"e": one},
         "e": {},
     }
-    assert _packages_of_a(edges) == [f"ex.org/only-{name}-v1.0.0" for name in "abcde"]
+    listed = {"d": one, "e": one}
+    assert _packages_of_a(edges, indirect=listed) == [
+        f"ex.org/only-{name}-v1.0.0" for name in "abcde"
+    ]
 
 
-def test_the_pinned_module_decides_the_version_of_an_include() -> None:
-    """What the pinned go.mod names wins; if it names none, two versions are refused."""
+def test_the_pinned_module_names_the_version_of_every_include() -> None:
+    """The pinned go.mod decides; an included module that it does not name is refused."""
     edges = {"a": {"b": "v1.0.0", "c": "v1.2.0"}, "b": {"c": "v1.1.0"}, "c": {}}
     assert "ex.org/only-c-v1.2.0" in _packages_of_a(edges)
     assert "ex.org/only-c-v1.1.0" not in _packages_of_a(edges)
-    split = {
-        "a": {"b": "v1.0.0", "c": "v1.0.0"},
-        "b": {"d": "v1.0.0"},
-        "c": {"d": "v1.1.0"},
-        "d": {},
-    }
-    with pytest.raises(hub_presets.ReadError, match=r"required at v1\.0\.0 and at v1\.1\.0"):
-        _packages_of_a(split)
+    late = {"a": {"b": "v1.0.0"}, "b": {"d": "v1.0.0"}, "d": {}}
+    with pytest.raises(hub_presets.ReadError, match=r"go\.mod of ex\.org/a names no version of ex"):
+        _packages_of_a(late)
     for listed in ({"direct": {"d": "v1.2.0"}}, {"indirect": {"d": "v1.2.0"}}):
-        assert _packages_of_a(split, **listed) == [
+        assert _packages_of_a(late, **listed) == [
             "ex.org/only-a-v1.0.0",
             "ex.org/only-b-v1.0.0",
-            "ex.org/only-c-v1.0.0",
             "ex.org/only-d-v1.2.0",
         ]
 
