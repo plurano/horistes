@@ -433,10 +433,11 @@ d=$(mktemp -d) && chmod 755 "$d" &&
   jq 'if .gomod.vulnerabilityAlerts == {"rangeStrategy": "auto"}
       then del(.gomod.vulnerabilityAlerts) else . end' \
     default.json >"$d/default.json" &&
-  cp lock-cutoff.json settings-sync.json renovate.json "$d/" &&
+  cp -r hub lock-cutoff.json settings-sync.json renovate.json "$d/" &&
   docker run --rm --network=none -v "$d:/data:ro" -w /data \
     --entrypoint renovate-config-validator renovate/renovate:<release> \
-    --strict --no-global default.json lock-cutoff.json settings-sync.json renovate.json
+    --strict --no-global default.json lock-cutoff.json settings-sync.json renovate.json \
+    hub/golusoris.json hub/golusoris-core.json
 ```
 
 `--no-global` makes it read the files as repository configuration. Each step
