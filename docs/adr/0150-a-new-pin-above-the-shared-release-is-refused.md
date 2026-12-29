@@ -57,10 +57,16 @@ the history (`test_composite_step`, `test_bad_base`).
   every pin in a new file and every pin when the base is empty
   (`test_standing_pin`, `test_changed_pin`, `test_new_module_in_subdirectory`,
   `test_planted_new_pin_with_committed_hub`).
-- Ask OSV only for a pin that would fail. An advisory on the carried
+- Ask OSV only for a pin that nothing else explains. An advisory on the carried
   version allows the pin. Print the ids. Otherwise, suggest the matching
   `go get` command or a change to the shared module first
   (`test_osv_pages`, `test_planted_new_pin_with_committed_hub`).
+- Count an allowed pin as a reason for the versions it asks for. A fix for
+  `golang.org/x/net` also raises other `golang.org/x` packages, and lowering
+  one of them would undo the fix (`test_an_allowed_pin_brings_what_it_needs`,
+  `test_an_allowed_pin_excuses_nothing_else`,
+  `test_each_allowed_pin_brings_its_versions`). A replacement still needs an
+  advisory of its own (`test_an_allowed_pin_does_not_excuse_a_replacement`).
 
 ## Consequences
 

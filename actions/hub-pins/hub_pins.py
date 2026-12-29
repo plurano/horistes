@@ -466,42 +466,74 @@ def report(message: str, *, error: bool = False) -> None:
     stream.write(lock_cutoff.single_line(message) + "\n")
 
 
-def judge(package: str, pin: str, carried_by: tuple[str, str]) -> bool:
+def allowed_by_osv(package: str, pin: str, carried_by: tuple[str, str]) -> bool:
     """Query the carried version once for all new pins of a package."""
     version, release = carried_by
-    summary = f"{pin}: {release} carries {package}@{version}"
     ids = advisories(package, version)
     if ids:
-        report(f"{summary}. Allowed by OSV: {', '.join(ids)}")
-        return False
+        known = ", ".join(ids)
+        report(f"{pin}: {release} carries {package}@{version}. Allowed by OSV: {known}")
+    return bool(ids)
+
+
+def refuse(package: str, pin: str, carried_by: tuple[str, str]) -> None:
+    """Name the shared version and both ways out."""
+    version, release = carried_by
     module = release.partition("@")[0]
     report(
-        f"{summary}. Run go get {package}@{version} or raise {package} in {module} first.",
+        f"{pin}: {release} carries {package}@{version}. "
+        f"Run go get {package}@{version} or raise {package} in {module} first.",
         error=True,
     )
-    return True
 
 
-def unneeded(head: Module, changed: dict[str, str], edges: Graph) -> dict[str, str]:
+def unneeded(
+    head: Module, changed: dict[str, str], allowed: set[str], edges: Graph
+) -> dict[str, str]:
     """Keep the changed requirements that nothing but these changes asks for.
 
     Two modules can require each other, so a raised pin can pull in a request for its own
     version. A requirement counts as a reason only if it is no changed pin and, when it is
-    marked indirect, if no changed pin brings it in.
+    marked indirect, if no changed pin brings it in. A pin that OSV allows is a reason too:
+    without the versions it asks for, the fix could not be taken.
     """
-    pulled = {name for name, _ in edges.reach(list(changed.items()))}
+    waiting = {name: version for name, version in changed.items() if name not in allowed}
+    pulled = {name for name, _ in edges.reach(list(waiting.items()))}
     sources = [
         (name, version)
         for name, version in head.requires.items()
-        if name not in changed and (name in head.direct or name not in pulled)
+        if name in allowed or (name not in waiting and (name in head.direct or name not in pulled))
     ]
     needed = edges.reach(sources)
-    return {name: version for name, version in changed.items() if (name, version) not in needed}
+    return {name: version for name, version in waiting.items() if (name, version) not in needed}
+
+
+def refused_pins(
+    head: Module, changed: dict[str, str], replaced: dict, edges: Graph, releases: dict
+) -> dict[str, list[str]]:
+    """Ask OSV about each unexplained package, then drop what the allowed pins ask for.
+
+    An allowed pin only adds reasons, so no package turns up later that was not asked about.
+    """
+    new = {name: list(pins) for name, pins in replaced.items()}
+    for package, version in unneeded(head, changed, set(), edges).items():
+        new.setdefault(package, []).append(f"{package}@{version}")
+    allowed = {
+        package
+        for package, pins in new.items()
+        if allowed_by_osv(package, ", ".join(pins), releases[package])
+    }
+    still = unneeded(head, changed, allowed, edges)
+    return {
+        package: pins
+        for package, pins in new.items()
+        if package not in allowed and (package in replaced or package in still)
+    }
 
 
 def check_pins(head: Module, base: Module, edges: Graph, releases: dict) -> bool:
     """Compare requirements and replacements separately, even on the same package."""
-    new: dict[str, list[str]] = {}
+    replaced: dict[str, list[str]] = {}
     for key, target in head.replacements.items():
         package, version = key
         if package not in releases:
@@ -511,7 +543,7 @@ def check_pins(head: Module, base: Module, edges: Graph, releases: dict) -> bool
         if base.replacements.get(key) == target:
             report(f"{pin} stands since the base")
         else:
-            new.setdefault(package, []).append(pin)
+            replaced.setdefault(package, []).append(pin)
     above = {
         package: version
         for package, version in head.requires.items()
@@ -522,12 +554,10 @@ def check_pins(head: Module, base: Module, edges: Graph, releases: dict) -> bool
     }
     for package in sorted(above.keys() - changed.keys()):
         report(f"{package}@{above[package]} stands since the base")
-    for package, version in unneeded(head, changed, edges).items():
-        new.setdefault(package, []).append(f"{package}@{version}")
-    refused = False
-    for package, descriptions in new.items():
-        refused |= judge(package, ", ".join(descriptions), releases[package])
-    return refused
+    refused = refused_pins(head, changed, replaced, edges, releases)
+    for package, pins in refused.items():
+        refuse(package, ", ".join(pins), releases[package])
+    return bool(refused)
 
 
 def check(root: Path, rel: str, base: str) -> int:

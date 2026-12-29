@@ -150,8 +150,9 @@ leftover hub preset (`test_no_direct_shared_module`).
 
 An unchanged pin is reported and passes. An empty `base` or a new module
 makes every pin count as new. An OSV advisory on the shared version allows
-a new pin and prints the advisory ids. Otherwise, run the suggested
-`go get` command or raise the package in the shared module first
+a new pin and prints the advisory ids. The exact versions an allowed pin asks
+for pass with it (`test_an_allowed_pin_brings_what_it_needs`). Otherwise, run
+the suggested `go get` command or raise the package in the shared module first
 (`test_standing_pin`, `test_new_module_in_subdirectory`, `test_osv_pages`,
 `test_planted_new_pin_with_committed_hub`).
 

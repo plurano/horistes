@@ -161,7 +161,7 @@ reason = "download host the Go distribution site redirects to"
 reason = "go.mod files for the consumer's module graph"
 
 [files."actions/hub-pins/action.yml"."sum.golang.org"]
-reason = "checksums of go.mod files that go.sum does not list"
+reason = "checksums of shared releases, and of go.mod files that go.sum does not list"
 
 [files."actions/hub-pins/action.yml"."api.osv.dev"]
 reason = "advisories for the version a shared release carries when a new pin would fail"

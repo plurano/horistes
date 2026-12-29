@@ -270,6 +270,72 @@ def test_pins_that_only_need_each_other(repo, partner, mark):
     assert repo.run()[0] == 0
 
 
+def security_update(repo, *, ends: str = "") -> list[str]:
+    """Four listed packages. Only the first has an advisory, and each one needs the next."""
+    repo.extends(PRESET)
+    names = [f"golang.org/x/{name}" for name in ("net", "crypto", "sys", "text")]
+    repo.head["Require"] = [requirement(SHARED, "v0.8.0")]
+    repo.head["Require"] += [requirement(name, "v0.9.0", name != names[0]) for name in names]
+    repo.graph = "".join(f"{SHARED}@v0.8.0 {name}@v0.5.0\n" for name in names)
+    for first, second in zip(names, names[1:], strict=False):
+        if first != ends:
+            repo.graph += f"{first}@v0.9.0 {second}@v0.9.0\n"
+    fixed = {names[0]}
+    if ends:
+        repo.graph += f"{names[3]}@v0.9.0 {names[0]}@v0.9.0\n"
+    known = {name: b'{"vulns":[{"id":"GO-1"}]}' if name in fixed else b"{}" for name in names}
+    repo.answers = AnswerByPackage(repo, known)
+    return names
+
+
+class AnswerByPackage(list):
+    """Answer each OSV query for the package it names, in whatever order they come."""
+
+    def __init__(self, consumer: Consumer, known: dict[str, bytes]):
+        """Keep the answers by package name."""
+        super().__init__()
+        self.consumer, self.known = consumer, known
+
+    def pop(self, _index=0):
+        """The connection has recorded the query before it asks for the answer."""
+        return 200, self.known[self.consumer.queries[-1]["package"]["name"]]
+
+
+def test_an_allowed_pin_brings_what_it_needs(repo):
+    """A security update passes together with every version it asks for."""
+    names = security_update(repo)
+    code, text = repo.run()
+    assert code == 0 and f"{names[0]}@v0.9.0" in text and "go get" not in text
+    asked = [query["package"]["name"] for query in repo.queries]
+    assert len(asked) == len(set(asked))
+
+
+@pytest.mark.parametrize("position", [0, 1, 2])
+def test_an_allowed_pin_excuses_nothing_else(repo, position):
+    """Behind a missing request the raised packages stay unexplained."""
+    names = security_update(repo, ends=f"golang.org/x/{('net', 'crypto', 'sys')[position]}")
+    code, text = repo.run()
+    assert code == 1
+    refused = [name for name in names if f"go get {name}@v0.5.0" in text]
+    assert refused == names[position + 1 :]
+
+
+def test_an_allowed_pin_does_not_excuse_a_replacement(repo):
+    """Nothing asks for a replacement, so it stays a pin of its own."""
+    names = security_update(repo)
+    repo.head["Replace"] = [replacement(names[2])]
+    code, text = repo.run()
+    assert code == 1 and f"go get {names[2]}@v0.5.0" in text
+
+
+def test_each_allowed_pin_brings_its_versions(repo):
+    """Two pins with advisories explain the two packages behind them."""
+    names = security_update(repo, ends="golang.org/x/net")
+    repo.answers.known[names[1]] = b'{"vulns":[{"id":"GO-2"}]}'
+    code, text = repo.run()
+    assert code == 0 and "GO-1" in text and "GO-2" in text
+
+
 @pytest.mark.parametrize(
     "low,high",
     [("v1.4.0", "v1.10.0"), ("v1.4.0-rc.2", "v1.4.0-rc.10"), ("v1.4.0-rc.1", "v1.4.0")],
