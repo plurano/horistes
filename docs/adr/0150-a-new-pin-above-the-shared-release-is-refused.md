@@ -53,7 +53,8 @@ the history (`test_composite_step`, `test_bad_base`).
   a package, take the higher version (`test_highest_carried_version_decides`).
 - Judge direct and indirect requirements alike. A requirement passes if
   something in `go mod graph` asks for that exact version, other than the
-  changed pins and what only they bring in. A requirement that a local module
+  changed pins and what only they bring in, version by version
+  (`test_an_indirect_update_needs_the_version`). A requirement that a local module
   of the same repository gained since the base is no reason either. Count a
   package replacement as a pin. A shared module replacement prevents
   comparison (`test_indirect_pin`, `test_another_module_needs_the_version`,

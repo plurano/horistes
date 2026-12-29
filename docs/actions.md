@@ -151,7 +151,8 @@ that exact version. Two raised packages from the lists that only require each
 other both fail. So does a pin that only a local module of the same repository
 asks for, if that module gained the requirement in the same change. A line
 marked `// indirect` is judged in the same way. A `replace` of a carried package counts as a pin
-(`test_another_module_needs_the_version`, `test_pins_that_only_need_each_other`,
+(`test_another_module_needs_the_version`,
+`test_an_indirect_update_needs_the_version`, `test_pins_that_only_need_each_other`,
 `test_own_local_module`, `test_indirect_pin`, `test_package_replacement`).
 If two lines require one module, the higher version counts, as in Go
 (`test_two_lines_for_a_package`, `test_two_lines_for_a_shared_module`).

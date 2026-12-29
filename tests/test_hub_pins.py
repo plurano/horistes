@@ -270,6 +270,26 @@ def test_pins_that_only_need_each_other(repo, partner, mark):
     assert repo.run()[0] == 0
 
 
+def test_an_indirect_update_needs_the_version(repo):
+    """The pin asks for an older version of the module, so the newer one is a reason."""
+    other = "example.org/other"
+    repo.head["Require"].append(requirement(other, "v1.1.0", True))
+    repo.graph += f"{PKG}@{CARRIED} {other}@v1.0.0\n{PKG}@{PIN} {other}@v1.0.0\n"
+    repo.graph += f"{other}@v1.1.0 {PKG}@{PIN}\n"
+    assert repo.run()[0] == 0 and not repo.queries
+    repo.graph += f"{PKG}@{PIN} {other}@v1.1.0\n"
+    assert repo.run()[0] == 1
+
+
+@pytest.mark.parametrize("order", [1, -1])
+def test_two_requests_of_one_module(repo, order):
+    """Go prints both lines if a module requires a package twice. Each request counts."""
+    repo.head["Require"].append(requirement("example.org/direct", "v1.0.0"))
+    lines = [f"example.org/direct@v1.0.0 {PKG}@{version}\n" for version in (PIN, CARRIED)]
+    repo.graph += "".join(lines[::order])
+    assert repo.run()[0] == 0 and not repo.queries
+
+
 def security_update(repo, *, ends: str = "") -> list[str]:
     """Four listed packages. Only the first has an advisory, and each one needs the next."""
     repo.extends(PRESET)

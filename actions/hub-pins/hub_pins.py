@@ -297,7 +297,7 @@ def packages(names: Iterable[str]) -> set[str]:
 class Graph:
     """Outgoing edges of every module version except the consumer itself."""
 
-    edges: dict[tuple[str, str], dict[str, str]] = field(default_factory=dict)
+    edges: dict[tuple[str, str], set[tuple[str, str]]] = field(default_factory=dict)
 
     def reach(self, sources: list[tuple[str, str]]) -> set[tuple[str, str]]:
         """Collect what the sources request, directly or through other modules."""
@@ -305,7 +305,7 @@ class Graph:
         queue = list(dict.fromkeys(sources))
         read = set(queue)
         for node in queue:
-            targets = self.edges.get(node, {}).items()
+            targets = self.edges.get(node, set())
             found.update(targets)
             queue.extend(target for target in targets if target not in read)
             read.update(targets)
@@ -326,7 +326,7 @@ def graph(directory: Path) -> Graph:
             continue
         if not (source := NODE.fullmatch(fields[0])):
             raise CheckError(f"go mod graph: invalid source {fields[0]!r}")
-        result.edges.setdefault(source.groups(), {})[target[1]] = target[2]
+        result.edges.setdefault(source.groups(), set()).add(target.groups())
     return result
 
 
@@ -410,8 +410,7 @@ def drop_own_pins(root: Path, path: Path, base: str, head: Module, edges: Graph)
         for source, targets in edges.edges.items():
             if source[0] != name or version not in ("", source[1]):
                 continue
-            for package in [p for p, v in targets.items() if old.requires.get(p) != v]:
-                del targets[package]
+            targets.intersection_update(old.requires.items())
 
 
 def post(query: dict) -> tuple[int, bytes]:
@@ -535,14 +534,15 @@ def unneeded(
 
     Two modules can require each other, so a raised pin can pull in a request for its own
     version. A requirement counts as a reason only if it is no changed pin and, when it is
-    marked indirect, if no changed pin brings it in. A pin that OSV allows is a reason too:
-    without the versions it asks for, the fix could not be taken.
+    marked indirect, if no changed pin brings in that version of it. A pin that
+    OSV allows is a reason too: without the versions it asks for, the fix could not be taken.
     """
-    pulled = {name for name, _ in edges.reach(list(changed.items()))}
+    pulled = edges.reach(list(changed.items()))
     sources = [
         (name, version)
         for name, version in head.requires.items()
-        if name in allowed or (name not in changed and (name in head.direct or name not in pulled))
+        if name in allowed
+        or (name not in changed and (name in head.direct or (name, version) not in pulled))
     ]
     needed = edges.reach(sources)
     return {name: version for name, version in changed.items() if (name, version) not in needed}
