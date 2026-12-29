@@ -28,9 +28,11 @@ Inputs, secrets, check names and hosts of each workflow are in the
 
 ## Licence checks
 
-The licence job reads the contents and takes no secret; the caller grants
-`contents: read` and nothing else. On a draft pull request the job stops with
-an error instead of running. `root` must be a plain relative path (letters,
+The licence job reads the contents and takes no secret; the caller grants it
+`contents: read` and nothing else. The `required-checks` job in the same
+caller also gets `checks: read`, `actions: read` and `statuses: write`
+([ADR-0108](adr/0108-a-reusable-workflow-judges-the-required-checks.md)).
+On a draft pull request the licence job stops with an error instead of running. `root` must be a plain relative path (letters,
 digits, dot, underscore, hyphen, slash; no `..`); anything else stops the job
 before the tool runs. A run with another `root` than `.` checks that folder
 only: its check carries the folder in its name, so it never satisfies a
