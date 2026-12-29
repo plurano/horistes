@@ -16,6 +16,7 @@ from __future__ import annotations
 import ast
 import base64
 import contextlib
+import copy
 import email.message
 import errno
 import functools
@@ -53,6 +54,7 @@ from conftest import ROOT, measured
 
 sys.path.insert(0, str(ROOT / "tools"))
 import ciwf
+import train_holds
 
 try:
     import fcntl
@@ -524,6 +526,7 @@ GRAPHQL_STATUS_SELECTION = dict.fromkeys(
         *GRAPHQL_MUTATIONS,
         "Commits",
         "FileModes",
+        "HoldEvents",
         "LanderLease",
         "Merged",
         "MergeState",
@@ -643,6 +646,9 @@ class Forge:
         self.retry_histories: dict[int, dict] = {}
         self.retry_refusals: dict[int, str] = {}
         self.retry_calls: list[int] = []
+        self.older_events: dict[int, list[dict]] = {}
+        self.older_answers: dict[int, dict | None] = {}
+        self.older_calls: list[tuple[int, str | None]] = []
         self.comparisons: dict[str, tuple[int, dict]] = {}
         self.compare_calls: list[str] = []
         self.lease_read: dict = {}
@@ -881,6 +887,8 @@ class Forge:
             return self.pull_modes(query, variables)
         if operation == "RetryHistory":
             return self.pull_retry_history(full, variables)
+        if operation == "HoldEvents":
+            return self.pull_hold_events(variables)
         if operation == "MergeState":
             return self.pull_merge_state(full, variables)
         if operation == "ReviewBodies":
@@ -933,6 +941,19 @@ class Forge:
         if number in self.retry_refusals:
             return {"errors": [{"message": self.retry_refusals[number]}]}
         detail = self.retry_histories.get(number, retry_history(number))
+        return {"data": {"repository": {"pullRequest": detail}}}
+
+    def pull_hold_events(self, variables: dict) -> dict:
+        """The last 100 of a pull request's hold events before a cursor, oldest first."""
+        number, before = variables["number"], variables["before"]
+        self.older_calls.append((number, before))
+        if number in self.older_answers:
+            return {"data": {"repository": {"pullRequest": self.older_answers[number]}}}
+        events = self.older_events.get(number, [])
+        end = len(events) if before is None else int(before)
+        start = max(0, end - 100)
+        page = {"hasPreviousPage": start > 0, "startCursor": str(start)}
+        detail = {"managed": {"pageInfo": page, "nodes": events[start:end]}}
         return {"data": {"repository": {"pullRequest": detail}}}
 
     def compare(self, header: str, full: str, refs: str) -> tuple[int, dict]:
@@ -2335,9 +2356,9 @@ def train(
         source = source.replace("READ_BACKOFF_SECONDS = 5", "READ_BACKOFF_SECONDS = 0")
         path = tmp_path / "train.py"
         path.write_text(source, encoding="utf-8")
-        shutil.copyfile(ROOT / "tools/cargo_release_age.py", tmp_path / "cargo_release_age.py")
-        shutil.copyfile(ROOT / "tools/review_state.py", tmp_path / "review_state.py")
-        shutil.copyfile(ROOT / "tools/release_workflows.py", tmp_path / "release_workflows.py")
+        for name in TRAIN_MODULES:
+            if name != "merge_train":  # The changed copy above stands in for it.
+                shutil.copyfile(ROOT / "tools" / f"{name}.py", tmp_path / f"{name}.py")
         command = [sys.executable, *flags, str(path)]
     with train_environment(tmp_path, forge, settings) as env:
         Path(env["GITHUB_OUTPUT"]).unlink(missing_ok=True)  # Each sweep starts a new step.
@@ -2384,6 +2405,14 @@ def ctx(name, state):
     return {"contexts": [{"context": name, "state": state}]}
 
 
+# What a copy of the train needs beside it to run.
+TRAIN_MODULES = (
+    "review_state",
+    "merge_train",
+    "release_workflows",
+    "cargo_release_age",
+    "train_holds",
+)
 CHECKOUT = {
     "repository": "${{ job.workflow_repository }}",
     "ref": "${{ job.workflow_sha }}",
@@ -2391,7 +2420,7 @@ CHECKOUT = {
     "persist-credentials": False,
     "sparse-checkout": (
         "tools/merge_train.py\ntools/cargo_release_age.py\ntools/review_state.py\ntools/release_workflows.py\n"
-        "tools/release_labels.py\ntools/release_plan.py\n"
+        "tools/release_labels.py\ntools/release_plan.py\ntools/train_holds.py\n"
     ),
 }
 
@@ -10682,7 +10711,7 @@ def test_a_refused_disarm_still_drafts_the_other_updates(tmp_path):
 def test_a_refused_disarm_releases_no_held_update(tmp_path):
     """Without an open fix the hold would end; after a refusal it stays for this run."""
     armed = held_updates()[0]
-    held = pull(2, "CLEAN", headRefName="renovate/go-cmp", isDraft=True, labels=(HOLD,))
+    held = train_held(pull(2, "CLEAN", headRefName="renovate/go-cmp", isDraft=True, labels=(HOLD,)))
     forge = Forge(repository(armed, held, rules=LINEAR))
     forge.rest_faults["Disarm"] = [DENIED]
     done, _ = train(tmp_path, forge)
@@ -10733,8 +10762,41 @@ def test_planted_hold_that_holds_nothing_lands_the_update_ahead_of_the_fix(tmp_p
     assert ("draft", "PR_1") not in forge.writes, forge.writes
 
 
+TRAIN_ACTOR = {"__typename": "Bot", "login": BOT}
+PERSON_ACTOR = {"__typename": "User", "login": "lusoris"}
+OWN_CONF = {"dependency": ("renovate/",), "bot_login": f"{BOT}[bot]"}
+
+
+def managed_event(kind: str, actor=TRAIN_ACTOR, *, label: str | None = None, at: str = OLD) -> dict:
+    """One timeline event node in pull['managed']."""
+    event = {"__typename": kind, "createdAt": at, "actor": actor}
+    if label is not None:
+        event["label"] = {"name": label}
+    return event
+
+
+def train_held(node: dict, *labels: str, drafted: bool | None = None, at: str = OLD) -> dict:
+    """Give a held dependency fixture the train's timeline events."""
+    default_branch = f"feat/change-{node.get('number')}"
+    if "headRefName" not in node or node.get("headRefName") == default_branch:
+        node["headRefName"] = f"renovate/dep-{node['number']}"
+    node.setdefault("isCrossRepository", False)
+    names = labels or tuple(
+        item["name"]
+        for item in (node.get("labels") or {}).get("nodes", ())
+        if item["name"] in {HOLD, SESSION}
+    )
+    events = [managed_event("LabeledEvent", label=name, at=at) for name in names]
+    if node.get("isDraft") if drafted is None else drafted:
+        events.append(managed_event("ConvertToDraftEvent", at=at))
+    node["managed"] = {"nodes": events}
+    return node
+
+
 def test_held_update_is_released_when_no_security_update_is_open(tmp_path):
-    held = pull(1, "CLEAN", headRefName="renovate/go-snaps", isDraft=True, labels=(HOLD,))
+    held = train_held(
+        pull(1, "CLEAN", headRefName="renovate/go-snaps", isDraft=True, labels=(HOLD,))
+    )
     forge = Forge(repository(held))
     done, summary = train(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
@@ -10743,7 +10805,7 @@ def test_held_update_is_released_when_no_security_update_is_open(tmp_path):
 
 
 def test_held_update_a_person_marked_ready_is_drafted_again_and_not_landed(tmp_path):
-    ready = pull(1, "CLEAN", headRefName="renovate/go-snaps", labels=(HOLD,))
+    ready = train_held(pull(1, "CLEAN", headRefName="renovate/go-snaps", labels=(HOLD,)))
     fix = pull(2, "BEHIND", headRefName="renovate/x-net", labels=("security",))
     forge = Forge(repository(ready, fix, rules=LINEAR))
     done, _ = train(tmp_path, forge)
@@ -10754,7 +10816,7 @@ def test_held_update_a_person_marked_ready_is_drafted_again_and_not_landed(tmp_p
 
 
 def test_release_of_an_update_already_ready_only_removes_the_label(tmp_path):
-    ready = pull(1, "BLOCKED", headRefName="renovate/go-snaps", labels=(HOLD,))
+    ready = train_held(pull(1, "BLOCKED", headRefName="renovate/go-snaps", labels=(HOLD,)))
     forge = Forge(repository(ready))
     done, _ = train(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
@@ -10948,7 +11010,9 @@ def test_session_hold_leaves_other_targets_alone(tmp_path, fields):
 @pytest.mark.parametrize("draft", [True, False])
 @pytest.mark.parametrize("missing", [True, False])
 def test_session_hold_release_when_session_is_gone(tmp_path, draft, missing):
-    update = pull(1, "BLOCKED", headRefName="renovate/go-snaps", isDraft=draft, labels=(SESSION,))
+    update = train_held(
+        pull(1, "BLOCKED", headRefName="renovate/go-snaps", isDraft=draft, labels=(SESSION,))
+    )
     forge = Forge(repository(update))
     forge.label_missing = missing
     done, summary = train(tmp_path, forge, session_authors="lusoris")
@@ -10965,6 +11029,7 @@ def test_session_hold_release_when_session_is_gone(tmp_path, draft, missing):
 def test_session_hold_releases_when_session_stops_waiting(tmp_path, change):
     update, session = session_pair()
     update.update(isDraft=True, labels={"nodes": [{"name": SESSION}]})
+    train_held(update)
     if change == "red":
         session = session_pair(suites=["FAILURE"])[1]
     elif change == "draft":
@@ -10994,6 +11059,7 @@ def session_events(*hours):
 def test_session_hold_bound_releases_from_earliest_label_event(tmp_path):
     update, session = session_pair()
     update.update(isDraft=True, labels={"nodes": [{"name": SESSION}]}, holds=session_events(1, 5))
+    train_held(update)
     forge = Forge(repository(update, session, rules=LINEAR))
     done, summary = train(tmp_path, forge, session_authors="lusoris")
     assert done.returncode == 0, done.stdout + done.stderr
@@ -11039,6 +11105,7 @@ def test_session_hold_full_event_page_without_the_session_event_is_expired(tmp_p
 def test_session_hold_full_event_page_releases_the_update(tmp_path):
     update, session = session_pair()
     update.update(isDraft=True, labels={"nodes": [{"name": SESSION}]}, holds=unrelated_events(20))
+    train_held(update)
     forge = Forge(repository(update, session, rules=LINEAR))
     done, summary = train(tmp_path, forge, session_authors="lusoris")
     assert done.returncode == 0, done.stdout + done.stderr
@@ -11048,6 +11115,7 @@ def test_session_hold_full_event_page_releases_the_update(tmp_path):
 def test_session_hold_a_person_marked_ready_is_drafted_again(tmp_path):
     update, session = session_pair()
     update["labels"] = {"nodes": [{"name": SESSION}]}
+    train_held(update)
     forge = Forge(repository(update, session, rules=LINEAR))
     done, summary = train(tmp_path, forge, session_authors="lusoris")
     assert done.returncode == 0, done.stdout + done.stderr
@@ -11064,6 +11132,7 @@ def test_session_hold_failed_draft_write_is_retried_and_never_lands(tmp_path):
     assert "HTTP 502" in done.stdout + done.stderr
     assert forge.writes == [("label", 1, SESSION), ("draft", "PR_1")], forge.writes
     update["labels"] = {"nodes": [{"name": SESSION}]}
+    train_held(update)
     again = Forge(repository(update, session, rules=LINEAR))
     done, _ = train(tmp_path, again, session_authors="lusoris")
     assert done.returncode == 0, done.stdout + done.stderr
@@ -11072,7 +11141,9 @@ def test_session_hold_failed_draft_write_is_retried_and_never_lands(tmp_path):
 
 @pytest.mark.parametrize("label", [HOLD, SESSION])
 def test_failed_label_removal_keeps_the_hold_and_is_retried(tmp_path, label):
-    update = pull(1, "CLEAN", headRefName="renovate/go-snaps", isDraft=True, labels=(label,))
+    update = train_held(
+        pull(1, "CLEAN", headRefName="renovate/go-snaps", isDraft=True, labels=(label,))
+    )
     forge = Forge(repository(update))
     forge.unlabel_status = 500
     done, _ = train(tmp_path, forge, session_authors="lusoris")
@@ -11088,7 +11159,7 @@ def test_failed_label_removal_keeps_the_hold_and_is_retried(tmp_path, label):
 
 @pytest.mark.parametrize("label", [HOLD, SESSION])
 def test_managed_hold_label_is_never_landable(tmp_path, label):
-    update = pull(1, "CLEAN", headRefName="renovate/go-snaps", labels=(label,))
+    update = train_held(pull(1, "CLEAN", headRefName="renovate/go-snaps", labels=(label,)))
     forge = Forge(repository(update))
     done, _ = train(tmp_path, forge, session_authors="lusoris")
     assert done.returncode == 0, done.stdout + done.stderr
@@ -11098,13 +11169,15 @@ def test_managed_hold_label_is_never_landable(tmp_path, label):
 @pytest.mark.parametrize("draft", [True, False])
 def test_session_hold_releases_a_security_update_at_once(tmp_path, draft):
     session = session_pair()[1]
-    fix = pull(
-        3,
-        "CLEAN",
-        headRefName="renovate/x-net",
-        isDraft=draft,
-        labels=("security", SESSION),
-        holds=session_events(1),
+    fix = train_held(
+        pull(
+            3,
+            "CLEAN",
+            headRefName="renovate/x-net",
+            isDraft=draft,
+            labels=("security", SESSION),
+            holds=session_events(1),
+        )
     )
     forge = Forge(repository(session, fix, rules=LINEAR))
     done, summary = train(tmp_path, forge, session_authors="lusoris")
@@ -11189,7 +11262,9 @@ def test_train_job_runs_one_at_a_time_per_app():
 
 @pytest.mark.parametrize("labels", [(HOLD, SESSION), (SESSION,)])
 def test_session_release_preserves_security_hold_including_new_hold(tmp_path, labels):
-    update = pull(1, "BLOCKED", headRefName="renovate/go-snaps", isDraft=True, labels=labels)
+    update = train_held(
+        pull(1, "BLOCKED", headRefName="renovate/go-snaps", isDraft=True, labels=labels)
+    )
     fix = pull(3, "BEHIND", headRefName="renovate/x-net", labels=("security",))
     forge = Forge(repository(update, fix, rules=LINEAR))
     done, summary = train(tmp_path, forge, session_authors="lusoris")
@@ -11202,6 +11277,7 @@ def test_session_release_preserves_security_hold_including_new_hold(tmp_path, la
 def test_security_release_preserves_session_hold(tmp_path):
     update, session = session_pair()
     update.update(isDraft=True, labels={"nodes": [{"name": HOLD}, {"name": SESSION}]})
+    train_held(update)
     forge = Forge(repository(update, session, rules=LINEAR))
     done, _ = train(tmp_path, forge, session_authors="lusoris")
     assert done.returncode == 0, done.stdout + done.stderr
@@ -11211,6 +11287,7 @@ def test_security_release_preserves_session_hold(tmp_path):
 def test_security_release_preserves_session_hold_added_in_same_run(tmp_path):
     update, session = session_pair()
     update.update(mergeStateStatus="BLOCKED", labels={"nodes": [{"name": HOLD}]})
+    train_held(update)
     forge = Forge(repository(update, session, rules=LINEAR))
     done, summary = train(tmp_path, forge, session_authors="lusoris")
     assert done.returncode == 0, done.stdout + done.stderr
@@ -11225,6 +11302,7 @@ def test_security_released_draft_moves_to_session_hold_without_ready(tmp_path):
     """A security-held draft goes straight to the session hold: no ready, no second draft."""
     update, session = session_pair()
     update.update(isDraft=True, mergeStateStatus="BLOCKED", labels={"nodes": [{"name": HOLD}]})
+    train_held(update)
     forge = Forge(repository(update, session, rules=LINEAR))
     done, summary = train(tmp_path, forge, session_authors="lusoris")
     assert done.returncode == 0, done.stdout + done.stderr
@@ -11246,7 +11324,7 @@ def test_session_and_security_hold_additions_draft_only_once(tmp_path):
 
 
 def test_session_and_security_hold_release_ready_only_once(tmp_path):
-    update = pull(1, "BLOCKED", isDraft=True, labels=(HOLD, SESSION))
+    update = train_held(pull(1, "BLOCKED", isDraft=True, labels=(HOLD, SESSION)))
     forge = Forge(repository(update))
     done, summary = train(tmp_path, forge, session_authors="lusoris")
     assert done.returncode == 0, done.stdout + done.stderr
@@ -11319,6 +11397,8 @@ def armed_squash(headline: str = "old title (#1)", method: str = "SQUASH") -> di
 def test_armed_pull_with_hold_label_is_disarmed(tmp_path, labels, held_label):
     """Disarm for a configured or managed hold, using the first label in sorted order."""
     held = pull(1, "CLEAN", labels=labels, autoMergeRequest=armed_squash("change 1 (#1)"))
+    if held_label in (HOLD, SESSION):
+        train_held(held)
     forge = Forge(repository(held))
     done, summary = train(
         tmp_path, forge, required_status="", review_bots="", session_authors="lusoris"
@@ -15057,6 +15137,7 @@ def test_a_refused_review_hold_still_cancels_the_runs_of_held_drafts(tmp_path, f
     """The cancel step ends no hold and lands nothing, so a refusal does not skip it."""
     _, held, fix = held_updates()
     held |= {"isDraft": True, "labels": {"nodes": [{"name": HOLD}]}}
+    train_held(held)
     person = {"login": "person", "__typename": "User"}
     armed = pull(1, "BLOCKED", author=person, autoMergeRequest={"enabledAt": OLD})
     clean = pull(4, "CLEAN", author=person)
@@ -15091,7 +15172,9 @@ STILL_A_DRAFT = json.dumps(
 def test_a_refused_release_still_cancels_the_runs_of_held_drafts(tmp_path, fault, text):
     """The first refused release ends the releases, not the cancel step; the run then fails."""
     held = [
-        pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        train_held(
+            pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        )
         for n in (1, 2, 3)
     ]
     person = {"login": "person", "__typename": "User"}
@@ -15174,7 +15257,9 @@ def test_a_refused_label_or_draft_leaves_the_confirmed_half_in_the_table(tmp_pat
 
 def test_a_refused_label_removal_does_not_read_as_a_release(tmp_path):
     """The draft is ready, but its label is still on, so the table must not say released."""
-    held = pull(1, "BLOCKED", headRefName="renovate/go-snaps", isDraft=True, labels=(HOLD,))
+    held = train_held(
+        pull(1, "BLOCKED", headRefName="renovate/go-snaps", isDraft=True, labels=(HOLD,))
+    )
     forge = Forge(repository(held, rules=LINEAR))
     forge.rest_faults[REMOVE_LABEL_ROUTE] = [403]
     done, summary = train(tmp_path, forge)
@@ -17367,6 +17452,96 @@ def test_merge_queue_held_by_required_status(tmp_path):
     assert forge3.writes == []
 
 
+@pytest.mark.parametrize("label", ["hold", "do-not-merge"])
+def test_a_queued_pull_request_with_a_hold_label_leaves_the_queue(tmp_path, label):
+    """A hold label takes an entry out of the queue; the other entry stays."""
+    held = pull(1, "CLEAN", labels=(label,), isInMergeQueue=True)
+    other = pull(2, "CLEAN", labels=("enhancement",), isInMergeQueue=True)
+    forge = Forge(repository(held, other, queue=True))
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [dequeued(1)]
+    assert f"dequeued: labelled {label} |" in summary
+
+
+@pytest.mark.parametrize("own", [True, False], ids=["train", "person"])
+@pytest.mark.parametrize("label", [SESSION, HOLD])
+def test_a_queued_update_with_a_managed_hold_label_leaves_the_queue(tmp_path, label, own):
+    """The train then takes only its own label off again; the entry leaves in both cases."""
+    entry = pull(1, "CLEAN", headRefName="renovate/go-snaps", labels=(label,), isInMergeQueue=True)
+    if own:
+        train_held(entry)
+    forge = Forge(repository(entry, queue=True))
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [dequeued(1)] + [("unlabel", 1, label)] * own
+    after = "released from the " if own else ""
+    assert f"| dequeued: labelled {label}; {after}" in summary
+
+
+@pytest.mark.parametrize("state", ["queued", "armed"])
+def test_a_held_pull_request_on_two_pages_is_taken_out_once(tmp_path, state):
+    """Two rows of one pull request end in one write, not in two."""
+    flags = (
+        {"isInMergeQueue": True} if state == "queued" else {"autoMergeRequest": {"enabledAt": OLD}}
+    )
+    held = pull(1, "CLEAN", labels=("hold",), **flags)
+    forge = two_page_forge({**held}, {**held})
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [dequeued(1) if state == "queued" else disarmed(1)]
+    assert summary.count("| #1 |") == 1, summary
+
+
+def test_a_refused_dequeue_leaves_no_other_labelled_entry_in_the_queue(tmp_path, monkeypatch):
+    """The forge could land a later held entry before the next sweep."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    sent = []
+
+    def refuse_the_first(_env, query, variables, **_limits):
+        assert query == merge_train.DEQUEUE
+        sent.append(variables["id"])
+        if len(sent) == 1:
+            raise merge_train.RefusedError("refused 1")
+        return {"dequeuePullRequest": {"mergeQueueEntry": {"id": f"MQ_{variables['id']}"}}}
+
+    monkeypatch.setattr(merge_train, "graphql", refuse_the_first)
+    rows = [(pull(n, "CLEAN", labels=("hold",), isInMergeQueue=True), "x") for n in (1, 2, 3)]
+    notes = merge_train.Notes()
+    conf = {"dependency": ("renovate/",), "security": frozenset(), "hold": {"hold"}}
+    refused = merge_train.disarm_red_scanning({}, rows, notes, conf)
+    assert sent == ["PR_1", "PR_2", "PR_3"]
+    assert [str(err) for err in refused] == ["refused 1"]
+    assert dict(notes) == {2: "dequeued: labelled hold", 3: "dequeued: labelled hold"}
+
+
+def test_a_queued_pull_request_with_unread_labels_leaves_the_queue(tmp_path):
+    """The hold label may be past the first page."""
+    entry = pull(1, "CLEAN", isInMergeQueue=True)
+    entry["labels"]["totalCount"] += 1
+    forge = Forge(repository(entry, queue=True))
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [dequeued(1)]
+    assert "dequeued: labels not fully read |" in summary
+
+
+@pytest.mark.parametrize("queue", [True, False], ids=["queue", "direct"])
+@pytest.mark.parametrize("missing", [0, 1], ids=["read", "unread"])
+def test_a_clean_pull_request_with_unread_labels_is_not_landed(tmp_path, missing, queue):
+    """The sweep after a dequeue must not queue the entry again; no direct landing either."""
+    waiting = pull(1, "CLEAN")
+    waiting["labels"]["totalCount"] += missing
+    forge = Forge(repository(waiting, pull(2, "CLEAN"), queue=queue))
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    landed = 2 if missing else 1
+    assert [write[:2] for write in forge.writes] == [
+        ("enqueue" if queue else "merge", f"PR_{landed}")
+    ]
+    assert ("| #1 | CLEAN | labels not fully read |" in summary) == bool(missing)
+
+
 def test_dependency_pull_held_by_required_status_commits_generated_files(tmp_path):
     """A candidate dependency pull request held by required status commits regenerated files."""
     head = f"{1:040x}"
@@ -18897,9 +19072,46 @@ def release_fault_forge(location="/repositories/7000"):
     return forge
 
 
-HELD_DRAFT_SCENARIO = functools.partial(
-    pull_fault_forge, headRefName="renovate/go-snaps", isDraft=True, labels=(HOLD,)
-)
+def held_draft_fault_forge():
+    """One train-held draft ready to be released."""
+    held = train_held(
+        pull(1, "CLEAN", headRefName="renovate/go-snaps", isDraft=True, labels=(HOLD,))
+    )
+    return Forge(repository(held))
+
+
+HELD_DRAFT_SCENARIO = held_draft_fault_forge
+
+
+def buried_hold(count, *, labelled=TRAIN_ACTOR, drafted=TRAIN_ACTOR):
+    """A held draft whose hold events are followed by count label changes of its update bot."""
+    held = pull(1, "BLOCKED", headRefName="renovate/go-snaps", isDraft=True, labels=(HOLD,))
+    held.update(author=RENOVATE_BOT, isCrossRepository=False)
+    events = [
+        managed_event("LabeledEvent", labelled, label=HOLD),
+        managed_event("ConvertToDraftEvent", drafted),
+        *(managed_event("LabeledEvent", label=f"risk:{i % 3}") for i in range(count)),
+    ]
+    held["managed"] = {"nodes": events[-50:]}
+    forge = Forge(repository(held))
+    forge.older_events[1] = events
+    return forge
+
+
+def test_a_page_with_the_whole_history_asks_for_no_older_event():
+    """Only a full page can hide an older event; a short one costs no second read."""
+    for count, wanted in ((47, []), (60, [HOLD, None])):
+        forge = buried_hold(count)
+        held = forge.reads["fleet/app"][0]["pullRequests"]["nodes"][0]
+        held["managed"]["nodes"] = [
+            event
+            for event in held["managed"]["nodes"]
+            if event["__typename"] == "LabeledEvent" and event["label"] != {"name": HOLD}
+        ]
+        assert len(held["managed"]["nodes"]) == min(count, 50)
+        assert train_holds.older_events_wanted(held, OWN_CONF) == wanted, count
+
+
 RECREATE_LABEL_CASE = f"{ADD_LABEL_ROUTE} [_ask_update_bot_recreate]"
 
 FAULT_SCENARIOS = {
@@ -18964,6 +19176,7 @@ FAULT_SCENARIOS = {
         pull_fault_forge, "BLOCKED", autoMergeRequest=armed_squash("change 1 (#1)")
     ),
     "Enqueue": functools.partial(pull_fault_forge, queue=True),
+    "HoldEvents": functools.partial(buried_hold, 60),
     "ReviewBodies": reviewed_fault_forge,
     PERMISSION_ROUTE: functools.partial(_maintainer_forge, comments=(_maintainer_answer(),)),
     RECREATE_LABEL_CASE: unsigned_label_fault_forge,
@@ -19187,6 +19400,10 @@ def fault_reason(key, forge, origin):
 FAULT_NOTES = {
     "LanderLease": ("CLEAN", "lander lease unreadable: UnreadError: "),
     "ReviewBodies": ("CLEAN", "review body: cannot read: "),
+    "HoldEvents": (
+        "BLOCKED",
+        "hold kept: not proven that the train set the label; older events unread: ",
+    ),
     "RetryHistory": ("BEHIND", "held for retry: history unreadable: "),
     "FileModes": ("BEHIND", "held for retry: history unreadable: "),
     COMPARE_ROUTE: ("BEHIND", "held for retry: history unreadable: "),
@@ -21269,7 +21486,7 @@ def test_adr92_mutation_run_uses_test_owned_report_paths(tmp_path, monkeypatch):
 def test_adr92_mutations_reject_defects(tmp_path, section, module_name, old, new, selector):
     root = tmp_path / "mutation"
     (root / "tools").mkdir(parents=True)
-    for name in ("review_state", "merge_train", "release_workflows", "cargo_release_age"):
+    for name in TRAIN_MODULES:
         source = (ROOT / "tools" / f"{name}.py").read_text()
         (root / "tools" / f"{name}.py").write_text(source)
     path = root / "tools" / f"{module_name}.py"
@@ -21464,7 +21681,7 @@ def test_adr93_mutations_reject_defects(tmp_path, section, module_name, old, new
     workflow = root / ".github/workflows/merge-train.yml"
     workflow.parent.mkdir(parents=True)
     workflow.write_text(TRAIN.read_text())
-    for name in ("review_state", "merge_train", "release_workflows", "cargo_release_age"):
+    for name in TRAIN_MODULES:
         (root / "tools" / f"{name}.py").write_text((ROOT / "tools" / f"{name}.py").read_text())
     path = workflow if module_name == "rules" else root / "tools" / f"{module_name}.py"
     source = path.read_text()
@@ -21540,6 +21757,7 @@ def test_t1_planted_undraft_redraft_cancels_queued_runs_on_held_head(tmp_path):
     """t1: person-readied session-held PR is drafted again and its 3 not-started runs cancelled."""
     update, session = session_pair()
     update["labels"] = {"nodes": [{"name": SESSION}]}
+    train_held(update)
     head = update["headRefOid"]
     branch = update["headRefName"]
     other_head = session["headRefOid"]
@@ -21578,6 +21796,7 @@ def later_attempt_forge(attempt):
     """Held dependency update #1 with queued run 301 at the given attempt and queued run 302."""
     update, session = session_pair()
     update["labels"] = {"nodes": [{"name": SESSION}]}
+    train_held(update)
     forge = Forge(repository(update, session, rules=LINEAR))
     head = {"head_sha": update["headRefOid"], "head_branch": update["headRefName"]}
     forge.runs = [
@@ -21707,7 +21926,9 @@ def test_t4_person_draft_without_hold_label_is_not_cancelled(tmp_path):
 def test_t5_ready_batch_releases_four_then_remaining_two_next_sweep(tmp_path):
     """t5: 6 held drafts released with ready_batch 4 and 0 queued -> 4 readied, 2 next sweep."""
     pulls = [
-        pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        train_held(
+            pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        )
         for n in range(1, 7)
     ]
     forge = Forge(repository(*pulls, rules=LINEAR))
@@ -21756,7 +21977,9 @@ def test_t6_ready_batch_boundary_with_queued_runs(
 ):
     """t6: ready_batch 4 with 3 queued runs readies 1; with 5 queued runs readies 0."""
     pulls = [
-        pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        train_held(
+            pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        )
         for n in range(1, 4)
     ]
     forge = Forge(repository(*pulls, rules=LINEAR))
@@ -21797,7 +22020,9 @@ def test_t9_ready_batch_default_readies_one_held_draft_per_sweep(tmp_path):
     default = trigger["workflow_call"]["inputs"]["ready_batch"]["default"]
     assert default == TRAIN_DEFAULTS["TRAIN_READY_BATCH"] == "1"
     pulls = [
-        pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        train_held(
+            pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        )
         for n in (1, 2)
     ]
     forge = Forge(repository(*pulls, rules=LINEAR))
@@ -22021,8 +22246,9 @@ def test_release_waits_when_the_sweep_budget_is_spent(tmp_path, monkeypatch, spe
     monkeypatch.setattr(mod, "over_budget", lambda started: spent)
     drafts = {5}
     changes = {}
-    removals = [({"number": 5, "id": "PR_5"}, SESSION, "released from the session hold")]
-    conf = {"ready_batch": 4, "sweep_started": 0.0}
+    held = train_held({"number": 5, "id": "PR_5"}, SESSION, drafted=True)
+    removals = [(held, SESSION, "released from the session hold")]
+    conf = {**OWN_CONF, "ready_batch": 4, "sweep_started": 0.0}
     mod.apply_hold_removals(CANCEL_ENV, removals, {5: {SESSION}}, drafts, changes, conf)
     assert len([call for call in calls if call[1] == "runs"]) == reads
     if spent:
@@ -22077,7 +22303,9 @@ def test_refused_run_read_with_another_status_still_refuses(tmp_path):
 def test_refused_queue_read_releases_within_the_batch_and_notes_it(tmp_path):
     """HTTP 403 on the queue count releases at most ready_batch drafts and says so."""
     pulls = [
-        pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        train_held(
+            pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        )
         for n in (1, 2)
     ]
     forge = Forge(repository(*pulls, rules=LINEAR))
@@ -22162,9 +22390,10 @@ def test_release_waits_when_the_budget_runs_out_after_the_queue_read(tmp_path, m
     drafts = {5, 6}
     changes = {}
     removals = [
-        ({"number": n, "id": f"PR_{n}"}, SESSION, "released from the session hold") for n in (5, 6)
+        (train_held({"number": n, "id": f"PR_{n}"}, SESSION, drafted=True), SESSION, "released")
+        for n in (5, 6)
     ]
-    conf = {"ready_batch": 4, "sweep_started": 0.0}
+    conf = {**OWN_CONF, "ready_batch": 4, "sweep_started": 0.0}
     mod.apply_hold_removals(
         CANCEL_ENV, removals, {5: {SESSION}, 6: {SESSION}}, drafts, changes, conf
     )
@@ -22455,7 +22684,9 @@ def test_cancels_before_a_refusal_stay_in_the_report(tmp_path, route, end, reaso
     assert done.returncode == 1, done.stdout + done.stderr
     assert reason in done.stdout + done.stderr + summary, summary
     assert "Traceback" not in done.stderr, done.stderr
-    assert "| #1 | BLOCKED | draft; cancelled 2 queued runs on the held draft |" in summary, summary
+    kept = "hold kept: not proven that the train set the label"
+    row = f"| #1 | BLOCKED | {kept}; cancelled 2 queued runs on the held draft |"
+    assert row in summary, summary
 
 
 def rest_held(node, **changed):
@@ -22471,8 +22702,10 @@ def rest_held(node, **changed):
 def two_held_forge():
     """Two held updates, the first with two queued runs, and a session between them."""
     one, two = (
-        pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
-        | {"headRefOid": str(n) * 40}
+        train_held(
+            pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+            | {"headRefOid": str(n) * 40}
+        )
         for n in (1, 3)
     )
     forge = Forge(repository(one, session_pair()[1], two, rules=LINEAR))
@@ -22708,7 +22941,9 @@ def test_cancel_run_checks_the_budget_before_its_status_read(tmp_path, monkeypat
 def test_stale_dispatch_pressure(tmp_path, age, jobs, ready, reads, event):
     """Only an old run with a verified empty jobs page frees the one-slot batch."""
     pulls = [
-        pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        train_held(
+            pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        )
         for n in range(1, 18)
     ]
     forge = Forge(repository(*pulls, rules=LINEAR))
@@ -22921,7 +23156,7 @@ def test_full_page_without_a_usable_total_keeps_every_run(
 @pytest.mark.parametrize("status", [500, 502])
 def test_failed_jobs_read_does_not_stop_the_sweep(tmp_path, status):
     """Planted: the jobs read of a stale dispatch keeps failing; the ready update still lands."""
-    held = pull(1, "BLOCKED", headRefName="renovate/a", isDraft=True, labels=(SESSION,))
+    held = train_held(pull(1, "BLOCKED", headRefName="renovate/a", isDraft=True, labels=(SESSION,)))
     forge = Forge(repository(held, pull(2, "CLEAN", headRefName="renovate/b"), rules=LINEAR))
     forge.runs = [stale_run()]
     forge.rest_faults[JOBS_ROUTE] = [status] * 3
@@ -22961,10 +23196,13 @@ def test_jobs_are_read_only_when_a_slot_can_open(tmp_path, monkeypatch, batch, r
 
 def release_drafts(mod, numbers, conf):
     """Release the session hold on each draft; the notes per pull request and the drafts left."""
-    removals = [({"number": n, "id": f"PR_{n}"}, SESSION, "released") for n in numbers]
+    removals = [
+        (train_held({"number": n, "id": f"PR_{n}"}, SESSION, drafted=True), SESSION, "released")
+        for n in numbers
+    ]
     drafts, changes = set(numbers), {}
     remaining = {n: {SESSION} for n in numbers}
-    mod.apply_hold_removals(CANCEL_ENV, removals, remaining, drafts, changes, conf)
+    mod.apply_hold_removals(CANCEL_ENV, removals, remaining, drafts, changes, {**OWN_CONF, **conf})
     return changes, drafts
 
 
@@ -23033,7 +23271,9 @@ def test_budget_spent_between_two_jobs_reads_stops_the_second(tmp_path, monkeypa
 def test_refusal_after_a_release_names_the_dispatch(tmp_path, fault):
     """Planted: a refusal at or after the READY drops the section; it still names the evidence."""
     held = [
-        pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        train_held(
+            pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        )
         for n in range(1, 18)
     ]
     forge = Forge(repository(*held, rules=LINEAR))
@@ -23054,7 +23294,7 @@ def test_refusal_after_a_release_names_the_dispatch(tmp_path, fault):
 @pytest.mark.parametrize("event", ["workflow_dispatch", "push", "dynamic"])
 def test_rerun_after_the_listing_keeps_its_slot(tmp_path, event):
     """Planted: a run is re-run after the queue was listed; its new attempt has no jobs yet."""
-    held = pull(1, "BLOCKED", headRefName="renovate/a", isDraft=True, labels=(SESSION,))
+    held = train_held(pull(1, "BLOCKED", headRefName="renovate/a", isDraft=True, labels=(SESSION,)))
     forge = Forge(repository(held, rules=LINEAR))
     forge.runs = [stale_run(event=event)]
     forge.run_attempts[601] = 2
@@ -23203,7 +23443,9 @@ def test_run_that_counts_by_rule_is_not_named(tmp_path, monkeypatch, run):
 def test_unusable_list_entry_reaches_the_summary(tmp_path, fault):
     """The note is in the section, once, and in the refusal when the repository is refused later."""
     held = [
-        pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        train_held(
+            pull(n, "BLOCKED", headRefName=f"renovate/dep-{n}", isDraft=True, labels=(SESSION,))
+        )
         for n in (1, 2)
     ]
     forge = Forge(repository(*held, rules=LINEAR))
@@ -23235,7 +23477,7 @@ def test_run_listed_twice_leaves_the_count_once(tmp_path, monkeypatch):
 @pytest.mark.parametrize("route", ["jobs", "run"])
 def test_refused_read_of_a_stale_run_keeps_its_slot(tmp_path, event, route):
     """Planted: the jobs or the run cannot be read; the draft waits and the summary says why."""
-    held = pull(1, "BLOCKED", headRefName="renovate/a", isDraft=True, labels=(SESSION,))
+    held = train_held(pull(1, "BLOCKED", headRefName="renovate/a", isDraft=True, labels=(SESSION,)))
     forge = Forge(repository(held, rules=LINEAR))
     forge.runs = [stale_run(event=event)]
     forge.rest_faults[JOBS_ROUTE if route == "jobs" else RUN_ROUTE] = [500] * 3
@@ -23248,7 +23490,7 @@ def test_refused_read_of_a_stale_run_keeps_its_slot(tmp_path, event, route):
 
 def test_two_ghost_runs_no_longer_block_the_release(tmp_path):
     """The measured case: a push and a dynamic run without jobs hold every draft for days."""
-    held = pull(1, "BLOCKED", headRefName="renovate/a", isDraft=True, labels=(SESSION,))
+    held = train_held(pull(1, "BLOCKED", headRefName="renovate/a", isDraft=True, labels=(SESSION,)))
     forge = Forge(repository(held, rules=LINEAR))
     forge.runs = [stale_run(601, "push"), stale_run(602, "dynamic")]
     done, summary = train(tmp_path, forge, session_authors="lusoris", ready_batch="1")
@@ -23301,9 +23543,15 @@ def test_slow_dispatch_reads_leave_time_for_the_run_cancels(tmp_path, monkeypatc
 
     monkeypatch.setattr(mod, "call", forge_call)
     monkeypatch.setattr(mod, "time", types.SimpleNamespace(monotonic=lambda: clock["now"]))
-    held = pull(5, "BLOCKED", headRefName="b", isDraft=True, labels=(SESSION,))
+    held = train_held(pull(5, "BLOCKED", headRefName="b", isDraft=True, labels=(SESSION,)))
     held |= {"headRefOid": "a" * 40, "isCrossRepository": False}
-    conf = {**CANCEL_CONF, "sweep_started": 0.0, "ready_batch": 1, "dependency": ("b",)}
+    conf = {
+        **CANCEL_CONF,
+        "bot_login": f"{BOT}[bot]",
+        "sweep_started": 0.0,
+        "ready_batch": 1,
+        "dependency": ("b",),
+    }
     notes = mod.Notes()
     removals = [(held, SESSION, "released")]
     plan = mod.dependency_holds([(held, "")], [], removals)
@@ -23343,3 +23591,606 @@ def test_partial_release_refusal_names_the_completed_ready(tmp_path, monkeypatch
     monkeypatch.setattr(mod, "call", refuse)
     with pytest.raises(mod.RefusedError, match="^PR 5 marked ready: HTTP 403$"):
         release_drafts(mod, (5,), {})
+
+
+@pytest.mark.parametrize("label", [SESSION, HOLD], ids=["session", "security"])
+def test_person_hold_label_on_session_draft_stays_untouched(tmp_path, label):
+    """A person's hold label on their own draft session PR triggers no write at all (ADR-0148)."""
+    draft = pull(
+        1,
+        "BLOCKED",
+        author=PERSON_ACTOR,
+        headRefName="feat/session-work",
+        isDraft=True,
+        labels=(label,),
+        managed={"nodes": [managed_event("LabeledEvent", PERSON_ACTOR, label=label)]},
+    )
+    forge = Forge(repository(draft, rules=LINEAR))
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [], forge.writes
+    assert forge.runs_calls == [], forge.runs_calls
+    assert draft["isDraft"] is True
+    assert "| #1 | BLOCKED | hold kept: not proven that the train set the label |" in summary, (
+        summary
+    )
+
+
+@pytest.mark.parametrize("label", [SESSION, HOLD], ids=["session", "security"])
+@pytest.mark.parametrize(
+    "actor_login",
+    [BOT, BOT.upper(), f"{BOT}[bot]", f"{BOT.upper()}[BOT]"],
+    ids=["slug", "slug-upper", "bot-suffix", "bot-suffix-upper"],
+)
+def test_train_own_hold_on_train_drafted_bot_update_is_released(tmp_path, label, actor_login):
+    """A hold set by the train on a bot dependency update it drafted is released (ADR-0148)."""
+    actor = {"__typename": "Bot", "login": actor_login}
+    held = pull(
+        1,
+        "BLOCKED",
+        author=RENOVATE_BOT,
+        headRefName="renovate/go-snaps",
+        isDraft=True,
+        labels=(label,),
+        managed={
+            "nodes": [
+                managed_event("LabeledEvent", actor, label=label),
+                managed_event("ConvertToDraftEvent", actor),
+            ]
+        },
+    )
+    forge = Forge(repository(held, rules=LINEAR))
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [("ready", "PR_1"), ("unlabel", 1, label)], forge.writes
+    assert "released from the " in summary, summary
+
+
+def forge_after(update, writes):
+    """The update as the forge shows it after these label and draft writes of the train."""
+    after = copy.deepcopy(update)
+    events = after.setdefault("managed", {"nodes": []})["nodes"]
+    for kind, *rest in writes:
+        if kind == "label":
+            after["labels"]["nodes"].append({"name": rest[1]})
+            events.append(managed_event("LabeledEvent", label=rest[1]))
+        elif kind == "draft":
+            after["isDraft"] = True
+            events.append(managed_event("ConvertToDraftEvent"))
+    return after
+
+
+@pytest.mark.parametrize("label", [SESSION, HOLD], ids=["session", "security"])
+@pytest.mark.parametrize("author_type", ["Bot", "User", "Mannequin", None])
+def test_every_hold_the_train_sets_it_also_lifts(tmp_path, label, author_type):
+    """One rule decides both, so no update keeps a hold the train set (ADR-0148)."""
+    author = {"login": "updates", "__typename": author_type} if author_type else None
+    update = pull(1, "BLOCKED", headRefName="renovate/go-snaps")
+    update["author"] = author
+    fix = pull(3, "BEHIND", headRefName="renovate/x-net", labels=("security",))
+    cause = session_pair()[1] if label == SESSION else fix
+    first = Forge(repository(update, cause, rules=LINEAR))
+    done, summary = train(tmp_path, first, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    holds = [write for write in first.writes if write[0] in ("label", "draft")]
+    assert holds == [("label", 1, label), ("draft", "PR_1")], summary
+    second = Forge(repository(forge_after(update, holds), rules=LINEAR))
+    done, summary = train(tmp_path, second, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert second.writes == [("ready", "PR_1"), ("unlabel", 1, label)], (second.writes, summary)
+    assert "hold kept" not in summary, summary
+
+
+@pytest.mark.parametrize("label", [SESSION, HOLD], ids=["session", "security"])
+@pytest.mark.parametrize("theirs", ["label", "draft", "fork"])
+def test_a_hold_on_an_update_a_person_opened_stays_when_it_is_not_the_trains(
+    tmp_path, label, theirs
+):
+    """The events and the repository decide, not the account that opened the update."""
+    update = pull(1, "BLOCKED", headRefName="renovate/go-snaps", isDraft=True, labels=(label,))
+    update["author"] = {"login": "person", "__typename": "User"}
+    update["isCrossRepository"] = theirs == "fork"
+    update["managed"] = {
+        "nodes": [
+            managed_event(
+                "LabeledEvent", PERSON_ACTOR if theirs == "label" else TRAIN_ACTOR, label=label
+            ),
+            managed_event(
+                "ConvertToDraftEvent", PERSON_ACTOR if theirs == "draft" else TRAIN_ACTOR
+            ),
+        ]
+    }
+    forge = Forge(repository(update, rules=LINEAR))
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [], forge.writes
+    assert "hold kept" in summary, summary
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "no-session",
+        "no-security-fix",
+        "bound-expired",
+        "security-update-draft",
+        "security-update-ready",
+        "not-drafted-session",
+        "not-drafted-security",
+    ],
+)
+def test_person_hold_label_on_bot_update_stays_across_every_path(tmp_path, scenario):
+    """A person's hold label on a bot update is never lifted or drafted by the train (ADR-0148)."""
+    label = HOLD if scenario in ("no-security-fix", "not-drafted-security") else SESSION
+    is_draft = scenario not in (
+        "security-update-ready",
+        "not-drafted-session",
+        "not-drafted-security",
+    )
+    extra_labels = ("security",) if scenario.startswith("security-update") else ()
+    events = [managed_event("LabeledEvent", PERSON_ACTOR, label=label)]
+    if is_draft:
+        events.append(managed_event("ConvertToDraftEvent", TRAIN_ACTOR))
+    update = pull(
+        1,
+        "CLEAN",
+        author=RENOVATE_BOT,
+        headRefName="renovate/go-snaps",
+        isDraft=is_draft,
+        labels=(*extra_labels, label),
+        holds=session_events(5) if scenario == "bound-expired" else {"nodes": []},
+        managed={"nodes": events},
+    )
+    others = []
+    if scenario in (
+        "bound-expired",
+        "security-update-draft",
+        "security-update-ready",
+        "not-drafted-session",
+    ):
+        others.append(session_pair()[1])
+    elif scenario == "not-drafted-security":
+        others.append(pull(3, "BEHIND", headRefName="renovate/x-net", labels=("security",)))
+    forge = Forge(repository(update, *others, rules=LINEAR))
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [], forge.writes
+    assert "hold kept: not proven that the train set the label" in summary, summary
+    if not is_draft:
+        assert f"labelled {label}; hold kept: not proven that the train set the label" in summary, (
+            summary
+        )
+
+
+@pytest.mark.parametrize("label", [SESSION, HOLD], ids=["session", "security"])
+@pytest.mark.parametrize(
+    "draft_events",
+    [
+        pytest.param([managed_event("ConvertToDraftEvent", PERSON_ACTOR)], id="person-draft"),
+        pytest.param(
+            [
+                managed_event("ConvertToDraftEvent", TRAIN_ACTOR, at=OLD),
+                managed_event("ConvertToDraftEvent", PERSON_ACTOR, at=YOUNG),
+            ],
+            id="person-after-train",
+        ),
+        pytest.param([], id="opened-as-draft"),
+    ],
+)
+def test_train_hold_with_non_train_or_missing_draft_event_keeps_draft_and_label(
+    tmp_path, label, draft_events
+):
+    """Barrier 2 keeps both label and draft when the newest draft event is not the train's."""
+    held = pull(
+        1,
+        "BLOCKED",
+        author=RENOVATE_BOT,
+        headRefName="renovate/go-snaps",
+        isDraft=True,
+        labels=(label,),
+        managed={"nodes": [managed_event("LabeledEvent", TRAIN_ACTOR, label=label), *draft_events]},
+    )
+    forge = Forge(repository(held, rules=LINEAR))
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [], forge.writes
+    assert [call for call in forge.runs_calls if call[1] == "queued"] == [], forge.runs_calls
+    assert "| #1 | BLOCKED | hold kept: not proven that the train made this a draft |" in summary, (
+        summary
+    )
+
+
+@pytest.mark.parametrize(
+    "draft_events",
+    [
+        pytest.param([managed_event("ConvertToDraftEvent", PERSON_ACTOR)], id="person-draft"),
+        pytest.param([], id="no-draft-event"),
+    ],
+)
+def test_apply_hold_removals_draft_barrier_refuses_without_train_draft_event(
+    tmp_path, monkeypatch, draft_events
+):
+    """Direct apply_hold_removals check: removing barrier 1 alone leaves barrier 2 working."""
+    mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "read_runs", lambda *_: pytest.fail("queue read despite barrier 2"))
+    monkeypatch.setattr(mod, "graphql", lambda *_: pytest.fail("mark_ready despite barrier 2"))
+    monkeypatch.setattr(mod, "call", lambda *_: pytest.fail("unlabel despite barrier 2"))
+    held = pull(
+        5,
+        "BLOCKED",
+        author=RENOVATE_BOT,
+        headRefName="renovate/dep-5",
+        isDraft=True,
+        labels=(SESSION,),
+        managed={
+            "nodes": [managed_event("LabeledEvent", PERSON_ACTOR, label=SESSION), *draft_events]
+        },
+    )
+    drafts = {5}
+    remaining = {5: {SESSION}}
+    changes = {}
+    removals = [(held, SESSION, "released from the session hold")]
+    mod.apply_hold_removals(CANCEL_ENV, removals, remaining, drafts, changes, OWN_CONF)
+    assert drafts == {5}
+    assert remaining == {5: {SESSION}}
+    assert changes == {5: ["hold kept: not proven that the train made this a draft"]}
+
+
+UNREADABLE_HOLD_EVENTS = {
+    "field-missing": None,
+    "event-created-missing": {
+        "nodes": [{"__typename": "LabeledEvent", "actor": TRAIN_ACTOR, "label": {"name": SESSION}}]
+    },
+    "event-label-missing": {
+        "nodes": [{"__typename": "LabeledEvent", "createdAt": OLD, "actor": TRAIN_ACTOR}]
+    },
+    "event-typename-missing": {
+        "nodes": [{"createdAt": OLD, "actor": TRAIN_ACTOR, "label": {"name": SESSION}}]
+    },
+    "null": {"managed": None},
+    "nodes-null": {"nodes": None},
+    "null-node": {"nodes": [managed_event("LabeledEvent", label=SESSION), None]},
+    "null-actor": {
+        "nodes": [
+            managed_event("LabeledEvent", None, label=SESSION),
+            managed_event("ConvertToDraftEvent"),
+        ]
+    },
+    "actor-without-login": {
+        "nodes": [
+            managed_event("LabeledEvent", {"__typename": "Bot"}, label=SESSION),
+            managed_event("ConvertToDraftEvent"),
+        ]
+    },
+    "user-with-app-login": {
+        "nodes": [
+            managed_event("LabeledEvent", {"__typename": "User", "login": BOT}, label=SESSION),
+            managed_event("ConvertToDraftEvent"),
+        ]
+    },
+    "user-with-bot-suffix-login": {
+        "nodes": [
+            managed_event(
+                "LabeledEvent", {"__typename": "User", "login": f"{BOT}[bot]"}, label=SESSION
+            ),
+            managed_event("ConvertToDraftEvent"),
+        ]
+    },
+    "other-bot": {
+        "nodes": [
+            managed_event(
+                "LabeledEvent", {"__typename": "Bot", "login": "renovate"}, label=SESSION
+            ),
+            managed_event("ConvertToDraftEvent"),
+        ]
+    },
+    "page-without-event": {
+        "nodes": [managed_event("LabeledEvent", label="unrelated") for _ in range(50)]
+    },
+}
+
+
+RELEASED = [("ready", "PR_1"), ("unlabel", 1, HOLD)]
+
+
+@pytest.mark.parametrize(
+    ("count", "calls"),
+    [
+        pytest.param(47, [], id="first-page-not-full"),
+        pytest.param(48, [], id="both-on-the-first-page"),
+        pytest.param(49, [(1, None)], id="label-just-behind"),
+        pytest.param(60, [(1, None)], id="both-behind"),
+        pytest.param(498, [(1, c) for c in (None, "400", "300", "200", "100")], id="last-page"),
+    ],
+)
+def test_a_hold_behind_later_label_changes_is_lifted(tmp_path, count, calls):
+    """Label changes of another tool push the train's events off the first page (ADR-0148)."""
+    forge = buried_hold(count)
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == RELEASED, summary
+    assert forge.older_calls == calls
+
+
+@pytest.mark.parametrize("who", ["labelled", "drafted"])
+def test_a_persons_hold_behind_later_label_changes_stays(tmp_path, who):
+    forge = buried_hold(60, **{who: PERSON_ACTOR})
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [], summary
+    assert "hold kept: " in summary
+
+
+def test_a_hold_older_than_the_pages_read_stays(tmp_path):
+    forge = buried_hold(499)
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [], summary
+    assert len(forge.older_calls) == 5
+    assert "hold kept: not proven that the train set the label" in summary
+
+
+def test_older_hold_events_are_read_for_a_bounded_number_of_updates(tmp_path, monkeypatch):
+    """One sweep looks further back for some updates; the others keep their holds until later."""
+    train_mod = load_train(tmp_path, monkeypatch)
+    seen = []
+    monkeypatch.setattr(train_mod, "older_events", lambda *args: seen.append(args[2]) or [])
+    (held,) = buried_hold(60).reads["fleet/app"][0]["pullRequests"]["nodes"]
+    conf = {"dependency": ("renovate/",), "bot_login": BOT, "sweep_started": None}
+    pulls = [{**held, "number": number} for number in range(1, 24)]
+    train_mod.complete_hold_events({"GITHUB_REPOSITORY": "fleet/app"}, conf, pulls)
+    assert seen == list(range(1, 21))
+
+
+def test_an_unreadable_older_event_keeps_the_hold(tmp_path):
+    """What stands behind an event the train cannot read is no proof."""
+    forge = buried_hold(120)
+    forge.older_events[1][60] = {"__typename": "LabeledEvent", "createdAt": None}
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [], summary
+    assert forge.older_calls == [(1, None)]
+
+
+@pytest.mark.parametrize("answer", [None, {}, {"managed": None}, {"managed": {"nodes": []}}])
+def test_a_malformed_older_page_keeps_the_hold(tmp_path, answer):
+    forge = buried_hold(60)
+    forge.older_answers[1] = answer
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [], summary
+    assert "older events unread: " in summary
+
+
+def test_a_failed_read_is_noted_when_only_the_draft_event_is_missing(tmp_path):
+    """The label is proven on the first page; the draft event stands behind it, unread."""
+    forge = buried_hold(0)
+    label, drafted = forge.older_events[1]
+    later = [managed_event("LabeledEvent", label=f"risk:{i % 3}") for i in range(60)]
+    held = forge.reads["fleet/app"][0]["pullRequests"]["nodes"][0]
+    held["managed"] = {"nodes": [drafted, *later[:15], label, *later[15:]][-50:]}
+    forge.older_answers[1] = None
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.older_calls == [(1, None)]
+    assert forge.writes == [], summary
+    assert (
+        "hold kept: not proven that the train made this a draft; older events unread: " in summary
+    )
+    assert "not proven that the train set the label" not in summary
+
+
+@pytest.mark.parametrize("actor", [TRAIN_ACTOR, PERSON_ACTOR], ids=["train", "person"])
+def test_a_refused_write_elsewhere_keeps_the_notes_on_kept_holds(tmp_path, actor):
+    """The refusal of another pull request ends the sweep; what was read before it is told."""
+    forge = buried_hold(0)
+    label = managed_event("LabeledEvent", actor, label=HOLD)
+    drafted = managed_event("ConvertToDraftEvent", TRAIN_ACTOR)
+    later = [managed_event("LabeledEvent", label=f"risk:{i % 3}") for i in range(60)]
+    nodes = forge.reads["fleet/app"][0]["pullRequests"]["nodes"]
+    nodes[0]["managed"] = {"nodes": [drafted, *later[:15], label, *later[15:]][-50:]}
+    forge.older_answers[1] = None
+    person = {"login": "person", "__typename": "User"}
+    nodes.append(pull(7, "BLOCKED", author=person, autoMergeRequest={"enabledAt": OLD}))
+    forge.review_details[7] = a_review_finding()
+    forge.rest_faults["Disarm"] = [DENIED]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert forge.writes == [], summary
+    assert summary.count("older events unread: ") == 1
+    kept = "hold kept: not proven that the train set the label"
+    assert summary.count(kept) == (actor is PERSON_ACTOR)
+
+
+@pytest.mark.parametrize(
+    "other", [{"isCrossRepository": True}, {"headRefName": "feat/own"}], ids=["fork", "own-branch"]
+)
+def test_no_older_event_is_read_for_a_pull_request_the_train_cannot_hold(other):
+    """The reads are few; a pull request the train never releases must not use them up."""
+    (held,) = buried_hold(60).reads["fleet/app"][0]["pullRequests"]["nodes"]
+    held["managed"]["nodes"] = [
+        e for e in held["managed"]["nodes"] if e.get("label") != {"name": HOLD}
+    ]
+    assert train_holds.older_events_wanted(held, OWN_CONF) == [HOLD, None]
+    assert train_holds.older_events_wanted({**held, **other}, OWN_CONF) == []
+
+
+def test_older_hold_events_are_not_read_after_the_sweep_time(tmp_path, monkeypatch):
+    train_mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(train_mod, "over_budget", lambda _: True)
+    (held,) = buried_hold(60).reads["fleet/app"][0]["pullRequests"]["nodes"]
+    conf = {"dependency": ("renovate/",), "bot_login": BOT, "sweep_started": 0.0}
+    train_mod.complete_hold_events({"GITHUB_REPOSITORY": "fleet/app"}, conf, [held])
+    assert held["olderUnread"] == "older events unread: the time of the sweep is over"
+    assert len(held["managed"]["nodes"]) == 50
+
+
+@pytest.mark.parametrize("shape", UNREADABLE_HOLD_EVENTS.values(), ids=UNREADABLE_HOLD_EVENTS)
+def test_unreadable_hold_events_keep_hold_without_exception(tmp_path, shape):
+    """Unreadable, incomplete or non-train managed events keep the hold and never raise."""
+    held = pull(
+        1,
+        "BLOCKED",
+        author=RENOVATE_BOT,
+        headRefName="renovate/go-snaps",
+        isDraft=True,
+        labels=(SESSION,),
+    )
+    if shape == {"managed": None}:
+        held["managed"] = None
+    elif shape is not None:
+        held["managed"] = shape
+    forge = Forge(repository(held, rules=LINEAR))
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [], forge.writes
+    assert "hold kept: not proven that the train set the label" in summary, summary
+
+
+@pytest.mark.parametrize(
+    ("pull_patch", "conf_patch"),
+    [
+        ({}, {"bot_login": ""}),
+        ({}, {"bot_login": None}),
+        ({}, {"bot_login": "[bot]"}),
+        ({}, {"bot_login": f"{BOT}[bot][bot]"}),
+        ({}, {}),
+        ({"isCrossRepository": True}, OWN_CONF),
+        ({"isCrossRepository": None}, OWN_CONF),
+        ({"headRefName": "feat/not-dep"}, OWN_CONF),
+        ({"headRefName": None}, OWN_CONF),
+    ],
+)
+def test_own_hold_rejects_unknown_identity_and_ineligible_pull_shapes(pull_patch, conf_patch):
+    """Unknown bot identity or ineligible pull fields return False without raising."""
+    held = train_held(
+        pull(1, "BLOCKED", headRefName="renovate/go-snaps", isDraft=True, labels=(SESSION,))
+    )
+    held.update(pull_patch)
+    conf = (
+        {"dependency": ("renovate/",), **conf_patch}
+        if conf_patch != {}
+        else {"dependency": ("renovate/",)}
+    )
+    assert train_holds.own_hold(held, conf, SESSION) is False
+    assert train_holds.own_hold(held, conf) is False
+
+
+@pytest.mark.parametrize("label", [SESSION, HOLD], ids=["session", "security"])
+@pytest.mark.parametrize("same_instant", [False, True], ids=["ordered-times", "same-second"])
+def test_newest_hold_label_event_decides_ownership(tmp_path, label, same_instant):
+    """Train then person keeps the hold; person then train releases it (ADR-0148)."""
+    later = OLD if same_instant else YOUNG
+    kept = pull(
+        1,
+        "BLOCKED",
+        author=RENOVATE_BOT,
+        headRefName="renovate/go-snaps",
+        isDraft=True,
+        labels=(label,),
+        managed={
+            "nodes": [
+                managed_event("LabeledEvent", TRAIN_ACTOR, label=label, at=OLD),
+                managed_event("ConvertToDraftEvent", TRAIN_ACTOR, at=OLD),
+                managed_event("LabeledEvent", PERSON_ACTOR, label=label, at=later),
+            ]
+        },
+    )
+    forge_kept = Forge(repository(kept, rules=LINEAR))
+    s1 = tmp_path / "kept"
+    s1.mkdir()
+    done1, summary1 = train(s1, forge_kept, session_authors="lusoris")
+    assert done1.returncode == 0, done1.stdout + done1.stderr
+    assert forge_kept.writes == [], forge_kept.writes
+    assert "hold kept: not proven that the train set the label" in summary1, summary1
+
+    released = pull(
+        1,
+        "BLOCKED",
+        author=RENOVATE_BOT,
+        headRefName="renovate/go-snaps",
+        isDraft=True,
+        labels=(label,),
+        managed={
+            "nodes": [
+                managed_event("LabeledEvent", PERSON_ACTOR, label=label, at=OLD),
+                managed_event("LabeledEvent", TRAIN_ACTOR, label=label, at=later),
+                managed_event("ConvertToDraftEvent", TRAIN_ACTOR, at=later),
+            ]
+        },
+    )
+    forge_released = Forge(repository(released, rules=LINEAR))
+    s2 = tmp_path / "released"
+    s2.mkdir()
+    done2, summary2 = train(s2, forge_released, session_authors="lusoris")
+    assert done2.returncode == 0, done2.stdout + done2.stderr
+    assert forge_released.writes == [("ready", "PR_1"), ("unlabel", 1, label)], (
+        forge_released.writes
+    )
+    assert "released from the " in summary2, summary2
+
+
+def mixed_hold(**fields) -> dict:
+    """A draft the train made under its security hold; a person added the session label."""
+    events = [
+        managed_event("LabeledEvent", TRAIN_ACTOR, label=HOLD),
+        managed_event("ConvertToDraftEvent", TRAIN_ACTOR),
+        managed_event("LabeledEvent", PERSON_ACTOR, label=SESSION, at=YOUNG),
+    ]
+    values = {
+        "author": RENOVATE_BOT,
+        "headRefName": "renovate/go-snaps",
+        "isDraft": True,
+        "labels": (HOLD, SESSION),
+        "managed": {"nodes": events},
+        **fields,
+    }
+    return pull(1, "BLOCKED", **values)
+
+
+def test_release_of_the_train_label_leaves_the_label_of_a_person_and_the_draft(tmp_path):
+    """The train takes back its own label only; the update stays a draft (ADR-0148)."""
+    forge = Forge(repository(mixed_hold(), rules=LINEAR))
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [("unlabel", 1, HOLD)], forge.writes
+    assert "released from the security hold" in summary, summary
+    assert "hold kept: not proven that the train set the label" in summary, summary
+
+
+def test_an_open_fix_does_not_take_over_a_draft_a_person_holds(tmp_path):
+    """Only the train's own other hold lets a second hold mark a draft (ADR-0148)."""
+    events = [managed_event("LabeledEvent", PERSON_ACTOR, label=SESSION)]
+    held = mixed_hold(labels=(SESSION,), managed={"nodes": events})
+    fix = pull(3, "BEHIND", headRefName="renovate/x-net", labels=("security",))
+    forge = Forge(repository(held, fix, rules=LINEAR))
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not [w for w in forge.writes if w[1] in (1, "PR_1")], forge.writes
+    assert "hold kept: not proven that the train set the label" in summary, summary
+
+
+def test_a_switched_off_run_names_the_hold_of_a_person_too(tmp_path):
+    """The dry run writes nothing and gives the same reason as a live run (ADR-0148)."""
+    forge = Forge(repository(mixed_hold(), rules=LINEAR))
+    done, summary = train(tmp_path, forge, session_authors="lusoris", switch="off")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [], forge.writes
+    assert "switched off: nothing landed or updated" in summary, summary
+    assert "hold kept: not proven that the train set the label" in summary, summary
+
+
+def test_hold_query_selects_managed_timeline_events_with_actor(tmp_path):
+    """Both pull queries select managed LabeledEvent and ConvertToDraftEvent with actor."""
+    rules = load_rules(tmp_path)
+    selection = (
+        "managed: timelineItems(itemTypes: [LABELED_EVENT, CONVERT_TO_DRAFT_EVENT], "
+        f"last: {train_holds.MANAGED_EVENT_PAGE})"
+    )
+    for query in (rules.QUERY, rules.STATUS_QUERY):
+        assert selection in query, query
+        assert (
+            "... on LabeledEvent { createdAt actor { __typename login } label { name } }" in query
+        )
+        assert "... on ConvertToDraftEvent { createdAt actor { __typename login } }" in query
+        assert "holds: timelineItems(itemTypes: [LABELED_EVENT], first: 20)" in query

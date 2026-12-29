@@ -7,6 +7,7 @@ SPDX-License-Identifier: EUPL-1.2
 
 - **Status**: Accepted (amends [ADR-0070](0070-the-train-holds-on-unanswered-review-bodies.md), [ADR-0106](0106-the-train-cancels-queued-runs-on-a-held-draft.md) and [ADR-0137](0137-queued-runs-without-jobs-leave-the-release-count.md))
 - **Date**: 2026-12-24
+- Amended by [ADR-0144](0144-a-hold-label-takes-an-entry-out-of-the-queue.md): a hold label also takes an entry out of the queue.
 - **Authors**: Lusoris
 
 ## Context
