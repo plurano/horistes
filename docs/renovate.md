@@ -366,6 +366,58 @@ does nothing else.
 - If a lock file has no cutoff yet, add `--exclude-newer=P3D` to its
   `uv pip compile` command and compile again before extending this preset.
 
+### The preset for a repository on a shared Go module
+
+Each generated preset under [`hub/`](../hub) (`hub/golusoris.json` for
+`github.com/golusoris/golusoris` and `hub/golusoris-core.json` for
+`github.com/golusoris/golusoris/core`) switches off direct `gomod` updates on
+the `go` datasource for external packages that the shared module already
+requires directly
+([ADR-0149](adr/0149-shared-modules-carry-their-dependencies.md);
+`test_write_generates_expected_presets_and_excludes_own_orgs` in
+[`tests/test_hub_presets.py`](../tests/test_hub_presets.py)). Those updates
+arrive when the repository updates the shared module. `hub/golusoris.json`
+also carries the direct requirements of `golusoris/core` at the version that
+the root `go.mod` requires, leaves out Go modules of the family's own
+organisations read from `default.json`, and leaves the `go` and `toolchain`
+directives untouched (`test_write_generates_expected_presets_and_excludes_own_orgs`,
+`test_missing_or_changed_default_json_rule_exits_3`, and
+`test_generated_rule_leaves_go_and_toolchain_untouched` in
+[`tests/test_hub_presets.py`](../tests/test_hub_presets.py)).
+
+```json
+{ "extends": ["github>plurano/horistes", "github>plurano/horistes//hub/golusoris"] }
+```
+
+Use `github>plurano/horistes//hub/golusoris-core` when the repository requires
+only `github.com/golusoris/golusoris/core`. The repository that publishes a
+shared module must not extend that module's preset: it would switch off the
+updates that every other repository waits for.
+
+The preset sets `vulnerabilityAlerts` to `{"enabled": true}`
+(`test_write_generates_expected_presets_and_excludes_own_orgs`). Without
+`enabled: true`, Renovate opens no update when an advisory hits a package that
+a rule disables. With `enabled: true`, an OSV or Dependabot advisory reopens
+the direct update while the advisory applies; this also reopens security
+updates for packages that `default.json` switches off
+(`test_planted_switch_in_a_vulnerability_block_is_refused` in
+[`tests/test_update_bot.py`](../tests/test_update_bot.py)).
+
+- Renovate cannot express "direct only while no fixed shared release exists",
+  so both the direct vulnerability proposal and the shared module release
+  proposal can be open for a while
+  ([ADR-0149](adr/0149-shared-modules-carry-their-dependencies.md)).
+- `renovate.json` moves the pins in [`hub/modules.toml`](../hub/modules.toml)
+  (`test_hub_module_manager_reads_every_pin` in
+  [`tests/test_update_bot.py`](../tests/test_update_bot.py)). A moved pin turns
+  both `tools/hub_presets.py check --offline` in the gate and
+  `tools/hub_presets.py check` in
+  [`.github/workflows/renovate-defaults.yml`](../.github/workflows/renovate-defaults.yml)
+  red until `python3 -B tools/hub_presets.py write` runs
+  (`test_offline_check_refuses_moved_pin_missing_and_noncanonical` and
+  `test_stale_and_unknown_files_refused_with_repair_command` in
+  [`tests/test_hub_presets.py`](../tests/test_hub_presets.py)).
+
 #### Validating a changed preset
 
 Check a changed preset before it is merged, with the validator that ships in

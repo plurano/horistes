@@ -18,6 +18,7 @@ path = [
     ".release-please-manifest.json",
     "apps/merge-train.json",
     "default.json",
+    "hub/*.json",
     "interface.lock.json",
     "lock-cutoff.json",
     "release-please-config.json",

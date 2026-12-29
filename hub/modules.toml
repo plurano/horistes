@@ -1,0 +1,14 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+[[modules]]
+name = "golusoris"
+module = "github.com/golusoris/golusoris"
+version = "v0.23.1"
+includes = ["golusoris-core"]
+
+[[modules]]
+name = "golusoris-core"
+module = "github.com/golusoris/golusoris/core"
+version = "v0.14.1"
+includes = []

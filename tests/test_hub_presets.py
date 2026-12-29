@@ -1,0 +1,750 @@
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+"""Tests for tools/hub_presets.py: offline unit, boundary and planted-defect coverage."""
+
+from __future__ import annotations
+
+import copy
+import email.message
+import io
+import json
+import sys
+import urllib.error
+import urllib.request
+import urllib.response
+from pathlib import Path
+
+import pytest
+from conftest import ROOT
+
+sys.path.insert(0, str(ROOT / "tools"))
+import hub_presets
+from test_update_bot import disabled_package_rules
+
+DEFAULT_JSON_TEXT = (ROOT / "default.json").read_text(encoding="utf-8")
+ROOT_MOD = "github.com/golusoris/golusoris"
+CORE_MOD = "github.com/golusoris/golusoris/core"
+
+SAMPLE_MODULES_TOML = """\
+# SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
+# SPDX-License-Identifier: EUPL-1.2
+
+[[modules]]
+name = "golusoris"
+module = "github.com/golusoris/golusoris"
+version = "v0.23.1"
+includes = ["golusoris-core"]
+
+[[modules]]
+name = "golusoris-core"
+module = "github.com/golusoris/golusoris/core"
+version = "v0.14.1"
+includes = []
+"""
+
+
+def _sum_record(module: str, version: str, mod_text: str) -> bytes:
+    """Build a realistic multi-line sum.golang.org lookup record for mod_text."""
+    mod_bytes = mod_text.encode("utf-8")
+    digest = hub_presets.gomod_hash(mod_bytes)
+    zip_digest = "h1:" + ("A" * 43) + "="
+    body = (
+        f"19283746\n"
+        f"{module} {version} {zip_digest}\n"
+        f"{module} {version}/go.mod {digest}\n\n"
+        f"— sum.golang.org Az3gr...\n"
+    )
+    return body.encode("utf-8")
+
+
+def _make_fetcher(records: dict[tuple[str, str], str]):
+    """Build an in-memory fetch_url replacement serving go.mod and sumdb responses."""
+    urls: dict[str, bytes] = {}
+    for (module, version), mod_text in records.items():
+        esc_mod = hub_presets.escape_go_path(module)
+        esc_ver = hub_presets.escape_go_path(version)
+        mod_url = f"https://proxy.golang.org/{esc_mod}/@v/{esc_ver}.mod"
+        sum_url = f"https://sum.golang.org/lookup/{esc_mod}@{esc_ver}"
+        urls[mod_url] = mod_text.encode("utf-8")
+        urls[sum_url] = _sum_record(module, version, mod_text)
+
+    def fake_fetch(url: str) -> bytes:
+        """Return canned bytes for url or raise ReadError on unexpected URL."""
+        if url not in urls:
+            raise hub_presets.ReadError(f"unexpected URL {url}")
+        return urls[url]
+
+    return fake_fetch, urls
+
+
+def _stage_repo(tmp_path: Path, modules_toml: str = SAMPLE_MODULES_TOML) -> Path:
+    """Write default.json and hub/modules.toml into tmp_path."""
+    (tmp_path / "default.json").write_text(DEFAULT_JSON_TEXT, encoding="utf-8")
+    hub_dir = tmp_path / "hub"
+    hub_dir.mkdir(parents=True, exist_ok=True)
+    (hub_dir / "modules.toml").write_text(modules_toml, encoding="utf-8")
+    return tmp_path
+
+
+def test_committed_hub_presets_pass_offline_check(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Committed hub/modules.toml and hub/*.json pass check --offline with no network."""
+
+    def forbid_network(url: str) -> bytes:
+        """Fail immediately if offline check attempts any network request."""
+        raise AssertionError(f"unexpected network call: {url}")
+
+    monkeypatch.setattr(hub_presets, "fetch_url", forbid_network)
+    rc = hub_presets.main(["check", "--offline", "--root", str(ROOT)])
+    assert rc == 0
+    assert "PASS: 2 preset(s) in hub/ pass offline verification." in capsys.readouterr().out
+
+
+FULL_GOMOD_SAMPLE = """\
+// Leading file comment
+module "github.com/golusoris/example"
+
+go 1.24.2
+toolchain go1.24.3
+godebug randautoseed=0
+tool golang.org/x/tools/cmd/stringer
+ignore "./experimental//nested"
+exclude example.com/bad v1.0.0
+retract v0.1.0 // broken tag
+retract [v0.2.0, v0.2.5] // range
+replace example.com/replaced => example.com/fork v1.9.0
+replace example.com/local v1.0.0 => ./local
+require `example.com/single` v1.2.3 // kept: not indirect
+require example.com/ind-single v0.3.0 // indirect
+
+go ( 1.24.2 )
+toolchain ()
+godebug (
+    tlsrsakex=1
+)
+tool (
+    example.com/tools/cmd/gen
+)
+ignore (
+    vendor_tmp
+    "quoted\\x2fpath\\u002fa\\U0000002fb\\057c\\n\\t\\\\\\""
+)
+exclude (
+    example.com/bad-two v2.0.0+incompatible
+)
+retract (
+    ["v0.3.0", "v0.3.1"]
+    v0.4.0-rc.1
+)
+replace (
+    example.com/up => ../sibling
+    example.com/abs => /opt/mod
+    example.com/ver v1.0.0 => example.com/ver-fork v1.0.1
+)
+require (
+    // comment inside require block
+    example.com/alpha v1.0.0
+    example.com/replaced v1.1.0
+    example.com/single v1.2.3
+    example.com/ind-block v2.1.0 //\tindirect; transitive
+)
+"""
+
+
+def test_parse_gomod_positive_all_directives_single_and_block() -> None:
+    """Allow-list parser accepts all 10 directives in single-line and block forms."""
+    reqs = hub_presets.parse_gomod(FULL_GOMOD_SAMPLE)
+    assert reqs == {
+        "example.com/alpha": "v1.0.0",
+        "example.com/replaced": "v1.1.0",
+        "example.com/single": "v1.2.3",
+    }
+
+
+def test_parse_gomod_boundary_empty_and_limits() -> None:
+    """Boundary: zero requirements pass; exact line and file caps pass, +1 fails."""
+    minimal = "module example.com/empty\ngo 1.24\nrequire (\n)\n"
+    assert hub_presets.parse_gomod(minimal) == {}
+
+    exact_lines = ["module example.com/m"] + ["// pad"] * (hub_presets.MAX_GOMOD_LINES - 1)
+    assert hub_presets.parse_gomod("\n".join(exact_lines)) == {}
+    with pytest.raises(hub_presets.ReadError, match="exceeds"):
+        hub_presets.parse_gomod("\n".join([*exact_lines, "// overflow"]))
+
+    pad_len = hub_presets.MAX_LINE_CHARS - 3
+    max_comment = "module example.com/m\n// " + ("x" * pad_len)
+    assert len(max_comment.splitlines()[1]) == hub_presets.MAX_LINE_CHARS
+    assert hub_presets.parse_gomod(max_comment) == {}
+    with pytest.raises(hub_presets.ReadError, match="line exceeds"):
+        hub_presets.parse_gomod(max_comment + "x")
+
+
+@pytest.mark.parametrize(
+    ("bad_gomod", "expected"),
+    [
+        ("go 1.24\n", "expected one module directive"),
+        ("module a.com/x\nmodule a.com/y\n", "expected one module directive"),
+        ("module a.com/x\nunknown_dir foo\n", "unsupported directive"),
+        ("module a.com/x\n/* block comment */\n", "unsupported directive"),
+        ("module a.com/x\nrequire (\n  b.com/y v1.0.0\n", "unclosed require block"),
+        ("module a.com/x\n)\n", "unsupported directive"),
+        ("module a.com/x\nrequire\n", "missing arguments"),
+        ("module a.com/x\ngo v1.24\n", "invalid go specification"),
+        ("module a.com/x\ntoolchain 1.24\n", "invalid toolchain specification"),
+        ("module a.com/x\ngodebug missing_equals\n", "invalid godebug specification"),
+        ("module a.com/x\nexclude nodot v1.0.0\n", "invalid exclude specification"),
+        ("module a.com/x\nretract [v1.0.0, v1.0.1\n", "invalid retract specification"),
+        ("module a.com/x\nreplace b.com/y => c.com/z\n", "invalid replace specification"),
+        ("module a.com/x\nreplace b.com/y v1.0.0\n", "exactly one '=>'"),
+        ("module a.com/x\nrequire go v1.24.0\n", "invalid require specification"),
+        ("module a.com/x\nrequire toolchain v1.24.0\n", "invalid require specification"),
+        (
+            "module a.com/x\nrequire b.com/y v1.0.0\nrequire b.com/y v1.1.0\n",
+            "conflicting require entry",
+        ),
+        ('module "a.com/unclosed\n', "unclosed double-quoted string"),
+        ("module `a.com/unclosed\n", "unclosed raw string"),
+        ('module "a.com/bad\\q"\n', "unsupported string escape"),
+        ('module "a.com/bad\\uD800"\n', "invalid Unicode scalar"),
+        ('module "a.com/x"extra\n', "missing separator after quoted string"),
+        ('module a.com/mid"quote\n', "unexpected quote inside token"),
+        ("module a.com/x\nrequire ( (\n)\n", "unexpected punctuation"),
+    ],
+)
+def test_parse_gomod_negative_refuses_unknown_or_malformed_lines(
+    bad_gomod: str, expected: str
+) -> None:
+    """Any unrecognised or malformed go.mod line raises ReadError (exit 3, never skipped)."""
+    with pytest.raises(hub_presets.ReadError, match=expected):
+        hub_presets.parse_gomod(bad_gomod)
+
+
+def test_write_generates_expected_presets_and_excludes_own_orgs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Own-org modules are excluded; root includes core at the version root requires."""
+    repo = _stage_repo(tmp_path)
+    root_gomod = (
+        f"module {ROOT_MOD}\n\n"
+        "go 1.24.0\n"
+        "toolchain go1.24.2\n"
+        "replace golang.org/x/net => example.com/ignored-fork v0.9.0\n"
+        "require (\n"
+        f"\t{CORE_MOD} v0.13.0\n"
+        "\tgithub.com/plurano/own-lib v0.2.0\n"
+        "\tgithub.com/Lusoris/mixed-case v0.1.0\n"
+        "\tgithub.com/golusoris-external/kept v1.0.0\n"
+        "\tgolang.org/x/net v0.35.0\n"
+        "\texample.com/indirect-dep v0.5.0 // indirect\n"
+        ")\n"
+    )
+    core_013_gomod = (
+        f"module {CORE_MOD}\n\ngo 1.24.0\n"
+        "require (\n"
+        "\texample.com/from-core-013 v1.0.0\n"
+        "\tgithub.com/tekmora/own-core-dep v0.1.0\n"
+        ")\n"
+    )
+    core_014_gomod = f"module {CORE_MOD}\n\ngo 1.24.0\nrequire example.com/from-core-014 v1.0.0\n"
+    fetcher, _ = _make_fetcher(
+        {
+            (ROOT_MOD, "v0.23.1"): root_gomod,
+            (CORE_MOD, "v0.13.0"): core_013_gomod,
+            (CORE_MOD, "v0.14.1"): core_014_gomod,
+        }
+    )
+    monkeypatch.setattr(hub_presets, "fetch_url", fetcher)
+
+    assert hub_presets.main(["write", "--root", str(repo)]) == 0
+    assert "PASS: wrote 2 preset(s)" in capsys.readouterr().out
+
+    root_doc = json.loads((repo / "hub/golusoris.json").read_text(encoding="utf-8"))
+    core_doc = json.loads((repo / "hub/golusoris-core.json").read_text(encoding="utf-8"))
+    assert root_doc["vulnerabilityAlerts"] == {"enabled": True}
+    assert root_doc["packageRules"][0]["matchManagers"] == ["gomod"]
+    assert root_doc["packageRules"][0]["matchDatasources"] == ["go"]
+    assert root_doc["packageRules"][0]["enabled"] is False
+    assert root_doc["packageRules"][0]["matchPackageNames"] == [
+        "example.com/from-core-013",
+        "github.com/golusoris-external/kept",
+        "golang.org/x/net",
+    ]
+    assert core_doc["packageRules"][0]["matchPackageNames"] == ["example.com/from-core-014"]
+    assert hub_presets.main(["check", "--root", str(repo)]) == 0
+    assert hub_presets.main(["check", "--offline", "--root", str(repo)]) == 0
+
+
+def test_generated_rule_leaves_go_and_toolchain_untouched() -> None:
+    """Generated preset disables carried Go modules without matching go or toolchain."""
+    pin = hub_presets.ModulePin("golusoris-core", CORE_MOD, "v0.14.1", ())
+    digest = hub_presets.gomod_hash(b"module example.com/x\n")
+    preset = json.loads(
+        hub_presets.render_preset(pin, digest, ["golang.org/x/net"]).decode("utf-8")
+    )
+    assert (
+        len(disabled_package_rules(preset, "gomod", "go", "minor", "golang.org/x/net", "require"))
+        == 1
+    )
+    assert disabled_package_rules(preset, "gomod", "golang-version", "minor", "go", "golang") == []
+    assert (
+        disabled_package_rules(preset, "gomod", "golang-version", "patch", "go", "toolchain") == []
+    )
+
+
+def test_uppercase_module_path_uses_go_proxy_bang_encoding(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Uppercase ASCII letters in module paths are !-encoded in proxy and sumdb URLs."""
+    toml = (
+        '[[modules]]\nname = "burnt"\nmodule = "github.com/BurntSushi/toml"\n'
+        'version = "v1.4.0"\nincludes = []\n'
+    )
+    repo = _stage_repo(tmp_path, toml)
+    mod_text = "module github.com/BurntSushi/toml\n\ngo 1.22\nrequire golang.org/x/sys v0.20.0\n"
+    fetcher, urls = _make_fetcher({("github.com/BurntSushi/toml", "v1.4.0"): mod_text})
+    assert "https://proxy.golang.org/github.com/!burnt!sushi/toml/@v/v1.4.0.mod" in urls
+    assert "https://sum.golang.org/lookup/github.com/!burnt!sushi/toml@v1.4.0" in urls
+    monkeypatch.setattr(hub_presets, "fetch_url", fetcher)
+    assert hub_presets.main(["write", "--root", str(repo)]) == 0
+
+
+def test_hash_mismatch_and_missing_sum_line_exit_3_without_writing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Hash mismatch or missing go.mod sum line exits 3 and writes no preset file."""
+    repo = _stage_repo(tmp_path)
+    root_mod = f"module {ROOT_MOD}\nrequire {CORE_MOD} v0.14.1\n"
+    core_mod = f"module {CORE_MOD}\nrequire golang.org/x/net v0.35.0\n"
+    _, base_urls = _make_fetcher({(ROOT_MOD, "v0.23.1"): root_mod, (CORE_MOD, "v0.14.1"): core_mod})
+
+    tampered = dict(base_urls)
+    tampered[f"https://proxy.golang.org/{CORE_MOD}/@v/v0.14.1.mod"] = (core_mod + "\n").encode()
+    monkeypatch.setattr(hub_presets, "fetch_url", lambda url: tampered[url])
+    assert hub_presets.main(["write", "--root", str(repo)]) == 3
+    assert "hash mismatch" in capsys.readouterr().err
+    assert not (repo / "hub/golusoris.json").exists()
+    assert not (repo / "hub/golusoris-core.json").exists()
+
+    no_mod_sum = dict(base_urls)
+    no_mod_sum[f"https://sum.golang.org/lookup/{CORE_MOD}@v0.14.1"] = (
+        f"100\n{CORE_MOD} v0.14.1 h1:{'A' * 43}=\n".encode()
+    )
+    monkeypatch.setattr(hub_presets, "fetch_url", lambda url: no_mod_sum[url])
+    assert hub_presets.main(["write", "--root", str(repo)]) == 3
+    assert "missing sum line" in capsys.readouterr().err
+    assert not (repo / "hub/golusoris.json").exists()
+
+
+def test_nothing_overwritten_when_second_module_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Existing preset bytes remain untouched when a later module fails during write."""
+    repo = _stage_repo(tmp_path)
+    sentinel = b'{"sentinel": true}\n'
+    (repo / "hub/golusoris.json").write_bytes(sentinel)
+    root_mod = f"module {ROOT_MOD}\nrequire {CORE_MOD} v0.14.1\n"
+    core_mod = f"module {CORE_MOD}\nunknown_directive bad\n"
+    fetcher, _ = _make_fetcher({(ROOT_MOD, "v0.23.1"): root_mod, (CORE_MOD, "v0.14.1"): core_mod})
+    monkeypatch.setattr(hub_presets, "fetch_url", fetcher)
+
+    assert hub_presets.main(["write", "--root", str(repo)]) == 3
+    assert (repo / "hub/golusoris.json").read_bytes() == sentinel
+    assert not (repo / "hub/golusoris-core.json").exists()
+
+
+class _FakeHTTPResponse:
+    """Context-managed stand-in for an HTTPResponse returned by OpenerDirector.open."""
+
+    def __init__(self, body: bytes, status: int = 200) -> None:
+        """Store canned body bytes and HTTP status."""
+        self._stream = io.BytesIO(body)
+        self.status = status
+
+    def read(self, size: int = -1) -> bytes:
+        """Read up to size bytes from the response body."""
+        return self._stream.read(size)
+
+    def __enter__(self) -> _FakeHTTPResponse:
+        """Enter context manager."""
+        return self
+
+    def __exit__(self, *_args: object) -> None:
+        """Close underlying BytesIO stream on exit."""
+        self._stream.close()
+
+
+def test_fetch_url_deadline_and_size_limit() -> None:
+    """fetch_url enforces a 15 s timeout and accepts 1 MiB while refusing 1 MiB + 1 byte."""
+    seen_timeouts: list[float] = []
+    exact_limit = b"x" * hub_presets.MAX_URL_BYTES
+
+    class GoodOpener:
+        """Opener returning exact 1 MiB payload and recording timeout."""
+
+        def open(self, req: urllib.request.Request, timeout: float) -> _FakeHTTPResponse:
+            """Record timeout and return exact_limit bytes."""
+            seen_timeouts.append(timeout)
+            return _FakeHTTPResponse(exact_limit)
+
+    body = hub_presets.fetch_url("https://proxy.golang.org/a", opener_factory=GoodOpener)
+    assert len(body) == hub_presets.MAX_URL_BYTES
+    assert seen_timeouts == [15]
+
+    class OversizedOpener:
+        """Opener returning 1 MiB + 1 byte."""
+
+        def open(self, req: urllib.request.Request, timeout: float) -> _FakeHTTPResponse:
+            """Return one byte over MAX_URL_BYTES."""
+            return _FakeHTTPResponse(exact_limit + b"y")
+
+    with pytest.raises(hub_presets.ReadError, match="exceeds 1048576 bytes"):
+        hub_presets.fetch_url("https://proxy.golang.org/a", opener_factory=OversizedOpener)
+
+
+def test_fetch_url_retry_and_http_errors() -> None:
+    """fetch_url retries transient 5xx/URLError once, closes HTTPError and refuses HTTP."""
+    attempts = 0
+
+    class FlakyOnceOpener:
+        """Opener failing with HTTP 503 once before returning 200 OK."""
+
+        def open(self, req: urllib.request.Request, timeout: float) -> _FakeHTTPResponse:
+            """Fail first attempt with 503, succeed on second attempt."""
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise urllib.error.HTTPError(
+                    req.full_url, 503, "Unavailable", email.message.Message(), io.BytesIO(b"")
+                )
+            return _FakeHTTPResponse(b"ok")
+
+    assert (
+        hub_presets.fetch_url("https://proxy.golang.org/a", opener_factory=FlakyOnceOpener) == b"ok"
+    )
+    assert attempts == 2
+
+    fail_attempts = 0
+    last_err: urllib.error.HTTPError | None = None
+
+    class Always503Opener:
+        """Opener always raising HTTP 503."""
+
+        def open(self, req: urllib.request.Request, timeout: float) -> _FakeHTTPResponse:
+            """Raise HTTP 503 on every attempt."""
+            nonlocal fail_attempts, last_err
+            fail_attempts += 1
+            last_err = urllib.error.HTTPError(
+                req.full_url, 503, "Unavailable", email.message.Message(), io.BytesIO(b"")
+            )
+            raise last_err
+
+    with pytest.raises(hub_presets.ReadError, match="HTTP 503"):
+        hub_presets.fetch_url("https://proxy.golang.org/a", opener_factory=Always503Opener)
+    assert fail_attempts == 2
+    assert last_err is not None and last_err.closed
+
+
+@pytest.mark.parametrize(
+    ("status", "location", "visited", "failure"),
+    [
+        (503, None, ["a", "a"], None),
+        (404, None, ["a"], "HTTP 404"),
+        (302, "https://proxy.golang.org/b", ["a", "b"], None),
+        (302, "https://example.org/b", ["a"], "refused redirect to example.org"),
+    ],
+    ids=["server-error-retried", "missing", "same-host-redirect", "other-host-redirect"],
+)
+def test_the_real_opener_retries_and_redirects(
+    status: int, location: str | None, visited: list[str], failure: str | None
+) -> None:
+    """The opener fetch_url builds itself acts on the status; only the network is replaced."""
+    calls: list[str] = []
+
+    class FirstAnswer(urllib.request.BaseHandler):
+        """Answer the first request with the given status and every later one with 200."""
+
+        handler_order = 100
+
+        def https_open(self, req: urllib.request.Request) -> urllib.response.addinfourl:
+            """Return a prepared response in place of a connection."""
+            headers = email.message.Message()
+            first = not calls
+            if first and location:
+                headers["Location"] = location
+            calls.append(req.full_url.rpartition("/")[2])
+            code = status if first else 200
+            answer = urllib.response.addinfourl(io.BytesIO(b"ok"), headers, req.full_url, code)
+            answer.msg = "answer"
+            return answer
+
+    def build() -> urllib.request.OpenerDirector:
+        """Build the real opener with the prepared answer in front of the network."""
+        opener = hub_presets._default_opener()
+        opener.add_handler(FirstAnswer())
+        return opener
+
+    if failure is None:
+        assert hub_presets.fetch_url("https://proxy.golang.org/a", opener_factory=build) == b"ok"
+    else:
+        with pytest.raises(hub_presets.ReadError, match=failure):
+            hub_presets.fetch_url("https://proxy.golang.org/a", opener_factory=build)
+    assert calls == visited
+
+
+def test_fetch_url_404_urlerror_and_non_https() -> None:
+    """fetch_url does not retry HTTP 404, retries URLError once and rejects plain HTTP."""
+    not_found_calls = 0
+
+    class NotFoundOpener:
+        """Opener raising non-retryable HTTP 404."""
+
+        def open(self, req: urllib.request.Request, timeout: float) -> _FakeHTTPResponse:
+            """Raise HTTP 404."""
+            nonlocal not_found_calls
+            not_found_calls += 1
+            raise urllib.error.HTTPError(
+                req.full_url, 404, "Not Found", email.message.Message(), io.BytesIO(b"")
+            )
+
+    with pytest.raises(hub_presets.ReadError, match="HTTP 404"):
+        hub_presets.fetch_url("https://proxy.golang.org/a", opener_factory=NotFoundOpener)
+    assert not_found_calls == 1
+
+    url_attempts = 0
+
+    class TimeoutOpener:
+        """Opener raising TimeoutError on every attempt."""
+
+        def open(self, req: urllib.request.Request, timeout: float) -> _FakeHTTPResponse:
+            """Raise TimeoutError."""
+            nonlocal url_attempts
+            url_attempts += 1
+            raise TimeoutError("deadline exceeded")
+
+    with pytest.raises(hub_presets.ReadError, match="request failed"):
+        hub_presets.fetch_url("https://proxy.golang.org/a", opener_factory=TimeoutOpener)
+    assert url_attempts == 2
+
+    with pytest.raises(hub_presets.ReadError, match="only HTTPS"):
+        hub_presets.fetch_url("http://proxy.golang.org/a")
+
+
+@pytest.mark.parametrize(
+    ("location", "allowed"),
+    [
+        ("https://proxy.golang.org/v2/mod", True),
+        ("/relative/mod", True),
+        ("https://evil.example.com/mod", False),
+        ("http://proxy.golang.org/mod", False),
+        ("https://proxy.golang.org:8443/mod", False),
+    ],
+)
+def test_redirect_handler_refuses_other_host_scheme_or_port(location: str, allowed: bool) -> None:
+    """_SameHostRedirectHandler permits same-origin HTTPS redirects and refuses any other."""
+    handler = hub_presets._SameHostRedirectHandler()
+    req = urllib.request.Request("https://proxy.golang.org/orig")
+    headers = email.message.Message()
+    headers["Location"] = location
+    stream = io.BytesIO(b"redirect")
+    if allowed:
+        redirected = handler.redirect_request(req, stream, 302, "Found", headers, location)
+        assert redirected is not None
+        assert url_host(redirected.full_url) == "proxy.golang.org"
+        stream.close()
+    else:
+        with pytest.raises(hub_presets.ReadError, match="refused redirect"):
+            handler.redirect_request(req, stream, 302, "Found", headers, location)
+        assert stream.closed
+
+
+def url_host(url: str) -> str | None:
+    """Return parsed hostname of url for assertions."""
+    return urllib.parse.urlsplit(url).hostname
+
+
+def test_stale_and_unknown_files_refused_with_repair_command(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Online check refuses stale, missing and unknown files in hub/ and names write."""
+    repo = _stage_repo(tmp_path)
+    root_mod = f"module {ROOT_MOD}\nrequire {CORE_MOD} v0.14.1\n"
+    core_mod = f"module {CORE_MOD}\nrequire golang.org/x/net v0.35.0\n"
+    fetcher, _ = _make_fetcher({(ROOT_MOD, "v0.23.1"): root_mod, (CORE_MOD, "v0.14.1"): core_mod})
+    monkeypatch.setattr(hub_presets, "fetch_url", fetcher)
+    assert hub_presets.main(["write", "--root", str(repo)]) == 0
+    capsys.readouterr()
+
+    core_path = repo / "hub/golusoris-core.json"
+    stale = json.loads(core_path.read_text(encoding="utf-8"))
+    stale["packageRules"][0]["matchPackageNames"].append("golang.org/x/sys")
+    core_path.write_text(json.dumps(stale, indent=2) + "\n", encoding="utf-8")
+    assert hub_presets.main(["check", "--root", str(repo)]) == 1
+    err = capsys.readouterr().err
+    assert "hub/golusoris-core.json: packageRules differ" in err
+    assert "python3 -B tools/hub_presets.py write" in err
+
+    assert hub_presets.main(["write", "--root", str(repo)]) == 0
+    capsys.readouterr()
+    (repo / "hub/unknown.json").write_text("{}\n", encoding="utf-8")
+    assert hub_presets.main(["check", "--root", str(repo)]) == 1
+    assert "hub/unknown.json: unknown file in hub/" in capsys.readouterr().err
+    assert hub_presets.main(["check", "--offline", "--root", str(repo)]) == 1
+    assert "hub/unknown.json: unknown file in hub/" in capsys.readouterr().err
+
+
+def test_offline_check_refuses_moved_pin_missing_and_noncanonical(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Offline check detects moved pins, missing files, duplicate JSON keys and 4-space JSON."""
+    repo = _stage_repo(tmp_path)
+    root_mod = f"module {ROOT_MOD}\nrequire {CORE_MOD} v0.14.1\n"
+    core_mod = f"module {CORE_MOD}\nrequire golang.org/x/net v0.35.0\n"
+    fetcher, _ = _make_fetcher({(ROOT_MOD, "v0.23.1"): root_mod, (CORE_MOD, "v0.14.1"): core_mod})
+    monkeypatch.setattr(hub_presets, "fetch_url", fetcher)
+    assert hub_presets.main(["write", "--root", str(repo)]) == 0
+    capsys.readouterr()
+
+    core_path = repo / "hub/golusoris-core.json"
+    good_bytes = core_path.read_bytes()
+    good_doc = json.loads(good_bytes.decode("utf-8"))
+
+    moved = SAMPLE_MODULES_TOML.replace('version = "v0.14.1"', 'version = "v0.15.0"')
+    (repo / "hub/modules.toml").write_text(moved, encoding="utf-8")
+    assert hub_presets.main(["check", "--offline", "--root", str(repo)]) == 1
+    err = capsys.readouterr().err
+    assert "pinned github.com/golusoris/golusoris/core@v0.15.0" in err
+    assert "python3 -B tools/hub_presets.py write" in err
+    (repo / "hub/modules.toml").write_text(SAMPLE_MODULES_TOML, encoding="utf-8")
+
+    core_path.write_text(json.dumps(good_doc, indent=4) + "\n", encoding="utf-8")
+    assert hub_presets.main(["check", "--offline", "--root", str(repo)]) == 1
+    assert "not in canonical form" in capsys.readouterr().err
+
+    core_path.write_text('{"$schema": "a", "$schema": "b"}\n', encoding="utf-8")
+    assert hub_presets.main(["check", "--offline", "--root", str(repo)]) == 1
+    assert "duplicate JSON key" in capsys.readouterr().err
+
+    core_path.unlink()
+    assert hub_presets.main(["check", "--offline", "--root", str(repo)]) == 1
+    assert "missing preset" in capsys.readouterr().err
+    assert hub_presets.main(["check", "--root", str(repo)]) == 1
+    assert "missing preset" in capsys.readouterr().err
+
+
+def test_offline_check_refuses_own_pkg_duplicates_and_unsorted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Offline check refuses own-org entries, duplicates, unsorted lists and non-module names."""
+    repo = _stage_repo(tmp_path)
+    root_mod = f"module {ROOT_MOD}\nrequire {CORE_MOD} v0.14.1\n"
+    core_mod = (
+        f"module {CORE_MOD}\nrequire (\n\tgolang.org/x/net v0.35.0\n\tgolang.org/x/sys v0.30.0\n)\n"
+    )
+    fetcher, _ = _make_fetcher({(ROOT_MOD, "v0.23.1"): root_mod, (CORE_MOD, "v0.14.1"): core_mod})
+    monkeypatch.setattr(hub_presets, "fetch_url", fetcher)
+    assert hub_presets.main(["write", "--root", str(repo)]) == 0
+    capsys.readouterr()
+
+    core_path = repo / "hub/golusoris-core.json"
+    good_doc = json.loads(core_path.read_text(encoding="utf-8"))
+    cases = [
+        (["github.com/plurano/planted", "golang.org/x/net"], "holds own-organisation package"),
+        (["golang.org/x/net", "golang.org/x/net"], "holds duplicates"),
+        (["golang.org/x/sys", "golang.org/x/net"], "is not sorted"),
+        (["toolchain"], "exact Go module paths"),
+    ]
+    for bad_names, expected in cases:
+        planted = copy.deepcopy(good_doc)
+        planted["packageRules"][0]["matchPackageNames"] = bad_names
+        core_path.write_text(json.dumps(planted, indent=2) + "\n", encoding="utf-8")
+        assert hub_presets.main(["check", "--offline", "--root", str(repo)]) == 1
+        assert expected in capsys.readouterr().err
+
+
+def test_missing_or_changed_default_json_rule_exits_3(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Missing or structurally altered own-Go-modules rule in default.json exits 3."""
+    repo = _stage_repo(tmp_path)
+    preset = json.loads(DEFAULT_JSON_TEXT)
+
+    # Missing rule
+    without_rule = copy.deepcopy(preset)
+    without_rule["packageRules"] = [
+        r
+        for r in without_rule["packageRules"]
+        if not r["description"].startswith(hub_presets.OWN_GO_RULE_PREFIX)
+    ]
+    (repo / "default.json").write_text(json.dumps(without_rule), encoding="utf-8")
+    assert hub_presets.main(["check", "--offline", "--root", str(repo)]) == 3
+    assert "expected one" in capsys.readouterr().err
+
+    # Changed regex pattern
+    changed_rule = copy.deepcopy(preset)
+    for r in changed_rule["packageRules"]:
+        if r["description"].startswith(hub_presets.OWN_GO_RULE_PREFIX):
+            r["matchPackageNames"] = ["github.com/plurano/**"]
+    (repo / "default.json").write_text(json.dumps(changed_rule), encoding="utf-8")
+    assert hub_presets.main(["check", "--offline", "--root", str(repo)]) == 3
+    assert "regex changed" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("bad_toml", "expected"),
+    [
+        ("extra = 1\n", "expected non-empty"),
+        (
+            (
+                '[[modules]]\nname = "../escape"\nmodule = "a.com/x"\n'
+                'version = "v1.0.0"\nincludes = []\n'
+            ),
+            "invalid preset name",
+        ),
+        (
+            '[[modules]]\nname = "a"\nmodule = "nodot"\nversion = "v1.0.0"\nincludes = []\n',
+            "invalid Go module path",
+        ),
+        (
+            '[[modules]]\nname = "a"\nmodule = "a.com/x"\nversion = "1.0.0"\nincludes = []\n',
+            "invalid Go module version",
+        ),
+        (
+            (
+                '[[modules]]\nname = "a"\nmodule = "a.com/x"\n'
+                'version = "v1.0.0"\nincludes = ["missing"]\n'
+            ),
+            "unknown entry",
+        ),
+        (
+            (
+                '[[modules]]\nname = "a"\nmodule = "a.com/x"\n'
+                'version = "v1.0.0"\nincludes = ["b"]\n'
+                '[[modules]]\nname = "b"\nmodule = "b.com/y"\n'
+                'version = "v1.0.0"\nincludes = ["a"]\n'
+            ),
+            "cycle in includes",
+        ),
+    ],
+)
+def test_invalid_modules_toml_exits_3(tmp_path: Path, bad_toml: str, expected: str) -> None:
+    """Malformed hub/modules.toml configurations raise ReadError and exit 3."""
+    repo = _stage_repo(tmp_path, bad_toml)
+    with pytest.raises(hub_presets.ReadError, match=expected):
+        hub_presets.read_pins(repo)
+    assert hub_presets.main(["check", "--offline", "--root", str(repo)]) == 3
+
+
+def test_included_module_missing_from_parent_direct_requires_exits_3(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """An included module that the parent go.mod does not directly require exits 3."""
+    repo = _stage_repo(tmp_path)
+    root_without_core = f"module {ROOT_MOD}\nrequire golang.org/x/net v0.35.0\n"
+    core_mod = f"module {CORE_MOD}\nrequire golang.org/x/sys v0.30.0\n"
+    fetcher, _ = _make_fetcher(
+        {(ROOT_MOD, "v0.23.1"): root_without_core, (CORE_MOD, "v0.14.1"): core_mod}
+    )
+    monkeypatch.setattr(hub_presets, "fetch_url", fetcher)
+    assert hub_presets.main(["write", "--root", str(repo)]) == 3
+    assert "does not directly require" in capsys.readouterr().err

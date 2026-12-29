@@ -81,6 +81,17 @@
       "autoReplaceStringTemplate": "  OSV_SCANNER_VERSION: \"{{{newValue}}}\"\n  # SHA-256 of osv-scanner_linux_amd64, from the release's checksum file.\n  OSV_SCANNER_SHA256: \"{{{newDigest}}}\"\n",
       "depNameTemplate": "google/osv-scanner",
       "datasourceTemplate": "github-release-attachments"
+    },
+    {
+      "customType": "regex",
+      "description": "The shared Go module pins in hub/modules.toml.",
+      "managerFilePatterns": [
+        "/^hub/modules\\.toml$/"
+      ],
+      "matchStrings": [
+        "(?:^|\\n)module = \"(?<depName>[^\"]+)\"\\nversion = \"(?<currentValue>v[0-9]+\\.[0-9]+\\.[0-9]+)\"\\n"
+      ],
+      "datasourceTemplate": "go"
     }
   ],
   "packageRules": [

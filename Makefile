@@ -26,7 +26,7 @@ GITLEAKS ?= gitleaks
 PRAETORCTL ?= $(shell command -v praetorctl 2>/dev/null || command -v standardsctl 2>/dev/null || echo praetorctl)
 
 .PHONY: verify verify-all tools check-tools-stamp check-anchors check-message requirements requirements-fuzz lint-yaml lint-python lint-workflows \
-	check-interface check-hosts check-exceptions check-templates check-scorecard test verify-reuse \
+	check-interface check-hosts check-exceptions check-templates check-hub-presets check-scorecard test verify-reuse \
 	interface-snapshot list-pins check-pins pin check-runners check-links fix-anchors check-examples docs
 
 # The one gate is `make verify-all`: CI runs exactly that target, so a local
@@ -39,8 +39,8 @@ verify-all: verify
 
 # This repository's own checks; they need no engine.
 verify: lint-yaml lint-python lint-workflows check-interface check-hosts check-exceptions check-templates \
-	check-scorecard check-runners check-links check-examples docs test verify-reuse
-	@printf '%s\n' 'PASS: YAML, Python and workflow lint, interface lock, host scan, accepted findings, caller templates, scorecard service rules, runner labels, markdown links, fenced examples, documentation site, tests and licence headers.'
+	check-hub-presets check-scorecard check-runners check-links check-examples docs test verify-reuse
+	@printf '%s\n' 'PASS: YAML, Python and workflow lint, interface lock, host scan, accepted findings, caller templates, shared module presets, scorecard service rules, runner labels, markdown links, fenced examples, documentation site, tests and licence headers.'
 
 # One version of every tool for the local gate and CI, installed with the
 # hashes requirements/tools.txt records.
@@ -134,6 +134,10 @@ check-exceptions:
 # commit, with inputs that workflow declares.
 check-templates:
 	$(PYTHON) -B tools/render.py check
+
+# Every generated Renovate preset under hub/ matches its pin in hub/modules.toml.
+check-hub-presets:
+	$(PYTHON) -B tools/hub_presets.py check --offline
 
 # A workflow that runs the Scorecard action keeps to the rules the Scorecard
 # service puts on it before it takes a published result.

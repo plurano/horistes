@@ -160,6 +160,10 @@ Use the [lock cutoff instructions](docs/renovate.md#the-preset-for-a-lock-file-w
 and the [lock cutoff action](docs/actions.md#lock-cutoff) when `uv pip compile`
 enforces the three-day release age in the lock command.
 
+### The preset for a repository on a shared Go module
+
+Use the [shared Go module preset instructions](docs/renovate.md#the-preset-for-a-repository-on-a-shared-go-module) when a Go repository requires `golusoris` or `golusoris/core` and takes their direct dependencies from the shared release.
+
 ## Maintenance
 
 Repository layout, local gate prerequisites, release verification, dependency

@@ -26,6 +26,7 @@ import json
 import re
 import shlex
 import sys
+import tomllib
 from pathlib import Path
 
 import osv_locks
@@ -1004,6 +1005,18 @@ def tool_managers() -> list[dict]:
         for manager in CONFIG["customManagers"]
         if manager.get("datasourceTemplate") == "github-release-attachments"
     ]
+
+
+def hub_module_managers() -> list[dict]:
+    """Custom managers configuring Go module pins in hub/modules.toml."""
+    return [
+        manager for manager in CONFIG["customManagers"] if manager.get("datasourceTemplate") == "go"
+    ]
+
+
+def hub_module_matches(path: str, text: str) -> list[dict]:
+    """What this repository's Go module pin manager reads in one file."""
+    return [found.groupdict() for _, found in manager_matches(hub_module_managers(), path, text)]
 
 
 def manager_matches(managers: list[dict], path: str, text: str) -> list[tuple[dict, re.Match]]:
@@ -2363,6 +2376,56 @@ def test_planted_makefile_tool_pin_is_not_read(old, new):
         m for mgr, m in tool_matches(MAKEFILE, text) if mgr["depNameTemplate"] == "rhysd/actionlint"
     ]
     assert matches == []
+
+
+HUB_MODULES = "hub/modules.toml"
+
+
+def test_hub_module_manager_reads_every_pin():
+    """The custom Go manager reads every [[modules]] pin in hub/modules.toml and rematches."""
+    managers = hub_module_managers()
+    assert len(managers) == 1
+    assert managers[0]["customType"] == "regex"
+    assert managers[0]["managerFilePatterns"] == [r"/^hub/modules\.toml$/"]
+
+    raw = (ROOT / HUB_MODULES).read_text(encoding="utf-8")
+    declared = tomllib.loads(raw)["modules"]
+    matches = manager_matches(managers, HUB_MODULES, raw)
+    assert [m.groupdict() for _, m in matches] == [
+        {"depName": entry["module"], "currentValue": entry["version"]} for entry in declared
+    ]
+
+    first_match = matches[0][1]
+    old_version = first_match.group("currentValue")
+    replaced_span = first_match.group(0).replace(old_version, "v9.8.7")
+    updated = raw[: first_match.start()] + replaced_span + raw[first_match.end() :]
+    expected = [
+        {"depName": entry["module"], "currentValue": entry["version"]} for entry in declared
+    ]
+    expected[0]["currentValue"] = "v9.8.7"
+    assert hub_module_matches(HUB_MODULES, updated) == expected
+
+
+@pytest.mark.parametrize(
+    ("path", "text"),
+    [
+        ("modules.toml", 'module = "github.com/golusoris/golusoris"\nversion = "v0.23.1"\n'),
+        (
+            "sub/hub/modules.toml",
+            'module = "github.com/golusoris/golusoris"\nversion = "v0.23.1"\n',
+        ),
+        (HUB_MODULES, 'module = "github.com/golusoris/golusoris"\nversion = "0.23.1"\n'),
+        (HUB_MODULES, 'module = "github.com/golusoris/golusoris"\nversion = "v0.23"\n'),
+        (
+            HUB_MODULES,
+            'module = "github.com/golusoris/golusoris"\nname = "x"\nversion = "v0.23.1"\n',
+        ),
+        (HUB_MODULES, '# module = "github.com/golusoris/golusoris"\nversion = "v0.23.1"\n'),
+    ],
+)
+def test_planted_hub_module_pin_is_not_read(path: str, text: str):
+    """Malformed or misplaced hub module pins are ignored by the custom Go manager."""
+    assert hub_module_matches(path, text) == []
 
 
 def _literal_entries(node: ast.AST):
