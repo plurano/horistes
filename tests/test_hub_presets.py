@@ -748,3 +748,12 @@ def test_included_module_missing_from_parent_direct_requires_exits_3(
     monkeypatch.setattr(hub_presets, "fetch_url", fetcher)
     assert hub_presets.main(["write", "--root", str(repo)]) == 3
     assert "does not directly require" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows has no POSIX file mode")
+def test_a_written_preset_is_readable_by_every_user(tmp_path: Path) -> None:
+    """The validator runs as another user in its container and must open the file."""
+    target = tmp_path / "hub" / "golusoris.json"
+    hub_presets._write_atomic(target, b"{}\n")
+    assert target.read_bytes() == b"{}\n"
+    assert target.stat().st_mode & 0o777 == 0o644

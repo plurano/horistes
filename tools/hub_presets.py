@@ -858,6 +858,7 @@ def _write_atomic(path: Path, content: bytes) -> None:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
+        temp_path.chmod(0o644)  # a temporary file is private to its owner
         os.replace(temp_path, path)
     finally:
         if temp_path is not None:
