@@ -134,15 +134,14 @@ branch and the open pull requests on the first page of the forge's list, at most
 - Every check the event owes succeeded: `success`.
 - An owed check is missing or still runs, and the four-hour limit has not
   passed: no new status, or `pending` in place of an earlier result.
-- The same after the limit: `failure`, until a later reading finds the checks
-  done.
+- The same after the limit: `failure`.
 
-The limit counts from the first workflow run on that commit, without the runs of
-the workflow file that calls the judge. For a pull request, only `pull_request`
-and `pull_request_target` runs count, from any branch. For a branch, runs of
-another event or another branch do not count. If no run is left, the limit
-counts from the commit date, so a missing check on an old commit fails at the
-first reading.
+A later reading can replace any of these, a `failure` by `pending` too, because
+the tail and the sweep can count the limit from different times. Each counts
+from the first workflow run it takes into account, or from the commit date when
+there is none, so a missing check on an old commit can fail at the first
+reading. The exact rules are in
+[ADR-0108](adr/0108-a-reusable-workflow-judges-the-required-checks.md).
 
 Add the sweep caller when a check in `Required` can end after the tail, and
 for pull requests from forks, where the tail is skipped.
