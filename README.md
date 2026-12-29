@@ -36,9 +36,11 @@ flowchart TD
 
 ## Use a workflow
 
-Start with the [licence check](templates/callers/licence.yml.tmpl). It needs
-only `contents: read` and no secrets. A check rooted at `.` covers the whole
-repository.
+Start with the [licence check](templates/callers/licence.yml.tmpl). It needs no
+secrets. Its `licence` job only reads the repository (`contents: read`). Its
+`required-checks` job also reads checks and workflow runs (`checks: read`,
+`actions: read`) and writes one commit status (`statuses: write`). A check
+rooted at `.` covers the whole repository.
 
 1. From a reviewed checkout of Horistes `main`, write `context.toml` for the [caller template](templates/callers).
 
@@ -55,10 +57,15 @@ Version = "main"
 [Licence]
 CopyrightText = "2026 Owner <owner@example.org>"
 Identifier = "EUPL-1.2"
+
+[RequiredChecks]
+Required = '["Licence"]'
+NotOwed = "[]"
+Apps = "{}"
 EOF
 ```
 
-2. Before rendering, edit `context.toml`. Replace `<full commit id>` with the output of `git rev-parse HEAD`. Keep `Version = "main"` for this checkout. Set `DefaultBranch` to your default branch so pushes trigger the check. Fill in `[Licence]` for your repository.
+2. Before rendering, edit `context.toml`. Replace `<full commit id>` with the output of `git rev-parse HEAD`. Keep `Version = "main"` for this checkout. Set `DefaultBranch` to your default branch so pushes trigger the check. Fill in `[Licence]` for your repository. List in `Required` the check names your branch rules require.
 
 3. Check that `python3` runs Python 3.12. Install the pinned tools into `.venv` and render the caller from the same checkout as shown in the [adoption guide](docs/adoption.md#caller-templates). To use a release instead, [check out the release commit and regenerate the caller](docs/adoption.md#upgrading-a-pinned-caller).
 
@@ -71,16 +78,21 @@ make tools
 
 The command prints nothing and writes `licence-check.yml` with your SPDX
 licence header, a `licence` job pinned to
-`plurano/horistes/.github/workflows/licence.yml@<commit> # main`, and a `result`
-job named `Licence`. Copy the file to your repository's `.github/workflows/`
+`plurano/horistes/.github/workflows/licence.yml@<commit> # main`, a `result`
+job named `Licence` and a `required-checks` job pinned to
+`plurano/horistes/.github/workflows/required-checks.yml@<commit> # main`. Copy
+the file to your repository's `.github/workflows/`
 and keep the named licence in `LICENSES/`. For the shared workflow check
 (actionlint 1.7.12), add `ubuntu-26.04` to `self-hosted-runner.labels` in
 `.github/actionlint.yaml` as shown in [Caller templates](docs/adoption.md#caller-templates).
 If you create `.github/actionlint.yaml`, add your SPDX licence header or
 cover the file with a `REUSE.toml` annotation.
 
-On a ready pull request you see two checks: `Licence / REUSE lint` and
-`Licence`. On a draft, `Licence / REUSE lint` is skipped and `Licence` fails with
+On a ready pull request you see three checks: `Licence / REUSE lint`, `Licence`
+and `Required checks / Required checks`. The last one sets the commit status
+`required-checks` once the checks in `Required` have passed or failed; it is
+skipped for a pull request from a fork. On a draft, the `licence` and
+`required-checks` jobs are skipped and `Licence` fails with
 `Gate not run on a draft`.
 
 Run the new check alongside the existing one. [Compare their verdicts](docs/adoption.md#switching-a-consumer)

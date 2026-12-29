@@ -284,6 +284,33 @@ def test_context_runner_must_match_adoption() -> None:
     assert any("RunnerTag" in issue for issue in issues), issues
 
 
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [
+        ("Required = '[\"Licence\"]'", 'Required = \'["Licence", "Sign-off"]\''),
+        ('NotOwed = "[]"', "NotOwed = '[\"Licence\"]'"),
+        ('Apps = "{}"', 'Apps = \'{"Licence": "other-app"}\''),
+    ],
+    ids=["required-list", "not-owed", "apps"],
+)
+def test_context_required_checks_must_match_adoption(before: str, after: str) -> None:
+    """README without [RequiredChecks] or with different [RequiredChecks] values is refused."""
+    table = '\n[RequiredChecks]\nRequired = \'["Licence"]\'\nNotOwed = "[]"\nApps = "{}"'
+    assert GOOD_README.count(table) == GOOD_ADOPTION.count(table) == 1
+    without_readme = GOOD_README.replace(table, "", 1)
+    without_both = (without_readme, GOOD_ADOPTION.replace(table, "", 1))
+    assert any(
+        "context.toml fields differ" in issue
+        for issue in start_command_problems(without_readme, GOOD_ADOPTION)
+    )
+    assert any(
+        ".RequiredChecks.Required" in issue for issue in start_command_problems(*without_both)
+    )
+    drifted = GOOD_README.replace(before, after, 1)
+    issues = start_command_problems(drifted, GOOD_ADOPTION)
+    assert any("RequiredChecks" in issue for issue in issues), issues
+
+
 def test_version_guidance_must_match_reviewed_checkout() -> None:
     """Changing only the edit instruction would leave readers with the wrong update ref."""
     changed = GOOD_README.replace(f"Keep `{VERSION_SETTING}`", 'Keep `Version = "unrelated"`')

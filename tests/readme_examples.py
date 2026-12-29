@@ -150,6 +150,11 @@ Commit = "<full commit id>"
 [Licence]
 CopyrightText = "2026 Owner <owner@example.org>"
 Identifier = "EUPL-1.2"
+
+[RequiredChecks]
+Required = '["Licence"]'
+NotOwed = "[]"
+Apps = "{{}}"
 EOF
 ```
 
@@ -219,5 +224,10 @@ Version = "<tag>"
 [Licence]
 CopyrightText = "2026 Owner <owner@example.org>"
 Identifier = "EUPL-1.2"
+
+[RequiredChecks]
+Required = '["Licence"]'
+NotOwed = "[]"
+Apps = "{{}}"
 ```
 """
