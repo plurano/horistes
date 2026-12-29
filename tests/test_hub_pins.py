@@ -7,8 +7,10 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import shlex
 import subprocess
 import sys
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
@@ -181,17 +183,17 @@ def test_bad_base(repo, base):
 
 
 def test_another_module_needs_the_version(repo):
-    """A non-main edge ending at the pin makes it necessary."""
+    """A module the consumer uses, or one behind it, makes the version necessary."""
+    repo.head["Require"].append(requirement("example.org/direct", "v1.0.0"))
+    repo.graph += "example.org/direct@v1.0.0 example.org/other@v1.0.0\n"
     repo.graph += f"example.org/other@v1.0.0 {PKG}@{PIN}\n"
     assert repo.run()[0] == 0 and not repo.queries
 
 
-@pytest.mark.parametrize("case", ["indirect", "unlisted", "absent", "old-release", "same"])
+@pytest.mark.parametrize("case", ["unlisted", "absent", "old-release", "same"])
 def test_scope(repo, case):
-    """Both the preset and the selected release must carry a direct consumer package."""
-    if case == "indirect":
-        repo.head["Require"][1]["Indirect"] = True
-    elif case == "unlisted":
+    """Both the preset and the selected release must carry the consumer's package."""
+    if case == "unlisted":
         repo.head["Require"][1]["Path"] = PKG + "/child"
         repo.graph = GRAPH.replace(PKG, PKG + "/child")
     elif case == "absent":
@@ -202,6 +204,69 @@ def test_scope(repo, case):
         repo.head = module(CARRIED)
         repo.graph = GRAPH.replace(PIN, CARRIED)
     assert repo.run()[0] == 0 and not repo.queries
+
+
+def test_indirect_pin(repo):
+    """The indirect mark does not excuse a version nothing asks for."""
+    repo.head["Require"][1]["Indirect"] = True
+    code, text = repo.run()
+    assert code == 1 and f"go get {PKG}@{CARRIED}" in text
+
+
+OTEL = "go.opentelemetry.io/otel"
+
+
+@pytest.mark.parametrize("mark", [True, False], ids=["indirect", "direct"])
+@pytest.mark.parametrize("partner", [f"{OTEL}/metric", "example.org/unlisted"])
+def test_pins_that_only_need_each_other(repo, partner, mark):
+    """A request that exists only because of the new pin is no reason for the pin."""
+    repo.extends(PRESET)
+    old, new = "v1.48.0", "v1.99.0"
+    repo.head["Require"] = [
+        requirement(SHARED, "v0.8.0"),
+        requirement(OTEL, new),
+        requirement(partner, new, mark),
+    ]
+    repo.graph = f"{SHARED}@v0.8.0 {OTEL}@{old}\n{SHARED}@v0.8.0 {OTEL}/metric@{old}\n"
+    repo.graph += "".join(
+        f"{a}@{v} {b}@{v}\n" for v in (old, new) for a, b in ((OTEL, partner), (partner, OTEL))
+    )
+    repo.answers = [(200, b"{}")] * 2
+    code, text = repo.run()
+    if partner == "example.org/unlisted" and not mark:
+        assert code == 0 and not repo.queries  # the consumer uses that module itself
+        return
+    assert code == 1 and f"go get {OTEL}@{old}" in text
+    assert (f"go get {OTEL}/metric@{old}" in text) == (partner == f"{OTEL}/metric")
+    repo.graph += f"example.org/tool@v1.0.0 {partner}@{new}\n"
+    repo.head["Require"].append(requirement("example.org/tool", "v1.0.0", True))
+    assert repo.run()[0] == 0
+
+
+@pytest.mark.parametrize(
+    "low,high",
+    [("v1.4.0", "v1.10.0"), ("v1.4.0-rc.2", "v1.4.0-rc.10"), ("v1.4.0-rc.1", "v1.4.0")],
+)
+def test_highest_carried_version_decides(repo, low, high):
+    """Two shared releases can request different versions. Go selects the higher one."""
+    repo.head["Require"].append(requirement(SHARED, "v0.8.0"))
+    repo.extends(PRESET)
+    for first, second in ((low, high), (high, low)):
+        repo.queries.clear()
+        repo.answers = [(200, b"{}")]
+        repo.graph = f"{SHARED}@v0.8.0 {PKG}@{first}\n{CORE}@v0.9.0 {PKG}@{second}\n"
+        code, text = repo.run()
+        assert code == 1 and f"go get {PKG}@{high} " in text
+        assert [query["version"] for query in repo.queries] == [high]
+
+
+def test_carried_version_must_be_ordered(repo):
+    """Two carried versions that cannot be compared stop the check."""
+    repo.head["Require"].append(requirement(SHARED, "v0.8.0"))
+    repo.extends(PRESET)
+    repo.graph += f"{SHARED}@v0.8.0 {PKG}@latest\n"
+    code, text = repo.run()
+    assert code == 3 and "invalid version 'latest'" in text
 
 
 def replacement(path, version=PIN):
@@ -236,8 +301,13 @@ def test_replacement_vs_base(repo):
     assert repo.run("--base", git(repo.root, "rev-parse", "HEAD"))[0] == 1
     git(repo.root, "add", "go.mod")
     git(repo.root, "commit", "-m", "base replacement")
-    code, text = repo.run("--base", git(repo.root, "rev-parse", "HEAD"))
+    base = git(repo.root, "rev-parse", "HEAD")
+    code, text = repo.run("--base", base)
     assert code == 0 and "stands since the base" in text
+    repo.head["Replace"] = [replacement(PKG, "v1.7.0")]
+    repo.answers = [(200, b"{}")]
+    code, text = repo.run("--base", base)
+    assert code == 1 and "v1.7.0" in text
 
 
 @pytest.mark.parametrize(
@@ -248,7 +318,8 @@ def test_replacement_vs_base(repo):
         PRESET + "-core#v1",
         PRESET + "-core.json",
         PRESET.replace("//", ":") + "-core",
-        "local>org/repo//hub/x",
+        "local>plurano/horistes//hub/x",
+        "gitlab>mirror/shared//hub/golusoris",
     ],
 )
 def test_wrong_or_missing_preset(repo, entry):
@@ -259,7 +330,16 @@ def test_wrong_or_missing_preset(repo, entry):
     assert code == 1 and PRESET + "-core" in text and not repo.queries
 
 
-@pytest.mark.parametrize("entry", [PRESET, PRESET + "-core#v2", PRESET + "-core"])
+@pytest.mark.parametrize(
+    "entry",
+    [
+        PRESET,
+        PRESET + "-core#v2",
+        PRESET + "-core",
+        "local>plurano/horistes//hub/x",
+        "gitlab>mirror/shared//hub/golusoris",
+    ],
+)
 def test_extra_preset(repo, entry):
     """Another hub spelling or a duplicate cannot hide beside the correct one."""
     repo.extends(PRESET + "-core", entry)
@@ -288,7 +368,9 @@ def test_no_direct_shared_module(repo, indirect):
     else:
         repo.head["Require"].pop(0)
     repo.graph = "invalid"
-    repo.extends("github>plurano/horistes")
+    repo.extends(
+        "github>plurano/horistes", "github>golusoris/golusoris", "github>acme/shared//hub/base"
+    )
     code, text = repo.run()
     assert code == 0 and "nothing to check" in text and not repo.queries
     repo.extends(PRESET + "-core")
@@ -300,11 +382,22 @@ def test_config_reader(repo):
     config = repo.root / "renovate.json"
     config.write_text('{"extends":[],"extends":[]}')
     code, text = repo.run()
-    assert code == 1 and "duplicate" in text
+    assert code == 3 and "duplicate" in text
     repo.extends(PRESET + "-core")
     git(repo.root, "mv", "renovate.json", ".renovaterc")
     repo.head["Require"].pop()
     assert repo.run()[0] == 0
+
+
+@pytest.mark.parametrize("extends", ["x", [1], ["x"] * 129])
+def test_unreadable_config_is_not_a_finding(repo, extends):
+    """Without a shared module, a configuration the check cannot read is no finding either."""
+    repo.head["Require"] = []
+    (repo.root / "renovate.json").write_text(json.dumps({"extends": extends}))
+    assert repo.run()[0] == 3
+    git(repo.root, "mv", "renovate.json", "renovate.json5")
+    code, text = repo.run()
+    assert code == 3 and "renovate.json5" in text
 
 
 @pytest.mark.parametrize("line", ["extra", "one two three", "app path", "a@b@c x@y", "a@ x@y"])
@@ -333,6 +426,16 @@ def test_unexpected_exception_is_not_a_finding(repo, monkeypatch):
     assert code == 3 and "ZeroDivisionError: planted" in text
 
 
+@pytest.mark.parametrize("redirect", ["2>/dev/full", "2>&-"])
+def test_an_error_that_cannot_be_written_is_not_a_finding(tmp_path, redirect):
+    """Without a place for the message, the code still says that nothing was checked."""
+    command = shlex.join(
+        [sys.executable, "-B", str(ACTION.with_name("hub_pins.py")), str(tmp_path)]
+    )
+    done = subprocess.run(["sh", "-c", f"{command} {redirect}"], timeout=60, check=False)
+    assert done.returncode in {3, 120}
+
+
 def test_missing_go(repo, monkeypatch):
     """An empty tool path gives a named error."""
     monkeypatch.setenv("PATH", str(repo.root))
@@ -352,6 +455,18 @@ def test_too_much_output(repo):
     repo.graph += " " * (17 * 1024 * 1024)
     code, text = repo.run()
     assert code == 3 and "exceeds" in text
+
+
+@pytest.mark.parametrize("size,reason", [(17 * 1024 * 1024, "exceeds"), (1, "TimeoutError")])
+def test_child_of_the_command_does_not_hold_the_check(repo, size, reason):
+    """Stopping the command also ends a child that keeps its output open."""
+    repo.go.write_text(
+        f"#!{sys.executable} -I\nimport subprocess, sys\n"
+        f"subprocess.Popen(['sleep', '20'])\nsys.stdout.write(' ' * {size})\n"
+    )
+    start = time.monotonic()
+    code, text = repo.run()
+    assert code == 3 and reason in text and time.monotonic() - start < 10
 
 
 def test_escaped_name(repo):
@@ -514,11 +629,11 @@ def test_normalized_dash_path(repo):
 
 
 def test_host_declarations():
-    """Both outside hosts in the action description have a reason in the host list."""
+    """Every outside host in the action description has a reason in the host list."""
     import tomllib
 
     hosts = tomllib.loads((ROOT / "hosts.toml").read_text())["files"]["actions/hub-pins/action.yml"]
-    assert set(hosts) == {"api.osv.dev", "proxy.golang.org"}
+    assert set(hosts) == {"api.osv.dev", "proxy.golang.org", "sum.golang.org"}
     description = ciwf.load(ACTION)["description"]
     assert all(
         f"https://{host}" in description and entry["reason"] for host, entry in hosts.items()

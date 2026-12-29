@@ -131,10 +131,14 @@ core when both are direct (`test_wrong_or_missing_preset`,
 `test_root_includes_core`, `test_no_direct_shared_module`).
 
 The action checks only names in the hub list that the shared release in
-the graph requests. It does not look up the newest version. A direct pin
-passes if another module requests that exact version. A `replace` of a
-carried package counts as a pin (`test_scope`, `test_another_module_needs_the_version`,
-`test_package_replacement`).
+the graph requests. It does not look up the newest version. A changed
+requirement passes if something other than the changed pins asks for that
+exact version. Two raised modules that only require each other both fail. A
+line marked `// indirect` is judged in the same way. A `replace` of a carried
+package counts as a pin (`test_scope`, `test_another_module_needs_the_version`,
+`test_pins_that_only_need_each_other`, `test_indirect_pin`,
+`test_package_replacement`). When two shared releases carry a package, the
+higher version decides (`test_highest_carried_version_decides`).
 
 An unchanged pin is reported and passes. An empty `base` or a new module
 makes every pin count as new. An OSV advisory on the shared version allows
@@ -145,8 +149,9 @@ a new pin and prints the advisory ids. Otherwise, run the suggested
 
 Exit 1 means a finding. Exit 3 means the check could not finish, for
 example because the base commit is missing, a shared module is replaced,
-or OSV returned an unreadable answer (`test_bad_base`,
-`test_shared_replacement`, `test_bad_osv_response`).
+the Renovate configuration cannot be read, or OSV returned an unreadable
+answer (`test_bad_base`, `test_shared_replacement`,
+`test_unreadable_config_is_not_a_finding`, `test_bad_osv_response`).
 See [ADR-0150](adr/0150-a-new-pin-above-the-shared-release-is-refused.md).
 
 ## Lock cutoff

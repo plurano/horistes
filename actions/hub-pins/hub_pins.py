@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import argparse
 import http.client
+import contextlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -38,6 +40,7 @@ MAX_PAGE_BYTES = 1024 * 1024
 MAX_ENTRIES = 16_384
 HISTORY = "use a full base commit id and check out with enough history (fetch-depth: 0)"
 NODE = re.compile(r"([^@\s]+)@([^@\s]+)")
+VERSION = re.compile(r"v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?")
 
 
 class CheckError(Exception):
@@ -53,11 +56,22 @@ class Module:
     replacements: dict[tuple[str, str], str] = field(default_factory=dict)
 
 
+def stop(process: subprocess.Popen) -> None:
+    """Kill the command with its children, which would otherwise keep the pipes open."""
+    if not isinstance(process.pid, int) or process.pid <= 1 or process.pid == os.getpgrp():
+        process.kill()
+        return
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        process.kill()
+
+
 def read_pipe(process: subprocess.Popen, stream) -> bytes:
     """Stop the command at the output limit, even if it is still writing."""
     data = stream.read(MAX_OUTPUT + 1)
     if len(data) > MAX_OUTPUT:
-        process.kill()
+        stop(process)
         raise CheckError(f"{process.args[0]}: output exceeds {MAX_OUTPUT} bytes")
     return data
 
@@ -75,6 +89,7 @@ def run(root: Path, *args: str) -> str:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
+                start_new_session=True,
             ) as process,
             ThreadPoolExecutor(max_workers=2) as readers,
         ):
@@ -82,16 +97,16 @@ def run(root: Path, *args: str) -> str:
             err = readers.submit(read_pipe, process, process.stderr)
             try:
                 status = process.wait(timeout=60)
-            except subprocess.TimeoutExpired:
-                process.kill()
+                stdout, stderr = out.result(timeout=5), err.result(timeout=5)
+            except (TimeoutError, subprocess.TimeoutExpired):
+                stop(process)
                 raise
-            stdout, stderr = out.result(timeout=5), err.result(timeout=5)
             if status:
                 tail = (stderr or stdout)[-4096:].decode("utf-8", "replace").splitlines()[-5:]
                 raise CheckError(f"{label} failed ({status}): {' | '.join(tail)}")
             return stdout.decode("utf-8")
     except (OSError, UnicodeError, subprocess.SubprocessError) as exc:
-        raise CheckError(f"{label}: {exc}") from exc
+        raise CheckError(f"{label}: {str(exc) or type(exc).__name__}") from exc
 
 
 def entries(doc: dict, key: str) -> list:
@@ -181,37 +196,39 @@ def required_presets(pins: tuple, head: Module) -> set[str]:
 
 
 def preset_problems(root: Path, pins: tuple, required: set[str]) -> list[str]:
-    """Check exact top-level entries and catch variants, duplicates and nested uses."""
+    """Check exact top-level entries and catch variants, duplicates and nested uses.
+
+    A configuration this reader does not support raises. It is no finding.
+    """
     wanted = {PREFIX + name for name in required}
     hint = ", ".join(sorted(wanted)) or "remove the hub preset"
     seen: set[str] = set()
     problems = []
-    try:
-        name, doc = config(root)
-        for table in lock_cutoff.tables(doc):
-            values = table.get("extends", [])
-            if not isinstance(values, list) or len(values) > lock_cutoff.MAX_EXTENDS:
-                raise lock_cutoff.LockCutoffError(f"{name}: invalid extends")
-            for value in values:
-                if not isinstance(value, str):
-                    raise lock_cutoff.LockCutoffError(f"{name}: invalid extends entry")
-                if table is doc and value in wanted and value not in seen:
-                    seen.add(value)
-                elif is_hub(value, pins):
-                    problems.append(f"{name}: unexpected preset {value!r}. Expected {hint}")
-    except lock_cutoff.LockCutoffError as exc:
-        return [f"{exc}. Expected {hint}"]
+    name, doc = config(root)
+    for table in lock_cutoff.tables(doc):
+        values = table.get("extends", [])
+        if not isinstance(values, list) or len(values) > lock_cutoff.MAX_EXTENDS:
+            raise CheckError(f"{name}: invalid extends")
+        for value in values:
+            if not isinstance(value, str):
+                raise CheckError(f"{name}: invalid extends entry")
+            if table is doc and value in wanted and value not in seen:
+                seen.add(value)
+            elif is_hub(value, pins):
+                problems.append(f"{name}: unexpected preset {value!r}. Expected {hint}")
     for entry in sorted(wanted - seen):
         problems.append(f'{name}: add "{entry}" to extends')
     return problems
 
 
 def is_hub(value: str, pins: tuple) -> bool:
-    """Recognize hub references even under another host, separator, tag or suffix."""
-    text = value.lower()
-    return bool(re.search(r"(?:^|[/:>])hub[/:]", text)) or any(
-        re.search(rf"(?:^|[:/]){re.escape(pin.name)}(?:[.#@:]|$)", text) for pin in pins
-    )
+    """Recognize this repository's hub folder, or a hub file name under another address."""
+    folder = re.search(r"(?:^|[/:>])hub/(.*)", value.lower())
+    if not folder:
+        return False
+    names = "|".join(re.escape(pin.name) for pin in pins)
+    known = re.match(rf"(?:{names})(?:[.#@:]|$)", folder[1])
+    return bool(known) or "plurano/horistes" in value.lower()
 
 
 def packages(required: set[str]) -> set[str]:
@@ -230,13 +247,24 @@ def packages(required: set[str]) -> set[str]:
 
 @dataclass
 class Graph:
-    """Version requests from dependencies and outgoing edges from shared releases."""
+    """Outgoing edges of every module version except the consumer itself."""
 
-    requested: set[tuple[str, str]] = field(default_factory=set)
-    shared: dict[tuple[str, str], dict[str, str]] = field(default_factory=dict)
+    edges: dict[tuple[str, str], dict[str, str]] = field(default_factory=dict)
+
+    def reach(self, sources: list[tuple[str, str]]) -> set[tuple[str, str]]:
+        """Collect what the sources request, directly or through other modules."""
+        found: set[tuple[str, str]] = set()
+        queue = list(dict.fromkeys(sources))
+        read = set(queue)
+        for node in queue:
+            targets = self.edges.get(node, {}).items()
+            found.update(targets)
+            queue.extend(target for target in targets if target not in read)
+            read.update(targets)
+        return found
 
 
-def graph(directory: Path, shared: set[str]) -> Graph:
+def graph(directory: Path) -> Graph:
     """Index the graph once. A source without a version is the consumer itself."""
     result = Graph()
     lines = run(directory, "go", "mod", "graph").split("\n", MAX_EDGES + 1)
@@ -250,31 +278,43 @@ def graph(directory: Path, shared: set[str]) -> Graph:
             continue
         if not (source := NODE.fullmatch(fields[0])):
             raise CheckError(f"go mod graph: invalid source {fields[0]!r}")
-        result.requested.add(target.groups())
-        if source[1] in shared:
-            result.shared.setdefault(source.groups(), {})[target[1]] = target[2]
+        result.edges.setdefault(source.groups(), {})[target[1]] = target[2]
     return result
 
 
+def rank(version: str) -> tuple:
+    """Order Go versions as semantic versions. A pre-release comes before its release."""
+    if not (parts := VERSION.fullmatch(version)):
+        raise CheckError(f"go mod graph: invalid version {version!r}")
+    names = parts[4].split(".") if parts[4] else []
+    keys = tuple((0, int(n), "") if n.isdecimal() else (1, 0, n) for n in names)
+    return int(parts[1]), int(parts[2]), int(parts[3]), not names, keys
+
+
 def carried(head: Module, pins: tuple, edges: Graph, listed: set[str]) -> dict:
-    """Follow included releases from the graph, preferring explicit consumer versions."""
+    """Find the highest version the shared releases request for each listed package.
+
+    Included releases come from the graph. An explicit version in the consumer wins.
+    """
     by_name = {pin.name: pin.module for pin in pins}
     selected = {name: head.requires[name] for name in by_name.values() if name in head.requires}
     for _ in range(len(pins)):
         before = len(selected)
         for pin in pins:
-            needs = edges.shared.get((pin.module, selected.get(pin.module)), {})
+            needs = edges.edges.get((pin.module, selected.get(pin.module)), {})
             for child in pin.includes:
                 name = by_name[child]
                 if name in needs:
                     selected.setdefault(name, needs[name])
         if len(selected) == before:
             break
-    releases = {}
-    for source in selected.items():
-        for package, version in edges.shared.get(source, {}).items():
-            if package in listed:
-                releases.setdefault(package, {})[version] = source
+    releases: dict[str, tuple[str, str]] = {}
+    for module, release in selected.items():
+        for package, version in edges.edges.get((module, release), {}).items():
+            if package not in listed:
+                continue
+            if package not in releases or rank(version) > rank(releases[package][0]):
+                releases[package] = version, f"{module}@{release}"
     return releases
 
 
@@ -370,25 +410,41 @@ def report(message: str, *, error: bool = False) -> None:
     stream.write(lock_cutoff.single_line(message) + "\n")
 
 
-def judge(package: str, pin: str, releases: dict) -> bool:
-    """Query each carried version once for all new pins of a package."""
-    refused = False
-    for version, (module, release) in releases.items():
-        summary = f"{pin}: {module}@{release} carries {package}@{version}"
-        ids = advisories(package, version)
-        if ids:
-            report(f"{summary}. Allowed by OSV: {', '.join(ids)}")
-        else:
-            report(
-                f"{summary}. Run go get {package}@{version} or raise {package} in {module} first.",
-                error=True,
-            )
-            refused = True
-    return refused
+def judge(package: str, pin: str, carried_by: tuple[str, str]) -> bool:
+    """Query the carried version once for all new pins of a package."""
+    version, release = carried_by
+    summary = f"{pin}: {release} carries {package}@{version}"
+    ids = advisories(package, version)
+    if ids:
+        report(f"{summary}. Allowed by OSV: {', '.join(ids)}")
+        return False
+    module = release.partition("@")[0]
+    report(
+        f"{summary}. Run go get {package}@{version} or raise {package} in {module} first.",
+        error=True,
+    )
+    return True
+
+
+def unneeded(head: Module, changed: dict[str, str], edges: Graph) -> dict[str, str]:
+    """Keep the changed requirements that nothing but these changes asks for.
+
+    Two modules can require each other, so a raised pin can pull in a request for its own
+    version. A requirement counts as a reason only if it is no changed pin and, when it is
+    marked indirect, if no changed pin brings it in.
+    """
+    pulled = {name for name, _ in edges.reach(list(changed.items()))}
+    sources = [
+        (name, version)
+        for name, version in head.requires.items()
+        if name not in changed and (name in head.direct or name not in pulled)
+    ]
+    needed = edges.reach(sources)
+    return {name: version for name, version in changed.items() if (name, version) not in needed}
 
 
 def check_pins(head: Module, base: Module, edges: Graph, releases: dict) -> bool:
-    """Compare direct and replacement pins separately, even on the same package."""
+    """Compare requirements and replacements separately, even on the same package."""
     new: dict[str, list[str]] = {}
     for key, target in head.replacements.items():
         package, version = key
@@ -400,14 +456,18 @@ def check_pins(head: Module, base: Module, edges: Graph, releases: dict) -> bool
             report(f"{pin} stands since the base")
         else:
             new.setdefault(package, []).append(pin)
-    for package, version in head.direct.items():
-        if package not in releases or (package, version) in edges.requested:
-            continue
-        pin = f"{package}@{version}"
-        if base.direct.get(package) == version:
-            report(f"{pin} stands since the base")
-        else:
-            new.setdefault(package, []).append(pin)
+    above = {
+        package: version
+        for package, version in head.requires.items()
+        if package in releases and version != releases[package][0]
+    }
+    changed = {
+        name: version for name, version in above.items() if base.requires.get(name) != version
+    }
+    for package in sorted(above.keys() - changed.keys()):
+        report(f"{package}@{above[package]} stands since the base")
+    for package, version in unneeded(head, changed, edges).items():
+        new.setdefault(package, []).append(f"{package}@{version}")
     refused = False
     for package, descriptions in new.items():
         refused |= judge(package, ", ".join(descriptions), releases[package])
@@ -437,7 +497,7 @@ def check(root: Path, rel: str, base: str) -> int:
         if not problems:
             report("No direct shared module or hub preset. There is nothing to check.")
         return int(bool(problems))
-    edges = graph(path.parent, shared)
+    edges = graph(path.parent)
     releases = carried(head, pins, edges, packages(required))
     refused = check_pins(head, old, edges, releases)
     return int(refused or bool(problems))
@@ -464,7 +524,8 @@ def main(argv: list[str] | None = None) -> int:
         # An uncaught exception ends Python with exit 1, which means a finding here.
         known = isinstance(exc, CheckError | hub_presets.ReadError | lock_cutoff.LockCutoffError)
         reason = str(exc) if known else f"{type(exc).__name__}: {exc}"
-        report(f"hub-pins: {reason}", error=True)
+        with contextlib.suppress(OSError, AttributeError):  # standard error is full or closed
+            report(f"hub-pins: {reason}", error=True)
         return 3
 
 
