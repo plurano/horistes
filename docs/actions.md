@@ -133,8 +133,11 @@ Extend the preset with one entry in the top-level `extends` of `renovate.json`:
 
 The repository needs exactly one Renovate configuration, a tracked
 `renovate.json`, `.github/renovate.json`, `.renovaterc` or `.renovaterc.json`.
-When that file does not extend `lock-cutoff.json`, the step prints
-`lock-cutoff.json is not extended; nothing to check` and exits 0. When it
+The step first reads every `extends` in that file. It fails on a value that is
+not a list of strings, on an entry with a `{{` template and on an entry that
+names `lock-cutoff` in any form or place other than the one above. When the
+preset is not extended and nothing of that kind is found, the step prints
+`lock-cutoff.json is not extended; nothing to check` and exits 0. When the file
 extends the preset, the step reads the lock files named by
 `pip-compile.managerFilePatterns` and fails unless:
 
@@ -166,7 +169,7 @@ extends the preset, the step reads the lock files named by
 A regular expression holds letters, digits, `_`, `-`, `\.` and at most one
 `[^/]+` or `[^/]*` between two slashes. JSON needs every backslash twice.
 The step refuses every other form, because Renovate could read it differently,
-and takes at most 32 patterns.
+and every entry that ends in `.in`. It takes at most 32 patterns.
 
 The step does not read other presets. Lock files or variables that another
 preset adds stay unseen, whether that preset stands in this repository or
