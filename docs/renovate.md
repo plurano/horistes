@@ -424,7 +424,8 @@ updates for packages that `default.json` switches off.
   both `tools/hub_presets.py check --offline` in the gate and
   `tools/hub_presets.py check` in
   [`.github/workflows/renovate-defaults.yml`](../.github/workflows/renovate-defaults.yml)
-  red until `python3 -B tools/hub_presets.py write` runs
+  red until `python3 -B tools/hub_presets.py write` runs. `write` and the
+  online `check` need the `go` command, which reads the `go.mod` files
   (`test_offline_check_refuses_moved_pin_missing_and_noncanonical` and
   `test_stale_and_unknown_files_refused_with_repair_command` in
   [`tests/test_hub_presets.py`](../tests/test_hub_presets.py)).

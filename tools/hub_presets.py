@@ -8,13 +8,15 @@
 Reads the shared Go module pins in hub/modules.toml and the own-organisation
 Go rule in default.json. Fetches each module's go.mod from the Go module proxy
 and its checksum entry from the Go checksum database, verifies the h1 digest,
-reads direct external requirements with an allow-list go.mod parser, and writes
-or checks hub/<name>.json. With --offline, checks that every generated preset
-exists in canonical form, names the pinned module, version and hash, holds no
-own-organisation package or duplicate, and is sorted, without network access.
+has Go itself read the direct requirements (`go mod edit -json`), and writes or
+checks hub/<name>.json. With --offline, checks that every generated preset
+exists in canonical form, names the pinned module and version and a well-formed
+hash, holds no own-organisation package or duplicate, and is sorted, without
+network access and without Go. Only an online run compares the hash itself.
 
 Exit codes: 0 pass, 1 finding (missing, stale, non-canonical or unknown file),
-3 could not check.
+3 could not check. A result that cannot be written gives neither 0 nor 1: the
+code is 3, or 120 when Python itself fails on the open output at its end.
 """
 
 from __future__ import annotations
@@ -22,12 +24,13 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import contextlib
 import hashlib
 import http.client
 import json
 import os
 import re
-import string
+import subprocess
 import sys
 import tempfile
 import time
@@ -51,33 +54,17 @@ DEFAULT_PRESET_FILE = "default.json"
 OWN_GO_RULE_PREFIX = "Own Go modules wait for no release age"
 
 DEADLINE_SECONDS = 15
+GO_TIMEOUT_SECONDS = 60
 MAX_URL_BYTES = 1024 * 1024
 READ_CHUNK_BYTES = 64 * 1024
 MAX_ATTEMPTS = 2
 MAX_MODULES = 64
 MAX_RULES = 100
-MAX_GOMOD_LINES = 16384
-MAX_LINE_CHARS = 8192
-MAX_TOKENS_PER_LINE = 64
 MAX_SUM_LINES = 256
 MAX_PACKAGES = 4096
 MAX_HUB_ENTRIES = 256
 MAX_PATH_CHARS = 512
 
-ALLOWED_DIRECTIVES = frozenset(
-    {
-        "module",
-        "go",
-        "toolchain",
-        "godebug",
-        "tool",
-        "exclude",
-        "retract",
-        "replace",
-        "ignore",
-        "require",
-    }
-)
 OWN_RULE_KEYS = frozenset(
     {
         "description",
@@ -90,30 +77,12 @@ OWN_RULE_KEYS = frozenset(
 )
 PRESET_NAME_RE = re.compile(r"^[a-z0-9]+(?:-[a-z0-9]+)*$")
 MODULE_PATH_RE = re.compile(r"^[A-Za-z0-9_~-]+(?:\.[A-Za-z0-9_~-]+)+(?:/[A-Za-z0-9._~-]+)*$")
-MODULE_DECL_RE = re.compile(r"^[A-Za-z0-9._~-]+(?:/[A-Za-z0-9._~-]+)*$")
 GO_VERSION_RE = re.compile(r"^v\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+incompatible)?$", re.ASCII)
-GO_LANG_RE = re.compile(r"^\d+\.\d+(?:\.\d+)?(?:(?:rc|beta|alpha)\d+)?$", re.ASCII)
-TOOLCHAIN_RE = re.compile(
-    r"^(?:default|go\d+\.\d+(?:\.\d+)?(?:(?:rc|beta|alpha)\d+)?(?:-[A-Za-z0-9._-]+)?)$",
-    re.ASCII,
-)
-GODEBUG_RE = re.compile(r"^[A-Za-z0-9_]+=[^\s]+$")
 H1_HASH_RE = re.compile(r"^h1:[A-Za-z0-9+/]{43}=$")
 OWN_GO_PATTERN_RE = re.compile(r"^/\^github\\\.com\\/\(([A-Za-z0-9-]+(?:\|[A-Za-z0-9-]+)*)\)\\//i$")
 DESCRIPTION_LINE_RE = re.compile(
     r"^Packages carried by (\S+)@(\S+) \(go\.mod (h1:[A-Za-z0-9+/]{43}=)\)\.$"
 )
-SIMPLE_ESCAPES = {
-    "a": "\a",
-    "b": "\b",
-    "f": "\f",
-    "n": "\n",
-    "r": "\r",
-    "t": "\t",
-    "v": "\v",
-    "\\": "\\",
-    '"': '"',
-}
 
 
 class ReadError(Exception):
@@ -130,9 +99,18 @@ class ModulePin:
     includes: tuple[str, ...]
 
 
+@dataclass(frozen=True)
+class Requirements:
+    """What one go.mod requires: the direct modules, and all with the indirect ones."""
+
+    direct: dict[str, str]
+    every: dict[str, str]
+
+
 def say(line: str) -> None:
     """Write one status line to standard output."""
     sys.stdout.write(line + "\n")
+    sys.stdout.flush()
 
 
 def complain(line: str) -> None:
@@ -146,7 +124,8 @@ def _not_checked(err: Exception) -> int:
     An uncaught exception ends Python with exit code 1, which means a finding here.
     """
     known = isinstance(err, ReadError | OSError)
-    complain(f"ERROR: {err}" if known else f"ERROR: {type(err).__name__}: {err}")
+    with contextlib.suppress(OSError, AttributeError):  # standard error is full or closed
+        complain(f"ERROR: {err}" if known else f"ERROR: {type(err).__name__}: {err}")
     return 3
 
 
@@ -183,13 +162,6 @@ def _is_module_path(value: str) -> bool:
         return False
     segments = value.split("/")
     return all(segment not in ("", ".", "..") for segment in segments)
-
-
-def _is_decl_path(value: str) -> bool:
-    """Check whether value is a valid module or tool declaration path."""
-    if not value or len(value) > MAX_PATH_CHARS or not MODULE_DECL_RE.fullmatch(value):
-        return False
-    return all(segment not in ("", ".", "..") for segment in value.split("/"))
 
 
 def escape_go_path(value: str) -> str:
@@ -331,6 +303,8 @@ def read_pins(root: Path) -> tuple[ModulePin, ...]:
         pin = _parse_pin_entry(item, index)
         if pin.name in seen_names:
             raise ReadError(f"{path}: duplicate preset name {pin.name!r}")
+        if any(pin.module == other.module for other in pins):
+            raise ReadError(f"{path}: two presets for module {pin.module}")
         seen_names.add(pin.name)
         pins.append(pin)
     result = tuple(pins)
@@ -400,7 +374,10 @@ def fetch_url(
     `timeout` (15 s) bounds each wait for the server. It is also the deadline of
     an attempt, looked at after every piece of the body.
     """
-    parsed = urlsplit(url)
+    try:
+        parsed = urlsplit(url)
+    except ValueError as err:
+        raise ReadError(f"{url}: {err}") from err
     if parsed.scheme.lower() != "https" or not parsed.hostname:
         raise ReadError(f"{url}: only HTTPS URLs with a hostname are allowed")
     build = opener_factory or _default_opener
@@ -498,268 +475,51 @@ def fetch_verified_gomod(
     return mod_text, computed
 
 
-def _decode_escape(line: str, pos: int, where: str) -> tuple[str, int]:
-    """Decode one backslash escape starting after the backslash in a Go double-quoted string."""
-    if pos >= len(line):
-        raise ReadError(f"{where}: unterminated string escape")
-    code = line[pos]
-    if code in SIMPLE_ESCAPES:
-        return SIMPLE_ESCAPES[code], pos + 1
-    widths = {"x": 2, "u": 4, "U": 8}
-    if code in widths:
-        width = widths[code]
-        digits = line[pos + 1 : pos + 1 + width]
-        if len(digits) != width:
-            raise ReadError(f"{where}: incomplete \\{code} escape")
-        # int() alone also takes a sign, a space, an underscore and digits of other scripts.
-        if not all(ch in string.hexdigits for ch in digits):
-            raise ReadError(f"{where}: invalid \\{code} escape")
-        scalar = int(digits, 16)
-        if scalar > 0x10FFFF or 0xD800 <= scalar <= 0xDFFF:
-            raise ReadError(f"{where}: invalid Unicode scalar in escape")
-        return chr(scalar), pos + 1 + width
-    octal = line[pos : pos + 3]
-    if len(octal) == 3 and all("0" <= ch <= "7" for ch in octal):
-        value = int(octal, 8)
-        if value <= 255:
-            return chr(value), pos + 3
-    raise ReadError(f"{where}: unsupported string escape \\{code}")
+def _go_module_json(text: str, origin: str) -> object:
+    """Have Go parse go.mod text, by the rules for the go.mod of a main module."""
+    env = {**os.environ, "GOTOOLCHAIN": "local", "GOWORK": "off", "GOFLAGS": "-mod=readonly"}
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp).resolve() / "go.mod"
+        path.write_bytes(text.encode("utf-8"))
+        try:
+            done = subprocess.run(
+                ["go", "mod", "edit", "-json", str(path)],
+                cwd=tmp,
+                env=env,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=GO_TIMEOUT_SECONDS,
+                check=False,
+            )
+        except (OSError, subprocess.SubprocessError) as err:
+            raise ReadError(f"{origin}: cannot run `go mod edit -json`: {err}") from err
+    if done.returncode:
+        tail = done.stderr[-4096:].decode("utf-8", "replace").splitlines()[-5:]
+        raise ReadError(f"{origin}: Go refuses this file: {' | '.join(tail)}")
+    return _loads_strict_json(done.stdout, f"{origin} as read by Go")
 
 
-def _unquote_double(line: str, start: int, where: str) -> tuple[str, int]:
-    """Parse a Go interpreted double-quoted string literal on one line."""
-    chars: list[str] = []
-    pos = start + 1
-    for _ in range(len(line) - start):
-        if pos >= len(line):
-            break
-        ch = line[pos]
-        if ch == '"':
-            return "".join(chars), pos + 1
-        if ch == "\\":
-            decoded, pos = _decode_escape(line, pos + 1, where)
-            chars.append(decoded)
-        else:
-            chars.append(ch)
-            pos += 1
-    raise ReadError(f"{where}: unclosed double-quoted string")
-
-
-def _unquote_raw(line: str, start: int, where: str) -> tuple[str, int]:
-    """Parse a Go single-line raw backtick string literal."""
-    end = line.find("`", start + 1)
-    if end < 0:
-        raise ReadError(f"{where}: unclosed raw string")
-    return line[start + 1 : end], end + 1
-
-
-def _require_token_boundary(line: str, pos: int, where: str) -> None:
-    """Require EOL, whitespace, comment start or go.mod punctuation after a quoted string."""
-    if pos >= len(line):
-        return
-    if line[pos] in " \t\r()[]," or line.startswith("//", pos):
-        return
-    raise ReadError(f"{where}: missing separator after quoted string")
-
-
-def _scan_bare_word(line: str, start: int, where: str) -> tuple[str, int]:
-    """Scan an unquoted go.mod identifier token up to whitespace, comment or punctuation."""
-    end = start
-    for _ in range(len(line) - start):
-        if line[end] in " \t\r()[]," or line.startswith("//", end):
-            break
-        if line[end] in '"`':
-            raise ReadError(f"{where}: unexpected quote inside token")
-        end += 1
-    return line[start:end], end
-
-
-def _lex_gomod_line(line: str, where: str) -> tuple[list[tuple[str, str]], str]:
-    """Tokenize one go.mod line into (tokens, comment)."""
-    if len(line) > MAX_LINE_CHARS:
-        raise ReadError(f"{where}: line exceeds {MAX_LINE_CHARS} characters")
-    tokens: list[tuple[str, str]] = []
-    comment = ""
-    pos = 0
-    for _ in range(len(line) + 1):
-        for _ in range(len(line) - pos):
-            if line[pos] not in " \t\r":
-                break
-            pos += 1
-        if pos >= len(line):
-            break
-        if line.startswith("//", pos):
-            comment = line[pos:].rstrip("\r")
-            break
-        ch = line[pos]
-        if ch in "()[],":
-            tokens.append(("punct", ch))
-            pos += 1
-        elif ch == '"':
-            val, pos = _unquote_double(line, pos, where)
-            _require_token_boundary(line, pos, where)
-            tokens.append(("word", val))
-        elif ch == "`":
-            val, pos = _unquote_raw(line, pos, where)
-            _require_token_boundary(line, pos, where)
-            tokens.append(("word", val))
-        else:
-            val, pos = _scan_bare_word(line, pos, where)
-            tokens.append(("word", val))
-        if len(tokens) > MAX_TOKENS_PER_LINE:
-            raise ReadError(f"{where}: more than {MAX_TOKENS_PER_LINE} tokens on one line")
-    return tokens, comment
-
-
-def _is_indirect(comment: str) -> bool:
-    """Return True when a trailing comment marks a requirement as indirect, by Go's own rule.
-
-    Go reads the comment as words: `indirect` alone, or `indirect;` with more after it.
-    """
-    if not comment.startswith("//"):
-        return False
-    words = comment[2:].split()
-    return words == ["indirect"] or (len(words) > 1 and words[0] == "indirect;")
-
-
-def _validate_replace(words: list[str], where: str) -> None:
-    """Validate a replace spec; replacements in a dependency are read and not applied."""
-    if words.count("=>") != 1:
-        raise ReadError(f"{where}: replace requires exactly one '=>'")
-    arrow = words.index("=>")
-    left, right = words[:arrow], words[arrow + 1 :]
-    left_ok = (len(left) == 1 and _is_module_path(left[0])) or (
-        len(left) == 2 and _is_module_path(left[0]) and bool(GO_VERSION_RE.fullmatch(left[1]))
-    )
-    right_ok = (len(right) == 1 and right[0].startswith(("./", "../", "/"))) or (
-        len(right) == 2 and _is_module_path(right[0]) and bool(GO_VERSION_RE.fullmatch(right[1]))
-    )
-    if not (left_ok and right_ok):
-        raise ReadError(f"{where}: invalid replace specification")
-
-
-def _validate_retract(tokens: list[tuple[str, str]], where: str) -> None:
-    """Validate a single-version or closed-interval retract specification."""
-    if len(tokens) == 1 and tokens[0][0] == "word" and GO_VERSION_RE.fullmatch(tokens[0][1]):
-        return
-    is_interval = (
-        len(tokens) == 5
-        and tokens[0] == ("punct", "[")
-        and tokens[2] == ("punct", ",")
-        and tokens[4] == ("punct", "]")
-        and tokens[1][0] == "word"
-        and tokens[3][0] == "word"
-        and bool(GO_VERSION_RE.fullmatch(tokens[1][1]))
-        and bool(GO_VERSION_RE.fullmatch(tokens[3][1]))
-    )
-    if not is_interval:
-        raise ReadError(f"{where}: invalid retract specification")
-
-
-def _validate_require(
-    words: list[str], comment: str, where: str, seen: dict[str, tuple[str, bool]]
-) -> None:
-    """Validate a require spec and record direct vs indirect status."""
-    if len(words) != 2 or not _is_module_path(words[0]) or not GO_VERSION_RE.fullmatch(words[1]):
-        raise ReadError(f"{where}: invalid require specification")
-    module_name, version = words
-    indirect = _is_indirect(comment)
-    previous = seen.get(module_name)
-    if previous is not None and previous != (version, indirect):
-        raise ReadError(f"{where}: conflicting require entry for {module_name}")
-    seen[module_name] = (version, indirect)
-
-
-def _validate_spec(
-    verb: str,
-    tokens: list[tuple[str, str]],
-    comment: str,
-    where: str,
-    seen: dict[str, tuple[str, bool]],
-) -> int:
-    """Validate one directive argument specification and return 1 for module, else 0."""
-    if verb == "retract":
-        _validate_retract(tokens, where)
-        return 0
-    if any(kind != "word" for kind, _ in tokens):
-        raise ReadError(f"{where}: unexpected punctuation in {verb}")
-    words = [val for _, val in tokens]
-    if verb == "module":
-        if len(words) != 1 or not _is_decl_path(words[0]):
-            raise ReadError(f"{where}: invalid module declaration")
-        return 1
-    if verb == "require":
-        _validate_require(words, comment, where, seen)
-        return 0
-    if verb == "replace":
-        _validate_replace(words, where)
-        return 0
-    checks = {
-        "go": len(words) == 1 and bool(GO_LANG_RE.fullmatch(words[0])),
-        "toolchain": len(words) == 1 and bool(TOOLCHAIN_RE.fullmatch(words[0])),
-        "godebug": len(words) == 1 and bool(GODEBUG_RE.fullmatch(words[0])),
-        "tool": len(words) == 1 and _is_decl_path(words[0]),
-        "ignore": len(words) == 1 and bool(words[0]) and "\x00" not in words[0],
-        "exclude": (
-            len(words) == 2
-            and _is_module_path(words[0])
-            and bool(GO_VERSION_RE.fullmatch(words[1]))
-        ),
-    }
-    if not checks.get(verb, False):
-        raise ReadError(f"{where}: invalid {verb} specification")
-    return 0
-
-
-def _parse_top_directive(
-    tokens: list[tuple[str, str]],
-    comment: str,
-    where: str,
-    seen: dict[str, tuple[str, bool]],
-) -> tuple[str | None, int]:
-    """Parse one top-level go.mod line and return (opened_block_verb, module_count_delta)."""
-    kind, verb = tokens[0]
-    if kind != "word" or verb not in ALLOWED_DIRECTIVES:
-        raise ReadError(f"{where}: unsupported directive {verb!r}")
-    rest = tokens[1:]
-    if not rest:
-        raise ReadError(f"{where}: missing arguments for {verb}")
-    if rest == [("punct", "(")]:
-        return verb, 0
-    if rest[0] == ("punct", "(") and rest[-1] == ("punct", ")"):
-        inner = rest[1:-1]
-        if not inner:
-            return None, 0
-        return None, _validate_spec(verb, inner, comment, where, seen)
-    return None, _validate_spec(verb, rest, comment, where, seen)
-
-
-def parse_gomod(text: str, origin: str = "go.mod") -> dict[str, str]:
-    """Parse go.mod text with an allow-list of directives and return direct requirements."""
-    lines = text.split("\n")
-    if len(lines) > MAX_GOMOD_LINES:
-        raise ReadError(f"{origin}: exceeds {MAX_GOMOD_LINES} lines")
+def parse_gomod(text: str, origin: str = "go.mod") -> Requirements:
+    """Return the requirements of a go.mod file as Go reads them."""
+    doc = _go_module_json(text, origin)
+    module = doc.get("Module") if isinstance(doc, dict) else None
+    if not isinstance(module, dict) or not module.get("Path"):
+        raise ReadError(f"{origin}: names no module")
+    items = doc.get("Require") or []
+    if not isinstance(items, list) or len(items) > MAX_PACKAGES:
+        raise ReadError(f"{origin}: requirements must be a list of at most {MAX_PACKAGES}")
     seen: dict[str, tuple[str, bool]] = {}
-    block_verb: str | None = None
-    module_count = 0
-    for line_no, raw_line in enumerate(lines[:MAX_GOMOD_LINES], start=1):
-        where = f"{origin}:{line_no}"
-        tokens, comment = _lex_gomod_line(raw_line, where)
-        if not tokens:
-            continue
-        if block_verb is not None:
-            if tokens == [("punct", ")")]:
-                block_verb = None
-            else:
-                module_count += _validate_spec(block_verb, tokens, comment, where, seen)
-        else:
-            block_verb, delta = _parse_top_directive(tokens, comment, where, seen)
-            module_count += delta
-    if block_verb is not None:
-        raise ReadError(f"{origin}: unclosed {block_verb} block")
-    if module_count != 1:
-        raise ReadError(f"{origin}: expected one module directive, found {module_count}")
-    return {mod: ver for mod, (ver, indirect) in seen.items() if not indirect}
+    for item in items[:MAX_PACKAGES]:
+        name, version = str(item["Path"]), str(item["Version"])
+        if not _is_module_path(name) or not GO_VERSION_RE.fullmatch(version):
+            raise ReadError(f"{origin}: invalid requirement {name}@{version}")
+        entry = (version, item.get("Indirect", False) is True)
+        if seen.setdefault(name, entry) != entry:
+            raise ReadError(f"{origin}: conflicting requirements for {name}")
+    return Requirements(
+        direct={name: version for name, (version, indirect) in seen.items() if not indirect},
+        every={name: version for name, (version, _) in seen.items()},
+    )
 
 
 def _rule_description(module: str) -> str:
@@ -796,32 +556,30 @@ def _resolve_pin_packages(
     pin: ModulePin,
     pins_by_name: dict[str, ModulePin],
     own_orgs: frozenset[str],
-    get_mod: Callable[[str, str], tuple[dict[str, str], str]],
+    get_mod: Callable[[str, str], tuple[Requirements, str]],
 ) -> tuple[str, list[str]]:
-    """Resolve direct external packages carried by pin and its included modules."""
+    """Resolve direct external packages carried by pin and its included modules.
+
+    Every included module is read at the version that the pinned go.mod itself
+    names, as a direct or an indirect requirement. One that it does not name is
+    refused, so no version is worked out from the other modules.
+    """
     root_reqs, root_digest = get_mod(pin.module, pin.version)
-    carried = set(root_reqs)
-    queue: deque[tuple[str, dict[str, str]]] = deque(
-        (inc_name, root_reqs) for inc_name in pin.includes
-    )
-    visited = {pin.name}
-    for _ in range(len(pins_by_name)):
-        if not queue:
-            break
-        inc_name, parent_reqs = queue.popleft()
-        if inc_name in visited:
+    carried = set(root_reqs.direct)
+    seen: set[str] = set()
+    edges = [(name, pin.module, root_reqs) for name in pin.includes]
+    for name, parent, parent_reqs in edges:  # grows: every module adds its includes once
+        module = pins_by_name[name].module
+        if module not in parent_reqs.direct:
+            raise ReadError(f"{pin.name}: {parent} does not directly require {module}")
+        if module not in root_reqs.every:
+            raise ReadError(f"{pin.name}: the go.mod of {pin.module} names no version of {module}")
+        if name in seen:
             continue
-        visited.add(inc_name)
-        inc_pin = pins_by_name[inc_name]
-        inc_version = parent_reqs.get(inc_pin.module)
-        if inc_version is None:
-            raise ReadError(
-                f"{pin.name}: {pin.module}@{pin.version} does not directly require {inc_pin.module}"
-            )
-        inc_reqs, _ = get_mod(inc_pin.module, inc_version)
-        carried.update(inc_reqs)
-        for child_inc in inc_pin.includes:
-            queue.append((child_inc, inc_reqs))
+        seen.add(name)
+        reqs, _ = get_mod(module, root_reqs.every[module])
+        carried.update(reqs.direct)
+        edges.extend((child, module, reqs) for child in pins_by_name[name].includes)
     packages = sorted(pkg for pkg in carried if not is_own_module(pkg, own_orgs))
     return root_digest, packages
 
@@ -838,9 +596,9 @@ def generate_all(
     own_orgs = read_own_orgs(root)
     pins_by_name = {pin.name: pin for pin in pins}
     fetcher = fetch_fn or fetch_url
-    cache: dict[tuple[str, str], tuple[dict[str, str], str]] = {}
+    cache: dict[tuple[str, str], tuple[Requirements, str]] = {}
 
-    def get_mod(module: str, version: str) -> tuple[dict[str, str], str]:
+    def get_mod(module: str, version: str) -> tuple[Requirements, str]:
         """Fetch and parse one (module, version) go.mod once per run."""
         key = (module, version)
         if key not in cache:
@@ -1043,7 +801,7 @@ def check_offline(root: Path = Path(".")) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     """Parse CLI arguments and dispatch write, check or check --offline."""
-    parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
+    parser = argparse.ArgumentParser(description="Renovate presets for shared Go modules.")
     subparsers = parser.add_subparsers(dest="command", required=True)
 
     write_parser = subparsers.add_parser("write")
@@ -1058,13 +816,14 @@ def main(argv: list[str] | None = None) -> int:
     check_parser.add_argument("--sum-url", default=DEFAULT_SUM_URL)
 
     args = parser.parse_args(argv)
-    if args.command == "write":
-        return write_presets(root=args.root, proxy_url=args.proxy_url, sum_url=args.sum_url)
-    if args.command == "check":
+    try:
+        if args.command == "write":
+            return write_presets(root=args.root, proxy_url=args.proxy_url, sum_url=args.sum_url)
         if args.offline:
             return check_offline(root=args.root)
         return check_online(root=args.root, proxy_url=args.proxy_url, sum_url=args.sum_url)
-    return 3
+    except (OSError, AttributeError) as err:  # an output is full, or closed and thus None
+        return _not_checked(err)
 
 
 if __name__ == "__main__":

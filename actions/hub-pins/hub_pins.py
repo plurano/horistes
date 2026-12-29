@@ -9,8 +9,8 @@ Exit 0 for a pass, 1 for a finding, 3 when the comparison could not run.
 from __future__ import annotations
 
 import argparse
-import http.client
 import contextlib
+import http.client
 import json
 import os
 import re

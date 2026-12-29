@@ -68,6 +68,12 @@ jobs:
           tar -xOzf "$RUNNER_TEMP/renovate-$version.tgz" package/renovate-schema.json > "$schema"
           python3 -B tools/renovate_defaults.py check "$FIXTURE" "$schema"
 
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version: 1.27.5
+          cache: false
+
       - name: Check shared Go module presets against the module proxy
         shell: bash
         env:

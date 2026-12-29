@@ -151,6 +151,12 @@ reason = "go.mod files of the pinned shared Go modules"
 [files.".github/workflows/renovate-defaults.yml"."sum.golang.org"]
 reason = "checksum database entries for those go.mod files"
 
+[files.".github/workflows/renovate-defaults.yml"."go.dev"]
+reason = "Go command that reads those go.mod files, when the runner's cache and the forge manifest miss"
+
+[files.".github/workflows/renovate-defaults.yml"."dl.google.com"]
+reason = "download host the Go distribution site redirects to"
+
 [files."actions/hub-pins/action.yml"."proxy.golang.org"]
 reason = "go.mod files for the consumer's module graph"
 

@@ -47,6 +47,7 @@ GUARDED = UNGUARDED.replace("jobs:\n" + JOB, "jobs:\n" + GUARD + JOB + NEEDS)
 # What the host scan reads of this repository: the workflows, the declaration, the Makefile.
 REAL = (
     *sorted(path.relative_to(ROOT).as_posix() for path in ROOT.glob(".github/workflows/*.yml")),
+    *sorted(path.relative_to(ROOT).as_posix() for path in ROOT.glob("actions/*/action.yml")),
     "hosts.toml",
     "Makefile",
 )
