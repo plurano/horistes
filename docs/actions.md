@@ -172,6 +172,11 @@ The step does not read other presets. Lock files or variables that another
 preset adds stay unseen, whether that preset stands in this repository or
 outside it.
 
+uv applies the cutoff only to packages it reads from a package index. A Git
+or URL dependency and a package from a `--find-links` folder have none, and the
+step does not look for them. A refresh takes the newest commit of a Git branch,
+even one made a minute ago, so name a full commit there.
+
 If a lock file has no cutoff yet, add `--exclude-newer=P3D` to its
 `uv pip compile` command and compile the lock file again so the header records
 the cutoff.

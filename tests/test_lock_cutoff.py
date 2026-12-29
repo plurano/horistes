@@ -927,6 +927,24 @@ def test_accepted_lock_headers_pass(tmp_path: Path, lock_text: str) -> None:
             GOOD_LOCK.replace("=P3D", "=P3D --config-file other.toml"),
             "option '--config-file' is not on the list",
         ),
+        (
+            GOOD_LOCK.replace("compile ", "compile --config-file=other.toml "),
+            "option '--config-file=other.toml' is not on the list",
+        ),
+        (
+            GOOD_LOCK.replace("tools.in", "tools.in --config-file=other.toml"),
+            "option '--config-file=other.toml' is not on the list",
+        ),
+        (
+            GOOD_LOCK.replace("compile ", "compile --exclude-newer-package=attrs=P0D "),
+            "--exclude-newer-package=attrs=P0D",
+        ),
+        (
+            GOOD_LOCK.replace("tools.in", "tools.in --exclude-newer-package=attrs=P0D"),
+            "--exclude-newer-package=attrs=P0D",
+        ),
+        (GOOD_LOCK.replace("compile ", "compile --exclude-newer=P1D "), "2 cutoffs"),
+        (GOOD_LOCK.replace("tools.in", "tools.in --exclude-newer=P1D"), "2 cutoffs"),
         (GOOD_LOCK.replace("=P3D", "=P3D --no-build"), "option '--no-build' is not on the list"),
         (
             GOOD_LOCK.replace("=P3D", "=P3D --exclude-newer-group=a=P0D"),
@@ -969,6 +987,12 @@ def test_accepted_lock_headers_pass(tmp_path: Path, lock_text: str) -> None:
         "tab",
         "second-configuration-file",
         "second-configuration-file-behind-a-space",
+        "second-configuration-file-first",
+        "second-configuration-file-last",
+        "package-cutoff-first",
+        "package-cutoff-last",
+        "second-cutoff-first",
+        "second-cutoff-last",
         "unknown-plain-option",
         "unknown-cutoff-option",
         "value-behind-a-space",
