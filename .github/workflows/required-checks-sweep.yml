@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: EUPL-1.2
 ---
 # Required checks (reusable sweep): judge open pull heads and the default
-# branch head, posting the required-checks status where tails did not run
+# branch head, posting the required-checks status also where no tail ran
 # (ADR-0108). Scheduled callers target open pulls; there is no draft step.
 name: Required checks sweep
 
