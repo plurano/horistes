@@ -328,6 +328,25 @@ def test_an_allowed_pin_does_not_excuse_a_replacement(repo):
     assert code == 1 and f"go get {names[2]}@v0.5.0" in text
 
 
+def test_an_allowed_replacement(repo):
+    """An advisory on the shared version allows a replacement as well."""
+    repo.head = module(CARRIED)
+    repo.head["Replace"] = [replacement(PKG)]
+    repo.graph = GRAPH.replace(PIN, CARRIED)
+    repo.answers = [(200, b'{"vulns":[{"id":"GO-1"}]}')]
+    code, text = repo.run()
+    assert code == 0 and "replace" in text and "GO-1" in text
+
+
+def test_an_allowed_pin_that_a_refused_one_asks_for(repo):
+    """An allowed indirect pin keeps its versions although a refused pin asks for it too."""
+    names = security_update(repo, ends="golang.org/x/sys")
+    repo.head["Require"][1]["Indirect"] = True
+    code, text = repo.run()
+    assert code == 1
+    assert [name for name in names if f"go get {name}@v0.5.0" in text] == [names[3]]
+
+
 def test_each_allowed_pin_brings_its_versions(repo):
     """Two pins with advisories explain the two packages behind them."""
     names = security_update(repo, ends="golang.org/x/net")

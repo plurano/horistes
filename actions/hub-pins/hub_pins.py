@@ -497,15 +497,14 @@ def unneeded(
     marked indirect, if no changed pin brings it in. A pin that OSV allows is a reason too:
     without the versions it asks for, the fix could not be taken.
     """
-    waiting = {name: version for name, version in changed.items() if name not in allowed}
-    pulled = {name for name, _ in edges.reach(list(waiting.items()))}
+    pulled = {name for name, _ in edges.reach(list(changed.items()))}
     sources = [
         (name, version)
         for name, version in head.requires.items()
-        if name in allowed or (name not in waiting and (name in head.direct or name not in pulled))
+        if name in allowed or (name not in changed and (name in head.direct or name not in pulled))
     ]
     needed = edges.reach(sources)
-    return {name: version for name, version in waiting.items() if (name, version) not in needed}
+    return {name: version for name, version in changed.items() if (name, version) not in needed}
 
 
 def refused_pins(
