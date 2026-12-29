@@ -52,12 +52,21 @@ class ReadError(Exception):
     """A workflow or action file that cannot be read as a mapping."""
 
 
+# git(1) global pathspec settings: an inherited one changes how every path
+# argument reads; GIT_LITERAL_PATHSPECS=1 turns a `:(literal)` prefix into text.
+PATHSPEC_ENV = frozenset(
+    {"GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"}
+)
+
+
 def git_env() -> dict[str, str]:
     """Copy os.environ without local git variables per githooks(5), plus LC_ALL=C.
 
     githooks(5) explains hooks export variables such as GIT_DIR and GIT_WORK_TREE
     that interfere with git commands aimed at a foreign repository. Clearing every
     name printed by `git rev-parse --local-env-vars` isolates foreign repository calls.
+    The pathspec settings in PATHSPEC_ENV are cleared too, so path arguments read
+    the same whatever the caller exported.
     """
     try:
         proc = subprocess.run(
@@ -73,7 +82,7 @@ def git_env() -> dict[str, str]:
         message = proc.stderr.strip() or f"git exited with {proc.returncode}"
         raise ReadError(message)
     stripped = {line.strip() for line in proc.stdout.splitlines() if line.strip()}
-    clean = {k: v for k, v in os.environ.items() if k not in stripped}
+    clean = {k: v for k, v in os.environ.items() if k not in stripped | PATHSPEC_ENV}
     clean["LC_ALL"] = "C"
     return clean
 
@@ -95,6 +104,13 @@ def _single_document(text: str) -> object:
         return loader.get_single_data()
     finally:
         loader.dispose()
+
+
+def node_pairs(node: yaml.Node | None) -> dict[str, tuple[yaml.Node, yaml.Node]]:
+    """Key and value nodes of a mapping by key. The strict loader refuses a merge key."""
+    if not isinstance(node, yaml.MappingNode):
+        return {}
+    return {key.value: (key, value) for key, value in node.value}
 
 
 def loads(text: str, origin: object) -> dict:

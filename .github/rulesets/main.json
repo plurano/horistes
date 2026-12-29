@@ -59,6 +59,9 @@
             "context": "Licence"
           },
           {
+            "context": "OSV scan"
+          },
+          {
             "context": "Action pins"
           },
           {

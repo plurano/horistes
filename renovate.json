@@ -13,6 +13,7 @@
       "/^requirements/tools\\.txt$/"
     ]
   },
+  "prHeader": "## Description\n\nRenovate proposes this dependency update under the family preset. The table below lists each package and its version change, and the release notes follow.\n\n## Pre-Merge Verification Checklist\n\nThe bot ticks nothing; CI runs the repository's required gate on this pull request; items no check decides (3D tests among them) still need a reviewer's look.\n\n- [ ] Local verification passed: `make verify-all`\n- [ ] No new HISS / NASA Power-of-10 infractions (all new/modified functions\n  $\\le 60$ LOC)\n- [ ] 3D Tests included (Positive, Negative, Boundary) for public APIs\n- [ ] Agent contexts in sync: `standardsctl compile-context --verify`\n- [ ] Commit messages adhere to Conventional Commits format\n\n",
   "customManagers": [
     {
       "customType": "regex",
@@ -66,6 +67,19 @@
       "autoReplaceStringTemplate": "  GITLEAKS_VERSION: \"{{{newValue}}}\"\n  # SHA-256 of gitleaks_{{{replace '^v' '' newValue}}}_linux_x64.tar.gz, from the release's checksum file.\n  GITLEAKS_SHA256: \"{{{newDigest}}}\"\n",
       "depNameTemplate": "gitleaks/gitleaks",
       "datasourceTemplate": "github-release-attachments"
+    },
+    {
+      "customType": "regex",
+      "description": "The OSV-Scanner release and checksum in the shared OSV workflow.",
+      "managerFilePatterns": [
+        "/^\\.github/workflows/osv-scan\\.yml$/"
+      ],
+      "matchStrings": [
+        "  OSV_SCANNER_VERSION: \"(?<currentValue>v[^\"]+)\"\\n  # SHA-256 of osv-scanner_linux_amd64, from the release's checksum file\\.\\n  OSV_SCANNER_SHA256: \"(?<currentDigest>[0-9a-f]{64})\"\\n"
+      ],
+      "autoReplaceStringTemplate": "  OSV_SCANNER_VERSION: \"{{{newValue}}}\"\n  # SHA-256 of osv-scanner_linux_amd64, from the release's checksum file.\n  OSV_SCANNER_SHA256: \"{{{newDigest}}}\"\n",
+      "depNameTemplate": "google/osv-scanner",
+      "datasourceTemplate": "github-release-attachments"
     }
   ],
   "packageRules": [
@@ -102,6 +116,16 @@
         ".github/workflows/ci.yml"
       ],
       "enabled": false
+    },
+    {
+      "description": "The lock refresh has no release date to wait for; its own uv command leaves out releases younger than three days.",
+      "matchManagers": [
+        "pip-compile"
+      ],
+      "matchUpdateTypes": [
+        "lockFileMaintenance"
+      ],
+      "minimumReleaseAge": null
     }
   ]
 }

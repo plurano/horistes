@@ -15,6 +15,7 @@ from __future__ import annotations
 import base64
 import datetime
 import json
+import os
 import shlex
 import shutil
 import subprocess
@@ -1040,3 +1041,23 @@ def test_branch_rule_exception_in_exceptions_yaml():
     entered = datetime.date.fromisoformat(entry["entered"])
     expires = datetime.date.fromisoformat(entry["expires"])
     assert expires == entered + datetime.timedelta(days=120)
+
+
+def test_offline_env_drops_every_token_name(monkeypatch):
+    for name in pins.TOKENS:
+        monkeypatch.setenv(name, "set-by-the-caller")
+    monkeypatch.setenv("HORISTES_UNRELATED", "kept")
+    env = pins.offline_env()
+    assert not set(pins.TOKENS) & set(env)
+    assert env["HORISTES_UNRELATED"] == "kept"
+
+
+def test_offline_env_drops_an_empty_token(monkeypatch):
+    monkeypatch.setenv("GH_TOKEN", "")
+    assert "GH_TOKEN" not in pins.offline_env()
+
+
+def test_offline_env_without_a_token_is_the_whole_environment(monkeypatch):
+    for name in pins.TOKENS:
+        monkeypatch.delenv(name, raising=False)
+    assert pins.offline_env() == dict(os.environ)

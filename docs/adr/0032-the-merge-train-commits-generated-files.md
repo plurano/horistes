@@ -8,6 +8,7 @@ SPDX-License-Identifier: EUPL-1.2
 - **Status**: Accepted; [ADR-0087](0087-the-regenerate-commit-message-fits-commitlint.md) supersedes the commit message body clause
 - **Date**: 2026-10-15
 - **Authors**: Lusoris
+- Amended by [ADR-0130](0130-the-train-checks-the-artifact-producer.md): the artifact page size and the producer check.
 
 ## Context
 

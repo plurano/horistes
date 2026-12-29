@@ -101,8 +101,36 @@ record that supersedes it.
 | [0095](0095-pull-requests-check-the-full-sign-off-ident.md) | 2026-11-17 | Pull requests check the full sign-off ident | Accepted |
 | [0096](0096-the-release-labels-module-leaves-the-release-step.md) | 2026-11-19 | The release labels module leaves the release step | Accepted |
 | [0098](0098-the-release-fan-out-runs-in-its-own-workflow-run.md) | 2026-11-20 | The release fan-out runs in its own workflow run | Accepted |
+| [0099](0099-non-major-updates-wait-for-a-weekly-batch-per-manager.md) | 2026-11-20 | Non-major updates wait for a weekly batch per manager | Accepted |
 | [0100](0100-release-off-follows-a-moved-repository.md) | 2026-11-20 | Release-off follows a moved repository | Accepted |
 | [0105](0105-the-train-asks-the-update-bot-to-recreate-an-unsigned-update.md) | 2026-11-21 | The train asks the update bot to recreate an unsigned update | Accepted |
+| [0106](0106-the-train-cancels-queued-runs-on-a-held-draft.md) | 2026-11-21 | The train cancels queued runs on a held draft | Accepted |
+| [0107](0107-public-organisation-repositories-land-through-the-merge-queue.md) | 2026-12-24 | Public organisation repositories land through the merge queue | Accepted |
 | [0112](0112-the-test-stage-runs-on-parallel-workers.md) | 2026-11-22 | The test stage runs on parallel workers | Accepted |
 | [0114](0114-a-sourcery-budget-skip-yields-to-a-coderabbit-review-on-the-head.md) | 2026-11-22 | A Sourcery budget skip yields to a CodeRabbit review on the head | Accepted |
 | [0115](0115-scorecard-callers-publish-by-visibility.md) | 2026-11-23 | Scorecard callers publish results for public repositories | Accepted |
+| [0116](0116-the-train-splits-a-pull-page-the-forge-times-out-on.md) | 2026-11-25 | The train splits a pull page the forge times out on | Accepted |
+| [0117](0117-undated-images-outside-docker-hub-keep-the-waiting-time.md) | 2026-11-23 | Undated images outside Docker Hub keep the waiting time | Accepted |
+| [0118](0118-a-shared-osv-scan-reads-lock-files-offline-with-dated-exceptions.md) | 2026-11-23 | A shared OSV scan reads lock files offline with dated exceptions | Accepted |
+| [0119](0119-an-exception-whose-cause-stays-open-renews-in-category-d.md) | 2026-12-08 | An exception whose cause stays open renews in category D | Accepted |
+| [0120](0120-a-go-vulnerability-fix-may-move-the-required-version.md) | 2026-12-08 | A Go vulnerability fix may move the required version | Accepted |
+| [0121](0121-the-shared-update-header-names-no-command.md) | 2026-11-23 | The shared update header names no command | Accepted |
+| [0122](0122-the-train-disarms-an-armed-pull-request-a-hold-label-covers.md) | 2026-12-10 | The train disarms an armed pull request a hold label covers | Accepted |
+| [0123](0123-a-release-please-caller-sets-the-issues-scope-and-reads-prs-created.md) | 2026-12-12 | A release-please caller sets the issues scope and reads prs_created | Accepted |
+| [0124](0124-the-train-resolves-required-status-per-repository.md) | 2026-12-12 | The train resolves required status per repository | Accepted |
+| [0125](0125-check-renovate-defaults-against-upstream.md) | 2026-12-16 | Check Renovate defaults against upstream | Accepted |
+| [0126](0126-an-unread-repository-leaves-the-sweep-green.md) | 2026-12-16 | An unread repository leaves the sweep green | Accepted |
+| [0127](0127-non-major-batches-carry-no-schedule.md) | 2026-12-20 | Non-major batches carry no schedule | Accepted |
+| [0128](0128-shared-release-pr-ci-and-regenerate-actions.md) | 2026-12-21 | Shared release PR CI and regeneration actions | Accepted |
+| [0129](0129-the-pull-request-range-judges-credit.md) | 2026-12-21 | The pull-request range judges credit | Accepted |
+| [0130](0130-the-train-checks-the-artifact-producer.md) | 2026-12-22 | The train checks the artifact producer | Accepted |
+| [0131](0131-the-preset-reads-tool-pins-with-digests.md) | 2026-12-22 | The preset reads tool pins with digests | Accepted |
+| [0132](0132-the-engine-pin-skips-the-waiting-time.md) | 2026-12-22 | The engine pin skips the waiting time | Accepted |
+| [0133](0133-a-malformed-download-refuses-one-pull-request.md) | 2026-12-22 | A malformed download refuses one pull request | Accepted |
+| [0136](0136-a-scanner-update-waits-for-the-cited-facts.md) | 2026-12-23 | A scanner update waits for the cited facts | Accepted |
+| [0137](0137-queued-runs-without-jobs-leave-the-release-count.md) | 2026-12-23 | Queued runs without jobs leave the release count | Accepted |
+| [0138](0138-a-review-section-without-a-thread-holds-the-train.md) | 2026-12-24 | A review section without a thread holds the train | Accepted |
+| [0139](0139-the-lock-refresh-waits-by-its-own-command.md) | 2026-12-24 | The lock refresh waits by its own command | Accepted |
+| [0140](0140-the-bot-merges-non-major-updates-after-their-age.md) | 2026-12-24 | The bot merges non-major updates after their age | Accepted |
+| [0142](0142-the-preset-reads-the-engine-pin.md) | 2026-12-24 | The preset reads the engine pin | Accepted |
+| [0147](0147-the-documentation-site-is-built-from-docs.md) | 2026-12-26 | The documentation site is built from docs | Accepted |

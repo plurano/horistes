@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
-"""Judge hook messages and PR sign-offs (ADR-0074, ADR-0095).
+"""Judge sign-offs and credit in hooks and pull requests (ADR-0074, ADR-0095, ADR-0129).
 
 This module uses Python standard library modules only and runs under
 `python3 -I -B` so that a fresh checkout without `.venv` or installed tools
@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import os
 import re
+import shlex
 import stat
 import subprocess
 import sys
@@ -27,7 +28,10 @@ MESSAGE_BYTES = 4 * MAX_MESSAGE  # UTF-8 takes at most 4 bytes per character
 MERGE_HEAD_BYTES = 65 * MAX_COMMITS  # one SHA-256 name and a newline per head
 TRAILERS = {"signed-off-by", "migration"}
 FOOTER = re.compile(r"^\W*(generated with\b|co-authored-by\s*:)", re.IGNORECASE)
-FORGE_BOT = re.compile(r"\d+\+[a-z0-9-]+\[bot\]@users\.noreply\.github\.com", re.IGNORECASE)
+FORGE_BOT = re.compile(
+    r"\d+\+[A-Za-z0-9][A-Za-z0-9-]{0,38}\[bot\]@users\.noreply\.github\.com",
+    re.ASCII | re.IGNORECASE,
+)
 SIGN_OFF_VALUE = re.compile(r"(?P<name>[^<>\n]*[^<>\s]) <(?P<email>[^<>\s@]+@[^<>\s@]+)>")
 ALONE = {
     "GIT_CONFIG_GLOBAL": os.devnull,
@@ -96,6 +100,11 @@ def trailer_keys(message: str, repo: Path | None = None) -> list[str]:
     return [key for key, _ in trailers(message, repo=repo)]
 
 
+def is_person_signer(email: str) -> bool:
+    """Fail closed on non-ASCII addresses and malformed bot logins for the bot exemption."""
+    return email.isascii() and not email.lower().endswith("[bot]@users.noreply.github.com")
+
+
 def foreign_sign_off(
     author: str, message: str, repo: Path | None = None, name: str | None = None
 ) -> list[str]:
@@ -117,7 +126,7 @@ def foreign_sign_off(
         return findings
     if author_signed(author, name, idents):
         return findings
-    if FORGE_BOT.fullmatch(author) and any(not FORGE_BOT.fullmatch(e) for e in emails):
+    if FORGE_BOT.fullmatch(author) and any(is_person_signer(email) for email in emails):
         return findings
     expected = author if name is None else f"{name} <{author}>"
     actual = emails if name is None else [f"{n} <{e}>" for n, e in idents]
@@ -174,10 +183,12 @@ def signed_off(
     return unsigned(message, repo=repo) + foreign_sign_off(author, message, repo=repo, name=name)
 
 
-def judged(repo: Path, tree: str, author: str, parents: str, message: str) -> list[str]:
+def judged(
+    repo: Path, tree: str, author: str, parents: str, message: str, name: str | None = None
+) -> list[str]:
     """Findings on one message: its length first, then sign-off and credit."""
     return oversize(message) or (
-        signed_off(repo, tree, author, parents, message) + credited(message, repo=repo)
+        signed_off(repo, tree, author, parents, message, name=name) + credited(message, repo=repo)
     )
 
 
@@ -313,13 +324,13 @@ def refused(repo: Path, base: str) -> dict[str, list[str]]:
     return found
 
 
-def sign_offs_refused(repo: Path, base: str, head: str) -> dict[str, list[str]]:
-    """PR commits whose sign-offs fail the full author ident rule; no credit rules."""
+def range_refused(repo: Path, base: str, head: str) -> dict[str, list[str]]:
+    """PR commits that fail the full author sign-off or credit rules."""
     found: dict[str, list[str]] = {}
     for sha in bounded_commits(repo, base, head):
         read = git(repo, "log", "-1", "--format=format:%an%x00%ae%x00%P%x00%B", sha)
         name, author, parents, message = read.split("\x00", 3)
-        lines = oversize(message) or signed_off(repo, sha, author, parents, message, name=name)
+        lines = judged(repo, sha, author, parents, message, name=name)
         if lines:
             found[sha] = lines
     return found
@@ -382,7 +393,7 @@ def self_test_merge_cases(repo: Path, tree: str) -> bool:
     for label, revision, expected_head, expected in cases:
         try:
             base, tip = merge_parents(repo, revision, expected_head)
-            verdict = not sign_offs_refused(repo, base, tip)
+            verdict = not range_refused(repo, base, tip)
         except JudgeError:
             verdict = None
         matches = verdict == expected
@@ -392,10 +403,17 @@ def self_test_merge_cases(repo: Path, tree: str) -> bool:
 
 
 def self_test_cases() -> tuple[tuple[str, str, str, str, bool], ...]:
-    """Fixed positive, negative and boundary cases for the PR sign-off judge."""
+    """Fixed positive, negative and boundary cases for PR sign-offs and credit."""
     bot = "123+app[bot]@users.noreply.github.com"
     return (
         ("exact ident", "A Person", "person@example.org", "A Person <person@example.org>", True),
+        (
+            "co-author credit",
+            "A Person",
+            "person@example.org",
+            "A Person <person@example.org>\nCo-authored-by: Some Model <model@example.invalid>",
+            False,
+        ),
         (
             "case and spaces",
             "A PERSON",
@@ -413,7 +431,7 @@ def self_test_cases() -> tuple[tuple[str, str, str, str, bool], ...]:
 
 
 def self_test() -> int:
-    """Judge fixed sign-off and merge-ref cases in a disposable repository."""
+    """Judge sign-off, credit and merge-ref cases in a disposable repository."""
     with tempfile.TemporaryDirectory(prefix="sign-off-") as directory:
         repo = Path(directory)
         git(repo, "init", "-q", env=ALONE)
@@ -429,7 +447,7 @@ def self_test() -> int:
             head = self_test_commit(
                 repo, tree, message, parents, GIT_AUTHOR_NAME=name, GIT_AUTHOR_EMAIL=email
             )
-            matches = (not sign_offs_refused(repo, base, head)) == expected
+            matches = (not range_refused(repo, base, head)) == expected
             sys.stdout.write(f"{'ok' if matches else 'FAIL'} {label}\n")
             passed = passed and matches
         merges_passed = self_test_merge_cases(repo, tree)
@@ -437,8 +455,8 @@ def self_test() -> int:
 
 
 def check_range(base: str, head: str) -> int:
-    """Report each PR sign-off finding with its commit; rc 0 clean or 1 findings."""
-    found = sign_offs_refused(Path.cwd(), base, head)
+    """Report sign-off and credit findings by commit and return 1 if any were found."""
+    found = range_refused(Path.cwd(), base, head)
     for sha, findings in found.items():
         for finding in findings:
             sys.stdout.write(f"{sha} {finding}\n")
@@ -455,6 +473,31 @@ def below_floor(version: tuple[int, ...]) -> str | None:
     )
 
 
+def _text_if_present(name: str) -> str | None:
+    """The text of a message file, or None when no file has this name."""
+    try:
+        return message_text(name)
+    except JudgeError as err:
+        if isinstance(err.__cause__, (FileNotFoundError, NotADirectoryError)):
+            return None
+        raise
+
+
+def _hook_message(name: str) -> str:
+    """Accept raw arguments and Lefthook 2.3.3's exact POSIX quoting without a shell."""
+    decoded = name[1:-1].replace("'\"'\"'", "'")
+    if shlex.quote(decoded) != name:
+        return message_text(name)
+    # Earlier releases pass literal filenames, so the quotes can be part of the
+    # name. Two files leave open which one git commits with.
+    literal = _text_if_present(name)
+    if literal is None:
+        return message_text(decoded)
+    if _text_if_present(decoded) is not None:
+        raise JudgeError(f"ambiguous Lefthook message filename: {name}")
+    return literal
+
+
 def _message_findings(message_file: str) -> list[str]:
     """Findings on one message file, judged as the commit git is about to make here."""
     refusal = below_floor(tuple(sys.version_info))
@@ -464,7 +507,10 @@ def _message_findings(message_file: str) -> list[str]:
     if top.returncode != 0:
         raise JudgeError(f"{Path.cwd()}: not a git repository")
     repo = Path(top.stdout.strip())
-    message = message_text(message_file)
+    if os.environ.get("LEFTHOOK_MESSAGE") == "1":
+        message = _hook_message(message_file)
+    else:
+        message = message_text(message_file)
     parents, tree = pending(repo)
     return judged(repo, tree, author_email(repo), parents, message)
 
@@ -489,12 +535,12 @@ def _check_message(message_file: str) -> int:
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for commit message judging."""
     parser = argparse.ArgumentParser(
-        description="Judge hook messages and PR sign-offs (ADR-0074, ADR-0095)."
+        description="Judge hook and PR sign-offs and credit (ADR-0074, ADR-0095, ADR-0129)."
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
     check_parser = subparsers.add_parser("check", help="Judge a single message file")
     check_parser.add_argument("message_file", help="Path to commit message file")
-    range_parser = subparsers.add_parser("range", help="Judge PR author sign-offs")
+    range_parser = subparsers.add_parser("range", help="Judge PR author sign-offs and credit")
     start = range_parser.add_mutually_exclusive_group(required=True)
     start.add_argument("--base", help="Excluded base commit")
     start.add_argument("--merge", help="Pull-request merge commit")

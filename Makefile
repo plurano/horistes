@@ -27,7 +27,7 @@ PRAETORCTL ?= $(shell command -v praetorctl 2>/dev/null || command -v standardsc
 
 .PHONY: verify verify-all tools check-tools-stamp check-anchors check-message requirements requirements-fuzz lint-yaml lint-python lint-workflows \
 	check-interface check-hosts check-exceptions check-templates check-scorecard test verify-reuse \
-	interface-snapshot list-pins check-pins pin check-runners check-links fix-anchors check-examples
+	interface-snapshot list-pins check-pins pin check-runners check-links fix-anchors check-examples docs
 
 # The one gate is `make verify-all`: CI runs exactly that target, so a local
 # green run and a green status check mean the same thing. This repository's own
@@ -39,8 +39,8 @@ verify-all: verify
 
 # This repository's own checks; they need no engine.
 verify: lint-yaml lint-python lint-workflows check-interface check-hosts check-exceptions check-templates \
-	check-scorecard check-runners check-links check-examples test verify-reuse
-	@printf '%s\n' 'PASS: YAML, Python and workflow lint, interface lock, host scan, accepted findings, caller templates, scorecard service rules, runner labels, markdown links, fenced examples, tests and licence headers.'
+	check-scorecard check-runners check-links check-examples docs test verify-reuse
+	@printf '%s\n' 'PASS: YAML, Python and workflow lint, interface lock, host scan, accepted findings, caller templates, scorecard service rules, runner labels, markdown links, fenced examples, documentation site, tests and licence headers.'
 
 # One version of every tool for the local gate and CI, installed with the
 # hashes requirements/tools.txt records.
@@ -101,16 +101,21 @@ lint-yaml: tools
 
 lint-python: tools
 	$(BIN)/ruff check --config ruff.toml tools tests fuzz
+	# Shipped tools may not rely on assert: python -O strips it (Codacy Bandit B101).
+	$(BIN)/ruff check --config ruff.toml --select S101 tools
 	$(BIN)/ruff format --check --config ruff.toml tools tests fuzz
 
 # actionlint reads .github/workflows by itself; zizmor is given the workflow
-# and the action directories and must find at least the workflows.
+# and the action directories and must find at least the workflows. zizmor
+# takes GH_TOKEN or GITHUB_TOKEN as its token and exits 2 on an empty one even
+# offline, so it runs without the TOKENS names of tools/pins.py.
 lint-workflows: tools
 	@found="$$($(ACTIONLINT) -version | head -n 1)"; \
 	if [ "$$found" != "$(ACTIONLINT_VERSION)" ] && [ "$$found" != "v$(ACTIONLINT_VERSION)" ]; then \
 		printf '%s\n' "actionlint $(ACTIONLINT_VERSION) required, found: $$found" >&2; exit 1; fi
 	$(ACTIONLINT)
-	$(BIN)/zizmor --offline --strict-collection --persona pedantic .github/workflows $(wildcard actions)
+	env -u GH_TOKEN -u GITHUB_TOKEN -u ZIZMOR_GITHUB_TOKEN \
+		$(BIN)/zizmor --offline --strict-collection --persona pedantic .github/workflows $(wildcard actions)
 
 check-interface:
 	$(PYTHON) -B tools/interface.py check --base-ref $(BASE_REF)
@@ -202,3 +207,7 @@ test: tools
 # Every file carries its licence header or is named in REUSE.toml.
 verify-reuse: tools
 	$(BIN)/reuse lint
+
+# Build the documentation site with the same hash-locked tools as the gate and CI.
+docs: tools
+	bash scripts/ci/mkdocs-build.sh --venv "$(VENV)"

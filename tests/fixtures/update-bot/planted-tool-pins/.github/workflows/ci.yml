@@ -1,0 +1,27 @@
+---
+name: Planted tool pins
+on: workflow_dispatch
+permissions: {}
+
+env:
+  CARGO_DENY_VERSION: "0.20.2"
+  CARGO_DENY_SHA256_LINUX: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  CARGO_DENY_SHA256_MACOS: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+  CARGO_DENY_SHA256_WINDOWS: "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc"
+  CARGO_SEMVER_CHECKS_VERSION: "0.40.0"
+  CARGO_SEMVER_CHECKS_SHA256_LINUX: "dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"
+  GITLEAKS_VERSION: "8.20.0"
+  GITLEAKS_SHA256_LINUX: "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee"
+  GOLANGCI_LINT_VERSION: "2.1.0"
+  GOLANGCI_LINT_SHA256_LINUX: "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+  TRIVY_VERSION: "0.60.0"
+  TRIVY_SHA256_LINUX: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+  CARGO_MUTANTS_VERSION: "25.0.0"
+  CARGO_MUTANTS_SHA256_LINUX: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+
+jobs:
+  show:
+    runs-on: ubuntu-26.04
+    timeout-minutes: 1
+    steps:
+      - run: echo "$CARGO_DENY_VERSION"

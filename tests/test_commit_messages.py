@@ -8,10 +8,13 @@ such a message itself, this test reads every commit between the base of the
 change and HEAD, including merge commits. The credit rules retire with that
 engine release.
 
-The sign-off is read here too, so it is checked on every run of the gate:
-pull request, merge queue and push alike. A message without a `Signed-off-by`
-trailer is refused. The sign-off must name the author's email; names may
-differ because the forge writes the account name on squash commits. A merge
+The sign-off is read here too, on a person's machine and on a pull request. A
+merge queue or push run judges the squash commit the forge wrote, and the forge
+may add a co-author line to it. The required `Sign-off` check judged every
+commit of that pull request before, so these two runs pass over the range test
+(ADR-0107). A message without a `Signed-off-by` trailer is refused. The
+sign-off must name the author's email; names may differ because the forge
+writes the account name on squash commits. A merge
 commit without a sign-off passes only when its tree is the clean merge of its
 two parents (it adds no content of its own: the forge's test merge of a pull
 request, an update-branch merge); a merge that carries a sign-off is checked
@@ -30,7 +33,7 @@ Two credit rules, on one message each:
   "generated with".
 
 The base is `BASE_REF` as the gate receives it, or `origin/main`. A base that
-does not name a commit fails the test; it is never skipped.
+does not name a commit fails the test.
 
 The judge functions and constants live in `tools/commit_message.py` (ADR-0074),
 which provides the standalone stdlib-only judge and CLI used by `make check-message`
@@ -46,6 +49,7 @@ import sys
 import threading
 import time
 import tracemalloc
+from collections.abc import Mapping
 from pathlib import Path
 
 import commit_message
@@ -79,9 +83,43 @@ BOT = {
 }
 
 
+LANDING_EVENTS = {"merge_group", "push"}  # their range holds squash commits of the forge
+
+
+def forge_wrote_the_range(environ: Mapping[str, str]) -> bool:
+    """Whether this run judges commits the forge squashed from a judged pull request."""
+    return environ.get("GITHUB_EVENT_NAME", "") in LANDING_EVENTS
+
+
+@pytest.mark.skipif(
+    "forge_wrote_the_range(os.environ)",
+    reason="the Sign-off check judged these commits on the pull request (ADR-0107)",
+)
 def test_commits_of_this_change_credit_no_tool():
     base = os.environ.get("BASE_REF", "origin/main")
     assert refused(ROOT, base) == {}
+
+
+@pytest.mark.parametrize(
+    ("environ", "passed_over"),
+    [
+        ({}, False),
+        ({"GITHUB_EVENT_NAME": ""}, False),
+        ({"GITHUB_EVENT_NAME": "pull_request"}, False),
+        ({"GITHUB_EVENT_NAME": "workflow_dispatch"}, False),
+        ({"GITHUB_EVENT_NAME": "merge_group"}, True),
+        ({"GITHUB_EVENT_NAME": "push"}, True),
+    ],
+)
+def test_only_runs_on_landed_commits_pass_over_the_range(environ, passed_over):
+    """A pull request and a person's own run always judge the range."""
+    assert forge_wrote_the_range(environ) is passed_over
+
+
+def test_the_range_test_is_skipped_by_that_rule_alone():
+    """The condition is text, so a constant in its place is seen on every kind of run."""
+    [mark] = test_commits_of_this_change_credit_no_tool.pytestmark
+    assert (mark.name, mark.args) == ("skipif", ("forge_wrote_the_range(os.environ)",))
 
 
 CO_AUTHOR = "Co-authored-by: renovate[bot] <29139614+renovate[bot]@users.noreply.github.com>"

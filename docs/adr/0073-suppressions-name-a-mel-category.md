@@ -8,6 +8,7 @@ SPDX-License-Identifier: EUPL-1.2
 - **Status**: Accepted
 - **Date**: 2026-11-09
 - **Authors**: Lusoris
+- Amended by [ADR-0119](0119-an-exception-whose-cause-stays-open-renews-in-category-d.md).
 
 ## Context
 
