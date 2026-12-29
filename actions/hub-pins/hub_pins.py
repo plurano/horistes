@@ -18,6 +18,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import dataclass, field
@@ -49,11 +50,12 @@ class CheckError(Exception):
 
 @dataclass
 class Module:
-    """Requirements, direct requirements and replacements in one go.mod."""
+    """Requirements, direct requirements, replacements and local directories in one go.mod."""
 
     requires: dict[str, str] = field(default_factory=dict)
     direct: dict[str, str] = field(default_factory=dict)
     replacements: dict[tuple[str, str], str] = field(default_factory=dict)
+    local: dict[tuple[str, str], str] = field(default_factory=dict)
 
 
 def stop(process: subprocess.Popen) -> None:
@@ -141,7 +143,10 @@ def read_module(path: Path) -> Module:
             module.direct[name] = version
     for item in entries(doc, "Replace"):
         name, version = coordinate(item["New"])
-        module.replacements[coordinate(item["Old"])] = name + (f"@{version}" if version else "")
+        old = coordinate(item["Old"])
+        module.replacements[old] = name + (f"@{version}" if version else "")
+        if not version:
+            module.local[old] = name
     return module
 
 
@@ -231,18 +236,18 @@ def is_hub(value: str, pins: tuple) -> bool:
     return bool(known) or "plurano/horistes" in value.lower()
 
 
-def packages(required: set[str]) -> set[str]:
-    """Read only the lists published by the required presets in this action's checkout."""
-    names: set[str] = set()
-    for preset in sorted(required):
+def packages(names: Iterable[str]) -> set[str]:
+    """Read the lists published for these shared modules in this action's checkout."""
+    listed: set[str] = set()
+    for preset in sorted(names):
         path = f"hub/{preset}.json"
         doc = lock_cutoff.parse_json_object(path, lock_cutoff.read_utf8(ROOT, path))
         (rule,) = doc["packageRules"]
         values = rule["matchPackageNames"]
         if not isinstance(values, list) or len(values) > hub_presets.MAX_PACKAGES:
             raise CheckError(f"{path}: invalid matchPackageNames")
-        names.update(values)
-    return names
+        listed.update(values)
+    return listed
 
 
 @dataclass
@@ -285,37 +290,82 @@ def graph(directory: Path) -> Graph:
 def rank(version: str) -> tuple:
     """Order Go versions as semantic versions. A pre-release comes before its release."""
     if not (parts := VERSION.fullmatch(version)):
-        raise CheckError(f"go mod graph: invalid version {version!r}")
+        raise CheckError(f"go.mod: invalid version {version!r}")
     names = parts[4].split(".") if parts[4] else []
     keys = tuple((0, int(n), "") if n.isdecimal() else (1, 0, n) for n in names)
     return int(parts[1]), int(parts[2]), int(parts[3]), not names, keys
 
 
-def carried(head: Module, pins: tuple, edges: Graph, listed: set[str]) -> dict:
-    """Find the highest version the shared releases request for each listed package.
+def release_module(module: str, version: str) -> Module:
+    """Read the go.mod of a published release, which Go checks against its checksum.
 
-    Included releases come from the graph. An explicit version in the consumer wins.
+    The empty module in the temporary directory keeps every exclude and replace of the
+    consumer away. Go exits with 0 and names no file if it cannot check the sum.
     """
-    by_name = {pin.name: pin.module for pin in pins}
-    selected = {name: head.requires[name] for name in by_name.values() if name in head.requires}
+    with tempfile.TemporaryDirectory() as tmp:
+        directory = Path(tmp).resolve()
+        (directory / "go.mod").write_text("module hub-pins.invalid\n", encoding="utf-8")
+        raw = run(directory, "go", "list", "-m", "-json", f"{module}@{version}")
+    path = lock_cutoff.parse_json_object("go list", raw).get("GoMod")
+    if not isinstance(path, str) or not path:
+        raise CheckError(f"go list: no verified go.mod for {module}@{version}")
+    return read_module(Path(path))
+
+
+def shared_releases(head: Module, pins: tuple) -> dict[str, tuple[str, Module]]:
+    """Read every shared release in use, by preset name.
+
+    An included module may be missing from the consumer's go.mod. Its version then comes
+    from the release that includes it. If both name one, Go selects the higher version.
+    """
+    modules = {pin.name: pin.module for pin in pins}
+    versions = {n: head.requires[path] for n, path in modules.items() if path in head.requires}
+    releases: dict[str, tuple[str, Module]] = {}
     for _ in range(len(pins)):
-        before = len(selected)
         for pin in pins:
-            needs = edges.edges.get((pin.module, selected.get(pin.module)), {})
+            version = versions.get(pin.name)
+            if not version or (pin.name in releases and releases[pin.name][0] == version):
+                continue
+            release = release_module(pin.module, version)
+            releases[pin.name] = version, release
             for child in pin.includes:
-                name = by_name[child]
-                if name in needs:
-                    selected.setdefault(name, needs[name])
-        if len(selected) == before:
-            break
-    releases: dict[str, tuple[str, str]] = {}
-    for module, release in selected.items():
-        for package, version in edges.edges.get((module, release), {}).items():
+                named = release.requires.get(modules[child])
+                if named and (child not in versions or rank(named) > rank(versions[child])):
+                    versions[child] = named
+    return releases
+
+
+def carried(pins: tuple, releases: dict[str, tuple[str, Module]], listed: set[str]) -> dict:
+    """Find the highest version the shared releases name for each listed package."""
+    found: dict[str, tuple[str, str]] = {}
+    for pin in pins:
+        if pin.name not in releases:
+            continue
+        version, release = releases[pin.name]
+        for package, named in release.requires.items():
             if package not in listed:
                 continue
-            if package not in releases or rank(version) > rank(releases[package][0]):
-                releases[package] = version, f"{module}@{release}"
-    return releases
+            if package not in found or rank(named) > rank(found[package][0]):
+                found[package] = named, f"{pin.module}@{version}"
+    return found
+
+
+def drop_own_pins(root: Path, path: Path, base: str, head: Module, edges: Graph) -> None:
+    """Remove requests that modules of the consumer itself gained since the base.
+
+    A replace with a local directory makes that module part of the consumer. Its new
+    requirement is a pin of the same change and must not excuse the pin under judgement.
+    """
+    for (name, version), directory in head.local.items():
+        file = (path.parent / directory / "go.mod").resolve()
+        old = Module()
+        if file.is_relative_to(root):
+            old = base_module(root, file.relative_to(root).as_posix(), base)
+        for source, targets in edges.edges.items():
+            if source[0] != name or version not in ("", source[1]):
+                continue
+            for package in [p for p, v in targets.items() if old.requires.get(p) != v]:
+                del targets[package]
 
 
 def post(query: dict) -> tuple[int, bytes]:
@@ -498,7 +548,9 @@ def check(root: Path, rel: str, base: str) -> int:
             report("No direct shared module or hub preset. There is nothing to check.")
         return int(bool(problems))
     edges = graph(path.parent)
-    releases = carried(head, pins, edges, packages(required))
+    drop_own_pins(root, path, base, head, edges)
+    used = shared_releases(head, pins)
+    releases = carried(pins, used, packages(used))
     refused = check_pins(head, old, edges, releases)
     return int(refused or bool(problems))
 

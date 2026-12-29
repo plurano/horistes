@@ -126,19 +126,24 @@ such as `cmd/server/go.mod` (`test_composite_step` in
 ```
 
 Extend the [hub preset](renovate.md#the-preset-for-a-repository-on-a-shared-go-module)
-for each direct shared module. Use the untagged name. The root preset covers
-core when both are direct (`test_wrong_or_missing_preset`,
+for each direct shared module. Use the untagged name. If both root and core are
+direct, extend only the root preset (`test_wrong_or_missing_preset`,
 `test_root_includes_core`, `test_no_direct_shared_module`).
 
-The action checks only names in the hub list that the shared release in
-the graph requests. It does not look up the newest version. A changed
-requirement passes if something other than the changed pins asks for that
-exact version. Two raised modules that only require each other both fail. A
-line marked `// indirect` is judged in the same way. A `replace` of a carried
-package counts as a pin (`test_scope`, `test_another_module_needs_the_version`,
-`test_pins_that_only_need_each_other`, `test_indirect_pin`,
-`test_package_replacement`). When two shared releases carry a package, the
-higher version decides (`test_highest_carried_version_decides`).
+The action checks only names in the hub lists that the `go.mod` of a shared
+release in use requires. It does not look up the newest version. When two shared
+releases carry a package, the higher version decides (`test_scope`,
+`test_highest_carried_version_decides`). An `exclude` of the carried version
+does not lift the check; remove it before you run the suggested command
+(`test_an_exclude_does_not_hide_the_carried_version`).
+
+A changed requirement passes if something other than the changed pins asks for
+that exact version. Two raised modules that only require each other both fail.
+So does a pin that only a local module of the same repository asks for, if that
+module gained the requirement in the same change. A line marked `// indirect` is
+judged in the same way. A `replace` of a carried package counts as a pin
+(`test_another_module_needs_the_version`, `test_pins_that_only_need_each_other`,
+`test_own_local_module`, `test_indirect_pin`, `test_package_replacement`).
 
 An unchanged pin is reported and passes. An empty `base` or a new module
 makes every pin count as new. An OSV advisory on the shared version allows
@@ -148,9 +153,9 @@ a new pin and prints the advisory ids. Otherwise, run the suggested
 `test_planted_new_pin_with_committed_hub`).
 
 Exit 1 means a finding. Exit 3 means the check could not finish, for
-example because the base commit is missing, a shared module is replaced,
-the Renovate configuration cannot be read, or OSV returned an unreadable
-answer (`test_bad_base`, `test_shared_replacement`,
+example because the base commit is missing, a shared module is replaced, Go
+cannot verify a shared release, the Renovate configuration cannot be read, or OSV returned an unreadable
+answer (`test_bad_base`, `test_shared_replacement`, `test_a_release_go_cannot_verify`,
 `test_unreadable_config_is_not_a_finding`, `test_bad_osv_response`).
 See [ADR-0150](adr/0150-a-new-pin-above-the-shared-release-is-refused.md).
 

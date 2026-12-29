@@ -24,21 +24,32 @@ requests. The caller supplies Go and checks out the base commit as part of
 the history (`test_composite_step`, `test_bad_base`).
 
 - Read shared names and inclusions from [`hub/modules.toml`](../../hub/modules.toml).
-  Require the exact untagged preset for a direct shared module. One preset
-  covers the modules it includes. Another hub preset of this repository
-  fails; other presets do not matter
+  Require the exact untagged preset for a direct shared module. A module
+  that another direct one includes needs no preset of its own. Another hub
+  preset of this repository fails; other presets do not matter
   (`test_wrong_or_missing_preset`, `test_extra_preset`, `test_root_includes_core`,
   `test_no_direct_shared_module`).
-- Check only names in those lists that the shared release requests in
-  `go mod graph`. If two of them carry a package, take the higher version.
-  Judge direct and indirect requirements alike. A requirement passes if
-  something asks for that exact version, other than the changed pins and
-  what only they bring in. Count a package replacement as a pin.
-  A shared module replacement prevents comparison (`test_scope`,
-  `test_included_release_from_graph`, `test_highest_carried_version_decides`,
-  `test_indirect_pin`, `test_another_module_needs_the_version`,
-  `test_pins_that_only_need_each_other`, `test_package_replacement`,
-  `test_shared_replacement`).
+- Read the carried versions from the published `go.mod` of each shared
+  release in use, away from the consumer's `exclude` and `replace` lines. Go
+  checks the file against its checksum; without that, the check stops
+  (`test_an_exclude_does_not_hide_the_carried_version`,
+  `test_a_release_go_cannot_verify`). An included release can be missing from
+  the consumer's `go.mod`. If the consumer and the including release name
+  different versions of it, take the higher one
+  (`test_included_release_from_the_shared_release`,
+  `test_the_higher_version_of_an_included_module_decides`).
+- Check only names in the lists of those modules, including the list of an
+  included one (`test_scope`,
+  `test_the_list_of_core_counts_beside_the_root_preset`). If two releases carry
+  a package, take the higher version (`test_highest_carried_version_decides`).
+- Judge direct and indirect requirements alike. A requirement passes if
+  something in `go mod graph` asks for that exact version, other than the
+  changed pins and what only they bring in. A requirement that a local module
+  of the same repository gained since the base is no reason either. Count a
+  package replacement as a pin. A shared module replacement prevents
+  comparison (`test_indirect_pin`, `test_another_module_needs_the_version`,
+  `test_pins_that_only_need_each_other`, `test_own_local_module`,
+  `test_package_replacement`, `test_shared_replacement`).
 - Report an unchanged base pin and let it pass. Judge a changed version,
   every pin in a new file and every pin when the base is empty
   (`test_standing_pin`, `test_changed_pin`, `test_new_module_in_subdirectory`,
@@ -69,7 +80,12 @@ the history (`test_composite_step`, `test_bad_base`).
   (`test_pins_that_only_need_each_other`).
 - **Use the preset generator's release.** The consumer can require a
   different release, including a different version of core
-  (`test_included_release_from_graph`).
+  (`test_included_release_from_the_shared_release`).
+- **Read the carried versions from the graph.** Go leaves out requests for a
+  version the consumer excludes, and it can leave out what an included
+  release requests. Either would hide a carried version
+  (`test_an_exclude_does_not_hide_the_carried_version`,
+  `test_an_included_release_the_graph_leaves_out`).
 
 ## Verification
 

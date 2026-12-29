@@ -35,7 +35,7 @@ app {PKG}@{PIN}
 app go@1.25
 go@1.25 toolchain@go1.25
 """
-GO = """import os, sys
+GO = """import json, os, sys
 from pathlib import Path
 assert os.environ["GOTOOLCHAIN"] == "local"
 assert os.environ["GOWORK"] == "off"
@@ -46,6 +46,10 @@ if sys.argv[1:4] == ["mod", "edit", "-json"]:
     sys.stdout.buffer.write(path.read_bytes())
 elif sys.argv[1:] == ["mod", "graph"]:
     sys.stdout.buffer.write(Path("graph").read_bytes())
+elif sys.argv[1:4] == ["list", "-m", "-json"]:
+    assert Path("go.mod").read_text() == "module hub-pins.invalid\\n"
+    path = Path(os.environ["HUB_RELEASES"], sys.argv[4].replace("/", "_"))
+    print(json.dumps({"GoMod": str(path)} if path.is_file() else {}))
 else:
     sys.exit("unexpected go command")
 """
@@ -77,6 +81,21 @@ class Consumer:
     graph: str = GRAPH
     answers: list = field(default_factory=lambda: [(200, b"{}")])
     queries: list = field(default_factory=list)
+    releases: dict | None = None
+
+    def published(self) -> dict:
+        """The go.mod of each shared release: as the graph shows it, unless a test says more."""
+        if self.releases is not None:
+            return self.releases
+        required = [(item["Path"], item["Version"]) for item in self.head["Require"]]
+        found = {f"{p}@{v}": [] for p, v in required if p in (SHARED, CORE)}
+        for line in self.graph.splitlines():
+            fields = line.split()
+            if len(fields) == 2 and fields[0].startswith((SHARED + "@", CORE + "@")):
+                found.setdefault(fields[0], []).append(requirement(*fields[1].rsplit("@", 1)))
+                if fields[1].startswith(CORE + "@"):
+                    found.setdefault(fields[1], [])
+        return found
 
     def extends(self, *values: str) -> None:
         """Write the consumer's Renovate configuration."""
@@ -88,6 +107,9 @@ class Consumer:
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(json.dumps(self.head))
         target.with_name("graph").write_text(self.graph)
+        for release, needs in self.published().items():
+            file = Path(os.environ["HUB_RELEASES"], release.replace("/", "_"))
+            file.write_text(json.dumps({"Require": needs}))
         argv = [str(self.root), *([] if path == "go.mod" else [path]), *args]
         code = hub_pins.main(argv)
         out = self.capture.readouterr()
@@ -141,6 +163,8 @@ def repo(tmp_path, monkeypatch, capsys) -> Consumer:
     monkeypatch.setattr(os, "environ", isolated_env())
     monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("HUB_TEST", "preserved")
+    monkeypatch.setenv("HUB_RELEASES", str(tmp_path / "releases"))
+    (tmp_path / "releases").mkdir()
     consumer = Consumer(root, go, capsys)
     consumer.extends(PRESET + "-core")
     monkeypatch.setattr(http.client, "HTTPSConnection", consumer.connection)
@@ -566,6 +590,8 @@ def test_composite_step(repo):
     target.parent.mkdir()
     target.write_text(json.dumps(module()))
     target.with_name("graph").write_text(GRAPH)
+    release = Path(os.environ["HUB_RELEASES"], f"{CORE}@v0.9.0".replace("/", "_"))
+    release.write_text(json.dumps({"Require": [requirement(PKG, CARRIED)]}))
     git(repo.root, "add", path)
     git(repo.root, "commit", "-m", "nested")
     (repo.go.parent / "python3").symlink_to(sys.executable)
@@ -589,13 +615,105 @@ def test_composite_step(repo):
             assert "stands since the base" in result.stdout
 
 
-def test_included_release_from_graph(repo):
+def test_included_release_from_the_shared_release(repo):
     """The root can pull in core at a version absent from the consumer file."""
     repo.head["Require"][0] = requirement(SHARED, "v0.8.0")
     repo.extends(PRESET)
     repo.graph = GRAPH.replace(f"app {CORE}", f"app {SHARED}@v0.8.0\n{SHARED}@v0.8.0 {CORE}")
     code, text = repo.run()
     assert code == 1 and f"{CORE}@v0.9.0" in text and repo.queries
+
+
+def test_an_exclude_does_not_hide_the_carried_version(repo):
+    """Go drops requests for an excluded version from the graph. The release still names it."""
+    repo.releases = {f"{CORE}@v0.9.0": [requirement(PKG, CARRIED)]}
+    repo.head["Exclude"] = [{"Path": PKG, "Version": CARRIED}]
+    repo.graph = GRAPH.replace(f"{CORE}@v0.9.0 {PKG}@{CARRIED}\n", "")
+    code, text = repo.run()
+    assert code == 1 and f"{CORE}@v0.9.0 carries {PKG}@{CARRIED}" in text
+
+
+def test_an_included_release_the_graph_leaves_out(repo):
+    """Go can prune the requests of core. Its release still decides."""
+    repo.head["Require"][0] = requirement(SHARED, "v0.8.0")
+    repo.extends(PRESET)
+    repo.graph = f"app {SHARED}@v0.8.0\n{SHARED}@v0.8.0 {CORE}@v0.9.0\n"
+    repo.releases = {
+        f"{SHARED}@v0.8.0": [requirement(CORE, "v0.9.0")],
+        f"{CORE}@v0.9.0": [requirement(PKG, CARRIED)],
+    }
+    code, text = repo.run()
+    assert code == 1 and f"{CORE}@v0.9.0 carries {PKG}@{CARRIED}" in text
+
+
+@pytest.mark.parametrize("own,named", [("v0.9.0", "v0.10.0"), ("v0.10.0", "v0.9.0")])
+def test_the_higher_version_of_an_included_module_decides(repo, own, named):
+    """The consumer and the root can name different versions of core. Go takes the higher one."""
+    repo.head["Require"][0] = requirement(CORE, own)
+    repo.head["Require"].append(requirement(SHARED, "v0.8.0"))
+    repo.extends(PRESET)
+    repo.releases = {
+        f"{SHARED}@v0.8.0": [requirement(CORE, named)],
+        f"{CORE}@v0.9.0": [requirement(PKG, "v1.5.0")],
+        f"{CORE}@v0.10.0": [requirement(PKG, CARRIED)],
+    }
+    code, text = repo.run()
+    assert code == 1 and f"{CORE}@v0.10.0 carries {PKG}@{CARRIED}" in text
+
+
+def test_the_list_of_core_counts_beside_the_root_preset(repo, monkeypatch, tmp_path):
+    """A package that only the list of core names is judged under the root preset too."""
+    (tmp_path / "hub").mkdir()
+    for name, listed in (("golusoris", []), ("golusoris-core", [PKG])):
+        doc = {"packageRules": [{"matchPackageNames": listed}]}
+        (tmp_path / f"hub/{name}.json").write_text(json.dumps(doc))
+    pins = hub_pins.hub_presets.read_pins(ROOT)
+    monkeypatch.setattr(hub_pins.hub_presets, "read_pins", lambda _root: pins)
+    monkeypatch.setattr(hub_pins, "ROOT", tmp_path)
+    repo.head["Require"].append(requirement(SHARED, "v0.8.0"))
+    repo.extends(PRESET)
+    code, text = repo.run()
+    assert code == 1 and f"go get {PKG}@{CARRIED}" in text
+
+
+def test_a_release_go_cannot_verify(repo):
+    """Go names no go.mod if it cannot check the sum. That is not an empty release."""
+    repo.releases = {}
+    code, text = repo.run()
+    assert code == 3 and f"no verified go.mod for {CORE}@v0.9.0" in text and not repo.queries
+
+
+@pytest.mark.parametrize("old", ["", "v0.0.0"], ids=["every-version", "one-version"])
+@pytest.mark.parametrize("folder,standing", [("sib", False), ("sib", True), ("../sib", False)])
+def test_own_local_module(repo, folder, standing, old):
+    """A pin added to a module of the same repository does not excuse the pin beside it."""
+    sibling = repo.root / folder / "go.mod"
+    sibling.parent.mkdir()
+    sibling.write_text(json.dumps({"Require": [requirement(PKG, PIN if standing else CARRIED)]}))
+    if folder == "sib":
+        git(repo.root, "add", "sib")
+    repo.head["Require"].pop()
+    (repo.root / "go.mod").write_text(json.dumps(repo.head))
+    git(repo.root, "add", "go.mod")
+    git(repo.root, "commit", "-m", "base with a sibling")
+    sibling.write_text(json.dumps({"Require": [requirement(PKG, PIN)]}))
+    repo.head = module()
+    repo.head["Require"].append(requirement("example.org/sib", "v0.0.0"))
+    source = {"Path": "example.org/sib", **({"Version": old} if old else {})}
+    repo.head["Replace"] = [{"Old": source, "New": {"Path": f"./{folder}"}}]
+    repo.graph += f"example.org/sib@v0.0.0 {PKG}@{PIN}\n"
+    code, text = repo.run("--base", git(repo.root, "rev-parse", "HEAD"))
+    assert code == (0 if standing else 1), text
+    assert (f"go get {PKG}@{CARRIED}" in text) != standing
+
+
+def test_a_local_module_of_another_version_is_not_in_use(repo):
+    """A replace of one version leaves the published versions of that module alone."""
+    repo.head["Require"].append(requirement("example.org/sib", "v1.0.0"))
+    source = {"Path": "example.org/sib", "Version": "v0.0.0"}
+    repo.head["Replace"] = [{"Old": source, "New": {"Path": "./sib"}}]
+    repo.graph += f"example.org/sib@v1.0.0 {PKG}@{PIN}\n"
+    assert repo.run()[0] == 0
 
 
 def test_missing_config(repo):
