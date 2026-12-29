@@ -15,7 +15,8 @@ hash, holds no own-organisation package or duplicate, and is sorted, without
 network access and without Go. Only an online run compares the hash itself.
 
 Exit codes: 0 pass, 1 finding (missing, stale, non-canonical or unknown file),
-3 could not check.
+3 could not check. A result that cannot be written gives neither 0 nor 1: the
+code is 3, or 120 when Python itself fails on the open output at its end.
 """
 
 from __future__ import annotations
@@ -23,6 +24,7 @@ from __future__ import annotations
 import argparse
 import base64
 import binascii
+import contextlib
 import hashlib
 import http.client
 import json
@@ -122,7 +124,8 @@ def _not_checked(err: Exception) -> int:
     An uncaught exception ends Python with exit code 1, which means a finding here.
     """
     known = isinstance(err, ReadError | OSError)
-    complain(f"ERROR: {err}" if known else f"ERROR: {type(err).__name__}: {err}")
+    with contextlib.suppress(OSError, AttributeError):  # standard error is full or closed
+        complain(f"ERROR: {err}" if known else f"ERROR: {type(err).__name__}: {err}")
     return 3
 
 
@@ -558,7 +561,7 @@ def _resolve_pin_packages(
     """Resolve direct external packages carried by pin and its included modules.
 
     The version that the pinned go.mod itself names decides, for a direct and
-    an indirect requirement: it is the version Go builds that module with. Only
+    an indirect requirement: a consumer gets at least that version with it. Only
     when the pinned go.mod names none do the included modules decide, and then
     two different versions are refused.
     """
@@ -823,9 +826,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.offline:
             return check_offline(root=args.root)
         return check_online(root=args.root, proxy_url=args.proxy_url, sum_url=args.sum_url)
-    except OSError as err:  # the result could not be written
-        # What is still buffered goes nowhere; else Python fails again at its end (exit 120).
-        os.dup2(os.open(os.devnull, os.O_WRONLY), 1)
+    except (OSError, AttributeError) as err:  # an output is full, or closed and thus None
         return _not_checked(err)
 
 

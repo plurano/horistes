@@ -9,6 +9,8 @@ import email.message
 import http.client
 import io
 import json
+import shlex
+import shutil
 import subprocess
 import sys
 import urllib.error
@@ -938,18 +940,35 @@ def test_invalid_modules_toml_exits_3(tmp_path: Path, bad_toml: str, expected: s
     assert hub_presets.main(["check", "--offline", "--root", str(repo)]) == 3
 
 
-def test_a_result_that_cannot_be_written_is_not_a_finding() -> None:
-    """A full or closed standard output ends with 3, not with 1."""
-    with Path("/dev/full").open("wb") as full:
-        done = subprocess.run(
-            [sys.executable, "-B", str(ROOT / "tools/hub_presets.py"), "check", "--offline"],
-            cwd=ROOT,
-            stdout=full,
-            stderr=subprocess.PIPE,
-            timeout=60,
-            check=False,
-        )
-    assert done.returncode == 3, done.stderr
+@pytest.mark.parametrize("redirect", [">/dev/full", ">&-", ">/dev/full 2>&1", ">&- 2>&-"])
+@pytest.mark.parametrize("command", ["write", "check --offline"])
+def test_a_result_that_cannot_be_written_is_neither_pass_nor_finding(
+    tmp_path: Path, command: str, redirect: str
+) -> None:
+    """A full or closed output ends with 3, or with 120 from Python itself."""
+    repo = _stage_repo(tmp_path)
+    if command != "write":
+        shutil.copytree(ROOT / "hub", repo / "hub", dirs_exist_ok=True)
+    tool = shlex.join([sys.executable, "-B", str(ROOT / "tools/hub_presets.py")])
+    # Nothing listens on port 1, so `write` always has an error to report.
+    line = f"{tool} {command} --root {shlex.quote(str(repo))} --proxy-url https://127.0.0.1:1"
+    shell = ["sh", "-c", f"{line} {redirect}"]
+    done = subprocess.run(shell, stderr=subprocess.PIPE, timeout=60, check=False)
+    assert done.returncode in {3, 120}
+    assert b"Traceback" not in done.stderr
+
+
+def test_a_finding_that_cannot_be_written_is_not_reported_as_one(tmp_path: Path) -> None:
+    """A missing preset ends with 1; without a place to say so, it does not."""
+    repo = _stage_repo(tmp_path)
+    tool = shlex.join([sys.executable, "-B", str(ROOT / "tools/hub_presets.py")])
+    line = f"{tool} check --offline --root {shlex.quote(str(repo))}"
+    codes = [
+        subprocess.run(["sh", "-c", f"{line} {end}"], timeout=60, check=False).returncode
+        for end in ("2>/dev/null", "2>/dev/full", "2>&-")
+    ]
+    assert codes[0] == 1
+    assert codes[1] in {3, 120} and codes[2] in {3, 120}
 
 
 def test_included_module_missing_from_parent_direct_requires_exits_3(

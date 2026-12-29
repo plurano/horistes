@@ -25,30 +25,32 @@ or Dependabot security update in Renovate 45.50.3.
 
 ## Decision
 
-- [`hub/modules.toml`](../../hub/modules.toml) pins each shared Go module
-  preset (`golusoris` for `github.com/golusoris/golusoris` and `golusoris-core`
-  for `github.com/golusoris/golusoris/core`), with `includes` naming entries
-  whose direct requirements the module carries too. `golusoris` includes
-  `golusoris-core` at the version that the pinned `golusoris` `go.mod`
-  names, not the standalone pin of `golusoris-core`. That holds for a direct
-  and an indirect requirement, and for a module that only another included one
-  includes: it is the version Go builds the pinned module with. When the pinned
-  `go.mod` names no version of an included module and two others ask for
-  different ones, the tool stops instead of choosing. One module has one entry.
+- [`hub/modules.toml`](../../hub/modules.toml) pins each shared Go module preset
+  (`golusoris` for `github.com/golusoris/golusoris` and `golusoris-core` for
+  `github.com/golusoris/golusoris/core`), with `includes` naming entries whose
+  direct requirements the module carries too. `golusoris` includes
+  `golusoris-core` at the version that the pinned `golusoris` `go.mod` names,
+  not the standalone pin of `golusoris-core`. That holds for a direct and an
+  indirect requirement, and for a module that only another included one
+  includes: a consumer gets at least that version with the pinned module. When
+  the pinned `go.mod` names no version of an included module and two others ask
+  for different ones, the tool stops instead of choosing. One module has one
+  entry.
 - [`tools/hub_presets.py`](../../tools/hub_presets.py) uses the Python standard
-  library and the `go` command. `write` fetches each `go.mod` from `proxy.golang.org` and its
-  checksum record from `sum.golang.org`. Each wait for the server lasts at most
-  15 seconds, and a piece of the body that arrives later than 15 seconds after
-  the start ends the attempt. The lines around the body (status, headers, chunk
-  sizes) have no time limit as a whole. A body may hold 1 MiB. A lost or broken
-  answer and the statuses 408, 429 and 5xx are retried once. A redirect counts
-  as a failure: both services answer directly. `write` verifies
-  the `h1:` digest before parsing, has Go read the file with
-  `go mod edit -json`, takes the direct requirements without applying
-  `replace`, filters out packages of own
-  organisations read from the `"Own Go modules wait for no release age"` rule
-  in [`default.json`](../../default.json), fetches every module before writing
-  any output, and writes canonical 2-space JSON to `hub/<name>.json`.
+  library and the `go` command. `write` fetches each `go.mod` from
+  `proxy.golang.org` and its checksum record from `sum.golang.org`. Each wait on
+  a connection lasts at most 15 seconds per address of the host (the name lookup
+  has no limit of its own), and a piece of the body that arrives later than 15
+  seconds after the start ends the attempt. The lines around the body (status,
+  headers, chunk sizes) have no time limit as a whole. A body may hold 1 MiB. A
+  lost or broken answer and the statuses 408, 429 and 5xx are retried once. A
+  redirect counts as a failure: both services answer directly. `write` verifies
+  the `h1:` digest before parsing, has Go read the file with `go mod edit
+  -json`, takes the direct requirements without applying `replace`, filters out
+  packages of own organisations read from the `"Own Go modules wait for no
+  release age"` rule in [`default.json`](../../default.json), fetches every
+  module before writing any output, and writes canonical 2-space JSON to
+  `hub/<name>.json`.
 - Each generated `hub/<name>.json` sets `description` (naming the module,
   version, `go.mod` `h1:` hash, and generator notice), sets
   `vulnerabilityAlerts` to `{"enabled": true}`, and carries one `packageRules`
@@ -119,7 +121,7 @@ or Dependabot security update in Renovate 45.50.3.
   `test_a_missing_or_hanging_go_is_not_a_finding`,
   `test_shared_includes_are_all_read`,
   `test_the_pinned_module_decides_the_version_of_an_include`,
-  `test_a_result_that_cannot_be_written_is_not_a_finding`,
+  `test_a_result_that_cannot_be_written_is_neither_pass_nor_finding`,
   `test_write_generates_expected_presets_and_excludes_own_orgs`,
   `test_generated_rule_leaves_go_and_toolchain_untouched`,
   `test_uppercase_module_path_uses_go_proxy_bang_encoding`,
