@@ -26,18 +26,19 @@ from readme_examples import (
     ADOPTION_LINK,
     ADOPTION_MARKER,
     CHECKOUT_GUIDANCE,
-    CHECKOUT_REF,
     COMMIT_COMMAND,
     COMMIT_LEAD,
     COMMIT_MARKER,
     COMMIT_PLACEHOLDER,
     CONTEXT_STEP,
+    EXAMPLE_TAG,
     FULL_COMMIT,
     HEREDOC_OPEN,
     LICENCE_TEMPLATE,
     MAX_LINES,
     PROJECT_REPO,
-    VERSION_SETTING,
+    VERSION_GUIDANCE,
+    VERSION_PLACEHOLDER,
     Fence,
 )
 
@@ -84,7 +85,7 @@ class _Document(Treeprocessor):
     def reader_text(self, node: Element) -> str:
         """Mark exact code spans and visible links to the caller instructions."""
         for code in node.iter("code"):
-            if code.text in (COMMIT_COMMAND, VERSION_SETTING):
+            if code.text and unescape(code.text) in (COMMIT_COMMAND, VERSION_PLACEHOLDER):
                 code.text = f"\0{code.text}\0"
         text = run_postprocessors("".join(node.itertext()), self.md)
         if any(
@@ -203,21 +204,23 @@ def _context_problems(
         shared = ctx.get("Shared")
         if not isinstance(shared, dict) or shared.get("Repository") != PROJECT_REPO:
             return [f"{source} must set Shared.Repository to `{PROJECT_REPO}`"]
-    problems = _licence_caller_problems(readme_ctx)
     version = readme_ctx["Shared"].get("Version")
-    if f'Keep \0Version = "{version}"\0 for this checkout' not in guidance:
-        problems.append(f"README context.toml and 'Keep `{VERSION_SETTING}`' must agree")
+    problems = _licence_caller_problems(readme_ctx)
+    if f"Replace \0{version}\0 in Version with its tag" not in guidance:
+        problems.append(f"README context.toml and '{VERSION_GUIDANCE}' must agree")
     if readme_ctx.get("RunnerTag") != adoption_ctx.get("RunnerTag"):
         problems.append("README RunnerTag differs from docs/adoption.md Caller templates")
     return problems
 
 
 def _licence_caller_problems(readme_ctx: dict) -> list[str]:
-    """Apply the documented commit edit and check the rendered licence target and pin comment."""
+    """Apply the documented edits and check the rendered licence target and pin comment."""
     shared = readme_ctx["Shared"]
     if shared["Commit"] != COMMIT_PLACEHOLDER:
         return ["README does not hold a full commit placeholder for the documented edit"]
     shared["Commit"] = render.SAMPLE["Shared"]["Commit"]
+    if shared["Version"] == VERSION_PLACEHOLDER:
+        shared["Version"] = EXAMPLE_TAG
     if not FULL_COMMIT.fullmatch(str(shared["Commit"])):
         return ["README context.toml does not hold a full commit after the documented edit"]
     template = (ROOT / LICENCE_TEMPLATE).read_text(encoding="utf-8")
@@ -236,8 +239,10 @@ def _licence_caller_problems(readme_ctx: dict) -> list[str]:
         case {"jobs": {"licence": {"uses": uses}}} if uses == expected:
             if not pins._bare_ref(ref):
                 return ["README licence job version comment must name one bare ref"]
-            if ref != CHECKOUT_REF:
-                return [f"README licence job version comment must match checkout `{CHECKOUT_REF}`"]
+            if ref != EXAMPLE_TAG:
+                return [
+                    f"README licence job version comment must match example tag `{EXAMPLE_TAG}`"
+                ]
             return []
     return [f"README licence job must call `{expected}`"]
 

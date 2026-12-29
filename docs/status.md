@@ -5,9 +5,9 @@ SPDX-License-Identifier: EUPL-1.2
 
 # Status and roadmap
 
-Horistes is below version 1.0, and no release has been published yet. Until the first release is published on the [releases page](https://github.com/plurano/horistes/releases), callers pin a full commit on `main` ([ADR-0024](adr/0024-public-before-the-first-release.md)). Below version 1.0, a minor version update can break a caller ([ADR-0069](adr/0069-the-first-release-is-0-1-0-from-release-please.md)).
+Horistes is below version 1.0, so a minor version update can break a caller ([ADR-0069](adr/0069-the-first-release-is-0-1-0-from-release-please.md)). Releases and their notes are on the [releases page](https://github.com/plurano/horistes/releases), and callers pin the full commit of a release.
 
-Draft release notes for the initial release are kept in [Horistes 0.1.0](releases/0.1.0.md) ([ADR-0069](adr/0069-the-first-release-is-0-1-0-from-release-please.md)).
+Release notes for the initial release are in [Horistes 0.1.0](releases/0.1.0.md) ([ADR-0069](adr/0069-the-first-release-is-0-1-0-from-release-please.md)).
 
 ## What works today
 
@@ -19,7 +19,7 @@ Draft release notes for the initial release are kept in [Horistes 0.1.0](release
 
 ## Known gaps
 
-These limits come from the draft [0.1.0 release notes](releases/0.1.0.md) and the guides in this tree:
+These limits come from the [0.1.0 release notes](releases/0.1.0.md) and the guides in this tree:
 
 - **Unsigned release files.** Files published by the release workflows do not yet carry signatures or provenance attestations ([issue 133](https://github.com/plurano/horistes/issues/133)).
 - **Docker Hub in the licence check.** The licence workflow pulls its REUSE container image from Docker Hub by digest under a dated host exception and fails when Docker Hub cannot be reached ([issue 104](https://github.com/plurano/horistes/issues/104)).
