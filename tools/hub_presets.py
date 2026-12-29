@@ -23,11 +23,13 @@ import argparse
 import base64
 import binascii
 import hashlib
+import http.client
 import json
 import os
 import re
 import sys
 import tempfile
+import time
 import tomllib
 import urllib.error
 import urllib.request
@@ -49,6 +51,7 @@ OWN_GO_RULE_PREFIX = "Own Go modules wait for no release age"
 
 DEADLINE_SECONDS = 15
 MAX_URL_BYTES = 1024 * 1024
+READ_CHUNK_BYTES = 64 * 1024
 MAX_ATTEMPTS = 2
 MAX_MODULES = 64
 MAX_RULES = 100
@@ -357,19 +360,38 @@ def _default_opener() -> urllib.request.OpenerDirector:
     return opener
 
 
+def _read_body(response: http.client.HTTPResponse, url: str, deadline: float, cap: int) -> bytes:
+    """Read a whole body of at most cap bytes; look at the deadline after every piece.
+
+    The deadline does not cut a single wait, nor the lines around the body
+    (status, headers, chunk sizes).
+    """
+    body = bytearray()
+    for _ in range(cap + 1):
+        chunk = response.read1(min(READ_CHUNK_BYTES, cap + 1 - len(body)))
+        if not chunk:
+            break
+        body += chunk
+        if len(body) > cap:
+            raise ReadError(f"{url}: response exceeds {cap} bytes")
+        if time.monotonic() >= deadline:
+            raise TimeoutError("the answer did not end before the deadline")
+    if response.length:
+        raise http.client.IncompleteRead(bytes(body), response.length)
+    return bytes(body)
+
+
 def _fetch_once(
     opener: urllib.request.OpenerDirector, url: str, timeout: float, max_bytes: int
 ) -> bytes:
-    """Execute one bounded HTTPS GET request and enforce the response size limit."""
+    """Execute one HTTPS GET request, bounded in time and size."""
+    deadline = time.monotonic() + timeout
     request = urllib.request.Request(url, headers={"User-Agent": "horistes-hub-presets"})
     with opener.open(request, timeout=timeout) as response:
         status = getattr(response, "status", 200)
         if status != 200:
             raise ReadError(f"{url}: HTTP {status}")
-        body = response.read(max_bytes + 1)
-    if len(body) > max_bytes:
-        raise ReadError(f"{url}: response exceeds {max_bytes} bytes")
-    return body
+        return _read_body(response, url, deadline, max_bytes)
 
 
 def fetch_url(
@@ -379,7 +401,11 @@ def fetch_url(
     max_bytes: int = MAX_URL_BYTES,
     opener_factory: Callable[[], urllib.request.OpenerDirector] | None = None,
 ) -> bytes:
-    """Fetch an HTTPS URL with a 15 s deadline, 1 MiB cap, same-host redirects and one retry."""
+    """Fetch an HTTPS URL with a 1 MiB cap, same-host redirects and one retry.
+
+    `timeout` (15 s) bounds each wait for the server. It is also the deadline of
+    an attempt, looked at after every piece of the body.
+    """
     parsed = urlsplit(url)
     if parsed.scheme.lower() != "https" or not parsed.hostname:
         raise ReadError(f"{url}: only HTTPS URLs with a hostname are allowed")
@@ -397,7 +423,7 @@ def fetch_url(
             if attempt + 1 < MAX_ATTEMPTS and retryable:
                 continue
             raise ReadError(f"{url}: HTTP {code}: {reason}") from err
-        except (urllib.error.URLError, TimeoutError, OSError) as err:
+        except (OSError, http.client.HTTPException) as err:
             if isinstance(err, urllib.error.URLError) and isinstance(err.reason, ReadError):
                 raise err.reason from err
             if attempt + 1 < MAX_ATTEMPTS:
@@ -592,11 +618,14 @@ def _lex_gomod_line(line: str, where: str) -> tuple[list[tuple[str, str]], str]:
 
 
 def _is_indirect(comment: str) -> bool:
-    """Return True when a go.mod trailing comment marks a requirement as indirect."""
+    """Return True when a trailing comment marks a requirement as indirect, by Go's own rule.
+
+    Go reads the comment as words: `indirect` alone, or `indirect;` with more after it.
+    """
     if not comment.startswith("//"):
         return False
-    body = comment[2:].lstrip(" \t")
-    return body == "indirect" or body.startswith(("indirect ", "indirect\t", "indirect;"))
+    words = comment[2:].split()
+    return words == ["indirect"] or (len(words) > 1 and words[0] == "indirect;")
 
 
 def _validate_replace(words: list[str], where: str) -> None:

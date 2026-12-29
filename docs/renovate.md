@@ -425,7 +425,7 @@ updates for packages that `default.json` switches off
   `test_stale_and_unknown_files_refused_with_repair_command` in
   [`tests/test_hub_presets.py`](../tests/test_hub_presets.py)).
 
-#### Validating a changed preset
+### Validating a changed preset
 
 Check a changed preset before it is merged, with the validator that ships in
 the Renovate image. The validator warns about the Go block of `default.json`

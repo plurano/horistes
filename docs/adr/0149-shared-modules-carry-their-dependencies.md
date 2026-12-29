@@ -33,9 +33,12 @@ or Dependabot security update in Renovate 45.50.3.
   requires, not the standalone pin of `golusoris-core`.
 - [`tools/hub_presets.py`](../../tools/hub_presets.py) uses the Python standard
   library only. `write` fetches each `go.mod` from `proxy.golang.org` and its
-  checksum record from `sum.golang.org` with a 15-second deadline, a 1 MiB
-  size cap, same-host HTTPS redirect enforcement, and one retry, verifies the
-  `h1:` digest before parsing, parses `go.mod` with an allow-list of the ten
+  checksum record from `sum.golang.org`. Each wait for the server lasts at most
+  15 seconds, and a piece of the body that arrives later than 15 seconds after
+  the start ends the attempt. The time for the header lines is bounded only by
+  the time limit of the workflow job. Each fetch has a 1 MiB size cap, follows
+  HTTPS redirects on the same host only, and is retried once. `write` verifies
+  the `h1:` digest before parsing, parses `go.mod` with an allow-list of the ten
   Go module directives (`module`, `go`, `toolchain`, `godebug`, `tool`,
   `exclude`, `retract`, `replace`, `ignore`, `require`) in single-line and
   block form without applying `replace`, filters out packages of own
@@ -102,6 +105,7 @@ or Dependabot security update in Renovate 45.50.3.
   `test_committed_hub_presets_pass_offline_check`,
   `test_parse_gomod_positive_all_directives_single_and_block`,
   `test_parse_gomod_boundary_empty_and_limits`,
+  `test_indirect_marker_follows_the_rule_of_go`,
   `test_parse_gomod_negative_refuses_unknown_or_malformed_lines`,
   `test_write_generates_expected_presets_and_excludes_own_orgs`,
   `test_generated_rule_leaves_go_and_toolchain_untouched`,
@@ -109,6 +113,8 @@ or Dependabot security update in Renovate 45.50.3.
   `test_hash_mismatch_and_missing_sum_line_exit_3_without_writing`,
   `test_nothing_overwritten_when_second_module_fails`,
   `test_fetch_url_deadline_and_size_limit`,
+  `test_a_slow_body_ends_at_the_deadline`,
+  `test_a_broken_answer_is_retried_and_then_not_checked`,
   `test_fetch_url_retry_and_http_errors`,
   `test_the_real_opener_retries_and_redirects`,
   `test_fetch_url_404_urlerror_and_non_https`,

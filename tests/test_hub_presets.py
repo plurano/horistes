@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import copy
 import email.message
+import http.client
 import io
 import json
 import sys
@@ -160,6 +161,25 @@ def test_parse_gomod_positive_all_directives_single_and_block() -> None:
         "example.com/replaced": "v1.1.0",
         "example.com/single": "v1.2.3",
     }
+
+
+@pytest.mark.parametrize(
+    ("comment", "indirect"),
+    [
+        ("// indirect", True),
+        ("//indirect", True),
+        ("// indirect; why", True),
+        ("// indirect;", False),
+        ("// indirect why", False),
+        ("// not indirect", False),
+        ("", False),
+    ],
+)
+def test_indirect_marker_follows_the_rule_of_go(comment: str, indirect: bool) -> None:
+    """A requirement counts as indirect only for the two comment forms Go accepts."""
+    line = f"require example.com/a v1.0.0 {comment}"
+    reqs = hub_presets.parse_gomod(f"module example.com/m\n{line}\n")
+    assert reqs == ({} if indirect else {"example.com/a": "v1.0.0"})
 
 
 def test_parse_gomod_boundary_empty_and_limits() -> None:
@@ -360,10 +380,11 @@ class _FakeHTTPResponse:
         """Store canned body bytes and HTTP status."""
         self._stream = io.BytesIO(body)
         self.status = status
+        self.length = 0
 
-    def read(self, size: int = -1) -> bytes:
+    def read1(self, size: int = -1) -> bytes:
         """Read up to size bytes from the response body."""
-        return self._stream.read(size)
+        return self._stream.read1(size)
 
     def __enter__(self) -> _FakeHTTPResponse:
         """Enter context manager."""
@@ -400,6 +421,85 @@ def test_fetch_url_deadline_and_size_limit() -> None:
 
     with pytest.raises(hub_presets.ReadError, match="exceeds 1048576 bytes"):
         hub_presets.fetch_url("https://proxy.golang.org/a", opener_factory=OversizedOpener)
+
+
+class _WireSocket:
+    """A socket whose answer is fixed bytes, for the real http.client reader."""
+
+    def __init__(self, answer: bytes) -> None:
+        """Store the raw answer."""
+        self._answer = answer
+
+    def makefile(self, _mode: str) -> io.BytesIO:
+        """Return the answer as a stream."""
+        return io.BytesIO(self._answer)
+
+
+def _wire_opener(answer: bytes, calls: list[str]) -> type:
+    """An opener class that lets http.client parse the raw answer."""
+
+    class WireOpener:
+        """Opener with one canned answer."""
+
+        def open(self, req: urllib.request.Request, timeout: float) -> http.client.HTTPResponse:
+            """Parse the answer as the real opener does."""
+            calls.append(req.full_url)
+            response = http.client.HTTPResponse(_WireSocket(answer))
+            response.begin()
+            return response
+
+    return WireOpener
+
+
+@pytest.mark.parametrize(
+    ("answer", "passes"),
+    [
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", True),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n", True),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nok", False),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nok", False),
+        (b"no status line\r\n\r\n", False),
+    ],
+    ids=["length", "chunked", "short-length", "short-chunk", "bad-status-line"],
+)
+def test_a_broken_answer_is_retried_and_then_not_checked(answer: bytes, passes: bool) -> None:
+    """A cut or malformed answer is retried once and ends as ReadError, never as a traceback."""
+    calls: list[str] = []
+    opener = _wire_opener(answer, calls)
+    if passes:
+        assert hub_presets.fetch_url("https://proxy.golang.org/a", opener_factory=opener) == b"ok"
+        assert len(calls) == 1
+        return
+    with pytest.raises(hub_presets.ReadError, match="request failed"):
+        hub_presets.fetch_url("https://proxy.golang.org/a", opener_factory=opener)
+    assert len(calls) == hub_presets.MAX_ATTEMPTS
+
+
+def test_a_slow_body_ends_at_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A server that sends one byte per wait is cut off once 15 seconds have passed."""
+    clock = [0.0]
+    reads: list[float] = []
+    monkeypatch.setattr(hub_presets.time, "monotonic", lambda: clock[0])
+
+    class SlowResponse(_FakeHTTPResponse):
+        """One byte every five seconds."""
+
+        def read1(self, size: int = -1) -> bytes:
+            """Advance the clock and return one byte."""
+            clock[0] += 5.0
+            reads.append(clock[0])
+            return super().read1(1)
+
+    class SlowOpener:
+        """Opener whose body never ends in time."""
+
+        def open(self, req: urllib.request.Request, timeout: float) -> SlowResponse:
+            """Return a body of 100 bytes."""
+            return SlowResponse(b"x" * 100)
+
+    with pytest.raises(hub_presets.ReadError, match="did not end before the deadline"):
+        hub_presets.fetch_url("https://proxy.golang.org/a", opener_factory=SlowOpener)
+    assert reads == [5.0, 10.0, 15.0, 20.0, 25.0, 30.0]
 
 
 def test_fetch_url_retry_and_http_errors() -> None:
@@ -476,6 +576,7 @@ def test_the_real_opener_retries_and_redirects(
             code = status if first else 200
             answer = urllib.response.addinfourl(io.BytesIO(b"ok"), headers, req.full_url, code)
             answer.msg = "answer"
+            answer.length = 0
             return answer
 
     def build() -> urllib.request.OpenerDirector:
