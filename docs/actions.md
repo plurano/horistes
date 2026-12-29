@@ -146,10 +146,13 @@ releases carry a package, the higher version decides (`test_scope`,
 does not lift the check; remove it before you run the suggested command
 (`test_an_exclude_does_not_hide_the_carried_version`).
 
-A changed requirement passes if something other than the changed pins asks for
-that exact version. Two raised packages from the lists that only require each
-other both fail. So does a pin that only a local module of the same repository
-asks for, if that module gained the requirement in the same change. A line
+A changed pin passes if another requirement of the `go.mod` asks for that exact
+version, itself or through its own dependencies. A direct requirement always
+counts, even if the pin raised its version, because your code uses that module.
+A requirement marked `// indirect` does not count if a changed pin brings in
+that version of it. Changed pins do not excuse each other: two raised packages
+that the shared releases carry both fail if they only require each other. So does a pin that only a local module of the same repository
+asks for, if that module gained the requirement in the same change. A pin
 marked `// indirect` is judged in the same way. A `replace` of a carried package counts as a pin
 (`test_another_module_needs_the_version`,
 `test_an_indirect_update_needs_the_version`, `test_pins_that_only_need_each_other`,
