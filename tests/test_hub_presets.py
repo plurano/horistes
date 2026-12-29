@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import copy
 import email.message
+import http.client
 import io
 import json
 import sys
@@ -162,6 +163,25 @@ def test_parse_gomod_positive_all_directives_single_and_block() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    ("comment", "indirect"),
+    [
+        ("// indirect", True),
+        ("//indirect", True),
+        ("// indirect; why", True),
+        ("// indirect;", False),
+        ("// indirect why", False),
+        ("// not indirect", False),
+        ("", False),
+    ],
+)
+def test_indirect_marker_follows_the_rule_of_go(comment: str, indirect: bool) -> None:
+    """A requirement counts as indirect only for the two comment forms Go accepts."""
+    line = f"require example.com/a v1.0.0 {comment}"
+    reqs = hub_presets.parse_gomod(f"module example.com/m\n{line}\n")
+    assert reqs == ({} if indirect else {"example.com/a": "v1.0.0"})
+
+
 def test_parse_gomod_boundary_empty_and_limits() -> None:
     """Boundary: zero requirements pass; exact line and file caps pass, +1 fails."""
     minimal = "module example.com/empty\ngo 1.24\nrequire (\n)\n"
@@ -207,6 +227,12 @@ def test_parse_gomod_boundary_empty_and_limits() -> None:
         ("module `a.com/unclosed\n", "unclosed raw string"),
         ('module "a.com/bad\\q"\n', "unsupported string escape"),
         ('module "a.com/bad\\uD800"\n', "invalid Unicode scalar"),
+        ('module "a.com/bad\\x-1"\n', "invalid .x escape"),
+        ('module "a.com/bad\\u-001"\n', "invalid .u escape"),
+        ('module "a.com/bad\\x+5"\n', "invalid .x escape"),
+        ('module "a.com/bad\\u1_00"\n', "invalid .u escape"),
+        ('module "a.com/bad\\x\u0661\u0661"\n', "invalid .x escape"),
+        ("module a.com/x\nrequire b.com/y v\u0661.0.0\n", "invalid require specification"),
         ('module "a.com/x"extra\n', "missing separator after quoted string"),
         ('module a.com/mid"quote\n', "unexpected quote inside token"),
         ("module a.com/x\nrequire ( (\n)\n", "unexpected punctuation"),
@@ -336,6 +362,34 @@ def test_hash_mismatch_and_missing_sum_line_exit_3_without_writing(
     assert not (repo / "hub/golusoris.json").exists()
 
 
+@pytest.mark.parametrize(
+    "command,step",
+    [
+        (["write"], "generate_all"),
+        (["check"], "generate_all"),
+        (["check", "--offline"], "read_pins"),
+    ],
+    ids=["write", "check", "offline"],
+)
+def test_an_unexpected_exception_is_not_a_finding(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    command: list[str],
+    step: str,
+) -> None:
+    """Every command ends with exit 3 and names the exception, never with a traceback."""
+
+    def broken(*_args: object, **_kwargs: object) -> None:
+        """Fail in a way no part of the tool expects."""
+        raise LookupError("planted")
+
+    repo = _stage_repo(tmp_path)
+    monkeypatch.setattr(hub_presets, step, broken)
+    assert hub_presets.main([*command, "--root", str(repo)]) == 3
+    assert "ERROR: LookupError: planted" in capsys.readouterr().err
+
+
 def test_nothing_overwritten_when_second_module_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -360,10 +414,11 @@ class _FakeHTTPResponse:
         """Store canned body bytes and HTTP status."""
         self._stream = io.BytesIO(body)
         self.status = status
+        self.length = 0
 
-    def read(self, size: int = -1) -> bytes:
+    def read1(self, size: int = -1) -> bytes:
         """Read up to size bytes from the response body."""
-        return self._stream.read(size)
+        return self._stream.read1(size)
 
     def __enter__(self) -> _FakeHTTPResponse:
         """Enter context manager."""
@@ -372,6 +427,18 @@ class _FakeHTTPResponse:
     def __exit__(self, *_args: object) -> None:
         """Close underlying BytesIO stream on exit."""
         self._stream.close()
+
+
+def test_conflicting_sum_lines_are_refused() -> None:
+    """Two digests for one go.mod are refused; the same line twice is one digest."""
+    first, second = (hub_presets.gomod_hash(text) for text in (b"module a\n", b"module b\n"))
+    line = f"{CORE_MOD} v0.14.1/go.mod "
+    same = f"{line}{first}\n{line}{first}\n".encode()
+    assert hub_presets.extract_sum_hash(same, CORE_MOD, "v0.14.1") == first
+    with pytest.raises(hub_presets.ReadError, match="conflicting sum lines"):
+        hub_presets.extract_sum_hash(
+            f"{line}{first}\n{line}{second}\n".encode(), CORE_MOD, "v0.14.1"
+        )
 
 
 def test_fetch_url_deadline_and_size_limit() -> None:
@@ -400,6 +467,85 @@ def test_fetch_url_deadline_and_size_limit() -> None:
 
     with pytest.raises(hub_presets.ReadError, match="exceeds 1048576 bytes"):
         hub_presets.fetch_url("https://proxy.golang.org/a", opener_factory=OversizedOpener)
+
+
+class _WireSocket:
+    """A socket whose answer is fixed bytes, for the real http.client reader."""
+
+    def __init__(self, answer: bytes) -> None:
+        """Store the raw answer."""
+        self._answer = answer
+
+    def makefile(self, _mode: str) -> io.BytesIO:
+        """Return the answer as a stream."""
+        return io.BytesIO(self._answer)
+
+
+def _wire_opener(answer: bytes, calls: list[str]) -> type:
+    """An opener class that lets http.client parse the raw answer."""
+
+    class WireOpener:
+        """Opener with one canned answer."""
+
+        def open(self, req: urllib.request.Request, timeout: float) -> http.client.HTTPResponse:
+            """Parse the answer as the real opener does."""
+            calls.append(req.full_url)
+            response = http.client.HTTPResponse(_WireSocket(answer))
+            response.begin()
+            return response
+
+    return WireOpener
+
+
+@pytest.mark.parametrize(
+    ("answer", "passes"),
+    [
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok", True),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n2\r\nok\r\n0\r\n\r\n", True),
+        (b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\n\r\nok", False),
+        (b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n9\r\nok", False),
+        (b"no status line\r\n\r\n", False),
+    ],
+    ids=["length", "chunked", "short-length", "short-chunk", "bad-status-line"],
+)
+def test_a_broken_answer_is_retried_and_then_not_checked(answer: bytes, passes: bool) -> None:
+    """A cut or malformed answer is retried once and ends as ReadError, never as a traceback."""
+    calls: list[str] = []
+    opener = _wire_opener(answer, calls)
+    if passes:
+        assert hub_presets.fetch_url("https://proxy.golang.org/a", opener_factory=opener) == b"ok"
+        assert len(calls) == 1
+        return
+    with pytest.raises(hub_presets.ReadError, match="request failed"):
+        hub_presets.fetch_url("https://proxy.golang.org/a", opener_factory=opener)
+    assert len(calls) == hub_presets.MAX_ATTEMPTS
+
+
+def test_a_slow_body_ends_at_the_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A server that sends one byte per wait is cut off once 15 seconds have passed."""
+    clock = [0.0]
+    reads: list[float] = []
+    monkeypatch.setattr(hub_presets.time, "monotonic", lambda: clock[0])
+
+    class SlowResponse(_FakeHTTPResponse):
+        """One byte every five seconds."""
+
+        def read1(self, size: int = -1) -> bytes:
+            """Advance the clock and return one byte."""
+            clock[0] += 5.0
+            reads.append(clock[0])
+            return super().read1(1)
+
+    class SlowOpener:
+        """Opener whose body never ends in time."""
+
+        def open(self, req: urllib.request.Request, timeout: float) -> SlowResponse:
+            """Return a body of 100 bytes."""
+            return SlowResponse(b"x" * 100)
+
+    with pytest.raises(hub_presets.ReadError, match="did not end before the deadline"):
+        hub_presets.fetch_url("https://proxy.golang.org/a", opener_factory=SlowOpener)
+    assert reads == [5.0, 10.0, 15.0, 20.0, 25.0, 30.0]
 
 
 def test_fetch_url_retry_and_http_errors() -> None:
@@ -445,18 +591,28 @@ def test_fetch_url_retry_and_http_errors() -> None:
     assert last_err is not None and last_err.closed
 
 
+class _UnreadBody(io.BytesIO):
+    """A body that fails the test when anything reads it."""
+
+    def read(self, _size: int | None = -1) -> bytes:
+        """Refuse the read."""
+        raise AssertionError("the body of a failed answer was read")
+
+
 @pytest.mark.parametrize(
-    ("status", "location", "visited", "failure"),
+    ("status", "location", "requests", "failure"),
     [
-        (503, None, ["a", "a"], None),
-        (404, None, ["a"], "HTTP 404"),
-        (302, "https://proxy.golang.org/b", ["a", "b"], None),
-        (302, "https://example.org/b", ["a"], "refused redirect to example.org"),
+        (503, None, 2, None),
+        (404, None, 1, "HTTP 404"),
+        (302, "https://proxy.golang.org/b", 1, "HTTP 302"),
+        (301, "https://example.org/b", 1, "HTTP 301"),
+        (307, "https://[", 1, "HTTP 307"),
+        (308, "https://proxy.golang.org:abc/b", 1, "HTTP 308"),
     ],
-    ids=["server-error-retried", "missing", "same-host-redirect", "other-host-redirect"],
+    ids=["error-retried", "missing", "same-host", "other-host", "bad-address", "bad-port"],
 )
-def test_the_real_opener_retries_and_redirects(
-    status: int, location: str | None, visited: list[str], failure: str | None
+def test_the_real_opener_retries_and_follows_no_redirect(
+    status: int, location: str | None, requests: int, failure: str | None
 ) -> None:
     """The opener fetch_url builds itself acts on the status; only the network is replaced."""
     calls: list[str] = []
@@ -472,10 +628,13 @@ def test_the_real_opener_retries_and_redirects(
             first = not calls
             if first and location:
                 headers["Location"] = location
-            calls.append(req.full_url.rpartition("/")[2])
-            code = status if first else 200
-            answer = urllib.response.addinfourl(io.BytesIO(b"ok"), headers, req.full_url, code)
+            calls.append(req.full_url)
+            body = _UnreadBody(b"no") if first else io.BytesIO(b"ok")
+            answer = urllib.response.addinfourl(
+                body, headers, req.full_url, status if first else 200
+            )
             answer.msg = "answer"
+            answer.length = 0
             return answer
 
     def build() -> urllib.request.OpenerDirector:
@@ -489,7 +648,7 @@ def test_the_real_opener_retries_and_redirects(
     else:
         with pytest.raises(hub_presets.ReadError, match=failure):
             hub_presets.fetch_url("https://proxy.golang.org/a", opener_factory=build)
-    assert calls == visited
+    assert calls == ["https://proxy.golang.org/a"] * requests
 
 
 def test_fetch_url_404_urlerror_and_non_https() -> None:
@@ -514,53 +673,24 @@ def test_fetch_url_404_urlerror_and_non_https() -> None:
     url_attempts = 0
 
     class TimeoutOpener:
-        """Opener raising TimeoutError on every attempt."""
+        """Opener raising the same error on every attempt."""
 
         def open(self, req: urllib.request.Request, timeout: float) -> _FakeHTTPResponse:
-            """Raise TimeoutError."""
+            """Raise the error of this round."""
             nonlocal url_attempts
             url_attempts += 1
-            raise TimeoutError("deadline exceeded")
+            raise failures[-1]
 
-    with pytest.raises(hub_presets.ReadError, match="request failed"):
-        hub_presets.fetch_url("https://proxy.golang.org/a", opener_factory=TimeoutOpener)
-    assert url_attempts == 2
+    failures: list[Exception] = []
+    for failure in (TimeoutError("late"), ValueError("bad address"), OverflowError("bad size")):
+        failures.append(failure)
+        url_attempts = 0
+        with pytest.raises(hub_presets.ReadError, match="request failed"):
+            hub_presets.fetch_url("https://proxy.golang.org/a", opener_factory=TimeoutOpener)
+        assert url_attempts == 2
 
     with pytest.raises(hub_presets.ReadError, match="only HTTPS"):
         hub_presets.fetch_url("http://proxy.golang.org/a")
-
-
-@pytest.mark.parametrize(
-    ("location", "allowed"),
-    [
-        ("https://proxy.golang.org/v2/mod", True),
-        ("/relative/mod", True),
-        ("https://evil.example.com/mod", False),
-        ("http://proxy.golang.org/mod", False),
-        ("https://proxy.golang.org:8443/mod", False),
-    ],
-)
-def test_redirect_handler_refuses_other_host_scheme_or_port(location: str, allowed: bool) -> None:
-    """_SameHostRedirectHandler permits same-origin HTTPS redirects and refuses any other."""
-    handler = hub_presets._SameHostRedirectHandler()
-    req = urllib.request.Request("https://proxy.golang.org/orig")
-    headers = email.message.Message()
-    headers["Location"] = location
-    stream = io.BytesIO(b"redirect")
-    if allowed:
-        redirected = handler.redirect_request(req, stream, 302, "Found", headers, location)
-        assert redirected is not None
-        assert url_host(redirected.full_url) == "proxy.golang.org"
-        stream.close()
-    else:
-        with pytest.raises(hub_presets.ReadError, match="refused redirect"):
-            handler.redirect_request(req, stream, 302, "Found", headers, location)
-        assert stream.closed
-
-
-def url_host(url: str) -> str | None:
-    """Return parsed hostname of url for assertions."""
-    return urllib.parse.urlsplit(url).hostname
 
 
 def test_stale_and_unknown_files_refused_with_repair_command(
