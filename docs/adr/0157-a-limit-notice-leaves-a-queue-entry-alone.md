@@ -32,10 +32,12 @@ following hold.
   finding, and no person's change request stands. A later approval by the
   same person or a dismissal ends one. The train reads every thread and all
   are resolved.
-- The head is unchanged, its merge state permits landing, no check suite on
-  it is red and no workflow run on it is pending. A suite of another app may
-  stay open forever, so an open one counts only through the merge state, as a
-  commit status does.
+- The head is unchanged and its merge state permits landing. The newest run
+  of each workflow and the newest suite of each other app on it are not red,
+  and no newest workflow run is pending. An older red or pending run does not
+  count once the same workflow ran again. A suite of another app may stay open
+  forever, so an open one counts only through the merge state, as a commit
+  status does.
 
 The train reports why it leaves the entry in place. A failed read cannot
 prove the exception. The time limit for reaching pull requests in
