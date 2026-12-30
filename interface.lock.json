@@ -257,6 +257,11 @@
           "required": false,
           "type": "string"
         },
+        "held_repositories": {
+          "default": "",
+          "required": false,
+          "type": "string"
+        },
         "hold_labels": {
           "default": "hold,do-not-merge,planted",
           "required": false,

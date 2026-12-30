@@ -2016,7 +2016,7 @@ REPORT_LINES = re.compile(
     rf"{re.escape(UNREAD_HEADING)}|"
     r"Bot pull requests without Signed-off-by, their producers sign them:|"
     r"- .+|Not reached within .*|No release run, the job matrix holds .*|"
-    r"Release train off: .*|Release pull requests and releases next: .*|"
+    r"Held by the caller: .+|Release train off: .*|Release pull requests and releases next: .*|"
     r"Only the 100 oldest open pull requests were read\.|"
     r"Held drafts past the pull requests read:|"
     r"Split open pull request page to .*|Closed issue #.*|note: .*"
@@ -2279,6 +2279,7 @@ TRAIN_DEFAULTS = {
     "TRAIN_ONBOARDING_BRANCHES": "renovate/configure",
     "TRAIN_PERSON_BRANCHES": "release-please--",
     "TRAIN_RELEASE_OFF": "",
+    "TRAIN_HELD_REPOSITORIES": "",
     "TRAIN_SECURITY_LABELS": "security",
     "TRAIN_REQUIRED_STATUS": "",
     "TRAIN_SESSION_AUTHORS": "",
@@ -5919,6 +5920,195 @@ def test_sweep_names_the_repositories_with_release_please(tmp_path):
     assert "Release pull requests and releases next: fleet/app, other/d" in summary
 
 
+def held_forge():
+    """Two clean pulls in one installation, each eligible for a release."""
+    forge = Forge()
+    forge.installations.clear()
+    forge.install(
+        9,
+        "example-org",
+        parked=[repository(pull(1, "CLEAN"), release=(True, True))],
+        active=[repository(pull(2, "CLEAN"), release=(True, True))],
+    )
+    return forge
+
+
+def test_held_repositories_input():
+    """The optional workflow input reaches the sweep unchanged."""
+    workflow = ciwf.load(TRAIN)
+    spec = ciwf.triggers(workflow)["workflow_call"]["inputs"]["held_repositories"]
+    assert spec["type"] == "string" and spec["required"] is False
+    assert spec["default"] == TRAIN_DEFAULTS["TRAIN_HELD_REPOSITORIES"] == ""
+    (step,) = [s for s in workflow["jobs"]["train"]["steps"] if s.get("name") == STEP]
+    assert step["env"]["TRAIN_HELD_REPOSITORIES"] == "${{ inputs.held_repositories }}"
+
+
+@pytest.mark.parametrize("entry", ["example-org/parked", "EXAMPLE-ORG/Parked"])
+def test_held_repository_gets_no_write_or_token(tmp_path, entry):
+    """Only the unheld pull lands. Only its repository reaches the release artifact."""
+    forge = held_forge()
+    path = tmp_path / "merge-train-releases.json"
+    done, summary = train(tmp_path, forge, held_repositories=entry, release_file=str(path))
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.where == [("example-org/active", landed(2))]
+    assert forge.minted == [
+        (9, {"permissions": {"metadata": "read"}}),
+        (9, {"permissions": WRITE, "repositories": ["active"]}),
+    ]
+    assert not [
+        (method, route)
+        for method, route, _ in forge.request_ledger
+        if method in {"POST", "PUT", "PATCH", "DELETE"} and route.startswith("/repos/")
+    ]
+    assert forge.repository_calls == []
+    assert {full for full, _ in forge.read_calls} == {"example-org/active"}
+    assert "| example-org | 1 | 1 | 0 | 0 |" in summary
+    assert "Held by the caller: example-org/parked" in summary.splitlines()
+    assert "::warning" not in summary
+    assert releases_of(tmp_path) == [{"owner": "example-org", "name": "active"}]
+    assert json.loads(path.read_text(encoding="utf-8"))["releases"] == releases_of(tmp_path)
+
+
+def test_held_repository_follows_rename_across_installations(tmp_path):
+    """A 404 in one installation does not warn when the next resolves the former name."""
+    forge = release_forge()
+    forge.repository_statuses[7, "/repos/example-org/parked"] = 404
+    forge.repository_moves["/repos/example-org/parked"] = "/repositories/9002"
+    done, summary = train(tmp_path, forge, held_repositories="example-org/parked")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "Held by the caller: other/d" in summary.splitlines()
+    assert "::warning" not in summary
+    assert (9, "/repositories/9002") in forge.repository_calls
+    assert all(body.get("repositories") != ["d"] for _, body in forge.minted)
+    assert releases_of(tmp_path) == [{"owner": "fleet", "name": "app"}]
+
+
+def test_held_repository_failed_read_holds_only_its_installation(tmp_path):
+    """A failed lookup covers every target there, while another installation lands."""
+    forge = held_forge()
+    forge.install(11, "other", live=[repository(pull(3, "CLEAN"))])
+    forge.repository_statuses[9, "/repos/example-org/former"] = 403
+    done, summary = train(tmp_path, forge, held_repositories="example-org/former")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.where == [("other/live", landed(3))]
+    assert all("repositories" not in body for number, body in forge.minted if number == 9)
+    assert "| example-org | 0 | 0 | 0 | 0 |" in summary
+    assert "Held by the caller: example-org/parked, example-org/active" in summary.splitlines()
+    assert (
+        "held_repositories entry example-org/former: HTTP 403; all held for installation 9"
+        in summary
+    )
+    assert "planted response body" not in summary + done.stdout + done.stderr
+    assert releases_of(tmp_path) == []
+
+
+def test_held_repository_lookup_after_budget_holds_before_skip(tmp_path, monkeypatch):
+    """A spent budget before lookup holds the installation without starting the request."""
+    forge = held_forge()
+    mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "over_budget", lambda started: True)
+    with train_environment(tmp_path, forge, {"held_repositories": "example-org/former"}) as env:
+        assert mod.main(env) == 0
+    summary = (tmp_path / "summary.md").read_text(encoding="utf-8")
+    assert "held_repositories entry example-org/former: sweep budget" in summary
+    assert "Held by the caller: example-org/parked, example-org/active" in summary.splitlines()
+    assert "Not reached within" not in summary
+    assert forge.repository_calls == []
+    assert forge.minted == [(9, {"permissions": {"metadata": "read"}})]
+
+
+@pytest.mark.parametrize("outside", [False, True])
+def test_held_repository_unmatched_warns_once(tmp_path, outside):
+    """Neither 404 nor a public ID outside the installations holds a target."""
+    forge = release_forge()
+    if outside:
+        forge.repository_bodies["/repos/example-org/parked"] = {"id": 99999}
+    done, summary = train(tmp_path, forge, held_repositories="example-org/parked")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.where == [("fleet/app", landed(1))]
+    assert "Held by the caller:" not in summary
+    assert (
+        summary.count("::warning title=Merge train::held_repositories entry example-org/parked")
+        == 1
+    )
+    assert "no confirmed match in any readable installation" in summary
+    assert releases_of(tmp_path) == [
+        {"owner": "fleet", "name": "app"},
+        {"owner": "other", "name": "d"},
+    ]
+
+
+def test_held_repository_and_release_off(tmp_path):
+    """A whole hold wins on overlap. A release-only opt-out still lands."""
+    forge = held_forge()
+    done, summary = train(
+        tmp_path,
+        forge,
+        held_repositories="example-org/parked",
+        release_off="example-org/parked example-org/active",
+    )
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.where == [("example-org/active", landed(2))]
+    assert "Held by the caller: example-org/parked" in summary.splitlines()
+    assert "Release train off: example-org/active" in summary.splitlines()
+    assert releases_of(tmp_path) == []
+
+
+def test_held_repository_excluded_from_remaining_refusals(tmp_path):
+    """A rights refusal for the first target skips only other unheld targets."""
+    forge = held_forge()
+    forge.ungranted.add(9)
+    done, summary = train(tmp_path, forge, held_repositories="example-org/active")
+    assert done.returncode == 1, done.stdout + done.stderr
+    assert "| example-org | 1 | 0 | 0 | 1 |" in summary
+    assert "Held by the caller: example-org/active" in summary.splitlines()
+
+
+@pytest.mark.parametrize("raw", ["", " \tnone\n"])
+def test_held_repositories_empty_or_none(tmp_path, raw):
+    """A default or explicitly empty list costs no lookup and holds nothing."""
+    forge = held_forge()
+    done, summary = train(tmp_path, forge, held_repositories=raw)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.where == [("example-org/parked", landed(1)), ("example-org/active", landed(2))]
+    assert forge.repository_calls == []
+    assert "Held by the caller:" not in summary and "::warning" not in summary
+
+
+@pytest.mark.parametrize(
+    ("raw", "entry"),
+    [
+        ("unread", "unread"),
+        ("example-org/parked none", "none"),
+        ("none\nexample-org/parked", "none"),
+        ("NONE", "NONE"),
+        ("example-org/", "example-org/"),
+        ("example-org/parked/extra", "example-org/parked/extra"),
+        ("example-org/..", "example-org/.."),
+        ("example-org/parked?", "example-org/parked?"),
+        ("example-org/parked " * 50 + "example-org/extra", "example-org/extra"),
+    ],
+)
+def test_held_repositories_invalid_before_any_call(tmp_path, raw, entry):
+    """The setting error identifies the offending entry before any token request."""
+    forge = held_forge()
+    done, _ = train(tmp_path, forge, held_repositories=raw)
+    assert done.returncode == 3, done.stdout + done.stderr
+    assert "::error title=Merge train setting::held_repositories" in done.stdout
+    assert repr(entry) in done.stdout
+    assert not forge.request_ledger and not forge.minted
+
+
+def test_held_repositories_accepts_fifty_entries(tmp_path):
+    """The fiftieth name still holds its repository. Repeats count toward the limit."""
+    forge = held_forge()
+    raw = "example-org/parked\t" * 49 + "\nexample-org/active"
+    done, summary = train(tmp_path, forge, held_repositories=raw)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "Held by the caller: example-org/parked, example-org/active" in summary.splitlines()
+    assert forge.where == [] and releases_of(tmp_path) == []
+
+
 def test_release_off_skips_listed_repository_and_reports_it(tmp_path):
     forge = release_forge()
     done, summary = train(tmp_path, forge, release_off="other/d")
@@ -5938,7 +6128,8 @@ def test_release_off_is_case_insensitive(tmp_path):
 
 
 def test_without_the_release_off_check_a_listed_repository_is_named(tmp_path):
-    mutant = script().replace('target["full_name"].casefold() in conf["release_off"]', "False")
+    """Removing the release exclusion puts the listed repository in the release plan."""
+    mutant = script().replace('if target["id"] in off:', "if False:")
     assert mutant != script()
     done, _ = train(tmp_path, release_forge(), mutant, release_off="other/d")
     assert done.returncode == 0, done.stdout + done.stderr
@@ -6710,7 +6901,7 @@ def test_release_off_bounds_repository_lookups_per_installation(tmp_path):
 
 
 def test_release_off_ids_resolves_unmatched_entries_within_budget(tmp_path, monkeypatch):
-    """When started is in budget, release_off_ids resolves each unmatched entry without warning."""
+    """When started is in budget, repository_ids resolves each unmatched entry without warning."""
     train_mod = load_train(tmp_path, monkeypatch)
     calls = []
     ids = {"former/a": 101, "former/b": 102, "former/c": 103}
@@ -6719,12 +6910,14 @@ def test_release_off_ids_resolves_unmatched_entries_within_budget(tmp_path, monk
         calls.append((api, token, entry))
         return ids[entry]
 
-    monkeypatch.setattr(train_mod, "release_off_repository_id", fake_lookup)
+    monkeypatch.setattr(train_mod, "repository_id", fake_lookup)
     monkeypatch.setattr(train_mod.time, "monotonic", lambda: 100.0)
     env = {"GITHUB_API_URL": "https://api.example.test"}
     conf = {"release_off": frozenset(ids)}
     listed = [{"id": 1, "full_name": "fleet/app"}, {"id": 2, "full_name": "other/d"}]
-    resolved, warnings = train_mod.release_off_ids(env, conf, {"id": 9}, "list-token", listed, 0.0)
+    resolved, _, warnings = train_mod.repository_ids(
+        env, conf, {"id": 9}, "list-token", listed, 0.0
+    )
     assert [entry for _, _, entry in calls] == ["former/a", "former/b", "former/c"]
     assert resolved == frozenset({101, 102, 103})
     assert warnings == []
@@ -6736,14 +6929,14 @@ def test_release_off_ids_closes_installation_when_budget_spent_before_first_look
     """A spent sweep budget before the first lookup runs 0 lookups and opts out all listed IDs."""
     train_mod = load_train(tmp_path, monkeypatch)
     calls = []
-    monkeypatch.setattr(
-        train_mod, "release_off_repository_id", lambda api, token, entry: calls.append(entry)
-    )
+    monkeypatch.setattr(train_mod, "repository_id", lambda api, token, entry: calls.append(entry))
     monkeypatch.setattr(train_mod.time, "monotonic", lambda: float(train_mod.SWEEP_SECONDS + 1))
     env = {"GITHUB_API_URL": "https://api.example.test"}
     conf = {"release_off": frozenset({"former/a", "former/b", "former/c"})}
     listed = [{"id": 9001, "full_name": "fleet/app"}, {"id": 9002, "full_name": "other/d"}]
-    resolved, warnings = train_mod.release_off_ids(env, conf, {"id": 9}, "list-token", listed, 0.0)
+    resolved, _, warnings = train_mod.repository_ids(
+        env, conf, {"id": 9}, "list-token", listed, 0.0
+    )
     assert calls == []
     assert resolved == frozenset({9001, 9002})
     assert warnings == [
@@ -6768,12 +6961,14 @@ def test_release_off_ids_stops_after_first_lookup_when_budget_becomes_spent(tmp_
         [float(train_mod.SWEEP_SECONDS - 1)],
         itertools.repeat(float(train_mod.SWEEP_SECONDS + 1)),
     )
-    monkeypatch.setattr(train_mod, "release_off_repository_id", fake_lookup)
+    monkeypatch.setattr(train_mod, "repository_id", fake_lookup)
     monkeypatch.setattr(train_mod.time, "monotonic", lambda: next(ticks))
     env = {"GITHUB_API_URL": "https://api.example.test"}
     conf = {"release_off": frozenset({"former/a", "former/b", "former/c"})}
     listed = [{"id": 9001, "full_name": "fleet/app"}, {"id": 9002, "full_name": "other/d"}]
-    resolved, warnings = train_mod.release_off_ids(env, conf, {"id": 9}, "list-token", listed, 0.0)
+    resolved, _, warnings = train_mod.repository_ids(
+        env, conf, {"id": 9}, "list-token", listed, 0.0
+    )
     assert calls == ["former/a"]
     assert resolved == frozenset({9001, 9002})
     assert warnings == [
@@ -6794,12 +6989,14 @@ def test_release_off_ids_allows_lookups_at_exact_sweep_budget_boundary(tmp_path,
         calls.append(entry)
         return 9002
 
-    monkeypatch.setattr(train_mod, "release_off_repository_id", fake_lookup)
+    monkeypatch.setattr(train_mod, "repository_id", fake_lookup)
     monkeypatch.setattr(train_mod.time, "monotonic", lambda: float(train_mod.SWEEP_SECONDS))
     env = {"GITHUB_API_URL": "https://api.example.test"}
     conf = {"release_off": frozenset({"former/a", "former/b"})}
     listed = [{"id": 9001, "full_name": "fleet/app"}, {"id": 9002, "full_name": "other/d"}]
-    resolved, warnings = train_mod.release_off_ids(env, conf, {"id": 9}, "list-token", listed, 0.0)
+    resolved, _, warnings = train_mod.repository_ids(
+        env, conf, {"id": 9}, "list-token", listed, 0.0
+    )
     assert calls == ["former/a", "former/b"]
     assert resolved == frozenset({9002})
     assert warnings == []
@@ -10429,9 +10626,10 @@ def test_stopped_pull_with_other_failed_step_not_refreshed_under_required_status
 
 
 def test_check_release_off_parses_and_lowercases(tmp_path):
+    """The shared list parser folds both parts of each name and accepts an empty list."""
     rules = load_rules(tmp_path)
-    assert rules.check_release_off("Other/D cordanaLLM/Aegis-OS") == frozenset(
-        {"other/d", "cordanallm/aegis-os"}
+    assert rules.check_release_off("Other/D Example-Org/Parked") == frozenset(
+        {"other/d", "example-org/parked"}
     )
     assert rules.check_release_off("") == frozenset()
 
@@ -10450,8 +10648,8 @@ def test_release_off_setting_accepts_50_entries(tmp_path, monkeypatch):
     """Fifty entries, the bound, parse to the casefolded set."""
     train_mod = load_train(tmp_path, monkeypatch)
     entries = [f"fleet/repo-{number}" for number in range(50)]
-    assert train_mod.MAX_RELEASE_OFF == 50
-    assert train_mod.release_off_setting(" ".join(entries)) == frozenset(entries)
+    assert train_mod.MAX_REPOSITORY_ENTRIES == 50
+    assert train_mod.repository_setting(" ".join(entries)) == frozenset(entries)
 
 
 def test_release_off_setting_refuses_51_entries(tmp_path, monkeypatch):
@@ -10459,7 +10657,7 @@ def test_release_off_setting_refuses_51_entries(tmp_path, monkeypatch):
     train_mod = load_train(tmp_path, monkeypatch)
     raw = " ".join(f"fleet/repo-{number}" for number in range(51))
     with pytest.raises(train_mod.InvalidSettingError, match="release_off.*50"):
-        train_mod.release_off_setting(raw)
+        train_mod.repository_setting(raw)
 
 
 def test_release_off_setting_counts_repeated_entries(tmp_path, monkeypatch):
@@ -10467,7 +10665,7 @@ def test_release_off_setting_counts_repeated_entries(tmp_path, monkeypatch):
     train_mod = load_train(tmp_path, monkeypatch)
     raw = " ".join(["fleet/app"] * 51)
     with pytest.raises(train_mod.InvalidSettingError, match="release_off.*50"):
-        train_mod.release_off_setting(raw)
+        train_mod.repository_setting(raw)
 
 
 def test_release_off_over_the_bound_stops_before_any_forge_call(tmp_path):
@@ -18310,12 +18508,12 @@ CANCEL_ROUTE = "POST /repos/{owner}/{repo}/actions/runs/{id}/cancel"
 FORGE_ISSUED_URLS = {
     ("download_artifact", "art['archive_download_url']"): (ARCHIVE_ROUTE,),
     ("download_artifact", "redirect['location']"): (STORAGE_CASE,),
-    ("release_off_repository_id", "answer['location']"): (RELEASE_RENAMED_CASE, RELEASE_ID_CASE),
+    ("repository_id", "answer['location']"): (RELEASE_RENAMED_CASE, RELEASE_ID_CASE),
 }
 TRANSPORT_URL = {
     "call": (0, "url"),
     "pages": (2, "path"),
-    "release_off_get": (0, "url"),
+    "repository_metadata": (0, "url"),
 }
 TRANSPORT_NAMES = {*TRANSPORT_URL, "request_once"}
 HANDLER_CLASSES = {
@@ -18334,7 +18532,7 @@ TRANSPORT_FORWARDS = {
         '''f"{env['GITHUB_API_URL']}{path}?per_page=100&page={page}"''',
         {"env": "parameter", "path": "parameter", "page": "loop"},
     ),
-    ("release_off_get", "call"): ("url", {"url": "parameter"}),
+    ("repository_metadata", "call"): ("url", {"url": "parameter"}),
     ("call", "request_once"): ("url", {"url": "parameter"}),
     ("request_once", "urllib.request.Request"): ("url", {"url": "parameter"}),
     ("request_once", "forge_opener.open"): ("request", {"url": "parameter"}),
@@ -18714,7 +18912,7 @@ def test_forge_fault_inventory(tmp_path, monkeypatch):
     [
         ("api_get = call", "unsupported transport reference: call"),
         ("alias = pages", "unsupported transport reference: pages"),
-        ("send(release_off_get)", "unsupported transport reference: release_off_get"),
+        ("send(repository_metadata)", "unsupported transport reference: repository_metadata"),
         ("def get(): return call", "unsupported transport reference: call"),
         ("functools.partial(call, '/app')", "unsupported transport reference: call"),
         ("def get(api): return api.call('/app')", r"unsupported transport call: api\.call"),
