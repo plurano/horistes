@@ -5,7 +5,7 @@
   Reuse GitHub Actions workflows and Renovate presets in your repository.
 
   <!-- 1 release/version -->
-  [![Release](https://img.shields.io/badge/Release-first_one_in_preparation-3b82f6?style=for-the-badge&labelColor=111a35)](https://github.com/plurano/horistes/releases)
+  [![Release](https://img.shields.io/github/v/release/plurano/horistes?style=for-the-badge&labelColor=111a35&color=3b82f6&label=release)](https://github.com/plurano/horistes/releases)
   <!-- 2 CI/build -->
   [![Verification gate](https://img.shields.io/github/actions/workflow/status/plurano/horistes/ci.yml?branch=main&event=push&style=for-the-badge&labelColor=111a35&label=Verification%20gate)](https://github.com/plurano/horistes/actions/workflows/ci.yml)
   <!-- 5 licence -->
@@ -40,7 +40,7 @@ Start with the [licence check](templates/callers/licence.yml.tmpl). It needs
 only `contents: read` and no secrets. A check rooted at `.` covers the whole
 repository.
 
-1. From a reviewed checkout of Horistes `main`, write `context.toml` for the [caller template](templates/callers).
+1. Pick the newest tag on the [releases page](https://github.com/plurano/horistes/releases). Clone Horistes, run `git checkout <tag>`, and write `context.toml` for the [caller template](templates/callers).
 
 ```sh
 cat > context.toml <<'EOF'
@@ -50,7 +50,7 @@ DefaultBranch = "main"
 [Shared]
 Repository = "plurano/horistes"
 Commit = "<full commit id>"
-Version = "main"
+Version = "<tag, such as v0.1.0>"
 
 [Licence]
 CopyrightText = "2026 Owner <owner@example.org>"
@@ -58,9 +58,9 @@ Identifier = "EUPL-1.2"
 EOF
 ```
 
-2. Before rendering, edit `context.toml`. Replace `<full commit id>` with the output of `git rev-parse HEAD`. Keep `Version = "main"` for this checkout. Set `DefaultBranch` to your default branch so pushes trigger the check. Fill in `[Licence]` for your repository.
+2. Before rendering, edit `context.toml`. Replace `<full commit id>` with the output of `git rev-parse HEAD` in that checkout. Replace `<tag, such as v0.1.0>` in `Version` with its tag. Set `DefaultBranch` to your default branch so pushes trigger the check. Fill in `[Licence]` for your repository.
 
-3. Check that `python3` runs Python 3.12. Install the pinned tools into `.venv` and render the caller from the same checkout as shown in the [adoption guide](docs/adoption.md#caller-templates). To use a release instead, [check out the release commit and regenerate the caller](docs/adoption.md#upgrading-a-pinned-caller).
+3. Check that `python3` runs Python 3.12. Install the pinned tools into `.venv` and render the caller from the same checkout as shown in the [adoption guide](docs/adoption.md#caller-templates). For a newer release later, [regenerate the caller](docs/adoption.md#upgrading-a-pinned-caller).
 
 ```sh
 make tools
@@ -71,7 +71,7 @@ make tools
 
 The command prints nothing and writes `licence-check.yml` with your SPDX
 licence header, a `licence` job pinned to
-`plurano/horistes/.github/workflows/licence.yml@<commit> # main`, and a `result`
+`plurano/horistes/.github/workflows/licence.yml@<commit> # <tag>`, and a `result`
 job named `Licence`. Copy the file to your repository's `.github/workflows/`
 and keep the named licence in `LICENSES/`. For the shared workflow check
 (actionlint 1.7.12), add `ubuntu-26.04` to `self-hosted-runner.labels` in
@@ -107,7 +107,7 @@ secret scanning, dependency scans, releases and the merge train.
 | `.github/workflows/draft-release.yml` | creates a draft release for a pushed tag from an artifact holding the release files | `runner` (label, default `ubuntu-26.04`); `artifact` (name of the artifact holding the files, default `release-files`) | `<calling job> / Store the files in a draft release` | none |
 | `.github/workflows/release-please.yml` | proposes release pull requests and creates forge releases from Conventional Commits through a GitHub App token ([ADR-0056](docs/adr/0056-release-please-and-the-commit-hook-are-shared.md)); the release commit is written by the app, so the caller's config sets a top-level `signoff` to the app bot's commit address (`<app-slug>[bot] <<user id>+<app-slug>[bot]@users.noreply.github.com>`), else a commit-message check that requires `Signed-off-by` refuses the release pull request; the workflow output `prs_created` is "true" when a release pull request was opened or updated | `runner` (label, default `ubuntu-26.04`); `app_client_id` (required); `config_file` (default `release-please-config.json`); `manifest_file` (default `.release-please-manifest.json`); `issues_permission` (default `write`; an empty string asks for no issues scope, for a release app installed without it, [ADR-0123](docs/adr/0123-a-release-please-caller-sets-the-issues-scope-and-reads-prs-created.md)); secret `app_private_key` (required) | `<calling job> / Release please`, never a check of a pull request | none |
 | `.github/workflows/hook-copy.yml` | verifies that the caller's copy of the commit-msg hook files matches the repository source at the pinned commit and passes its test suite ([ADR-0056](docs/adr/0056-release-please-and-the-commit-hook-are-shared.md)) | `runner` (label, default `ubuntu-26.04`); `hooks_path` (default `.config/hooks`) | `<calling job> / Hook copy` | none |
-| `.github/workflows/merge-train.yml` | in every repository the merge-train app is installed on, lands one clean pull request (through the merge queue where the default branch has one) or updates the next one by merge ([ADR-0029](docs/adr/0029-a-forge-app-drives-the-merge-train.md), [ADR-0034](docs/adr/0034-the-merge-train-queues-where-the-branch-has-a-merge-queue.md), [ADR-0037](docs/adr/0037-the-merge-train-writes-the-squash-message.md), [ADR-0039](docs/adr/0039-the-merge-train-closes-the-issues-its-merges-name.md), [ADR-0040](docs/adr/0040-the-merge-train-leaves-a-release-to-its-writer.md), [ADR-0041](docs/adr/0041-the-merge-train-refreshes-a-draft-stopped-pull-request.md), [ADR-0062](docs/adr/0062-dependency-updates-wait-while-a-security-update-is-open.md), [ADR-0067](docs/adr/0067-the-train-settles-reviews-before-landing.md), [ADR-0068](docs/adr/0068-the-train-holds-on-failed-code-scanning.md), [ADR-0070](docs/adr/0070-the-train-holds-on-unanswered-review-bodies.md), [ADR-0076](docs/adr/0076-train-holds-on-a-required-status.md), [ADR-0079](docs/adr/0079-dependency-updates-wait-while-a-session-pull-request-lands.md), [ADR-0080](docs/adr/0080-the-train-outlasts-transient-forge-errors.md), [ADR-0090](docs/adr/0090-the-train-holds-on-an-incomplete-review.md), [ADR-0092](docs/adr/0092-the-train-requires-a-completed-review-on-the-head.md), [ADR-0093](docs/adr/0093-a-person-commit-ends-the-dependency-exemption.md), [ADR-0094](docs/adr/0094-the-review-settle-rule-leaves-the-rules-step.md), [ADR-0096](docs/adr/0096-the-release-labels-module-leaves-the-release-step.md)) | `app_client_id` (required); `runner` (required, needs python3 and openssl); `switch` (default `on`); `merge_method` (default `SQUASH`); `accept_states` (default empty); `min_age_days` (default 3); `release_age_repositories` (default empty); `hold_labels` (default `hold,do-not-merge,planted`, one line of at most 4096 characters); `dependency_branches` (default `renovate/ dependabot/`); `regenerate_label` (default `rebase`, empty turns the recreate request off); `regenerate_workflows` (up to 10 space-separated producer paths, default `.github/workflows/regenerate.yml .github/workflows/generated-files.yml`, empty accepts none, [ADR-0130](docs/adr/0130-the-train-checks-the-artifact-producer.md)); `onboarding_branches` (default `renovate/configure`, exact head names; an unsigned head of these is never asked to be recreated); `person_branches` (default `release-please--`); `ready_batch` (default 1, whole number 1–100, held drafts marked ready per sweep); `release_off` (default empty); `release_workflow` (default `merge-train-release.yml`); `security_labels` (default `security`); `required_status`, `review_bots`, `session_authors` (default empty); `session_hold_hours` (default 4, whole hours 1–48); secret `app_private_key` | `<calling job> / Merge train`, never a check of a pull request | none |
+| `.github/workflows/merge-train.yml` | in every repository the merge-train app is installed on, lands one clean pull request (through the merge queue where the default branch has one) or updates the next one by merge ([ADR-0029](docs/adr/0029-a-forge-app-drives-the-merge-train.md), [ADR-0034](docs/adr/0034-the-merge-train-queues-where-the-branch-has-a-merge-queue.md), [ADR-0037](docs/adr/0037-the-merge-train-writes-the-squash-message.md), [ADR-0039](docs/adr/0039-the-merge-train-closes-the-issues-its-merges-name.md), [ADR-0040](docs/adr/0040-the-merge-train-leaves-a-release-to-its-writer.md), [ADR-0041](docs/adr/0041-the-merge-train-refreshes-a-draft-stopped-pull-request.md), [ADR-0062](docs/adr/0062-dependency-updates-wait-while-a-security-update-is-open.md), [ADR-0067](docs/adr/0067-the-train-settles-reviews-before-landing.md), [ADR-0068](docs/adr/0068-the-train-holds-on-failed-code-scanning.md), [ADR-0070](docs/adr/0070-the-train-holds-on-unanswered-review-bodies.md), [ADR-0076](docs/adr/0076-train-holds-on-a-required-status.md), [ADR-0079](docs/adr/0079-dependency-updates-wait-while-a-session-pull-request-lands.md), [ADR-0080](docs/adr/0080-the-train-outlasts-transient-forge-errors.md), [ADR-0090](docs/adr/0090-the-train-holds-on-an-incomplete-review.md), [ADR-0092](docs/adr/0092-the-train-requires-a-completed-review-on-the-head.md), [ADR-0093](docs/adr/0093-a-person-commit-ends-the-dependency-exemption.md), [ADR-0094](docs/adr/0094-the-review-settle-rule-leaves-the-rules-step.md), [ADR-0096](docs/adr/0096-the-release-labels-module-leaves-the-release-step.md)) | `app_client_id` (required); `runner` (required, needs python3 and openssl); `switch` (default `on`); `merge_method` (default `SQUASH`); `accept_states` (default empty); `min_age_days` (default 3); `release_age_repositories` (default empty); `hold_labels` (default `hold,do-not-merge,planted`, one line of at most 4096 characters); `dependency_branches` (default `renovate/ dependabot/`); `regenerate_label` (default `rebase`, empty turns the recreate request off); `regenerate_workflows` (up to 10 space-separated producer paths, default `.github/workflows/regenerate.yml .github/workflows/generated-files.yml`, empty accepts none, [ADR-0130](docs/adr/0130-the-train-checks-the-artifact-producer.md)); `onboarding_branches` (default `renovate/configure`, exact head names; an unsigned head of these is never asked to be recreated); `person_branches` (default `release-please--`); `ready_batch` (default 1, whole number 1–100, held drafts marked ready per sweep); `held_repositories` (default empty, up to 50 whitespace-separated `owner/name` entries, no writes or releases, [ADR-0154](docs/adr/0154-a-caller-holds-whole-repositories.md)); `release_off` (default empty, skips releases only); `release_workflow` (default `merge-train-release.yml`); `security_labels` (default `security`); `required_status`, `review_bots`, `session_authors` (default empty); `session_hold_hours` (default 4, whole hours 1–48); secret `app_private_key` | `<calling job> / Merge train`, never a check of a pull request | none |
 | `.github/workflows/merge-train-release.yml` | release fan-out in a separate run dispatched by the train job after uploading a nonempty release list, while the train run may still be in progress ([ADR-0098](docs/adr/0098-the-release-fan-out-runs-in-its-own-workflow-run.md)) | `train_run_id`, `runner` and `app_client_id` (required); `train_workflow` (default `merge-train.yml`); `artifact_id` (default empty, set by the train); `release_max_parallel` (default 3, whole number 1–3); secret `app_private_key` | `<calling job> / Release pull request and release`, never a check of a pull request | none |
 
 </details>
@@ -115,7 +115,8 @@ secret scanning, dependency scans, releases and the merge train.
 ## Actions
 
 [Composite action examples](docs/actions.md) cover verified downloads,
-Gitleaks, Rust mutation testing, Docker mirrors and release automation.
+Gitleaks, Rust mutation testing, Docker mirrors, lock cutoffs and release
+automation.
 
 <details>
 <summary>Action inputs, outputs and external hosts</summary>
@@ -128,6 +129,7 @@ Gitleaks, Rust mutation testing, Docker mirrors and release automation.
 | `actions/docker-hub-mirror/action.yml` | merges a pull-through mirror into `/etc/docker/daemon.json` and restarts Docker so `docker.io` pulls go through the mirror, preserving existing daemon settings | `mirror` (default empty: the script's default `https://mirror.gcr.io`) | none | host of `mirror` and the runner's Docker daemon (`sudo`, Linux only; skips on other runners or without `docker`) |
 | `actions/release-pr-ci/action.yml` | approves waiting CI runs on release PR heads ([ADR-0128](docs/adr/0128-shared-release-pr-ci-and-regenerate-actions.md)) | `repository` (current repository), `token` (job token), `expected` (`false`), `expected-branches` (empty), `tries` (`18`), `wait` (`10` seconds), `list-backoff` (`2` seconds) | none | none |
 | `actions/regenerate/action.yml` | runs consumer generators and packages declared changes for the merge train ([ADR-0128](docs/adr/0128-shared-release-pr-ci-and-regenerate-actions.md)) | `config` (`.github/regenerate.json`), `out` (`${{ runner.temp }}/regenerated`), `upload` (`true`), `retention-days` (`7`) | `regenerated` (`true` or `false`), `manifest` (path or empty) | artifact storage and hosts used by consumer commands |
+| `actions/lock-cutoff/action.yml` | checks that the lock files named by `pip-compile.managerFilePatterns` record a `uv pip compile --exclude-newer=P<days>D` cutoff of 3 days or more when the repository extends `lock-cutoff.json` ([ADR-0146](docs/adr/0146-the-lock-refresh-waiver-is-a-preset-of-its-own.md)) | none | none | none |
 
 </details>
 
@@ -151,6 +153,12 @@ for release ages, exceptions and package groups.
 
 Use the [settings sync instructions](docs/renovate.md#the-preset-for-a-repository-under-settings-sync)
 when a central service manages the repository settings.
+
+### The preset for a lock file with its own cutoff
+
+Use the [lock cutoff instructions](docs/renovate.md#the-preset-for-a-lock-file-with-its-own-cutoff)
+and the [lock cutoff action](docs/actions.md#lock-cutoff) when `uv pip compile`
+enforces the three-day release age in the lock command.
 
 ## Maintenance
 
@@ -183,11 +191,12 @@ pin tools and decision records are in [Maintaining Horistes](docs/maintenance.md
 
 </div>
 
-Horistes is below version 1.0, so a minor version can break a caller. No
-release is published yet; callers pin a full commit SHA on `main` until
-`v0.1.0` appears on the [releases page](https://github.com/plurano/horistes/releases).
-The [draft notes for 0.1.0](docs/releases/0.1.0.md) describe the first version
-and its known gaps, and
+Horistes is below version 1.0, so a minor version can break a caller.
+Releases and their notes are on the
+[releases page](https://github.com/plurano/horistes/releases), and a caller
+pins the full commit of a release. The
+[0.1.0 release notes](docs/releases/0.1.0.md) list the initial scope and
+known gaps, and
 [ADR-0069](docs/adr/0069-the-first-release-is-0-1-0-from-release-please.md)
 describes the release process.
 
