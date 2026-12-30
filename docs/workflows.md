@@ -209,6 +209,27 @@ or unsupported change, yanked crate, unavailable record or fresh release holds
 the update. The train checks the exact head again after it changes. Other
 repositories keep their current age policy.
 
+### Hold whole repositories
+
+Set `held_repositories` to skip all writes and releases in a repository,
+for example `held_repositories: example-org/parked`. The sweep mints no
+token for that repository. It leaves even armed pull requests alone.
+The summary lists current names on one `Held by the caller:` line.
+These repositories do not count toward the account totals.
+
+Supply up to 50 whitespace-separated `owner/name` entries. Repeats count.
+The default is empty. If a caller reads the list from another source, pass
+`none` alone for a successful empty read. If the read fails, pass an invalid
+word such as `unread` to stop the whole run. An invalid entry, `none` mixed
+with names, or a 51st entry fails the run before the first token request.
+
+Names match without regard to case and follow moves as for `release_off`.
+A 404 holds nothing in that installation. An entry with no match across
+readable installations gets one warning. Any other lookup failure holds the
+whole affected installation for this run. The summary names the entry and
+reason. Holds and warnings do not fail the run
+([ADR-0154](adr/0154-a-caller-holds-whole-repositories.md)).
+
 ### Release exclusions
 
 The `release_off` input accepts at most 50 space-separated `owner/name` entries.

@@ -1,6 +1,6 @@
 # SPDX-FileCopyrightText: 2026 Lusoris <lusoris@pm.me>
 # SPDX-License-Identifier: EUPL-1.2
-"""Verify every PyPI artifact in a uv pip compile lock, including other platforms."""
+"""Verify locks whose header records a universal, hashed uv pip compile with --exclude-newer=P3D."""
 
 import argparse
 import hashlib

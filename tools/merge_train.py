@@ -125,8 +125,8 @@ STALE_EVENTS = ("workflow_dispatch", "push", "dynamic")
 PRODUCER_READ_SECONDS = 120
 MAX_PAGES = 20
 JWT_SECONDS = 540
-RELEASE_OFF_NOT_FOUND = object()
-MAX_RELEASE_OFF = 50
+REPOSITORY_NOT_FOUND = object()
+MAX_REPOSITORY_ENTRIES = 50
 MAX_REGENERATE_WORKFLOWS = 10
 DEFAULT_REGENERATE_WORKFLOWS = (
     ".github/workflows/regenerate.yml .github/workflows/generated-files.yml"
@@ -858,11 +858,17 @@ def check_review_bots(value):
     return frozenset(logins)
 
 
-def release_off_setting(raw):
-    """At most MAX_RELEASE_OFF entries, repeats counted, then the owner/name parse."""
-    if len(raw.split()) > MAX_RELEASE_OFF:
-        raise InvalidSettingError(f"release_off accepts at most {MAX_RELEASE_OFF} entries")
-    return check_release_off(raw, InvalidSettingError)
+def repository_setting(raw, setting="release_off"):
+    """Count entries before deduplication. Only a hold list accepts an explicit empty read."""
+    entries = raw.split()
+    if setting == "held_repositories" and entries == ["none"]:
+        return frozenset()
+    if len(entries) > MAX_REPOSITORY_ENTRIES:
+        raise InvalidSettingError(
+            f"{setting} accepts at most {MAX_REPOSITORY_ENTRIES} entries, "
+            f"extra entry {entries[MAX_REPOSITORY_ENTRIES]!r}"
+        )
+    return check_release_off(raw, InvalidSettingError, setting)
 
 
 def checked_train_modes(env):
@@ -888,7 +894,6 @@ def settings(env):
     if not env.get("TRAIN_APP_CLIENT_ID", "").strip():
         raise InvalidSettingError("app_client_id is empty")
     check_app_key(env.get("TRAIN_APP_KEY", ""))
-    release_off = release_off_setting(env["TRAIN_RELEASE_OFF"])
     hold = check_hold_labels(env["TRAIN_HOLD_LABELS"], InvalidSettingError)
     required_status = check_required_status(
         env.get("TRAIN_REQUIRED_STATUS", ""), InvalidSettingError
@@ -906,7 +911,10 @@ def settings(env):
         "hold": frozenset(name for name in hold.split(",") if name),
         "dependency": tuple(env["TRAIN_DEPENDENCY_BRANCHES"].split()),
         "person": tuple(env["TRAIN_PERSON_BRANCHES"].split()),
-        "release_off": release_off,
+        "release_off": repository_setting(env["TRAIN_RELEASE_OFF"]),
+        "held_repositories": repository_setting(
+            env.get("TRAIN_HELD_REPOSITORIES", ""), "held_repositories"
+        ),
         "security": frozenset(name for name in env["TRAIN_SECURITY_LABELS"].split(",") if name),
         "client_id": env["TRAIN_APP_CLIENT_ID"].strip(),
         "required_status": required_status,
@@ -4209,7 +4217,7 @@ def revoke(env, token):
         annotate("warning", "Merge train", f"token not revoked, it expires within the hour: {err}")
 
 
-def release_off_get(url, token):
+def repository_metadata(url, token):
     """Read metadata without automatic redirects or exposing response bodies in failures."""
     try:
         return call(url, token, "GET", redirect=False)
@@ -4217,25 +4225,25 @@ def release_off_get(url, token):
         cause = err.__cause__
         if isinstance(cause, urllib.error.HTTPError):
             if cause.code == 404:
-                return RELEASE_OFF_NOT_FOUND
+                return REPOSITORY_NOT_FOUND
             raise ValueError(f"HTTP {cause.code}") from None
         if isinstance(cause, (ValueError, RecursionError)):
             raise ValueError("invalid repository metadata") from None
         raise ValueError("repository metadata request failed") from None
 
 
-def release_off_repository_id(api, token, entry):
+def repository_id(api, token, entry):
     """Resolve an entry's ID, following at most one allow-listed redirect on the API origin."""
-    answer = release_off_get(f"{api}/repos/{urllib.parse.quote(entry, safe='/')}", token)
+    answer = repository_metadata(f"{api}/repos/{urllib.parse.quote(entry, safe='/')}", token)
     if isinstance(answer, Redirect):
         location = answer["location"]
         allowed = rf"{re.escape(api)}/(?:repositories/[0-9]+|repos/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+)"
         if not isinstance(location, str) or not re.fullmatch(allowed, location):
             raise ValueError("unsafe repository redirect")
-        answer = release_off_get(location, token)
+        answer = repository_metadata(location, token)
         if isinstance(answer, Redirect):
             raise ValueError("second repository redirect")
-    if answer is RELEASE_OFF_NOT_FOUND:
+    if answer is REPOSITORY_NOT_FOUND:
         return None
     repo_id = answer.get("id") if isinstance(answer, dict) else None
     if isinstance(repo_id, bool) or not isinstance(repo_id, int):
@@ -4248,32 +4256,41 @@ def over_budget(started):
     return time.monotonic() - started > SWEEP_SECONDS
 
 
-def release_off_fallback(installation, listed, entry, reason):
-    """All listed repository IDs and the summary warning when release_off resolution stops."""
-    message = (
-        f"release_off entry {entry}: {reason}; "
-        f"release train off for installation {installation['id']}"
-    )
+class RepositorySelection(NamedTuple):
+    """IDs to exclude, confirmed input matches and any installation warning."""
+
+    ids: frozenset[int]
+    matched: set[str]
+    warnings: list[str]
+
+
+def repository_ids(env, conf, installation, token, listed, started, setting="release_off"):
+    """Resolve each unmatched name once. A failed read excludes the entire installation."""
+    entries = conf[setting]
+    if not entries:
+        return RepositorySelection(frozenset(), set(), [])
+    current = {target["full_name"].casefold(): target["id"] for target in listed}
+    listed_ids = frozenset(current.values())
+    matched = current.keys() & entries
+    resolved = {current[name] for name in matched}
     warnings = []
-    annotate("warning", "Merge train", message, records=warnings)
-    return frozenset(target["id"] for target in listed), warnings
-
-
-def release_off_ids(env, conf, installation, token, listed, started):
-    """Resolve at most MAX_RELEASE_OFF unmatched entries; any failure opts out all listed IDs."""
-    exact = {target["full_name"].casefold() for target in listed}
-    resolved = set()
-    for entry in sorted(conf["release_off"] - exact):
-        if over_budget(started):
-            reason = f"sweep budget of {SWEEP_SECONDS} s spent"
-            return release_off_fallback(installation, listed, entry, reason)
+    for entry in sorted(entries - matched):
         try:
-            repo_id = release_off_repository_id(env["GITHUB_API_URL"], token, entry)
+            if over_budget(started):
+                raise ValueError(f"sweep budget of {SWEEP_SECONDS} s spent")
+            repo_id = repository_id(env["GITHUB_API_URL"], token, entry)
         except ValueError as err:
-            return release_off_fallback(installation, listed, entry, err)
+            action = "all held" if setting == "held_repositories" else "release train off"
+            message = (
+                f"{setting} entry {entry}: {err}; {action} for installation {installation['id']}"
+            )
+            annotate("warning", "Merge train", message, records=warnings)
+            return RepositorySelection(listed_ids, matched, warnings)
         if repo_id is not None:
             resolved.add(repo_id)
-    return frozenset(resolved), []
+            if repo_id in listed_ids:
+                matched.add(entry)
+    return RepositorySelection(frozenset(resolved), matched, warnings)
 
 
 @contextlib.contextmanager
@@ -4286,7 +4303,7 @@ def refuse_unread():
 
 
 def repositories(env, conf, installation, identity, started):
-    """Served repositories, resolved release-off IDs and warnings, read with a read-only token.
+    """Read both repository lists with the installation's read-only token.
 
     The first call fills identity with the bot login and id, using that token.
     """
@@ -4296,11 +4313,12 @@ def repositories(env, conf, installation, identity, started):
             with refuse_unread():
                 identity["bot_login"], identity["bot_id"] = bot_identity(env, conf, token)
         listed = pages(env, token, "/installation/repositories", "repositories")
-        resolved, warnings = release_off_ids(env, conf, installation, token, listed, started)
+        held = repository_ids(env, conf, installation, token, listed, started, "held_repositories")
+        off = repository_ids(env, conf, installation, token, listed, started)
     finally:
         revoke(env, token)
     targets = [r for r in listed if not r.get("archived") and not r.get("disabled")]
-    return targets, resolved, warnings
+    return targets, held, off
 
 
 def close_issues(env, conf, installation, target, now, lines):
@@ -4451,22 +4469,19 @@ def one(env, conf, installation, target, now, started):
         revoke(env, token)
 
 
-def release_is_off(target, conf, resolved):
-    """Match the casefolded current name or a resolved repository ID; the reported name stays."""
-    return target["full_name"].casefold() in conf["release_off"] or target["id"] in resolved
-
-
-class SweepResult(NamedTuple):
+@dataclass
+class SweepResult:
     """Account tallies, report entries and release selections for one sweep."""
 
-    accounts: dict[str, str | dict[str, int]]
-    sections: list[str]
-    refusals: list[str]
-    skipped: list[str]
-    releases: list[dict[str, str]]
-    off: list[str]
-    unsigned_bots: list[str]
-    unread: list[str]
+    accounts: dict[str, str | dict[str, int]] = dataclass_field(default_factory=dict)
+    sections: list[str] = dataclass_field(default_factory=list)
+    refusals: list[str] = dataclass_field(default_factory=list)
+    skipped: list[str] = dataclass_field(default_factory=list)
+    releases: list[dict[str, str]] = dataclass_field(default_factory=list)
+    off: list[str] = dataclass_field(default_factory=list)
+    unsigned_bots: list[str] = dataclass_field(default_factory=list)
+    unread: list[str] = dataclass_field(default_factory=list)
+    held: list[str] = dataclass_field(default_factory=list)
 
 
 def refuse_required_status(installation, target, context, tally, refusals, reason):
@@ -4492,6 +4507,7 @@ def refuse_remaining_repositories(account, installation, rest, err, tally, refus
 def listed_installations(env, conf, started, result):
     """Record failed listings and yield each readable installation with the shared bot identity."""
     identity = {}
+    unmatched = set(conf["held_repositories"])
     for installation in pages(env, app_jwt(env, conf), "/app/installations"):
         account = installation["account"]["login"]
         if installation.get("suspended_at"):
@@ -4499,9 +4515,7 @@ def listed_installations(env, conf, started, result):
             continue
         try:
             with refuse_unusable(UNUSABLE):
-                targets, resolved, warnings = repositories(
-                    env, conf, installation, identity, started
-                )
+                targets, held, off = repositories(env, conf, installation, identity, started)
         except UnreadError as err:
             result.unread.append(f"{account}: {refusal_line(err)}")
             result.unsigned_bots.extend(err.unsigned_bots)
@@ -4511,23 +4525,33 @@ def listed_installations(env, conf, started, result):
             result.refusals.append(f"{account}: {refusal_line(err)}")
             result.accounts[account] = "refused"
             continue
-        result.sections.extend(warnings)
-        yield installation, targets, resolved, identity
+        unmatched.difference_update(held.matched)
+        result.sections.extend(held.warnings)
+        result.sections.extend(off.warnings)
+        yield installation, targets, held.ids, off.ids, identity
+    for entry in sorted(unmatched):
+        message = (
+            f"held_repositories entry {entry}: no confirmed match in any readable installation"
+        )
+        annotate("warning", "Merge train", message, records=result.sections)
 
 
 def sweep(env, conf, started):
     """Sweep installed repositories and distinguish unread listings and pulls from refusals."""
     default_status, status_by_repo = conf["required_status"]
-    result = SweepResult({}, [], [], [], [], [], [], [])
-    accounts, sections, refusals, skipped, releases, off, unsigned_bots, unread = result
+    result = SweepResult()
+    refusals, unsigned_bots = result.refusals, result.unsigned_bots
     listings = listed_installations(env, conf, started, result)
-    for installation, targets, resolved, identity in listings:
+    for installation, targets, held, off, identity in listings:
+        result.held.extend(t["full_name"] for t in targets if t["id"] in held)
+        targets = [t for t in targets if t["id"] not in held]
         account = installation["account"]["login"]
-        accounts[account] = tally = {"repositories": 0, "landed": 0, "updated": 0, "refused": 0}
+        tally = {"repositories": 0, "landed": 0, "updated": 0, "refused": 0}
+        result.accounts[account] = tally
         reason = ""
         for index, target in enumerate(targets):
             if over_budget(started):
-                skipped.append(target["full_name"])
+                result.skipped.append(target["full_name"])
                 continue
             tally["repositories"] += 1
             context = status_by_repo.get(target["full_name"].casefold(), default_status)
@@ -4549,25 +4573,25 @@ def sweep(env, conf, started):
                 )
                 break
             except UnreadError as err:
-                unread.append(f"{target['full_name']}: {refusal_line(err)}")
+                result.unread.append(f"{target['full_name']}: {refusal_line(err)}")
                 unsigned_bots.extend(err.unsigned_bots)
                 continue
             except RefusedError as err:
                 tally["refused"] += 1
                 refusals.append(f"{target['full_name']}: {refusal_line(err)}")
                 unsigned_bots.extend(err.unsigned_bots)
-                sections.extend([*err.section, ""] if err.section else [])
+                result.sections.extend([*err.section, ""] if err.section else [])
                 continue
             tally["landed"] += outcome.startswith("landed")
             tally["updated"] += moved
             if section:
-                sections.extend([*section, ""])
+                result.sections.extend([*section, ""])
             unsigned_bots.extend(unsigned)
             if release:
-                if release_is_off(target, conf, resolved):
-                    off.append(target["full_name"])
+                if target["id"] in off:
+                    result.off.append(target["full_name"])
                 else:
-                    releases.append({"owner": account, "name": target["name"]})
+                    result.releases.append({"owner": account, "name": target["name"]})
     return result
 
 
@@ -4665,6 +4689,8 @@ def summary(env, result):
             "",
             *(f"- {entry}" for entry in result.unsigned_bots),
         ]
+    if result.held:
+        lines += ["", f"Held by the caller: {', '.join(result.held)}"]
     if result.skipped:
         lines += ["", f"Not reached within {SWEEP_SECONDS} s: {', '.join(result.skipped)}"]
     return [*lines, *release_summary(result.releases, result.off), "", *result.sections]

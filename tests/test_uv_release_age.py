@@ -107,6 +107,15 @@ def test_malformed_locks_fail_before_registry_reads(text):
         age.read_pins(text.encode())
 
 
+def test_fuzz_lock_fails_before_registry_reads():
+    """Reject the single-platform fuzz lock before contacting PyPI."""
+    path = Path(__file__).resolve().parents[1] / "requirements" / "fuzz.txt"
+    with pytest.raises(ValueError, match="missing --universal"):
+        age.read_pins(path.read_bytes())
+    with pytest.raises(ValueError, match="missing --universal"):
+        age.verify(path, NOW, lambda *_: pytest.fail("unexpected registry read"))
+
+
 def test_no_future_or_naive_times_or_oversize_locks(tmp_path):
     path = tmp_path / "lock"
     for stamp in (NOW.replace(tzinfo=None), datetime.max.replace(tzinfo=UTC)):

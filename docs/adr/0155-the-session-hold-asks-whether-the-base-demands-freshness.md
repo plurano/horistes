@@ -24,10 +24,12 @@ every session label it sees when it can verify all three facts.
 - The [pull query](../../.github/workflows/merge-train.yml) returns a complete
   page of rules for the default branch. Each required status checks rule
   reports `strictRequiredStatusChecksPolicy` as `false`.
-- No open pull request read against that branch is `BEHIND`.
+- No open pull request read against that branch is `BEHIND`
+  (`test_session_behind_pull_only_proves_its_own_base_strict`).
 - The branch GET returns `protection.enabled` as `false`. This rules out
   classic branch protection. The top-level `protected` flag also covers
-  rulesets and cannot answer that question.
+  rulesets and cannot answer that question
+  (`test_session_classic_or_unread_protection_holds_and_continues`).
 
 The train reads the branch once per repository and sweep, only if the first
 two checks pass and a session may wait or a session label remains. The read
