@@ -23,7 +23,8 @@ DEADLINE_SECONDS = 30
 # Records held 88 files and the tree 640 tracked files on 2026-11-16.
 MAX_FILES = 20_000
 MAX_LINES = 20_000
-MAX_SOURCE_BYTES = 1_000_000
+# tests/test_merge_train.py, the largest file read, held 1 008 981 bytes on 2026-12-30.
+MAX_SOURCE_BYTES = 4_000_000
 # Old + new bytes, hunk/line headers, and a 1024-byte allowance per tracked path.
 MAX_GIT_BYTES = 2 * MAX_SOURCE_BYTES + MAX_LINES * 128 + MAX_FILES * 1024
 GIT_CHUNK_BYTES = 64 * 1024
@@ -59,7 +60,8 @@ def _read_git(stream: BinaryIO, output: GitOutput, changed: threading.Event) -> 
     try:
         with stream:
             for _ in range(MAX_GIT_BYTES // GIT_CHUNK_BYTES + 1):
-                chunk = stream.read(GIT_CHUNK_BYTES)
+                # A buffered read waits for all it asks for: never ask past the first excess byte.
+                chunk = stream.read(min(GIT_CHUNK_BYTES, MAX_GIT_BYTES + 1 - len(output.data)))
                 if not chunk:
                     break
                 output.data.extend(chunk)

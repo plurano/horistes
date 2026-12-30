@@ -166,3 +166,12 @@ def test_deleted_record_is_not_counted_or_judged(tree):
     repo.git("add", "-A")
     repo.git("commit", "-q", "-m", "remove record")
     assert records.check_records(repo.root, "main") == ([], 0, 0)
+
+
+def test_tracked_python_files_leave_half_the_byte_limit_free() -> None:
+    root = Path(__file__).resolve().parents[1]
+    names = [name for name in records.git(root, "ls-files", "-z", "--", "*.py").split("\0") if name]
+    sizes = {name: (root / name).stat().st_size for name in names[: records_diff.MAX_FILES]}
+    assert sizes
+    largest = max(sizes, key=lambda name: sizes[name])
+    assert sizes[largest] * 2 <= records_diff.MAX_SOURCE_BYTES, f"{largest}: {sizes[largest]} bytes"

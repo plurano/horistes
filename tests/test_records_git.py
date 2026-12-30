@@ -83,7 +83,9 @@ def test_planted_git_deadline_kills_and_reaps_child(tmp_path, monkeypatch, close
         records.ciwf.ReadError, match=r"^git diff: deadline 0\.1s exceeded \(byte budget 128\)$"
     ) as raised:
         records_diff.git(tmp_path, "diff")
-    assert (raised.value.__cause__ is not None) is close_stdout
+    if not close_stdout:
+        # Closed outputs leave two waits that may use up the budget; only this case has one.
+        assert raised.value.__cause__ is None
     assert processes and all(process.returncode is not None for process in processes)
 
 
@@ -118,6 +120,35 @@ def test_planted_git_stderr_budget_holds_while_child_runs(tmp_path, monkeypatch,
     else:
         with pytest.raises(records.ciwf.ReadError, match=r"^git diff: e{128}$"):
             records_diff.git(tmp_path, "diff")
+    assert processes and all(process.returncode is not None for process in processes)
+
+
+@pytest.mark.parametrize("stream", ["stdout", "stderr"])
+def test_planted_first_byte_over_budget_is_refused_before_the_deadline(
+    tmp_path, monkeypatch, stream
+):
+    """The budget is no multiple of the read size, and the child keeps its output open."""
+    processes = []
+    popen = records_diff.subprocess.Popen
+    body = (
+        f"import sys,time; sys.{stream}.buffer.write(b'x' * 129); sys.{stream}.buffer.flush(); "
+        "time.sleep(30)"
+    )
+
+    def writer(command, **kwargs):
+        if command[:3] != ["git", "-C", str(tmp_path)]:
+            return popen(command, **kwargs)
+        process = popen([sys.executable, "-B", "-c", body], **kwargs)
+        processes.append(process)
+        return process
+
+    monkeypatch.setattr(records_diff, "MAX_GIT_BYTES", 128)
+    monkeypatch.setattr(records_diff, "GIT_CHUNK_BYTES", 100)
+    monkeypatch.setattr(records_diff, "DEADLINE_SECONDS", 10)
+    monkeypatch.setattr(records_diff.subprocess, "Popen", writer)
+    label = "stderr byte budget" if stream == "stderr" else "byte budget"
+    with pytest.raises(records.ciwf.ReadError, match=rf"^git diff: {label} 128 exceeded$"):
+        records_diff.git(tmp_path, "diff")
     assert processes and all(process.returncode is not None for process in processes)
 
 
