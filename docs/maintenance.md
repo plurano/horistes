@@ -62,6 +62,10 @@ newer and network access.
   email ([ADR-0095](adr/0095-pull-requests-check-the-full-sign-off-ident.md)).
   It applies the same credit rules as the hook and gate to every commit the
   pull request adds ([ADR-0129](adr/0129-the-pull-request-range-judges-credit.md)).
+- On a pull request, the gate checks that the test merge has two parents and
+  the second is the pull request head. It uses the first parent as `BASE_REF`
+  for the interface and commit checks. This excludes commits already on main
+  even when the event records an older base.
 - The tests read the message of every commit between the base of the change
   and `HEAD` (`tests/test_commit_messages.py`), on every run of the gate except
   a merge queue or push run, whose commits the `Sign-off` check has judged on the
