@@ -156,6 +156,12 @@ def test_installer_endpoints_must_be_declared(tree, command):
         'bash "tools/${INSTALLER=install-actionlint.sh}"',
         'bash "tools/${INSTALLER:+install-actionlint.sh}"',
         'bash "tools/${INSTALLER+install-actionlint.sh}"',
+        'bash "tools/${1:-install-actionlint.sh}"',
+        'bash "tools/${@:-install-actionlint.sh}"',
+        'bash "tools/${PATHS[0]:-install-actionlint.sh}"',
+        "bash `echo tools/install-actionlint.sh`",
+        "bash tools/install-actionlint.sh#",
+        "bash {tools/install-actionlint.sh,}",
         "bash ${{ inputs.installer || 'tools/install-actionlint.sh' }}",
         "other --offline && bash ./tools/install-actionlint.sh",
         "bash tools/install-\\\nactionlint.sh",
@@ -179,6 +185,9 @@ def test_installer_reference_declares_hosts_even_with_variable_inputs(tree, comm
         "my-install-actionlint.sh",
         "x.install-actionlint.sh",
         "${INSTALLER:-my-install-actionlint.sh}",
+        "${1:-my-install-actionlint.sh}",
+        "install-actionlint.sh-old",
+        "install-actionlint.shx",
     ],
 )
 def test_unrelated_installer_name_has_no_implied_go_hosts(tree, name):

@@ -62,10 +62,12 @@ HOSTNAME = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z
 
 GO_HOSTS = ("proxy.golang.org", "sum.golang.org")
 # Treat a literal installer reference as a dependency, just like a URL.
-# A hyphen can end a shell default operator or belong to a longer filename.
+# Only a character that belongs to a longer filename rules a reference out. A
+# hyphen before the name does so unless it ends a shell default operator, which
+# follows a named, positional or special parameter with an optional subscript.
 ACTIONLINT_INSTALLER = re.compile(
-    r"(?:\$\{[A-Za-z_][A-Za-z0-9_]*:?[-=+]|(?<![\w.-]))"
-    r"""install-actionlint\.sh(?=$|[\s'"<>;&|)}])"""
+    r"(?:\$\{(?:\w{1,100}|[@*#?$!-])(?:\[[^\]\n]{0,100}\])?:?[-=+]|(?<![\w.-]))"
+    r"install-actionlint\.sh(?![\w.~+-])"
 )
 
 GO_SUBCOMMAND = r"(?:install|get|mod\s+download|mod\s+verify|build|test|vet|run)\b"

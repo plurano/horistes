@@ -64,6 +64,7 @@ def test_queue_lint_uses_the_workflow_owners_locked_module() -> None:
     gate = next(s for s in ci if s.get("name") == "Verification gate")
     assert ci.index(scan) < ci.index(gate) < ci.index(check)
     assert scan["id"] == "history_scan"
+    assert gate["timeout-minutes"] == 20
     assert check["timeout-minutes"] == 5
     # The suite cannot use up the minutes of the probe: 5 more are left for the setup.
     assert verify["timeout-minutes"] >= gate["timeout-minutes"] + check["timeout-minutes"] + 5
@@ -85,14 +86,16 @@ def test_queue_lint_uses_the_workflow_owners_locked_module() -> None:
 @pytest.mark.parametrize(
     "drift,install_status,metadata_status",
     [
-        (False, 0, 0),
-        (True, 0, 0),
-        (False, 3, 0),
-        (False, 0, 3),
+        (None, 0, 0),
+        ("changed", 0, 0),
+        ("missing", 0, 0),
+        ("extra", 0, 0),
+        (None, 3, 0),
+        (None, 0, 3),
     ],
 )
 def test_queue_lint_checks_the_installed_dependencies(
-    tmp_path: Path, drift: bool, install_status: int, metadata_status: int
+    tmp_path: Path, drift: str | None, install_status: int, metadata_status: int
 ) -> None:
     if shutil.which("bash") is None:
         pytest.skip("bash executable not found")
@@ -104,8 +107,13 @@ def test_queue_lint_checks_the_installed_dependencies(
     lock = (ROOT / "tools/actionlint.sum").read_text(encoding="utf-8")
     target.write_text(lock, encoding="utf-8")
     rows = lock.splitlines()
-    if drift:
-        rows[-1] = rows[-1].split(" h1:")[0] + " h1:wrong"
+    last = rows[-1]
+    if drift == "changed":
+        rows[-1] = last.split(" h1:")[0] + " h1:wrong"
+    elif drift == "missing":
+        rows.pop()
+    elif drift == "extra":
+        rows.append("zz.example/extra v1.0.0 h1:extra")
     (tmp_path / "modules").write_text(
         "".join(f"{'mod' if i == 0 else 'dep'} {row}\n" for i, row in enumerate(rows)),
         encoding="utf-8",
@@ -133,11 +141,45 @@ export -f go
         timeout=10,
         check=False,
     )
-    expected = install_status or metadata_status or int(drift)
+    expected = install_status or metadata_status or int(drift is not None)
     assert done.returncode == expected, done.stderr
     assert (tmp_path / "bin/actionlint").exists() == (expected == 0)
     if drift:
-        assert "h1:wrong" in done.stdout
+        report = {"changed": "h1:wrong", "missing": f"-{last}", "extra": "+zz.example/extra"}
+        assert report[drift] in done.stdout
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Bash steps run on Linux/macOS only")
+@pytest.mark.parametrize(
+    "refused,report,expected",
+    [
+        ("queue: wrong|queue: max,", "[syntax-check]", 0),
+        ("queue: max|queue: wrong", "[syntax-check]", 1),
+        ("queue: wrong", "[syntax-check]", 1),
+        ("queue: wrong|queue: max,", "crashed", 1),
+    ],
+    ids=["queue-aware", "queue-unknown", "accepts-invalid", "other-error"],
+)
+def test_probe_judges_the_linter(tmp_path: Path, refused: str, report: str, expected: int) -> None:
+    """A stand-in linter with queue support passes; each wrong one fails the probe."""
+    if shutil.which("bash") is None:
+        pytest.skip("Bash unavailable")
+    linter = tmp_path / "actionlint"
+    linter.write_text(
+        f"#!/bin/sh\nif grep -Eq '{refused}' \"$1\"; then echo '{report}'; exit 1; fi\n",
+        encoding="utf-8",
+    )
+    linter.chmod(0o755)
+    done = subprocess.run(
+        ["bash", str(ROOT / "tools/check-actionlint-queue.sh"), str(linter)],
+        cwd=tmp_path,
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert done.returncode == expected, done.stdout + done.stderr
+    assert ("expected status" in done.stderr) == (expected == 1)
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Bash steps run on Linux/macOS only")
