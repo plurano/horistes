@@ -961,6 +961,7 @@ jobs:
             tools/cargo_release_age.py
             tools/review_state.py
             tools/release_workflows.py
+            tools/release_candidate.py
             tools/release_labels.py
             tools/release_plan.py
           sparse-checkout-cone-mode: false

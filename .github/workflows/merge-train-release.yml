@@ -59,6 +59,7 @@ jobs:
           path: merge-train-source
           persist-credentials: false
           sparse-checkout: |
+            tools/release_candidate.py
             tools/release_labels.py
             tools/release_plan.py
             tools/release_workflows.py
@@ -151,7 +152,7 @@ jobs:
           permission-pull-requests: write
           permission-workflows: write
 
-      # Both tools/release_labels.py and tools/release_workflows.py come from this
+      # The release modules come from this
       # workflow's own commit; modules leave room below the field cap (ADR-0053, ADR-0096).
       # The job's token has no permission; the repository is public, so this
       # sparse checkout needs none.
@@ -163,6 +164,7 @@ jobs:
           path: merge-train-source
           persist-credentials: false
           sparse-checkout: |
+            tools/release_candidate.py
             tools/release_labels.py
             tools/release_workflows.py
           sparse-checkout-cone-mode: false

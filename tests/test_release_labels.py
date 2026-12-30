@@ -68,7 +68,9 @@ def check_release_checkout(path: Path) -> None:
         "ref": "${{ job.workflow_sha }}",
         "path": "merge-train-source",
         "persist-credentials": False,
-        "sparse-checkout": "tools/release_labels.py\ntools/release_workflows.py\n",
+        "sparse-checkout": (
+            "tools/release_candidate.py\ntools/release_labels.py\ntools/release_workflows.py\n"
+        ),
         "sparse-checkout-cone-mode": False,
     }
     settings_step = next(step for step in steps if step.get("id") == "settings")
@@ -376,7 +378,11 @@ def run(
 ) -> subprocess.CompletedProcess[str]:
     """Run the checked-out module, or a temporary file containing planted source."""
     path = ROOT / "tools/release_labels.py"
-    planted = {"release_labels": source, "release_workflows": workflow_source}
+    planted = {
+        "release_candidate": None,
+        "release_labels": source,
+        "release_workflows": workflow_source,
+    }
     if any(text is not None and text != module(name) for name, text in planted.items()):
         for name, text in planted.items():
             target = tmp_path / f"{name}.py"
@@ -432,7 +438,10 @@ def after(
 
 
 def test_module_passes_ruff():
-    paths = [ROOT / "tools" / f"{name}.py" for name in ("release_labels", "release_workflows")]
+    paths = [
+        ROOT / "tools" / f"{name}.py"
+        for name in ("release_candidate", "release_labels", "release_workflows")
+    ]
     ruff = ROOT / ".venv/bin/ruff"
     command = [str(ruff)] if ruff.exists() else [sys.executable, "-m", "ruff"]
     for args in (["check"], ["format", "--check"]):
@@ -447,11 +456,14 @@ def test_module_passes_ruff():
 
 
 def test_release_modules_complexity_bounds():
-    """Both release modules obey McCabe 10, including the extracted parser."""
+    """All release modules obey McCabe 10, including the extracted parser."""
     from conftest import Tree
     from test_lint import ruff
 
-    paths = [ROOT / "tools" / f"{name}.py" for name in ("release_labels", "release_workflows")]
+    paths = [
+        ROOT / "tools" / f"{name}.py"
+        for name in ("release_candidate", "release_labels", "release_workflows")
+    ]
     done = ruff(
         Tree(ROOT / "tools"),
         "check",
