@@ -57,7 +57,7 @@ class GitOutput:
 
 
 def _read_git(stream: BinaryIO, output: GitOutput, changed: threading.Event) -> None:
-    """One worker, at most budget/chunk + 1 fixed-size reads, including the EOF probe."""
+    """One worker, at most budget/chunk + 1 reads of at most one chunk each."""
     try:
         with stream:
             for _ in range(MAX_GIT_BYTES // GIT_CHUNK_BYTES + 1):

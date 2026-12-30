@@ -84,7 +84,7 @@ def test_planted_git_deadline_kills_and_reaps_child(tmp_path, monkeypatch, close
     ) as raised:
         records_diff.git(tmp_path, "diff")
     if not close_stdout:
-        # Closed outputs leave two waits that may use up the budget; only this case has one.
+        # With closed outputs two waits can meet the deadline, with open ones only one.
         assert raised.value.__cause__ is None
     assert processes and all(process.returncode is not None for process in processes)
 
