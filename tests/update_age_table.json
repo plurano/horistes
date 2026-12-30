@@ -80,6 +80,9 @@
     {"rows": [null], "gap": "its commit is not the head as the forge signed it for Renovate"}
   ],
   "settings": [
+    {"text": "{\"extends\": [\"github>plurano/horistes\"], \"useBaseBranchConfig\": \"merge\"}", "gap": "the Renovate configuration sets useBaseBranchConfig, so a file on the base branch counts too and the status proves no age"},
+    {"text": "{\"extends\": [\"github>plurano/horistes\"], \"useBaseBranchConfig\": \"merge-if-present\"}", "gap": "the Renovate configuration sets useBaseBranchConfig, so a file on the base branch counts too and the status proves no age"},
+    {"text": "{\"extends\": [\"github>plurano/horistes\"], \"useBaseBranchConfig\": \"none\"}", "gap": ""},
     {"text": "{\"extends\": [\"github>plurano/horistes\"], \"packageRules\": [{\"matchPackageNames\": [\"plurano/base\"], \"minimumReleaseAge\": null, \"matchDatasources\": [\"docker\"]}]}", "gap": "the Renovate configuration sets no release age for some outside packages, so the status proves no age"},
     {"text": "{\"extends\": [\"github>plurano/horistes\"], \"packageRules\": [{\"matchPackageNames\": [\"plurano/base\"], \"minimumReleaseAge\": null, \"matchDatasources\": [\"github-tags\", \"docker\"]}]}", "gap": "the Renovate configuration sets no release age for some outside packages, so the status proves no age"},
     {"text": "{\"extends\": [\"github>plurano/horistes\"], \"packageRules\": [{\"matchPackageNames\": [\"plurano/base\"], \"minimumReleaseAge\": null, \"matchDatasources\": [\"pypi\"]}]}", "gap": "the Renovate configuration sets no release age for some outside packages, so the status proves no age"},

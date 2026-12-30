@@ -496,6 +496,14 @@ def config_gap(given, preset, rules, days, files):
     """
     said = release_gap(given, days) or exemption_gap(given, rules) or release_gap(preset, days)
     said = said or ageless_gap(preset, files, rules)
+    # Renovate can also read a base branch file whose contents neither reader has verified.
+    if not said and any(
+        config.get("useBaseBranchConfig", "none") != "none" for config in (given, preset)
+    ):
+        return (
+            "the Renovate configuration sets useBaseBranchConfig, so a file on the base branch "
+            "counts too and the status proves no age"
+        )
     return f"{said}, so the status proves no age" if said else ""
 
 
