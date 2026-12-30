@@ -31,13 +31,18 @@ following hold.
 - Any required reviewer check passes. No bot review body has an unanswered
   finding, and no person's change request stands. A later approval by the
   same person or a dismissal ends one. The train reads every thread and all
-  are resolved.
+  are resolved. `test_queue_limit_never_hides_another_hold` plants each case.
 - The head is unchanged and its merge state permits landing. The newest run
   of each workflow and the newest suite of each other app on it are not red,
   and no newest workflow run is pending. An older red or pending run does not
   count once the same workflow ran again. A suite of another app may stay open
   forever, so an open one counts only through the merge state, as a commit
-  status does.
+  status does. A page of 30 suites is full and may hide a running one, so
+  `runs_pending` calls it pending even if none belongs to a workflow run.
+  The entry then comes out whatever the merge state says;
+  `test_queue_limit_needs_a_page_with_room` checks 29 and 30. `is_red` in the
+  [workflow](../../.github/workflows/merge-train.yml) and `runs_pending` in
+  the [train](../../tools/merge_train.py) decide this.
 
 The train reports why it leaves the entry in place. A failed read cannot
 prove the exception. The time limit for reaching pull requests in
@@ -50,16 +55,20 @@ only queued or running merge group runs on this pull request's queue branch.
 It checks each run and reads the entry again before each cancel. An unknown
 commit, a different entry in the removal answer or a return of the same
 group keeps the runs. Cancels need Actions write and time in the sweep.
+`test_queue_group_checks_live_entry_before_each_cancel` covers the races.
 
 The train explains the removal in a pull request comment. A hidden marker
 names the head and a digest of the reason. Only the app's own marker counts.
 If the train cannot read all comments within 100, it skips the comment.
+`test_queue_comment_once_per_head_reason_and_author` and
+`test_queue_comment_needs_complete_read` check both rules.
 
 ## Consequences
 
 The forge can land the entry someone queued. It can also rebuild a group
 between the final read and a cancel. A refused cancel or comment appears
-in the report. The train continues with the next hold.
+in the report. The train continues with the next hold, as
+`test_a_refused_dequeue_of_a_review_hold_does_not_stop_the_others` checks.
 
 ## Verification
 

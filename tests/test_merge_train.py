@@ -21022,6 +21022,17 @@ def test_queue_limit_never_hides_another_hold(tmp_path, case):
         assert "head changed while reading review threads" in forge.writes[-1][2]
 
 
+@pytest.mark.parametrize("count,stays", [(29, True), (30, False)])
+def test_queue_limit_needs_a_page_with_room(tmp_path, count, stays):
+    """A full page of suites may hide a running one, even when no suite has a workflow run."""
+    suites = [suite(n, "SUCCESS", 10, None, f"app-{n}") for n in range(count)]
+    forge = quota_forge(suites=suites)
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    writes = [] if stays else [dequeued(1), ("comment", 1)]
+    assert [w[:2] for w in forge.writes] == writes, summary
+
+
 @pytest.mark.parametrize(
     "login,state,minute,stays",
     [
