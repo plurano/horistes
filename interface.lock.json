@@ -494,6 +494,11 @@
     },
     ".github/workflows/workflow-check.yml": {
       "inputs": {
+        "queue-aware": {
+          "default": false,
+          "required": false,
+          "type": "boolean"
+        },
         "runner": {
           "default": "ubuntu-26.04",
           "required": false,

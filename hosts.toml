@@ -87,7 +87,7 @@ reason = "Go toolchain for the engine build, when the runner's cache and the for
 reason = "target of the Go distribution site's download redirect"
 
 [files.".github/workflows/ci.yml"."proxy.golang.org"]
-reason = "modules of the pinned engine commit"
+reason = "modules of the pinned engine and queue-aware actionlint"
 
 [files.".github/workflows/ci.yml"."sum.golang.org"]
 reason = "checksum database for those modules"
@@ -113,6 +113,14 @@ reason = "index of the hash-pinned tools in requirements/tools.txt, installed by
 
 [files.".github/workflows/pins.yml"."files.pythonhosted.org"]
 reason = "files of those tools"
+
+[files.".github/workflows/workflow-check.yml"."proxy.golang.org"]
+reason = "locked actionlint module and dependencies for job concurrency queues"
+input = "queue-aware"
+
+[files.".github/workflows/workflow-check.yml"."sum.golang.org"]
+reason = "checksum verification for the queue-aware actionlint module"
+input = "queue-aware"
 
 # The shared workflow check installs the hash-pinned zizmor and PyYAML wheels from PyPI
 # (decision record 0057). It has no off switch: it is an exception with a day
