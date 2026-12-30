@@ -287,6 +287,16 @@ out from the workflow's own commit to keep the release step below the same cap
 
 ### Session activity
 
+The train skips the session hold and releases its labels when the default
+branch accepts heads that are behind. It needs a complete rules page with
+every required status checks rule set to non-strict, no `BEHIND` pull request
+seen against that base, and a branch read that rules out classic protection.
+This applies even when more pull requests remain unread. The security hold
+and `ready_batch` still apply. A failed branch read appears in the summary
+([ADR-0155](adr/0155-the-session-hold-asks-whether-the-base-demands-freshness.md)).
+
+On a strict or unknown base, the following rules apply.
+
 When `session_authors` lists comma-separated logins, non-security dependency
 updates become drafts labelled `merge-train: session hold` while a matching
 session pull request is ready to land, BEHIND, or BLOCKED while a workflow run

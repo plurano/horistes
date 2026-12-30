@@ -604,20 +604,89 @@ def session_hold_expired(pull, conf, now):
     return now - min(stamps) >= conf["session_hold"]
 
 
-def session_hold(rows, default_branch, conf, now, unread=False, replaced=frozenset()):
-    """(why updates wait or None, updates to hold, labelled updates to release).
+def readable_rule_types(rules):
+    """Both linear_history and the session hold need a list of named rules."""
+    nodes = rules.get("nodes") if isinstance(rules, dict) else None
+    return isinstance(nodes, list) and all(
+        isinstance(node, dict)
+        and isinstance(node.get("type"), str)
+        and re.fullmatch(r"[A-Z][A-Z0-9_]*", node["type"])
+        for node in nodes
+    )
 
-    `replaced` is the supersession set the verdicts use; a superseded session never waits.
-    """
+
+def rule_strict(rule):
+    """Whether one rule requires a fresh head, or None for an incomplete rule."""
+    match rule:
+        case {"type": str(kind), "parameters": None | dict() as params}:
+            if kind != "REQUIRED_STATUS_CHECKS":
+                return False
+            strict = (params or {}).get("strictRequiredStatusChecksPolicy")
+            return strict if isinstance(strict, bool) else None
+    return None
+
+
+def default_branch_strict(env, repo, conf):
+    """Whether the default branch requires an up-to-date head, or None if unknown (ADR-0155)."""
+    ref = repo["defaultBranchRef"]
+    name = ref.get("name")
+    if not isinstance(name, str) or not name:
+        return None
+    pulls = repo["pullRequests"]["nodes"]
+    if any(p["baseRefName"] == name and p["mergeStateStatus"] == "BEHIND" for p in pulls):
+        return True
+    match ref.get("rules"):
+        case {"pageInfo": {"hasNextPage": False}, "nodes": list(nodes)} if len(nodes) <= 50:
+            policies = [rule_strict(rule) for rule in nodes]
+        case _:
+            return None
+    if True in policies:
+        return True
+    if not all(policy is False for policy in policies):
+        return None
+
+    branch = urllib.parse.quote(name, safe="")
+    url = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/branches/{branch}"
+    deadline = time.monotonic() + TIMEOUT
+    if (started := conf.get("sweep_started")) is not None:
+        deadline = min(deadline, started + SWEEP_SECONDS)
+    try:
+        answer = call(url, env["TRAIN_TOKEN"], "GET", redirect=False, deadline=deadline)
+        if time.monotonic() >= deadline:
+            raise ReadTimeOverError(f"GET {url}: branch read deadline spent")
+        match answer:
+            case {"protection": {"enabled": False}}:
+                return False
+            case {"protection": {"enabled": True}}:
+                raise RefusedError(f"GET {url}: classic protection may require a fresh head")
+            case _:
+                raise RefusedError(f"GET {url}: expected a boolean protection.enabled")
+    except RefusedError as err:
+        conf.setdefault("section_notes", []).append(
+            f"note: base freshness unreadable: {refusal_line(err)}"
+        )
+        return None
+
+
+def session_hold(env, repo, rows, conf, now):
+    """Why updates wait, updates to hold and release, and whether the base demands freshness."""
+    default_branch = repo["defaultBranchRef"]["name"]
+    replaced = superseded(repo["pullRequests"]["nodes"])
     sessions = [pull for pull, _ in rows if session_waiting(pull, default_branch, conf, replaced)]
     marked = [pull for pull, _ in rows if SESSION_HOLD_LABEL in label_names(pull)]
+    unread = repo["pullRequests"]["pageInfo"]["hasNextPage"] and bool(conf["session_authors"])
+    if not (sessions or unread or marked):
+        return None, [], [], None
+    strict = default_branch_strict(env, repo, conf)
+    if strict is False:
+        return None, [], marked, strict
     if sessions:
         why = f"session pull request #{sessions[0]['number']} waits"
-    elif unread and conf["session_authors"]:
+    elif unread:
         # A waiting session may sit past the pages read: hold, still bounded per update.
         why = "a session pull request past the pages read may wait"
     else:
-        return None, [], marked
+        return None, [], marked, strict
     release = [
         pull for pull in marked if is_security(pull, conf) or session_hold_expired(pull, conf, now)
     ]
@@ -627,7 +696,7 @@ def session_hold(rows, default_branch, conf, now, unread=False, replaced=frozens
         if dependency_hold_target(pull, default_branch, conf, SESSION_HOLD_LABEL)
         and not session_hold_expired(pull, conf, now)
     ]
-    return why, hold, release
+    return why, hold, release, strict
 
 
 def write_key(write_end, key):
@@ -1354,6 +1423,9 @@ def pull_pages(env, conf, reader):
         cursors.add(cursor)
         variables["after"] = cursor
     connection["nodes"] = pulls
+    ref = repo.get("defaultBranchRef")
+    if isinstance(ref, dict) and not readable_rule_types(ref.get("rules")):
+        ref["rules"] = None
     return repo
 
 
@@ -1737,7 +1809,7 @@ def dependency_holds(rows, additions, removals, unread=False):
     return DependencyHolds(rows, additions, removals, remaining, drafts, {}, set(), unread)
 
 
-def plan_dependency_holds(repo, rows, conf, now):
+def plan_dependency_holds(env, repo, rows, conf, now):
     """Plan both dependency holds before their shared writes; none under an invalid lease."""
     if repo["defaultBranchRef"] is None or not lease_is_valid(repo, now):
         return dependency_holds([], [], [])
@@ -1749,8 +1821,7 @@ def plan_dependency_holds(repo, rows, conf, now):
     ]
     removals = [(pull, SECURITY_HOLD_LABEL, "released from the security hold") for pull in release]
     unread = repo["pullRequests"]["pageInfo"]["hasNextPage"]
-    replaced = superseded(repo["pullRequests"]["nodes"])
-    why, hold, release = session_hold(rows, default_branch, conf, now, unread, replaced)
+    why, hold, release, strict = session_hold(env, repo, rows, conf, now)
     hours = conf["session_hold"] // timedelta(hours=1)
     additions += [
         (pull, SESSION_HOLD_LABEL, f"held as a draft: {why} (bound {hours} h)") for pull in hold
@@ -1759,15 +1830,18 @@ def plan_dependency_holds(repo, rows, conf, now):
         (
             pull,
             SESSION_HOLD_LABEL,
-            "released from the session hold: " + session_release_reason(pull, why, conf, now),
+            "released from the session hold: "
+            + session_release_reason(pull, why, conf, now, strict),
         )
         for pull in release
     ]
     return dependency_holds(rows, additions, removals, unread)
 
 
-def session_release_reason(pull, why, conf, now):
+def session_release_reason(pull, why, conf, now, strict):
     """Why the session hold lets go of a labelled update."""
+    if strict is False:
+        return "the base takes branches that are behind"
     if is_security(pull, conf):
         return "a security update is exempt"
     if why is not None and session_hold_expired(pull, conf, now):
@@ -3902,7 +3976,7 @@ def run(env, conf, repo, now, notes=None):
     notes.update({pull["number"]: reason for pull, reason in verdicts})
     live = conf["switch"] != "off"
     # A security update a review body holds is still the fix the others wait for (record 0062).
-    plan = plan_dependency_holds(repo, serving_order(verdicts, conf), conf, now)
+    plan = plan_dependency_holds(env, repo, serving_order(verdicts, conf), conf, now)
     rows, refused = apply_holds(env, conf, verdicts, notes, plan, live=live)
     if refused:
         # The other holds were tried while time was left; nothing is released or landed now.
@@ -4343,7 +4417,7 @@ def one(env, conf, installation, target, now, started):
         "producer_reads": ProducerReadBudget(),
         "dispatch_notes": [],
     }
-    closed = []
+    closed = conf["section_notes"] = []
     notes = Notes()
     reader = PullPageReader(started)
     try:

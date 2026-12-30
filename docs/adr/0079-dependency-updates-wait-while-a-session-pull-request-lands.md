@@ -8,6 +8,7 @@ SPDX-License-Identifier: EUPL-1.2
 - **Status**: Accepted
 - **Date**: 2026-11-12
 - **Authors**: Lusoris
+- **Amended by**: [ADR-0155](0155-the-session-hold-asks-whether-the-base-demands-freshness.md)
 
 ## Context
 
