@@ -53,7 +53,9 @@ The OSV caller lists two requirements files as an example. Replace them with
 your own files, as [Python dependency scans](workflows.md#python-dependency-scans)
 describes.
 
-The workflow check reads every workflow in your repository with actionlint,
+If a job uses `concurrency.queue`, set up the [queue-aware workflow lint](#queue-aware-workflow-lint).
+
+By default the workflow check reads every workflow in your repository with actionlint,
 and actionlint 1.7.12 does not know the runner label `ubuntu-26.04`. If you use
 that label, add `.github/actionlint.yaml` to your repository, or the check fails
 ([issue 365](https://github.com/plurano/horistes/issues/365)):
@@ -98,6 +100,35 @@ A caller that runs on pull requests or in a merge queue also holds the job
 the required check, and fails unless the call passed; the forge reports the
 calling job itself only as "<name> / <called job>"
 ([ADR-0030](adr/0030-a-result-job-reports-the-calling-jobs-name.md)).
+
+## Queue-aware workflow lint
+
+If a job uses [`concurrency.queue`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idconcurrency),
+set `queue-aware: true` under the calling job's `with`. The runner needs Go
+1.26 or newer. This builds [Astral's MIT-licensed fork of actionlint](https://github.com/astral-sh/actionlint)
+at the version in the called workflow's `tools/actionlint.sum`. Before
+running it, Horistes compares every linked module and checksum in the
+binary against that file.
+All workflow files still pass through the same checks.
+
+For an offline lint container, use a networked Go build stage at that
+Horistes revision. The installer checks both URLs before calling Go.
+Keep both URLs visible in the workflow. The host audit counts any file name
+ending in `install-actionlint.sh` as a dependency on both services, even
+when the URL arguments come from variables.
+Copy the executable and the upstream MIT licence into the final image,
+pin the image by digest and run the linter with networking disabled.
+
+```sh
+bash tools/install-actionlint.sh /out https://proxy.golang.org https://sum.golang.org
+bash tools/check-actionlint-queue.sh /out/actionlint
+```
+
+When Renovate proposes a new actionlint version, review the source change,
+replace `/out` with `--refresh` in the command above and review the resulting
+module checksums. CI runs both commands separately from `make verify-all`
+and rejects stale locks. To check locally, use a writable directory instead
+of `/out` in both commands.
 
 ## Switching a consumer
 

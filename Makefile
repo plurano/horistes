@@ -29,9 +29,8 @@ PRAETORCTL ?= $(shell command -v praetorctl 2>/dev/null || command -v standardsc
 	check-interface check-hosts check-exceptions check-templates check-scorecard test verify-reuse \
 	interface-snapshot list-pins check-pins pin check-runners check-links fix-anchors check-examples check-records docs
 
-# The one gate is `make verify-all`: CI runs exactly that target, so a local
-# green run and a green status check mean the same thing. This repository's own
-# checks come first, then the engine's context check and standards audit.
+# Local and CI verification share this target. CI also builds the pinned
+# queue-aware linter and checks its lock separately (docs/maintenance.md).
 verify-all: verify
 	@$(PRAETORCTL) compile-context --verify
 	@$(PRAETORCTL) caveman check --configured-sources
