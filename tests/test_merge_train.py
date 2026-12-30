@@ -11177,6 +11177,51 @@ def test_session_branch_timeout_or_late_success_holds(tmp_path, monkeypatch, lat
     assert "deadline" in (tmp_path / "summary.md").read_text(encoding="utf-8")
 
 
+@pytest.mark.parametrize("answers", [False, True])
+def test_security_hold_is_written_before_the_branch_read(tmp_path, monkeypatch, answers):
+    """An armed update cannot merge ahead of a security fix while the branch read waits."""
+    armed = pull(1, "BLOCKED", headRefName="renovate/go", autoMergeRequest={"enabledAt": OLD})
+    fix = pull(3, "BLOCKED", headRefName="renovate/fix", labels=("security",))
+    forge = Forge(session_repository(armed, session_pair()[1], fix))
+    mod = load_train(tmp_path, monkeypatch)
+    clock = _FakeClock()
+    clock.time = time.time
+    call, written = mod.call, []
+
+    def slow_call(url, *args, **kwargs):
+        """Keep the branch read waiting, then answer in time or past its deadline."""
+        if "/branches/" not in url:
+            return call(url, *args, **kwargs)
+        written.append(list(forge.writes))
+        clock.now = kwargs["deadline"] - (1 if answers else 0)
+        return call(url, *args, **kwargs)
+
+    monkeypatch.setattr(mod, "time", clock)
+    monkeypatch.setattr(mod, "call", slow_call)
+    with train_environment(tmp_path, forge, {"session_authors": "lusoris"}) as env:
+        assert mod.main(env) == 0
+    protected = [("label", 1, HOLD), ("draft", "PR_1")]
+    assert written == [protected]
+    assert forge.writes == protected + ([] if answers else [("label", 1, SESSION)])
+
+
+def test_a_failed_session_plan_keeps_the_security_hold_in_the_report(tmp_path, monkeypatch):
+    """What the forge confirmed before the session plan failed stays in the summary."""
+    armed = pull(1, "BLOCKED", headRefName="renovate/go", autoMergeRequest={"enabledAt": OLD})
+    fix = pull(3, "BLOCKED", headRefName="renovate/fix", labels=("security",))
+    forge = Forge(session_repository(armed, session_pair()[1], fix))
+    forge.install(8, "other", app=[repository(pull(3, "CLEAN"))])
+    mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "default_branch_strict", lambda *_args: {}["missing"])
+    with train_environment(tmp_path, forge, {"session_authors": "lusoris"}) as env:
+        assert mod.main(env) == 1
+    assert forge.writes == [("label", 1, HOLD), ("draft", "PR_1")]
+    assert ("other/app", landed(3)) in forge.where
+    summary = (tmp_path / "summary.md").read_text(encoding="utf-8")
+    assert "held as a draft: security update #3 is open" in summary
+    assert "KeyError" in summary
+
+
 @pytest.mark.parametrize("base", ["main", "next"])
 def test_session_behind_pull_only_proves_its_own_base_strict(tmp_path, base):
     """A different author's pull can establish strictness even as a draft."""

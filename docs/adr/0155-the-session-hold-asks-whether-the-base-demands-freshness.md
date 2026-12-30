@@ -37,6 +37,10 @@ shares the [GET retry policy](0080-the-train-outlasts-transient-forge-errors.md)
 and has a deadline. An unread or late answer leaves the bounded hold in
 force. The summary gives the reason and the sweep continues.
 
+The drafts of the security hold are written before this read. While the read
+waits, the forge could otherwise merge an armed update ahead of the fix
+(`test_security_hold_is_written_before_the_branch_read`).
+
 ## Consequences
 
 On a verified non-strict base even unread pull request pages cause no session

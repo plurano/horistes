@@ -1817,8 +1817,12 @@ def dependency_holds(rows, additions, removals, unread=False):
     return DependencyHolds(rows, additions, removals, remaining, drafts, {}, set(), unread)
 
 
-def plan_dependency_holds(env, repo, rows, conf, now):
-    """Plan both dependency holds before their shared writes; none under an invalid lease."""
+def plan_dependency_holds(repo, rows, conf, now):
+    """Plan the security hold from the list alone; nothing under an invalid lease.
+
+    plan_session_hold adds the session hold after the writes of this plan, as it may have to
+    wait for a read (record 0155).
+    """
     if repo["defaultBranchRef"] is None or not lease_is_valid(repo, now):
         return dependency_holds([], [], [])
     default_branch = repo["defaultBranchRef"]["name"]
@@ -1829,12 +1833,20 @@ def plan_dependency_holds(env, repo, rows, conf, now):
     ]
     removals = [(pull, SECURITY_HOLD_LABEL, "released from the security hold") for pull in release]
     unread = repo["pullRequests"]["pageInfo"]["hasNextPage"]
-    why, hold, release, strict = session_hold(env, repo, rows, conf, now)
+    return dependency_holds(rows, additions, removals, unread)
+
+
+def plan_session_hold(env, repo, conf, now, plan):
+    """Add the session hold to the plan and return its additions, after at most one branch read."""
+    if not plan.rows:
+        return []
+    why, hold, release, strict = session_hold(env, repo, plan.rows, conf, now)
     hours = conf["session_hold"] // timedelta(hours=1)
-    additions += [
+    additions = [
         (pull, SESSION_HOLD_LABEL, f"held as a draft: {why} (bound {hours} h)") for pull in hold
     ]
-    removals += [
+    plan.additions.extend(additions)
+    plan.removals.extend(
         (
             pull,
             SESSION_HOLD_LABEL,
@@ -1842,8 +1854,8 @@ def plan_dependency_holds(env, repo, rows, conf, now):
             + session_release_reason(pull, why, conf, now, strict),
         )
         for pull in release
-    ]
-    return dependency_holds(rows, additions, removals, unread)
+    )
+    return additions
 
 
 def session_release_reason(pull, why, conf, now, strict):
@@ -3649,18 +3661,25 @@ def hold_review_bodies(env, conf, rows, notes, refused, plan=None):
     ]
 
 
-def apply_holds(env, conf, verdicts, notes, plan, *, live):
+def apply_holds(env, conf, verdicts, notes, plan, *, live, plan_session=None):
     """Write every hold: what the list shows and the planned drafts, then the reviews.
 
-    A review read can take minutes, in which the forge could merge an update ahead of a
-    security fix, so the drafts go first. Returns the rows with the review holds, and the
-    refusals of the writes (ADR-0138). It lands and releases nothing, so it precedes the
-    lease check. Without live nothing is written.
+    A read can take long enough for the forge to merge an armed update ahead of a security
+    fix, so the security drafts go first. plan_session may read the default branch; its
+    drafts come next, and the review reads, which can take minutes, last. Returns the rows
+    with the review holds, and the refusals (ADR-0138). It lands and releases nothing, so it
+    precedes the lease check. Without live nothing is written.
     """
     refused = []
     if live:
         refused = disarm_red_scanning(env, verdicts, notes, conf)
         apply_hold_additions(env, plan, conf, refused)
+    session = []
+    if plan_session:
+        with keep_refusal(refused):
+            session = plan_session(plan)
+    if live:
+        apply_hold_additions(env, plan._replace(additions=session), conf, refused)
     listed = notes if live else None
     rows = hold_review_bodies(env, conf, verdicts, listed, refused, plan)
     for pull, reason in rows:
@@ -3984,8 +4003,9 @@ def run(env, conf, repo, now, notes=None):
     notes.update({pull["number"]: reason for pull, reason in verdicts})
     live = conf["switch"] != "off"
     # A security update a review body holds is still the fix the others wait for (record 0062).
-    plan = plan_dependency_holds(env, repo, serving_order(verdicts, conf), conf, now)
-    rows, refused = apply_holds(env, conf, verdicts, notes, plan, live=live)
+    plan = plan_dependency_holds(repo, serving_order(verdicts, conf), conf, now)
+    session = partial(plan_session_hold, env, repo, conf, now)
+    rows, refused = apply_holds(env, conf, verdicts, notes, plan, live=live, plan_session=session)
     if refused:
         # The other holds were tried while time was left; nothing is released or landed now.
         note_hold_changes(plan, notes)
