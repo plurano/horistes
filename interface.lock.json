@@ -28,6 +28,10 @@
         "path"
       ]
     },
+    "actions/lock-cutoff/action.yml": {
+      "inputs": {},
+      "outputs": []
+    },
     "actions/regenerate/action.yml": {
       "inputs": {
         "config": {
@@ -250,6 +254,11 @@
         },
         "dependency_branches": {
           "default": "renovate/ dependabot/",
+          "required": false,
+          "type": "string"
+        },
+        "held_repositories": {
+          "default": "",
           "required": false,
           "type": "string"
         },

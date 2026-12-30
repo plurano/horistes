@@ -32,8 +32,10 @@ Two credit rules, on one message each:
   stand: a co-author line outside the trailer block, and a line that opens with
   "generated with".
 
-The base is `BASE_REF` as the gate receives it, or `origin/main`. A base that
-does not name a commit fails the test.
+The base is `BASE_REF`, or `origin/main` by default. On a pull request the gate
+uses the first parent of the checked-out test merge after checking that it has
+two parents and the second is the pull request head. A base that does not name
+a commit fails the test.
 
 The judge functions and constants live in `tools/commit_message.py` (ADR-0074),
 which provides the standalone stdlib-only judge and CLI used by `make check-message`

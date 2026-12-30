@@ -13,15 +13,15 @@ SPDX-License-Identifier: EUPL-1.2
 
 [ADR-0062](0062-dependency-updates-wait-while-a-security-update-is-open.md) and
 [ADR-0079](0079-dependency-updates-wait-while-a-session-pull-request-lands.md) hold
-open dependency updates by converting them to drafts and adding
-`merge-train: security hold` or `merge-train: session hold`. When no security fix
+open dependency updates by converting them to drafts and adding the security
+hold label or the session hold label of the train. When no security fix
 or qualifying session pull request remained, `security_hold` in
 [merge-train.yml](../../.github/workflows/merge-train.yml) and `session_hold` in
 [merge_train.py](../../tools/merge_train.py) put every open pull request carrying
 the corresponding label into the release list, without checking who applied the
 label or who converted the pull request to a draft.
 
-A person applied `merge-train: session hold` to their own draft session pull
+A person applied the session hold label to their own draft session pull
 request while review fixes were still pending. On the next sweep, the train
 treated that label as a hold to release: it marked the draft ready for review and
 removed the label, allowing the pull request to merge before the fixes landed.
@@ -44,8 +44,8 @@ neither.
 
 - **Label ownership barrier**: The pull query selects a `managed` timeline
   connection of recent `LABELED_EVENT` and `CONVERT_TO_DRAFT_EVENT` items with
-  `__typename`, `createdAt`, `actor { __typename login }` and, on label events,
-  `label { name }`, while keeping the `holds` connection unchanged for the
+  the type and login of the actor, the time and, on label events, the name of
+  the label, while keeping the `holds` connection unchanged for the
   session-hold duration bound. A hold label belongs to the train only when the
   head branch starts with a configured dependency prefix, is not from another
   repository, and the newest
@@ -67,18 +67,18 @@ neither.
   dependency update has the train app as its actor. A pull request
   opened directly as a draft has no such event and is never marked ready by the
   train. When this barrier refuses, both the draft state and the hold label
-  remain, and the summary records
-  `hold kept: not proven that the train made this a draft`.
+  remain, and the summary says that the hold is kept because it is not proven
+  that the train made this a draft.
 
 The train sets a hold by the same rule it lifts one: `dependency_hold_target`
 uses the check of branch and repository (`own_target`) that `own_hold` uses.
 The account that opened the update does not count: an update bot that runs with
 a personal token opens its pull requests as a person. The two events prove whose
-hold it is.
+hold it is (`test_every_hold_the_train_sets_it_also_lifts`).
 
-A hold label that is not proven to be the train's records
-`hold kept: not proven that the train set the label` in the repository summary,
-without an extra write, also when a refused write ends the sweep. This covers
+For a hold label that is not proven to be the train's, the repository summary
+says that the hold is kept, without an extra write, also when a refused write
+ends the sweep (`test_a_refused_write_elsewhere_keeps_the_notes_on_kept_holds`). This covers
 the up to 100 pull requests the train reads of a repository. A sweep that an
 invalid lander lease stops plans no holds and records none of them.
 
@@ -91,7 +91,7 @@ An event the train cannot read ends the search, and so does a failed read or a
 spent sweep budget: the hold stays, and a failed read is noted beside it, also
 when only the draft event is missing. The 20 are the first ones in the order the
 forge lists the pull requests, so updates that can never be proven may keep later
-ones from being read.
+ones from being read (`test_a_hold_behind_later_label_changes_is_lifted`).
 
 ## Alternatives
 
@@ -112,13 +112,14 @@ ones from being read.
 
 ## Consequences
 
-- A person's `merge-train: security hold` or `merge-train: session hold` label is
-  never removed by the train, never causes the train to draft the pull request,
-  and never causes the train to mark a draft ready; a person lifts a person's
-  label.
+- A security or session hold label that a person set is never removed by the
+  train, never causes the train to draft the pull request, and never causes the
+  train to mark a draft ready; a person lifts a person's label
+  (`test_person_hold_label_on_bot_update_stays_across_every_path`).
 - An update can carry one label set by a person and one set by the train. The
   train then removes only its own label and leaves the draft. The person who
-  later removes the other label also marks the update ready.
+  later removes the other label also marks the update ready
+  (`test_release_of_the_train_label_leaves_the_label_of_a_person_and_the_draft`).
 - Queued runs on a held dependency draft are still cancelled, whoever set the
   label. That changes neither the label nor the draft.
   The train reads the status and the attempt of a run again directly before it
@@ -129,13 +130,16 @@ ones from being read.
   [ADR-0106](0106-the-train-cancels-queued-runs-on-a-held-draft.md) names.
 - Removing the label-ownership check alone leaves the draft-conversion check
   beside `mark_ready` blocking readiness whenever the train was not the newest
-  actor to convert the pull request to a draft.
+  actor to convert the pull request to a draft
+  (`test_apply_hold_removals_draft_barrier_refuses_without_train_draft_event`).
 - A train-held update keeps its hold while the proof is missing: its event is
   older than the 500 read, an entry on a page read for it cannot be read, the
   read failed, or the update was not among the 20 looked up. A sweep that tries
   the release says in its summary that the hold was kept. The next sweep tries
-  again; where the proof stays missing, a person lifts the hold.
-- The events are read at the start of the sweep. A label a person sets again
+  again; where the proof stays missing, a person lifts the hold
+  (`test_a_hold_older_than_the_pages_read_stays`).
+- The pull query of [merge-train.yml](../../.github/workflows/merge-train.yml)
+  reads the events at the start of the sweep. A label a person sets again
   between that read and the write of the train is not seen in that sweep.
 
 ## Verification

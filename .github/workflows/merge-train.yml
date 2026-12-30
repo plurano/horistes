@@ -89,8 +89,11 @@
 # it once, decision record 0105),
 # a security label or "[SECURITY]" in the title, in any letter case, skips
 # the wait), and
-# archived repositories. A repository leaves the train when the app is
-# uninstalled from it.
+# archived repositories. Uninstalling the app removes a repository from the train.
+# The caller can also list whole repositories in
+# `held_repositories` (decision record 0154). The train mints no repository
+# token, makes no writes and starts no release there. Pass `none` alone
+# for a list read as empty, or `unread` to stop the run if the read fails.
 #
 # RELEASES. A repository with release-please-config.json and
 # .release-please-manifest.json on its default branch is handed to
@@ -118,7 +121,7 @@
 # reads the key. The job runs in that environment and the caller passes the
 # secret as `app_private_key` and the client id as `app_client_id`. The key
 # signs a JWT of the app (openssl, the key through a pipe, never a file).
-# For every repository the job mints a token limited to that repository, with
+# For each repository it serves the job mints a token limited to that repository, with
 # contents, pull requests and workflows write, checks and actions read, commit
 # statuses read when a context resolves for that repository (read rights only when `switch` is off),
 # and revokes it when the repository is done.
@@ -222,6 +225,13 @@ on:
         description: >-
           Repositories, owner/name separated by spaces, where the train opens
           and pushes no release pull request.
+        type: string
+        required: false
+        default: ""
+      held_repositories:
+        description: >-
+          Up to 50 whitespace-separated owner/name entries where the train
+          makes no writes and runs no releases. Use none alone for a known empty list.
         type: string
         required: false
         default: ""
@@ -839,13 +849,16 @@ jobs:
               return kept
 
 
-          def check_release_off(raw, error_cls=ValueError):
-              """Repositories opted out of release runs, casefolded frozenset of 'owner/name'."""
+          def check_release_off(raw, error_cls=ValueError, setting="release_off"):
+              """Casefold the owner/name entries of a repository list."""
               repos = set()
               for item in raw.split():
                   parts = item.split("/")
-                  if len(parts) != 2 or not parts[0] or not parts[1]:
-                      raise error_cls(f"release_off entry {item!r} is not owner/name")
+                  valid = len(parts) == 2 and all(parts)
+                  if setting == "held_repositories":
+                      valid = REQUIRED_STATUS_REPOSITORY.fullmatch(item) and parts[-1] not in (".", "..")
+                  if not valid:
+                      raise error_cls(f"{setting} entry {item!r} is not owner/name")
                   repos.add(item.casefold())
               return frozenset(repos)
 
@@ -990,7 +1003,7 @@ jobs:
       # The app's key signs a short-lived JWT (openssl, the key passed through a pipe
       # and never written to a file). With it the sweep lists the app's installations,
       # reads each installation's repositories with a read-only token, and mints for
-      # every repository a token limited to that one repository; the train runs with
+      # each repository it serves a token limited to that repository. The train runs with
       # it, and the token is revoked at once. A refusal in one repository is recorded
       # and the sweep goes on with the next.
       #
@@ -1013,6 +1026,7 @@ jobs:
           TRAIN_ONBOARDING_BRANCHES: ${{ inputs.onboarding_branches }}
           TRAIN_PERSON_BRANCHES: ${{ inputs.person_branches }}
           TRAIN_RELEASE_OFF: ${{ inputs.release_off }}
+          TRAIN_HELD_REPOSITORIES: ${{ inputs.held_repositories }}
           TRAIN_RELEASE_FILE: ${{ runner.temp }}/merge-train-releases.json
           TRAIN_SECURITY_LABELS: ${{ inputs.security_labels }}
           TRAIN_REVIEW_BOTS: ${{ inputs.review_bots }}

@@ -91,7 +91,7 @@ The command reads `context.toml`; [write that file first](adoption.md#caller-tem
 
     ---
 
-    What works today, draft notes for the first release, known gaps and the milestone tracker.
+    What works today, release status and notes, known gaps and the milestone tracker.
 
 - **[Decision records](adr/README.md)**
 
@@ -103,6 +103,6 @@ The command reads `context.toml`; [write that file first](adoption.md#caller-tem
 
 ## Status and name
 
-Horistes is below version 1.0, and the first release has not been published yet. Minor versions can break a caller until 1.0; read [Status and roadmap](status.md) and the draft [0.1.0 release notes](releases/0.1.0.md).
+Horistes is below version 1.0, so minor versions can break a caller until 1.0. Releases and their notes are on the [releases page](https://github.com/plurano/horistes/releases), and callers pin the full commit of a release; read [Status and roadmap](status.md) and the [0.1.0 release notes](releases/0.1.0.md).
 
 Horistes (pronounced ho-RIS-tees) comes from the Greek *horistes*, a boundary commissioner who fixes limits ([ADR-0023](adr/0023-the-name-is-horistes.md)).

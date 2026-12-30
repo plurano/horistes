@@ -112,15 +112,15 @@ hyphen, the release is created with `--prerelease`
     needs: [build, verify]
     permissions:
       contents: write
-    uses: plurano/horistes/.github/workflows/draft-release.yml@<commit> # main
+    uses: plurano/horistes/.github/workflows/draft-release.yml@<commit> # <release tag>
     with:
       artifact: release-files
 ```
 
-The comment is one ref and nothing else (`# main` or a release tag), so the
-update bot moves the pin. `pins.py check` in the shared workflow check refuses
-any other comment (ADR-0075). A pin behind main's head passes while its commit
-is on main's history (ADR-0075).
+Pin the full commit of a release and write its tag as the comment, with nothing
+else after it, so the update bot moves the pin. `pins.py check` in the shared
+workflow check refuses a pin without such a comment (ADR-0075). It also accepts
+`# main` for a commit on main's history.
 
 ## Merge train
 
@@ -208,6 +208,27 @@ checksum and publication time of each changed crate against crates.io. A mixed
 or unsupported change, yanked crate, unavailable record or fresh release holds
 the update. The train checks the exact head again after it changes. Other
 repositories keep their current age policy.
+
+### Hold whole repositories
+
+Set `held_repositories` to skip all writes and releases in a repository,
+for example `held_repositories: example-org/parked`. The sweep mints no
+token for that repository. It leaves even armed pull requests alone.
+The summary lists current names on one `Held by the caller:` line.
+These repositories do not count toward the account totals.
+
+Supply up to 50 whitespace-separated `owner/name` entries. Repeats count.
+The default is empty. If a caller reads the list from another source, pass
+`none` alone for a successful empty read. If the read fails, pass an invalid
+word such as `unread` to stop the whole run. An invalid entry, `none` mixed
+with names, or a 51st entry fails the run before the first token request.
+
+Names match without regard to case and follow moves as for `release_off`.
+A 404 holds nothing in that installation. An entry with no match across
+readable installations gets one warning. Any other lookup failure holds the
+whole affected installation for this run. The summary names the entry and
+reason. Holds and warnings do not fail the run
+([ADR-0154](adr/0154-a-caller-holds-whole-repositories.md)).
 
 ### Release exclusions
 
