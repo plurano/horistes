@@ -228,9 +228,8 @@ def preset_change_gap(change, pushed_at):
     """Whether the latest forge change to the shared preset had settled before the push."""
     landed = datetime.fromisoformat(change["commit"]["committer"]["date"])
     pushed_at = datetime.fromisoformat(pushed_at)
-    trusted = (change["committer"] or {}).get("login") == FORGE_COMMITTER
     if (
-        not trusted
+        (change["committer"] or {}).get("login") != FORGE_COMMITTER
         or not landed.tzinfo
         or not pushed_at.tzinfo
         or pushed_at < landed + timedelta(hours=1)
