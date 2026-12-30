@@ -136,3 +136,4 @@ record that supersedes it.
 | [0146](0146-the-lock-refresh-waiver-is-a-preset-of-its-own.md) | 2026-12-26 | The lock refresh waiver is a preset of its own | Accepted |
 | [0147](0147-the-documentation-site-is-built-from-docs.md) | 2026-12-26 | The documentation site is built from docs | Accepted |
 | [0151](0151-an-update-waits-for-its-release-age-once.md) | 2026-12-24 | An update waits for its release age once | Accepted |
+| [0154](0154-a-caller-holds-whole-repositories.md) | 2026-12-29 | A caller holds whole repositories | Accepted |
