@@ -38,6 +38,7 @@
       "enabled",
       "groupName",
       "groupSlug",
+      "matchCurrentValue",
       "matchDatasources",
       "matchDepTypes",
       "matchFileNames",
@@ -47,7 +48,8 @@
       "minimumReleaseAge",
       "prBodyNotes",
       "schedule",
-      "updateNotScheduled"
+      "updateNotScheduled",
+      "versioning"
     ],
     "vulnerabilityAlerts": ["addLabels", "minimumReleaseAge", "rebaseWhen"]
   },
