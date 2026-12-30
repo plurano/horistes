@@ -8,6 +8,7 @@ SPDX-License-Identifier: EUPL-1.2
 - **Status**: Accepted
 - **Date**: 2026-12-24
 - **Authors**: Lusoris
+- **Amended by**: [ADR-0146](0146-the-lock-refresh-waiver-is-a-preset-of-its-own.md)
 
 ## Context
 

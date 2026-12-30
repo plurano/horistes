@@ -112,15 +112,15 @@ hyphen, the release is created with `--prerelease`
     needs: [build, verify]
     permissions:
       contents: write
-    uses: plurano/horistes/.github/workflows/draft-release.yml@<commit> # main
+    uses: plurano/horistes/.github/workflows/draft-release.yml@<commit> # <release tag>
     with:
       artifact: release-files
 ```
 
-The comment is one ref and nothing else (`# main` or a release tag), so the
-update bot moves the pin. `pins.py check` in the shared workflow check refuses
-any other comment (ADR-0075). A pin behind main's head passes while its commit
-is on main's history (ADR-0075).
+Pin the full commit of a release and write its tag as the comment, with nothing
+else after it, so the update bot moves the pin. `pins.py check` in the shared
+workflow check refuses a pin without such a comment (ADR-0075). It also accepts
+`# main` for a commit on main's history.
 
 ## Merge train
 
