@@ -8,6 +8,7 @@ SPDX-License-Identifier: EUPL-1.2
 - **Status**: Accepted
 - **Date**: 2026-11-16
 - **Authors**: Lusoris
+- Amended by [ADR-0157](0157-a-limit-notice-leaves-a-queue-entry-alone.md) for when a limit notice leaves an existing queue entry alone.
 
 ## Context
 

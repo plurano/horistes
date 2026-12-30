@@ -32,12 +32,14 @@ FENCE_CLOSER = "```"
 # Layouts from tests/fixtures/review-state: cr1976, cr234, and the pr216, pr257, pr264 reviews.
 CR_GENERATED = "<!-- coderabbit-ai-generated:v1 -->"
 SUMMARY_START = "<!-- This is an auto-generated comment: summarize by coderabbit.ai -->"
+LIMITED_START = "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->"
+LIMITED_END = "<!-- end of auto-generated comment: rate limited by coderabbit.ai -->"
 PAUSED_START = "<!-- This is an auto-generated comment: review paused by coderabbit.ai -->"
 GENERATED_KIND_RE = re.compile(r"<!-- This is an auto-generated", re.IGNORECASE)
 SUMMARY_KINDS = (
     SUMMARY_START,
     PAUSED_START,
-    "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->",
+    LIMITED_START,
     "<!-- This is an auto-generated comment: fix attribution related PRs by coderabbit.ai -->",
     "<!-- This is an auto-generated comment: release notes by coderabbit.ai -->",
     "<!-- This is an auto-generated comment: all tool run failures by coderabbit.ai -->",
@@ -92,6 +94,10 @@ LIMIT_NOTICE_RE = re.compile(
     r"0[ \t]+remain[ \t]+after[ \t]+this[ \t]+review)"
     rf"|(?P<quota>{re.escape(COPILOT_QUOTA)}))"
     r"(?:\*\*)?(?:[.!:](?:[ \t]|\r?$)|[ \t]*\r?$)"
+)
+REVIEW_IN_PROGRESS = re.compile(
+    r"(?im)^[ \t]*(?:>[ \t]*)?(?:#{1,6}[ \t]+)?(?:\*\*)?reviews? in progress\b"
+    r"|<!-- This is an auto-generated comment: review in progress by coderabbit\.ai -->"
 )
 PAUSED_END = "<!-- end of auto-generated comment: review paused by coderabbit.ai -->"
 PAUSED_HEADING_RE = re.compile(
@@ -858,18 +864,78 @@ def _notice_holds(comment: dict, head: str, last_commit, evidence: tuple, node: 
     )
 
 
-def _notice_reason(comment: dict, body: str, login: str) -> str:
+class ReviewNotice(NamedTuple):
+    """The public reason and whether this notice alone permits keeping a queue entry."""
+
+    reason: str
+    limit_only: bool
+
+
+def quota_review_only(review: dict) -> bool:
+    """A Copilot quota review with no other text cannot contain a finding."""
+    return (
+        _login(review).lower().removesuffix("[bot]") == "copilot-pull-request-reviewer"
+        and review.get("state") == "COMMENTED"
+        and _copilot_quota_notice_only(review.get("body") or "")
+    )
+
+
+def _plain_limit(body: str) -> bool:
+    """A standalone notice has no summary layout. Reject any unrecognised extra text."""
+    if _copilot_quota_notice_only(body):
+        return True
+    lines = [line.strip() for line in _notice_lines(body)[:MAX_LINES] if line.strip()]
+    if lines[-1:] == ["You've used all free OSS reviews for now."]:
+        lines.pop()
+    return bool(lines) and all(LIMIT_NOTICE_RE.fullmatch(line) for line in lines)
+
+
+def _without_limit_block(body: str) -> str:
+    """Drop CodeRabbit's quoted limit block, which describes a review that did not happen.
+
+    Only one complete block outside a fence is dropped. Any other body stays as it is.
+    """
+    lines = _lines(body)
+    if body.count(LIMITED_START) != 1 or body.count(LIMITED_END) != 1:
+        return body
+    if LIMITED_START not in lines or LIMITED_END not in lines:
+        return body
+    start, end = lines.index(LIMITED_START), lines.index(LIMITED_END)
+    quoted = all(not line or line.startswith(">") for line in lines[start + 1 : end][:MAX_LINES])
+    mask, _fence = _fence_mask(lines[:start])
+    if start > end or not quoted or len(mask) != start or _hidden_before(lines, start):
+        return body
+    return "\n".join(lines[:start] + lines[end + 1 :])
+
+
+def _finished_review_allowance(comment: dict, body: str) -> bool:
+    """Whether a finished formal review only reports its allowance. It has no summary layout."""
+    notices = _limit_notices(body)[:MAX_LINES]
+    return _completed_review(comment) and all(match.group("allowance") for match in notices)
+
+
+def _queue_unmatched(comment: dict, body: str) -> tuple[str, ...]:
+    """The layout parts of a notice that the queue decision cannot read."""
+    if _finished_review_allowance(comment, body) or _plain_limit(body):
+        return ()
+    return _summary_shape(_without_limit_block(body)).unmatched
+
+
+def _notice_reason(comment: dict, body: str, login: str, queued: bool) -> ReviewNotice:
     """Name only the unmatched evidence in the comment carrying this notice."""
     when = _body_at(comment)
     stamp = when.isoformat().replace("+00:00", "Z") if when is not None else "head"
-    reason = f"review incomplete: {login or 'reviewer'} limit reached at {stamp}"
-    if names := _summary_shape(body).unmatched:
-        return reason + "; summary shape unmatched: " + ", ".join(names)
-    return reason
+    paused = any(match.group("paused") for match in _limit_notices(body)[:MAX_LINES])
+    status = "reviews paused" if queued and paused else "limit reached"
+    reason = f"review incomplete: {login or 'reviewer'} {status} at {stamp}"
+    names = _queue_unmatched(comment, body) if queued else _summary_shape(body).unmatched
+    if names:
+        return ReviewNotice(reason + "; summary shape unmatched: " + ", ".join(names), False)
+    return ReviewNotice(reason, not paused)
 
 
-def review_incomplete(pr: dict, me: str = "") -> str:
-    """Report skipped reviews with per-login completion and fail-closed time comparisons."""
+def _review_notices(pr: dict, me: str, *, queued: bool = False):
+    """Yield every standing notice in the same order as the public reader."""
     node = _pr_node(pr)
     answerers = _answerers(node, me)
     head = str(node.get("headRefOid") or "").strip().lower()
@@ -891,10 +957,32 @@ def review_incomplete(pr: dict, me: str = "") -> str:
         body = str(comment.get("body") or "")
         _prefix, cut = _notice_read(body)
         if cut and _unread_notice_holds(comment, head, last_commit):
-            return f"review incomplete: {login or 'reviewer'} notice body exceeds the read bound"
-        if _notice_holds(comment, head, last_commit, evidence, node):
-            return _notice_reason(comment, body, login)
-    return ""
+            reason = f"review incomplete: {login or 'reviewer'} notice body exceeds the read bound"
+            yield ReviewNotice(reason, False)
+        elif _notice_holds(comment, head, last_commit, evidence, node):
+            yield _notice_reason(comment, body, login, queued)
+
+
+def review_incomplete(pr: dict, me: str = "") -> str:
+    """Report the newest skipped review, keeping the public result independent of queue policy."""
+    return next(_review_notices(pr, me), ReviewNotice("", False)).reason
+
+
+def queue_notice(pr: dict) -> ReviewNotice:
+    """An older pause, cut body or unread summary defeats a newer limit notice."""
+    notices = list(_review_notices(pr, "", queued=True))
+    if not notices:
+        return ReviewNotice("", False)
+    for notice in notices[: MAX_COMMENTS + MAX_REVIEWS]:
+        if not notice.limit_only:
+            return notice
+    for item in _all_comments(pr)[: MAX_COMMENTS + MAX_REVIEWS]:
+        body, cut = _notice_read(item.get("body") or "")
+        if cut:
+            return ReviewNotice("review incomplete: notice body exceeds the read bound", False)
+        if item.get("state") == "PENDING" or REVIEW_IN_PROGRESS.search(body):
+            return ReviewNotice("review incomplete: review in progress", False)
+    return notices[0]
 
 
 _REVIEW_HOLD = frozenset({"CHANGES_REQUESTED", "COMMENTED"})
@@ -975,19 +1063,19 @@ def _responds(review, pr_author, app_author):
     return author.get("login") == pr_author
 
 
-def _standing_change_request(on_head):
-    """The newest person change request on the head that the same person has not
-    approved since, or None.
+def standing_change_request(submitted):
+    """The newest person change request among submitted reviews that the same person
+    has not approved since, or None.
     """
     approvals = {}
-    for review in on_head:
+    for review in submitted:
         author = review.get("author") or {}
         if author.get("__typename") == "User" and review.get("state") == "APPROVED":
             login = author.get("login")
             at = datetime.fromisoformat(review["submittedAt"])
             approvals[login] = max(approvals.get(login, at), at)
     standing = []
-    for review in on_head:
+    for review in submitted:
         author = review.get("author") or {}
         at = datetime.fromisoformat(review["submittedAt"])
         if (
@@ -1065,7 +1153,7 @@ def review_settle(pull, conf, now):
         total, read = opinions["totalCount"], len(opinions["nodes"])
         if total > read:
             return f"review settle: {total} approvals or change requests, {read} read"
-        standing = _standing_change_request(_on_head_reviews(pull, "opinions"))
+        standing = standing_change_request(_on_head_reviews(pull, "opinions"))
         if standing:
             login = standing["author"]["login"]
             at = datetime.fromisoformat(standing["submittedAt"])
