@@ -86,12 +86,14 @@ The page of open pull requests carries the newest 50 label and draft events of
 each. Label changes of another tool can push the train's own events off that
 page, and the hold would then never be lifted. For a held update whose page is
 full and lacks a needed event, `complete_hold_events` reads up to 500 events
-back, 100 at a time, for at most 20 pull requests of a repository in one sweep.
+back, 100 at a time (`test_a_hold_behind_later_label_changes_is_lifted`). It does
+so for at most 20 pull requests of a repository in one sweep.
 An event the train cannot read ends the search, and so does a failed read or a
 spent sweep budget: the hold stays, and a failed read is noted beside it, also
 when only the draft event is missing. The 20 are the first ones in the order the
 forge lists the pull requests, so updates that can never be proven may keep later
-ones from being read (`test_a_hold_behind_later_label_changes_is_lifted`).
+ones from being read
+(`test_older_hold_events_are_read_for_a_bounded_number_of_updates`).
 
 ## Alternatives
 
@@ -173,6 +175,8 @@ fail-closed handling:
   the choice of the updates that are looked up.
 - `test_newest_hold_label_event_decides_ownership` covers label removal and
   re-application between a person and the train in both orders.
+- `test_older_hold_events_are_read_for_a_bounded_number_of_updates` covers the
+  limit of 20 updates in one sweep.
 - `test_a_hold_behind_later_label_changes_is_lifted` and
   `test_a_persons_hold_behind_later_label_changes_stays` cover the read of older
   events and its page limits; `test_a_hold_older_than_the_pages_read_stays`,
