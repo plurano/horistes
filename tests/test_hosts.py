@@ -159,6 +159,11 @@ def test_installer_endpoints_must_be_declared(tree, command):
         'bash "tools/${1:-install-actionlint.sh}"',
         'bash "tools/${@:-install-actionlint.sh}"',
         'bash "tools/${PATHS[0]:-install-actionlint.sh}"',
+        'bash "tools/${!ref-install-actionlint.sh}"',
+        'bash "tools/${!ref:-install-actionlint.sh}"',
+        'bash "tools/${PATHS[INDEX[0]]-install-actionlint.sh}"',
+        'bash "tools/${INSTALLER/#/install-actionlint.sh}"',
+        "bash tools/my-install-actionlint.sh",
         "bash `echo tools/install-actionlint.sh`",
         "bash tools/install-actionlint.sh#",
         "bash {tools/install-actionlint.sh,}",
@@ -182,16 +187,12 @@ def test_installer_reference_declares_hosts_even_with_variable_inputs(tree, comm
         "install-actionlint.sh~",
         "install-actionlint.sh.orig",
         "install-actionlint.sh+",
-        "my-install-actionlint.sh",
-        "x.install-actionlint.sh",
-        "${INSTALLER:-my-install-actionlint.sh}",
-        "${1:-my-install-actionlint.sh}",
         "install-actionlint.sh-old",
         "install-actionlint.shx",
     ],
 )
-def test_unrelated_installer_name_has_no_implied_go_hosts(tree, name):
-    """Only the complete installer name implies Go hosts."""
+def test_longer_installer_name_has_no_implied_go_hosts(tree, name):
+    """A filename that continues after the installer name implies no Go hosts."""
     line = f"bash ./tools/{name} out"
     assert scan(tree, planted(line)).returncode == 0
 

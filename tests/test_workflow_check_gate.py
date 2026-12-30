@@ -214,6 +214,37 @@ bash install-actionlint.sh --refresh "$@"
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="Bash steps run on Linux/macOS only")
+def test_installer_keeps_checksum_verification_on(tmp_path: Path) -> None:
+    """Go gets the proxy and checksum database, whatever the caller's environment says."""
+    if shutil.which("bash") is None:
+        pytest.skip("Bash unavailable")
+    names = ("GOTOOLCHAIN", "GOPROXY", "GOSUMDB", "GONOPROXY", "GONOSUMDB", "GOWORK")
+    go = tmp_path / "go"
+    lines = "".join(f'echo "{name}=${name}"\n' for name in names)
+    go.write_text(f"#!/bin/sh\n{{\n{lines}}} >go-env\nexit 9\n", encoding="utf-8")
+    go.chmod(0o755)
+    weak = {"GOPROXY": "direct", "GOSUMDB": "off", "GOPRIVATE": "*", "GOTOOLCHAIN": "auto"}
+    weak |= {"GONOPROXY": "github.com", "GONOSUMDB": "github.com", "GOWORK": "auto"}
+    done = subprocess.run(
+        ["bash", str(ROOT / "tools/install-actionlint.sh"), "out", *QUEUE_ENDPOINTS],
+        cwd=tmp_path,
+        env=dict(os.environ, **weak, PATH=f"{tmp_path}:{os.environ['PATH']}"),
+        capture_output=True,
+        timeout=10,
+        check=False,
+    )
+    assert done.returncode == 9, done.stderr
+    assert (tmp_path / "go-env").read_text(encoding="utf-8").splitlines() == [
+        "GOTOOLCHAIN=local",
+        "GOPROXY=https://proxy.golang.org",
+        "GOSUMDB=sum.golang.org",
+        "GONOPROXY=none",
+        "GONOSUMDB=none",
+        "GOWORK=off",
+    ]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Bash steps run on Linux/macOS only")
 @pytest.mark.parametrize(
     "endpoints",
     [

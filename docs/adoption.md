@@ -113,8 +113,8 @@ All workflow files still pass through the same checks.
 
 For an offline lint container, use a networked Go build stage at that
 Horistes revision. The installer checks both URLs before calling Go.
-Keep both URLs visible in the workflow. The host audit counts any literal
-reference to `install-actionlint.sh` as a dependency on both services, even
+Keep both URLs visible in the workflow. The host audit counts any file name
+ending in `install-actionlint.sh` as a dependency on both services, even
 when the URL arguments come from variables.
 Copy the executable and the upstream MIT licence into the final image,
 pin the image by digest and run the linter with networking disabled.

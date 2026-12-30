@@ -61,14 +61,10 @@ REGISTRY_PATH = re.compile(r"(?<![\w./@:-])((?:[a-z0-9-]+\.)+(?:io|com|org|dev|n
 HOSTNAME = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$")
 
 GO_HOSTS = ("proxy.golang.org", "sum.golang.org")
-# Treat a literal installer reference as a dependency, just like a URL.
-# Only a character that belongs to a longer filename rules a reference out. A
-# hyphen before the name does so unless it ends a shell default operator, which
-# follows a named, positional or special parameter with an optional subscript.
-ACTIONLINT_INSTALLER = re.compile(
-    r"(?:\$\{(?:\w{1,100}|[@*#?$!-])(?:\[[^\]\n]{0,100}\])?:?[-=+]|(?<![\w.-]))"
-    r"install-actionlint\.sh(?![\w.~+-])"
-)
+# Treat a literal installer reference as a dependency, just like a URL. Text before
+# the name never rules it out: a shell can build a path in ways a pattern cannot
+# follow. Only a character that continues the filename does.
+ACTIONLINT_INSTALLER = re.compile(r"install-actionlint\.sh(?![\w.~+-])")
 
 GO_SUBCOMMAND = r"(?:install|get|mod\s+download|mod\s+verify|build|test|vet|run)\b"
 GO_IN_DIR = re.compile(r"""\bgo\s+-C(?:=|\s+)(?:"[^"]+"|'[^']+'|\S+)\s+""" + GO_SUBCOMMAND)
