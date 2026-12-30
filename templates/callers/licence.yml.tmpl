@@ -10,7 +10,7 @@ shared repository, named here by commit with the version as a comment.
 Required check: "Licence". The forge reports the calling job only as
 "Licence / REUSE lint". The job `result` reports "Licence" and fails unless the
 call passed; the engine reads it as covering the calling job
-(cordanaLLM/praetor#1212, decision record 0030). The caller passes no `root`:
+(tekmora/praetor#1212, decision record 0030). The caller passes no `root`:
 a run narrowed to a folder is reported as "Licence / REUSE lint (<root>)" and
 never stands in for the whole repository (decision record 0027).
 
@@ -19,7 +19,7 @@ still takes one runner briefly to report the draft; the check turns red again
 when a ready pull request is converted to a draft (PR 47).
 
 Fields: .Shared.Repository, .Shared.Commit and .Shared.Version are working
-names until the engine renders caller templates (cordanaLLM/praetor#1211);
+names until the engine renders caller templates (tekmora/praetor#1211);
 .RunnerTag is the engine's own. The trigger is spelled out for the same reason:
 with the engine it becomes the hosted gate's trigger function.
 

@@ -28,6 +28,67 @@
         "path"
       ]
     },
+    "actions/lock-cutoff/action.yml": {
+      "inputs": {},
+      "outputs": []
+    },
+    "actions/regenerate/action.yml": {
+      "inputs": {
+        "config": {
+          "default": ".github/regenerate.json",
+          "required": false
+        },
+        "out": {
+          "default": "${{ runner.temp }}/regenerated",
+          "required": false
+        },
+        "retention-days": {
+          "default": "7",
+          "required": false
+        },
+        "upload": {
+          "default": "true",
+          "required": false
+        }
+      },
+      "outputs": [
+        "manifest",
+        "regenerated"
+      ]
+    },
+    "actions/release-pr-ci/action.yml": {
+      "inputs": {
+        "expected": {
+          "default": "false",
+          "required": false
+        },
+        "expected-branches": {
+          "default": "",
+          "required": false
+        },
+        "list-backoff": {
+          "default": "2",
+          "required": false
+        },
+        "repository": {
+          "default": "${{ github.repository }}",
+          "required": false
+        },
+        "token": {
+          "default": "${{ github.token }}",
+          "required": false
+        },
+        "tries": {
+          "default": "18",
+          "required": false
+        },
+        "wait": {
+          "default": "10",
+          "required": false
+        }
+      },
+      "outputs": []
+    },
     "actions/rust-mutation/action.yml": {
       "inputs": {
         "base-sha": {
@@ -196,6 +257,11 @@
           "required": false,
           "type": "string"
         },
+        "held_repositories": {
+          "default": "",
+          "required": false,
+          "type": "string"
+        },
         "hold_labels": {
           "default": "hold,do-not-merge,planted",
           "required": false,
@@ -228,6 +294,11 @@
         },
         "regenerate_label": {
           "default": "rebase",
+          "required": false,
+          "type": "string"
+        },
+        "regenerate_workflows": {
+          "default": ".github/workflows/regenerate.yml .github/workflows/generated-files.yml",
           "required": false,
           "type": "string"
         },
@@ -294,6 +365,36 @@
       "write_scopes": [
         "actions"
       ]
+    },
+    ".github/workflows/osv-scan.yml": {
+      "inputs": {
+        "config": {
+          "default": "osv-scanner.toml",
+          "required": false,
+          "type": "string"
+        },
+        "lockfiles": {
+          "default": null,
+          "required": true,
+          "type": "string"
+        },
+        "outside_hosts": {
+          "default": false,
+          "required": false,
+          "type": "boolean"
+        },
+        "runner": {
+          "default": "ubuntu-26.04",
+          "required": false,
+          "type": "string"
+        }
+      },
+      "jobs": {
+        "scan": "OSV scan"
+      },
+      "outputs": [],
+      "secrets": {},
+      "write_scopes": []
     },
     ".github/workflows/release-please.yml": {
       "inputs": {

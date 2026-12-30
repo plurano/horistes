@@ -196,7 +196,7 @@ def test_planted_combined_diffs_beyond_the_line_limit_fails_closed(tree, monkeyp
     git = records_diff.git
 
     def diff_output(root, *args):
-        if args[0] == "check-attr":
+        if "check-attr" in args:
             return git(root, *args)
         if "--name-only" in args:
             return f"{OLD}\0{NEW}\0"
@@ -302,7 +302,7 @@ def test_planted_binary_summary_fails_closed(tree, monkeypatch, summary):
     git = records_diff.git
 
     def binary_diff(root, *args):
-        if args[0] == "check-attr":
+        if "check-attr" in args:
             return git(root, *args)
         return f"{NEW}\0" if "--name-only" in args else summary + "\n"
 

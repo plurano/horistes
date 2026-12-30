@@ -240,10 +240,11 @@ def test_record_attributes_checked_once_before_diff(tree, monkeypatch):
 
     monkeypatch.setattr(records_diff, "git", traced)
     records_diff.changed_records(repo.root, "main")
-    attributes = [call for call in calls if call[0] == "check-attr"]
+    attributes = [call for call in calls if "check-attr" in call]
     assert len(attributes) == 1
-    assert attributes[0][:5] == ("check-attr", "-z", "filter", "working-tree-encoding", "--")
-    assert {OLD, NEW} <= set(attributes[0][5:])
+    head = ("--literal-pathspecs", "check-attr", "-z", "filter", "working-tree-encoding", "--")
+    assert attributes[0][:6] == head
+    assert {OLD, NEW} <= set(attributes[0][6:])
     diffs = [i for i, call in enumerate(calls) if call[0] == "diff"]
     assert diffs and calls.index(attributes[0]) < min(diffs)
 

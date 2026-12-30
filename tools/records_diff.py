@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 import stat
@@ -311,7 +312,10 @@ def _check_attributes(root: Path, names: list[str]) -> None:
     """Refuse conversions before diffing; check-attr -z emits path/attribute/value triples."""
     if not names:
         return
-    output = git(root, "check-attr", "-z", *ATTRIBUTES, "--", *names).split("\0")
+    root_git = functools.partial(git, root)
+    output = root_git("--literal-pathspecs", "check-attr", "-z", *ATTRIBUTES, "--", *names).split(
+        "\0"
+    )
     expected = {(name, attribute) for name in names for attribute in ATTRIBUTES}
     if output[-1] or len(output) != len(expected) * 3 + 1:
         raise ciwf.ReadError("git check-attr: malformed attribute triples")

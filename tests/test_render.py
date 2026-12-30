@@ -10,6 +10,7 @@ some of it, and none of it is needed by a caller.
 
 from __future__ import annotations
 
+import json
 import sys
 
 import pytest
@@ -34,7 +35,7 @@ REAL = "templates/callers/licence.yml.tmpl"
 REAL_SCORECARD = "templates/callers/scorecard.yml.tmpl"
 TEMPLATE = "templates/callers/licence.yml.tmpl"
 CALLED = ".github/workflows/licence.yml"
-ISSUE = "cordanaLLM/praetor#1212"
+ISSUE = "tekmora/praetor#1212"
 GOOD = f"""\
 <%- /*
 Required check: the job `result` reports the calling job's name ({ISSUE}).
@@ -255,7 +256,42 @@ def test_refusal_names_the_line_and_the_engine_issue():
     with pytest.raises(ciwf.ReadError) as caught:
         render.render("a\nb\n<% hostedGateOn %>\n", CONTEXT, "t.tmpl")
     assert str(caught.value).startswith("t.tmpl:3: ")
-    assert "cordanaLLM/praetor#1211" in str(caught.value)
+    assert "tekmora/praetor#1211" in str(caught.value)
+
+
+def test_live_files_name_the_engine_under_its_present_address():
+    """The engine moved to tekmora; its former address must not come back in the files read here.
+
+    default.json names both owners on purpose, for consumers that still pin the former one; the
+    next test holds the two together. Dated records and planted old addresses in tests are not
+    live files.
+    """
+    templates = sorted((ROOT / "templates/callers").glob("*.yml.tmpl"))
+    workflows = sorted((ROOT / ".github/workflows").glob("*.yml"))
+    tools = sorted((ROOT / "tools").glob("*.py"))
+    assert templates
+    assert workflows
+    assert tools
+    files = [*templates, *workflows, *tools, ROOT / "exceptions.yaml"]
+    former = "cordanaLLM/praetor"
+    found = [
+        str(path.relative_to(ROOT)) for path in files if former in path.read_text(encoding="utf-8")
+    ]
+    assert found == []
+
+
+def test_the_preset_names_the_engine_under_both_addresses():
+    """A package rule that names the engine by one of its two addresses names the other as well."""
+    preset = json.loads((ROOT / "default.json").read_text(encoding="utf-8"))
+    former, present = "cordanaLLM/praetor", "tekmora/praetor"
+    listed = [rule.get("matchPackageNames", []) for rule in preset["packageRules"]]
+    rules = [names for names in listed if any(former in n or present in n for n in names)]
+    assert rules
+    for names in rules:
+        old = {name for name in names if former in name}
+        assert {name.replace(former, present) for name in old} == {
+            name for name in names if present in name
+        }
 
 
 def test_value_that_is_a_fraction_or_a_list_is_refused():

@@ -31,11 +31,11 @@ reports it as "Scorecard / Public repository" and "Scorecard / Analysis" (the
 first refuses a repository that is not public, decision record 0015; the
 second fails when the switch is off, and the analysis job then reports as
 "Scorecard / Analysis (not started)", decision record 0026). The engine declares a calling job under
-its own name, which no run reports (cordanaLLM/praetor#1212), so the job stays
+its own name, which no run reports (tekmora/praetor#1212), so the job stays
 out of the consumer's required checks.
 
 Fields: .Shared.Repository, .Shared.Commit and .Shared.Version are working
-names until the engine renders caller templates (cordanaLLM/praetor#1211).
+names until the engine renders caller templates (tekmora/praetor#1211).
 The trigger is spelled out for the same reason. The runner is no field: the
 Scorecard service takes a result only from a job whose runner label is
 written out, so the called workflow names it.

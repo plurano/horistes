@@ -386,7 +386,7 @@ def test_planted_base_name_is_resolved_once_for_all_reads(tree: Tree, monkeypatc
     assert invoke(root, "fix", (PIN,)) == 0
     assert calls == [
         ("rev-parse", "--verify", "--quiet", "HEAD^{commit}"),
-        ("ls-tree", "--name-only", resolved[0], "--", PIN.path),
+        ("ls-tree", "--name-only", resolved[0], "--", f":(literal){PIN.path}"),
         ("show", f"{resolved[0]}:{PIN.path}"),
     ]
     assert path.read_bytes() == before.replace(b"#L2-L3", b"#L3-L4")
@@ -426,3 +426,21 @@ def test_planted_git_read_explicitly_uses_utf8(tree: Tree, monkeypatch) -> None:
             "env": {},
         }
     ]
+
+
+def test_planted_magic_pin_path_reads_no_history(tree: Tree) -> None:
+    """Planted: a pin path spelled as pathspec magic never reads another file's history."""
+    root = repository(tree, "one\ntwo\n", "{}\n")
+    oid = anchors._base_oid(root, "main")
+    assert anchors._historical_lines(root, oid, "tools/a.py", "main") == ["one", "two"]
+    assert anchors._historical_lines(root, oid, ":(literal)tools/a.py", "main") == []
+
+
+@pytest.mark.parametrize("name", ["GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS"])
+def test_planted_inherited_pathspec_env_keeps_history(tree: Tree, monkeypatch, name: str) -> None:
+    """Planted: an exported pathspec setting cannot hide a pin's history."""
+    root = repository(tree, "one\ntwo\n", "{}\n")
+    oid = anchors._base_oid(root, "main")
+    monkeypatch.setenv(name, "1")
+    assert anchors._historical_lines(root, oid, "tools/a.py", "main") == ["one", "two"]
+    assert anchors._historical_lines(root, oid, ":(literal)tools/a.py", "main") == []
