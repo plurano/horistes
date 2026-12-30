@@ -13,6 +13,7 @@ answers the closed and open pull requests with the fields the checks read.
 from __future__ import annotations
 
 import base64
+import copy
 import importlib.util
 import json
 import os
@@ -2515,33 +2516,53 @@ def test_plan_identified_empty_list_is_valid(tmp_path, forge):
     assert plan_output(env)["releases"] == "[]"
 
 
-@pytest.mark.parametrize(
-    "change",
-    [
-        "current",
-        "new-base",
-        "fork",
-        "head",
-        "parent",
-        "unsigned",
-        "author",
-        "signer",
-        "multiple",
-        "other-package",
-        "component",
-        "branch",
-        "pending",
-        "no-parent",
-    ],
-)
-def test_current_release_reuses_only_verified_single_package(tmp_path, forge, change):
-    """Preserve edits and checks when a train repeats on the same default branch tip."""
+CURRENT_BRANCH = "release-please--branches--main--components--app"
+UPDATED = "updated.nodes"
+OLD_UPDATE = {"updatedAt": "2026-12-01T11:44:59Z", "lastEditedAt": None}
+RECENT_UPDATE = {"updatedAt": "2026-12-01T11:45:00Z", "lastEditedAt": None}
+WAITING_RELEASE = open_release_pull(10, (PENDING,), CURRENT_BRANCH) | {
+    "state": "closed",
+    "merged_at": "2026-11-30T12:00:00Z",
+    "merge_commit_sha": "d" * 40,
+}
+# One planted difference per case: the place in the forge state, what happens to it, and the value.
+CURRENT_RELEASE_CHANGES = {
+    "current": None,
+    "new-base": ("tip.target.oid", "set", "c" * 40),
+    "fork": ("candidate.isCrossRepository", "set", True),
+    "head": ("candidate.headRefOid", "set", "c" * 40),
+    "parent": ("commit.parents.nodes", "add", [{"oid": "b" * 40}]),
+    "unsigned": ("commit.signature.isValid", "set", False),
+    "author": ("commit.author", "set", None),
+    "signer": ("commit.signature.signer", "set", None),
+    "multiple": ("nodes", "add", [None]),
+    "other-package": ("config.packages.lib", "set", {}),
+    "component": ("pulls.0.head.ref", "set", CURRENT_BRANCH + "-old"),
+    "branch": ("tip.name", "set", "other"),
+    "pending": ("pulls.0.labels", "set", []),
+    "no-parent": ("commit.parents.nodes", "set", []),
+    "second-commit": ("commit.parents.nodes", "set", [{"oid": "c" * 40}]),
+    "merged-pending": ("pulls", "add", [WAITING_RELEASE]),
+    "tag": ("pulls.0.title", "set", "chore: something else"),
+    "edited-before": (f"{UPDATED}.1.lastEditedAt", "set", "2026-12-01T11:44:59Z"),
+    "edited-at-margin": (f"{UPDATED}.1.lastEditedAt", "set", "2026-12-01T11:45:00Z"),
+    "edited-after": (f"{UPDATED}.1.lastEditedAt", "set", "2026-12-01T12:20:00Z"),
+    "full-page-old": (UPDATED, "add", [OLD_UPDATE] * 98),
+    "full-page-recent": (UPDATED, "add", [RECENT_UPDATE] * 98),
+    "no-commit-date": ("commit.committedDate", "drop", None),
+    "bad-commit-date": ("commit.committedDate", "set", "soon"),
+    "bad-edit-date": (f"{UPDATED}.1.lastEditedAt", "set", "soon"),
+    "no-edit-field": (f"{UPDATED}.1.lastEditedAt", "drop", None),
+    "no-updated-list": (UPDATED, "set", None),
+}
+
+
+def current_release_state(forge) -> dict:
+    """Serve one verified release pull on the default branch tip and return its parts."""
     base, head = "a" * 40, "b" * 40
-    forge.config = {"packages": {".": {"package-name": "app"}}}
-    branch = "release-please--branches--main--components--app"
-    forge.pulls = [open_release_pull(11, (PENDING,), branch)]
     commit = {
         "oid": head,
+        "committedDate": "2026-12-01T12:00:00Z",
         "parents": {"nodes": [{"oid": base}]},
         "author": {"user": {"login": "train[bot]"}},
         "signature": {"isValid": True, "signer": {"login": "web-flow"}},
@@ -2553,38 +2574,45 @@ def test_current_release_reuses_only_verified_single_package(tmp_path, forge, ch
         "isCrossRepository": False,
         "commits": {"nodes": [{"commit": commit}]},
     }
-    tip = {"name": "main", "target": {"oid": base}}
-    nodes = [candidate]
-    forge.proof = {"defaultBranchRef": tip, "candidate": {"nodes": nodes}}
-    match change:
-        case "new-base":
-            tip["target"]["oid"] = "c" * 40
-        case "fork":
-            candidate["isCrossRepository"] = True
-        case "head":
-            candidate["headRefOid"] = "c" * 40
-        case "parent":
-            commit["parents"]["nodes"].append({"oid": head})
-        case "unsigned":
-            commit["signature"]["isValid"] = False
-        case "author":
-            commit["author"] = None
-        case "signer":
-            commit["signature"]["signer"] = None
-        case "multiple":
-            nodes.append(candidate)
-        case "other-package":
-            forge.config["packages"]["lib"] = {}
-        case "component":
-            forge.pulls[0]["head"]["ref"] = branch + "-old"
-        case "branch":
-            tip["name"] = "other"
-        case "pending":
-            forge.pulls[0]["labels"] = []
-        case "no-parent":
-            commit["parents"]["nodes"] = []
+    merged = [
+        {"updatedAt": "2026-12-01T12:30:00Z", "lastEditedAt": None},
+        {"updatedAt": "2026-12-01T12:20:00Z", "lastEditedAt": "2026-12-01T09:00:00Z"},
+    ]
+    tip, nodes, updated = {"name": "main", "target": {"oid": base}}, [candidate], {"nodes": merged}
+    forge.config = {"packages": {".": {"package-name": "app"}}}
+    forge.pulls = [open_release_pull(11, (PENDING,), CURRENT_BRANCH)]
+    forge.proof = {"defaultBranchRef": tip, "candidate": {"nodes": nodes}, "updated": updated}
+    parts = {"tip": tip, "nodes": nodes, "candidate": candidate, "commit": commit}
+    return parts | {"updated": updated, "config": forge.config, "pulls": forge.pulls}
+
+
+def plant_change(state: dict, place: str, action: str, value) -> None:
+    """Set, extend or drop one value of the served state."""
+    *path, last = place.split(".")
+    target = state
+    for name in path:
+        target = target[int(name) if isinstance(target, list) else name]
+    if action == "add":
+        target[last].extend(copy.deepcopy(value))
+    elif action == "drop":
+        del target[last]
+    else:
+        target[last] = copy.deepcopy(value)
+
+
+@pytest.mark.parametrize("change", CURRENT_RELEASE_CHANGES)
+def test_current_release_reuses_only_verified_single_package(tmp_path, forge, change):
+    """Preserve edits and checks when a train repeats on the same default branch tip."""
+    state = current_release_state(forge)
+    if CURRENT_RELEASE_CHANGES[change]:
+        plant_change(state, *CURRENT_RELEASE_CHANGES[change])
+    if change == "multiple":
+        state["nodes"][1] = state["candidate"]
     done, outputs = settings(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
-    reuse = change == "current"
-    assert outputs == f"skip=false\npending=[]\nfrozen={str(reuse).lower()}\n"
+    reuse = change in {"current", "edited-before", "full-page-old"}
+    if change == "merged-pending":
+        assert "frozen=false" in outputs and '"tag":"' in outputs
+    else:
+        assert outputs == f"skip=false\npending=[]\nfrozen={str(reuse).lower()}\n"
     assert ("already current" in done.stdout) == reuse

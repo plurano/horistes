@@ -192,6 +192,14 @@ release creation and has its labels moved once the tag is on the merge commit,
 while a pre-existing release is verified
 ([ADR-0031](adr/0031-the-merge-train-app-runs-release-please.md),
 [ADR-0040](adr/0040-the-merge-train-leaves-a-release-to-its-writer.md)).
+release-please does not run again while the release pull request is current: its only
+commit is the app's own, signed by the forge and placed directly on the tip of the default
+branch, and no merged pull request body was edited since 15 minutes before that commit. Text
+that a person or a bot adds to the release pull request itself therefore stays until the
+default branch moves. A repository with more than one package, a merged release still
+waiting for its tag, and any missing or unreadable field run release-please as before.
+All these fields come from one query, so an error in any of them stops the release leg of
+that repository; the next sweep tries again.
 Its `runner` input can select a separate runner set. Queued release legs cannot hold
 the train; each repository releases one leg at a time across runs
 ([ADR-0098](adr/0098-the-release-fan-out-runs-in-its-own-workflow-run.md)).

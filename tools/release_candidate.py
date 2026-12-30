@@ -2,6 +2,11 @@
 # SPDX-License-Identifier: EUPL-1.2
 """Identify a verified release candidate in the train pull request snapshot."""
 
+from datetime import datetime, timedelta
+
+# release-please reads merged pull request bodies before it writes the release commit, so an
+# edit up to this long before the commit may be missing from it.
+READ_MARGIN = timedelta(minutes=15)
 PENDING_LABEL = "autorelease: pending"
 # Only the fields the release checks read: the REST pull list carries two full repository
 # objects per pull, about 480 kB for 20 pulls, and the forge cut that body short in 3 of 10
@@ -14,12 +19,15 @@ query($owner: String!, $name: String!) {
       nodes {
         number headRefOid baseRefOid isCrossRepository
         commits(last: 1) { nodes { commit {
-          oid parents(first: 2) { nodes { oid } }
+          oid committedDate parents(first: 2) { nodes { oid } }
           author { user { login } }
           signature { isValid signer { login } }
         } } }
       }
     }
+    updated: pullRequests(
+      states: [MERGED], first: 100, orderBy: {field: UPDATED_AT, direction: DESC}
+    ) { nodes { updatedAt lastEditedAt } }
     closed: pullRequests(
       states: [MERGED], labels: ["autorelease: pending"], first: 100
     ) { nodes { ...release } }
@@ -56,6 +64,20 @@ def current_train_head(candidate, base, slug):
     )
 
 
+def merged_bodies_unedited(found, committed):
+    """No merged body changed since the release commit read it; unreadable dates prove nothing."""
+    nodes = (found.get("updated") or {}).get("nodes")
+    try:
+        since = datetime.fromisoformat(committed) - READ_MARGIN
+        edits = [node["lastEditedAt"] for node in nodes[:100]]
+        if any(edit and datetime.fromisoformat(edit) >= since for edit in edits):
+            return False
+        # A full page may hide an older pull whose edit is recent too.
+        return len(edits) < 100 or datetime.fromisoformat(nodes[99]["updatedAt"]) < since
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
 def current_release(found, opened, config, slug, release_tag):
     """Reuse only an unambiguous single-root release. Otherwise let release-please decide."""
     packages = config.get("packages") or {}
@@ -70,6 +92,10 @@ def current_release(found, opened, config, slug, release_tag):
     base = (tip.get("target") or {}).get("oid")
     candidate = candidates[0]
     if not component or not current_train_head(candidate, base, slug):
+        return None
+    if not merged_bodies_unedited(
+        found, candidate["commits"]["nodes"][0]["commit"].get("committedDate")
+    ):
         return None
     branch = tip.get("name")
     for pull in opened[:100]:
