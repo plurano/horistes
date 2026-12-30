@@ -76,6 +76,56 @@ def uses_lines(path: Path, job_id: str) -> dict[int, str]:
     }
 
 
+REVIEW_GENERATED = "<!-- coderabbit-ai-generated:v1 -->"
+REVIEW_SUMMARIZE = "<!-- This is an auto-generated comment: summarize by coderabbit.ai -->"
+REVIEW_COUNT_ZERO = "**Actionable comments posted: 0**"
+REVIEW_STATUS = "\n".join(
+    [
+        "<!-- recent_review_status_start -->",
+        "",
+        "No actionable comments were generated in the recent review.",
+        "",
+        "<!-- recent_review_status_end -->",
+    ]
+)
+
+
+def review_range_block(head):
+    return "\n".join(
+        [
+            "<details>",
+            "<summary><picture>x</picture> Commits</summary>",
+            "<dl>",
+            "<dd>",
+            "<br>",
+            "",
+            (
+                "Reviewing files that changed from the base of the PR and between "
+                f"{'a' * 40} and {head}."
+            ),
+            "",
+            "</dd>",
+            "</dl>",
+            "</details>",
+        ]
+    )
+
+
+def review_body(statement):
+    """Put a review count or the summary marker on line three."""
+    header = REVIEW_GENERATED + "\n\n"
+    first = statement.partition("\n")[0]
+    if re.fullmatch(r"\*\*Actionable comments posted: [0-9]{1,9}\*\*", first):
+        return header + statement
+    return header + REVIEW_SUMMARIZE + "\n" + statement
+
+
+def completed_head_summary(head="b" * 40, statement=REVIEW_COUNT_ZERO):
+    """Build a CodeRabbit body with a Commits block."""
+    content = statement + "\n\n" if statement is not None else ""
+    return review_body(content + review_range_block(head))
+
+
 # The consumer path each template's header names.
 CALLER_TEMPLATES: dict[str, str] = {
     "templates/callers/hook-copy.yml.tmpl": ".github/workflows/hook-copy.yml",
