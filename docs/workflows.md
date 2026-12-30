@@ -182,7 +182,15 @@ and removed (a re-run would replay the draft payload). It then closes the open
 issues that its recent merges name as closed, which the forge leaves open when
 the app merges. It leaves alone drafts, forks, other bases, the hold labels,
 release branches (`release-please--`, a release is a person's act), dependency
-updates younger than the minimum age and archived repositories. After the
+updates younger than the minimum age and archived repositories. The age counts
+from the opening of the pull request. It holds neither an update whose release age
+Renovate has already waited out on the exact head, nor one whose every changed
+line moves an own project: a commit in a `uses:` line, the engine pin or a Go
+module. Both need a head that Renovate pushed itself. Renovate's word counts only
+where the root of the repository has a `renovate.json` that asks for the full age
+everywhere, extends judged presets alone and did not change after Renovate made
+the head
+([ADR-0151](adr/0151-an-update-waits-for-its-release-age-once.md)). After the
 sweep, the train job starts the separate [release caller](../templates/callers/merge-train-release.yml.tmpl)
 by `workflow_dispatch` with its run id only for a nonempty release list; an empty list
 uploads and dispatches nothing. The plan checks that train run before starting
@@ -388,10 +396,13 @@ release pull request step gets one second attempt after 30 seconds.
 
 When `required_status` names a commit status context, the train requires that
 context in state SUCCESS before it lands a pull request. Only then does the
-query select `status { context(name: $status) { state } }` and the token carry
-Commit statuses read; unset, both stay as before. While it is set the train
-arms no pull request for auto-merge, disarms an armed one the status holds and
-takes a held one out of the merge queue. A held dependency pull request still
+query select `status { context(name: $status) { state } }`. The token then always
+asks for Commit statuses read, so the run fails for a repository whose
+installation has not accepted that right. Unset, the query stays as before, and
+the token asks for it only where it is accepted
+([ADR-0151](adr/0151-an-update-waits-for-its-release-age-once.md)). While it is
+set the train arms no pull request for auto-merge, disarms an armed one the
+status holds and takes a held one out of the merge queue. A held dependency pull request still
 gets its generated files. Opting in needs `statuses: read` in
 `apps/merge-train.json` accepted by each installation, and a hard gate also
 needs the context required, with the writer's app as its expected source, by a

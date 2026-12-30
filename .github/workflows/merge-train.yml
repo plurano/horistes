@@ -80,7 +80,9 @@
 # person's act), dependency updates younger than `min_age_days` (3 days,
 # the fleet's minimum age). For callers listed in release_age_repositories
 # age follows every changed artifact at the current head. Other callers use
-# the pull request opening time;
+# the pull request opening time, unless Renovate pushed the head itself and
+# either let it through or moves own projects and nothing else (decision record
+# 0151);
 # an unsigned aged bot update gets labels that ask its update bot to recreate
 # it once, decision record 0105),
 # a security label or "[SECURITY]" in the title, in any letter case, skips
@@ -175,7 +177,10 @@ on:
         required: false
         default: ""
       min_age_days:
-        description: Minimum age of a dependency update, whole days from 0 to 30.
+        description: >-
+          Minimum age of a dependency update, whole days from 0 to 30. An update
+          whose release age Renovate has waited out, and one that moves own
+          projects and nothing else, does not wait again.
         type: string
         required: false
         default: "3"
@@ -333,6 +338,8 @@ jobs:
           RELEASE_HEAD = "release-please--"
           RELEASE_LABEL = "autorelease:"
           REFRESH_LIMIT = 3
+          # How too_young starts each of its reasons.
+          AGE_HOLDS = ("dependency update opened ", "dependency release ")
           STILL_STOPPED = "stopped at the draft step, a refresh started no run: a person pushes"
           REQUIRED_STATUS_NAME = re.compile(
               r"^[A-Za-z0-9](?:[A-Za-z0-9._/: -]{0,98}[A-Za-z0-9._/:-])?$"
@@ -466,9 +473,13 @@ jobs:
               if needs_publication(pull, conf):
                   return conf["publication_hold"](pull, conf["min_age"], now)
               created = datetime.fromisoformat(pull["createdAt"])
-              if now - created < conf["min_age"]:
-                  return f"dependency update opened {created:%Y-%m-%d %H:%M}Z, younger than the minimum age"
-              return None
+              if now - created >= conf["min_age"]:
+                  return None
+              # None when no release age is left, else what to add to the reason (record 0151).
+              left = conf["release_age_left"](pull) if "release_age_left" in conf else ""
+              if left is None:
+                  return None
+              return f"dependency update opened {created:%Y-%m-%d %H:%M}Z, younger than the minimum age{left}"
 
 
           def superseded(pulls):
@@ -620,9 +631,13 @@ jobs:
               """An armed pull request whose checks still run holds the train.
 
               An armed BEHIND pull request does not: it cannot land before it is updated.
+              One the train holds for its age does: the forge lands it all the same, and the
+              train's own update of a head takes the proof of its age (decision record 0151).
               """
-              armed = bool(pull["autoMergeRequest"])
-              return armed and reason == "merge state BLOCKED" and not is_red(pull)
+              blocked = reason == "merge state BLOCKED"
+              if reason.startswith(AGE_HOLDS):
+                  blocked = pull["mergeStateStatus"] == "BLOCKED"
+              return bool(pull["autoMergeRequest"]) and blocked and not is_red(pull)
 
 
           def red_runs(pull):
@@ -976,6 +991,8 @@ jobs:
             tools/release_workflows.py
             tools/release_labels.py
             tools/release_plan.py
+            tools/update_age.py
+            default.json
           sparse-checkout-cone-mode: false
 
       # Merge train of every repository the app is installed on.

@@ -643,7 +643,14 @@ class Forge:
         self.retry_histories: dict[int, dict] = {}
         self.retry_refusals: dict[int, str] = {}
         self.retry_calls: list[int] = []
+        # Release age of an update (record 0151): REST rows by number and by head, and the reads.
+        self.opening_commits: dict[int, list[dict]] = {}
+        self.head_statuses: dict[str, tuple[int, object]] = {}
+        self.pushes: dict[str, list[dict]] = {}
+        self.age_reads: list[str] = []
         self.comparisons: dict[str, tuple[int, dict]] = {}
+        self.engine_commits: set[str] = set()
+        self.horistes_commits = {"2" * 40}
         self.compare_calls: list[str] = []
         self.lease_read: dict = {}
         self.lease_calls = 0
@@ -935,13 +942,61 @@ class Forge:
         detail = self.retry_histories.get(number, retry_history(number))
         return {"data": {"repository": {"pullRequest": detail}}}
 
+    def release_age_read(self, header: str, url: str) -> tuple[int, object]:
+        """The first two commits of a pull request, or the statuses of one commit, newest first."""
+        path, _, query = url.partition("?")
+        full, _, tail = (
+            path.removeprefix("/repos/").replace("/pulls/", "/commits/").partition("/commits/")
+        )
+        assert self.repo_of(header)[0] == full
+        self.age_reads.append(url.removeprefix(f"/repos/{full}/"))
+        if path.endswith("/statuses"):
+            assert query == "per_page=100"
+            code, rows = self.head_statuses.get(tail.removesuffix("/statuses"), (200, []))
+            return code, rows[:100] if isinstance(rows, list) else rows
+        assert query == "per_page=2"
+        return 200, self.opening_commits.get(int(tail.removesuffix("/commits")), [])[:2]
+
+    def last_change(self, header: str, full: str, query: dict) -> tuple[int, list[dict]]:
+        """The newest commit of a branch that touches one file; the forge asks for Contents read."""
+        if full == "plurano/horistes":
+            assert query == {"path": ["default.json"], "per_page": ["1"]}
+            return 200, [self.preset_change]
+        repo, rights = self.repo_of(header)
+        assert repo == full and rights.get("contents") in ("read", "write"), (repo, rights)
+        branch = {"sha": ["refs/heads/main"], "path": ["renovate.json"], "per_page": ["1"]}
+        assert query == branch
+        self.age_reads.append("commits of renovate.json")
+        return 200, [{"sha": "b" * 40}]
+
+    def activity(self, header: str, full: str, url: str) -> tuple[int, list[dict]]:
+        """The newest push of one branch; the forge asks for Contents read."""
+        repo, rights = self.repo_of(header)
+        assert repo == full and rights.get("contents") in ("read", "write"), (repo, rights)
+        self.age_reads.append(url.removeprefix(f"/repos/{full}/"))
+        query = parse_qs(urlsplit(url).query)
+        assert query["per_page"] == ["1"]
+        return 200, self.pushes.get(query["ref"][0].removeprefix("refs/heads/"), [])[:1]
+
     def compare(self, header: str, full: str, refs: str) -> tuple[int, dict]:
-        """The JSON compare endpoint, keyed by head oid with a checked three-dot base."""
+        """The JSON compare endpoint, keyed by head oid with a checked three-dot base.
+
+        Any token reads the public engine repository; engine_commits are on its default branch."""
+        if full == "plurano/horistes":
+            commit, _, branch = refs.partition("...")
+            assert branch == "HEAD", refs
+            self.age_reads.append(f"horistes {commit}")
+            return 200, {"status": "ahead" if commit in self.horistes_commits else "diverged"}
+        if full == "tekmora/praetor":
+            commit, _, branch = refs.partition("...")
+            assert branch == "HEAD", refs
+            self.age_reads.append(f"engine {commit}")
+            return 200, {"status": "ahead" if commit in self.engine_commits else "diverged"}
         assert self.repo_of(header)[0] == full
         base, separator, head = refs.partition("...")
         assert (base, separator) == ("b" * 40, "..."), refs
         self.compare_calls.append(head)
-        return self.comparisons.get(head, (200, {"files": [retry_file()]}))
+        return self.comparisons.get(head, (200, {"status": "ahead", "files": [retry_file()]}))
 
     def pull_review_bodies(self, full: str, variables: dict) -> dict:
         owner, name = full.split("/")
@@ -1364,6 +1419,12 @@ ARTIFACTS_ROUTE = "GET /repos/{owner}/{repo}/actions/artifacts"
 JOBS_ROUTE = "GET /repos/{owner}/{repo}/actions/runs/{id}/jobs"
 RUN_ROUTE = "GET /repos/{owner}/{repo}/actions/runs/{id}"
 PULL_ROUTE = "GET /repos/{owner}/{repo}/pulls/{id}"
+OPENING_COMMITS_ROUTE = "GET /repos/{owner}/{repo}/pulls/{id}/commits"
+STATUSES_ROUTE = "GET /repos/{owner}/{repo}/commits/{sha}/statuses"
+PINNED_ROUTE = "GET /repos/{owner}/{repo}/commits/{sha}"
+BASE_COMMITS_ROUTE = "GET /repos/{owner}/{repo}/commits"
+COMMIT_READS = {PINNED_ROUTE, BASE_COMMITS_ROUTE, OPENING_COMMITS_ROUTE, STATUSES_ROUTE}
+ACTIVITY_ROUTE = "GET /repos/{owner}/{repo}/activity"
 ISSUES_ROUTE = "GET /repos/{owner}/{repo}/issues"
 INSTALLATION_REPOSITORIES_ROUTE = "GET /installation/repositories"
 REVOKE_ROUTE = "DELETE /installation/token"
@@ -1385,6 +1446,10 @@ def repository_route(parts, field, number, *, source):
             base, sep, head = refs.partition("...")
             if sep and field(base) and field(head):
                 return ["compare", "{base}...{head}"]
+        case ["commits", sha] if field(sha):
+            return ["commits", "{sha}"]
+        case ["commits", sha, "statuses"] if field(sha):
+            return ["commits", "{sha}", "statuses"]
         case ["collaborators", login, "permission"] if field(login):
             return ["collaborators", "{login}", "permission"]
         case ["issues", ident, "labels", label] if number(ident) and field(label):
@@ -1891,6 +1956,11 @@ class Handler(BaseHTTPRequestHandler):
             self.answer(
                 *self.server.forge.action_run(self.headers["Authorization"], full, int(tail))
             )
+        elif self.route == ACTIVITY_ROUTE:
+            full = path.removeprefix("/repos/").removesuffix("/activity")
+            self.answer(*self.server.forge.activity(self.headers["Authorization"], full, self.path))
+        elif self.route in COMMIT_READS:
+            self._serve_commit_read(path)
         elif self.route == PULL_ROUTE:
             full, _, tail = path.removeprefix("/repos/").partition("/pulls/")
             self.answer(
@@ -1900,6 +1970,23 @@ class Handler(BaseHTTPRequestHandler):
             full = path.removeprefix("/repos/").removesuffix("/issues")
             query = parse_qs(urlsplit(self.path).query)
             self.answer(*self.server.forge.issue_list(self.headers["Authorization"], full, query))
+        else:
+            raise AssertionError(self.path)
+
+    def _serve_commit_read(self, path: str) -> None:
+        """Serve the commit and status reads used to prove the age of an update."""
+        if self.route == PINNED_ROUTE:
+            change = self.server.forge.preset_change
+            assert path == f"/repos/plurano/horistes/commits/{change['sha']}"
+            self.answer(200, change)
+        elif self.route == BASE_COMMITS_ROUTE:
+            full = path.removeprefix("/repos/").removesuffix("/commits")
+            query = parse_qs(urlsplit(self.path).query)
+            self.answer(*self.server.forge.last_change(self.headers["Authorization"], full, query))
+        elif self.route in {OPENING_COMMITS_ROUTE, STATUSES_ROUTE}:
+            self.answer(
+                *self.server.forge.release_age_read(self.headers["Authorization"], self.path)
+            )
         else:
             raise AssertionError(self.path)
 
@@ -2339,6 +2426,7 @@ def train(
         shutil.copyfile(ROOT / "tools/cargo_release_age.py", tmp_path / "cargo_release_age.py")
         shutil.copyfile(ROOT / "tools/review_state.py", tmp_path / "review_state.py")
         shutil.copyfile(ROOT / "tools/release_workflows.py", tmp_path / "release_workflows.py")
+        shutil.copyfile(ROOT / "tools/update_age.py", tmp_path / "update_age.py")
         command = [sys.executable, *flags, str(path)]
     with train_environment(tmp_path, forge, settings) as env:
         Path(env["GITHUB_OUTPUT"]).unlink(missing_ok=True)  # Each sweep starts a new step.
@@ -2392,7 +2480,7 @@ CHECKOUT = {
     "persist-credentials": False,
     "sparse-checkout": (
         "tools/merge_train.py\ntools/cargo_release_age.py\ntools/review_state.py\ntools/release_workflows.py\n"
-        "tools/release_labels.py\ntools/release_plan.py\n"
+        "tools/release_labels.py\ntools/release_plan.py\ntools/update_age.py\ndefault.json\n"
     ),
 }
 
@@ -4479,6 +4567,618 @@ def test_dependency_update_waits_for_the_minimum_age(tmp_path, created, fields, 
     done, _ = train(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == ([landed(1)] if lands else [])
+
+
+YOUNG_HOLD = (
+    f"dependency update opened {datetime.fromisoformat(YOUNG):%Y-%m-%d %H:%M}Z, "
+    "younger than the minimum age"
+)
+RENOVATE = {"login": "renovate", "__typename": "Bot"}
+RENOVATE_APP = {"login": "renovate[bot]", "type": "Bot"}
+STABLE = {"context": "renovate/stability-days", "state": "success", "creator": RENOVATE_APP}
+CI_FILE = ".github/workflows/ci.yml"
+
+
+def changed_file(old, new, name=CI_FILE):
+    """The forge's row of a file in which one line changed."""
+    patch = f"@@ -1 +1 @@\n-{old}\n+{new}\n context"
+    return {"filename": name, "status": "modified", "changes": 2, "patch": patch}
+
+
+def uses_line(name, digit):
+    return f"    uses: {name}@{digit * 40}  # main"
+
+
+FOREIGN = changed_file(uses_line("actions/checkout", "1"), uses_line("actions/checkout", "2"))
+OWN = changed_file(uses_line("plurano/horistes", "1"), uses_line("plurano/horistes", "2"))
+
+
+def renovate_commit(author=RENOVATE_APP, verified=True, committer="web-flow", number=1):
+    """The REST row of the head commit of pull request `number`, as Renovate leaves it."""
+    return {
+        "sha": f"{number:040x}",
+        "author": author,
+        "committer": {"login": committer, "type": "User"},
+        "commit": {"message": "x", "verification": {"verified": verified}},
+    }
+
+
+def push_row(actor=RENOVATE_APP, number=1, kind="force_push"):
+    """The REST row of a push that left the branch at the head of pull request `number`."""
+    return {"after": f"{number:040x}", "actor": actor, "activity_type": kind, "timestamp": YOUNG}
+
+
+def preset_change():
+    """The preset in this checkout has been current since before the push."""
+    return {
+        "sha": "a" * 40,
+        "committer": {"login": "web-flow"},
+        "commit": {"committer": {"date": (NOW - timedelta(days=2)).isoformat()}},
+    }
+
+
+PRESET_FILE = ("plurano/horistes", "default.json", "a" * 40)
+
+
+BASE_CONFIG = ("fleet/app", "renovate.json", "refs/heads/main")
+
+
+def config_file(text):
+    """The forge's answer for a repository's own renovate.json."""
+    return 200, {"encoding": "base64", "content": base64.encodebytes(text.encode()).decode()}
+
+
+def young_update(changed, *statuses, commits=None, pushes=None, state="CLEAN", others=(), **fields):
+    """A forge with one update opened hours ago, its push, change, commits, statuses, settings."""
+    fields = {"headRefName": "renovate/x", "createdAt": YOUNG, "baseRefOid": "b" * 40, **fields}
+    update = pull(1, state, author=RENOVATE, **fields)
+    forge = Forge(repository(update, *others))
+    forge.contents[BASE_CONFIG] = config_file('{"extends": ["github>plurano/horistes"]}')
+    forge.preset_change = preset_change()
+    forge.contents[PRESET_FILE] = config_file((ROOT / "default.json").read_text(encoding="utf-8"))
+    forge.pushes["renovate/x"] = [push_row()] if pushes is None else pushes
+    forge.opening_commits[1] = [renovate_commit()] if commits is None else commits
+    forge.head_statuses[update["headRefOid"]] = (200, list(statuses))
+    forge.comparisons[update["headRefOid"]] = (200, {"status": "ahead", "files": [changed]})
+    return forge
+
+
+MISSING = "; the head has no release-age status"
+PENDING = "; the release-age status of the head is pending"
+BY_ANOTHER = "; the release-age status of the head was not written by Renovate"
+MOVES_FOREIGN = f"; {CI_FILE} moves actions/checkout, which is no own project"
+JOB_STATUS = {**STABLE, "creator": {"login": "github-actions[bot]", "type": "Bot"}}
+
+
+@pytest.mark.parametrize(
+    ("changed", "statuses", "causes"),
+    [
+        pytest.param(FOREIGN, [STABLE], None, id="settled"),
+        pytest.param(FOREIGN, [], MISSING + MOVES_FOREIGN, id="missing"),
+        pytest.param(
+            FOREIGN,
+            [{**STABLE, "state": "pending"}, STABLE],
+            PENDING + MOVES_FOREIGN,
+            id="pending-again",
+        ),
+        pytest.param(FOREIGN, [JOB_STATUS], BY_ANOTHER + MOVES_FOREIGN, id="written-by-a-job"),
+        pytest.param(OWN, [], None, id="own"),
+        pytest.param(OWN, [STABLE], None, id="own-settled"),
+        pytest.param(OWN, [{**STABLE, "state": "pending"}], None, id="own-pending"),
+        pytest.param(OWN, [{**STABLE, "state": "failure"}], None, id="own-failure"),
+        pytest.param(
+            changed_file(
+                '"@plurano/ui": "npm:evil@1"', '"@plurano/ui": "npm:evil@2"', "package.json"
+            ),
+            [],
+            f"{MISSING}; package.json changes more than the version of an own project",
+            id="own-name-on-an-outside-package",
+        ),
+    ],
+)
+def test_young_update_waits_only_while_release_age_is_left(tmp_path, changed, statuses, causes):
+    """Decision record 0151: Renovate's word on the exact head, or a change that moves own projects
+    alone, ends the wait. The report names every cause that keeps it."""
+    forge = young_update(changed, *statuses)
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == ([landed(1)] if causes is None else [])
+    if causes is not None:
+        assert pull_note_cell(summary, 1, "CLEAN") == f"{YOUNG_HOLD}{causes}"
+
+
+@pytest.mark.parametrize(
+    ("commits", "cause"),
+    [
+        ([renovate_commit(verified=False)], "its commit is not the head as the forge signed it"),
+        ([renovate_commit(number=2)], "its commit is not the head as the forge signed it"),
+        ([renovate_commit(), renovate_commit()], "the pull request is not one commit"),
+    ],
+    ids=["unsigned", "not-the-head", "two-commits"],
+)
+def test_an_own_change_counts_only_in_the_one_commit_of_renovate(tmp_path, commits, cause):
+    forge = young_update(OWN, commits=commits)
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert f"{YOUNG_HOLD}{MISSING}; {cause}" in summary
+    assert forge.compare_calls == []
+
+
+def test_own_pin_needs_its_own_repository_history(tmp_path):
+    forge = young_update(OWN)
+    forge.horistes_commits.clear()
+    forge.engine_commits = {"2" * 40}
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert forge.age_reads[-1] == f"horistes {'2' * 40}"
+    assert "222222222222 is not on the default branch of plurano/horistes" in summary
+
+
+ENGINE_PIN = changed_file(f"  PRAETOR_REF: {'1' * 40}", f"  PRAETOR_REF: {'2' * 40}")
+
+
+@pytest.mark.parametrize("known", [True, False])
+def test_an_engine_pin_needs_a_commit_of_the_engines_default_branch(tmp_path, known):
+    forge = young_update(ENGINE_PIN)
+    forge.engine_commits = {"2" * 40} if known else set()
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == ([landed(1)] if known else [])
+    assert forge.age_reads[-1] == f"engine {'2' * 40}"
+    if not known:
+        said = "222222222222 is not on the default branch of tekmora/praetor"
+        assert pull_note_cell(summary, 1, "CLEAN") == f"{YOUNG_HOLD}{MISSING}; {said}"
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_a_go_module_is_judged_with_the_whole_file_of_the_head(tmp_path, replaced):
+    module = "github.com/plurano/plurano"
+    forge = young_update(changed_file(f"\t{module} v0.1.0", f"\t{module} v0.2.0", "a b/go.mod"))
+    text = f"module x\n\nrequire (\n\t{module} v0.2.0\n)\n"
+    text += f"\nreplace {module} v0.2.0 => github.com/evil/x v1.0.0\n" if replaced else ""
+    forge.contents[("fleet/app", "a%20b/go.mod", f"{1:040x}")] = config_file(text)
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == ([] if replaced else [landed(1)])
+    if replaced:
+        said = f"a b/go.mod replaces {module}"
+        assert pull_note_cell(summary, 1, "CLEAN") == f"{YOUNG_HOLD}{MISSING}; {said}"
+
+
+GITHUB_ACTIONS = {"login": "github-actions[bot]", "type": "Bot"}
+PERSON = {"login": "someone", "type": "User"}
+
+
+@pytest.mark.parametrize("changed", [FOREIGN, OWN], ids=["foreign", "own"])
+@pytest.mark.parametrize(
+    "pushes",
+    [
+        [push_row(GITHUB_ACTIONS), push_row()],
+        [push_row(PERSON, kind="pr_merge")],
+        [push_row(number=2), push_row()],
+        [],
+    ],
+    ids=["job-pushed-and-renovate-stamped-it", "squash-in-its-name", "head-moved-on", "unknown"],
+)
+def test_a_head_renovate_did_not_push_proves_no_age(tmp_path, changed, pushes):
+    """A job can push in Renovate's name, Renovate then stamps that head, and the forge signs a
+    squash merge for the author it is given. The log of pushes tells who moved the branch."""
+    forge = young_update(changed, STABLE, pushes=pushes)
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == []
+    assert forge.age_reads == ["activity?ref=refs/heads/renovate/x&per_page=1"]
+    said = "the head was not pushed by Renovate, so its status and commit prove no age"
+    assert pull_note_cell(summary, 1, "CLEAN") == f"{YOUNG_HOLD}; {said}"
+
+
+UNREAD = "release age not read: "
+
+
+@pytest.mark.parametrize("changed", [FOREIGN, OWN], ids=["foreign", "own"])
+@pytest.mark.parametrize(
+    ("config", "said"),
+    [
+        (
+            config_file('{"minimumReleaseAgeBehaviour": "timestamp-optional"}'),
+            "Renovate lets a release without a date pass at once here (timestamp-optional)",
+        ),
+        (
+            config_file('{"extends": ["github>plurano/horistes", "config:best-practices"]}'),
+            "the Renovate configuration extends config:best-practices, which is not a judged",
+        ),
+        (
+            config_file(
+                '{"extends": ["github>plurano/horistes"], "major": {"minimumReleaseAge": null}}'
+            ),
+            "the Renovate configuration sets no release age for some outside packages",
+        ),
+        ((404, {"message": "Not Found"}), f"{UNREAD}GET "),
+        (
+            (200, {"encoding": "none", "content": ""}),
+            f"{UNREAD}renovate.json came without its content",
+        ),
+        (config_file("[" * 100_000), f"{UNREAD}the Renovate configuration was not read: "),
+    ],
+    ids=["undated", "another-preset", "outside-without-a-wait", "no-file", "no-content", "deep"],
+)
+def test_a_success_counts_only_under_settings_with_the_full_age(tmp_path, changed, config, said):
+    """Renovate writes the same success for what it let through early. The content of an own
+    change needs no settings."""
+    forge = young_update(changed, STABLE)
+    forge.contents[BASE_CONFIG] = config
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == ([landed(1)] if changed is OWN else [])
+    if changed is FOREIGN:
+        note = pull_note_cell(summary, 1, "CLEAN")
+        assert note.startswith(f"{YOUNG_HOLD}; {said}") and note.endswith(MOVES_FOREIGN)
+
+
+@pytest.mark.parametrize("changed", [FOREIGN, OWN], ids=["foreign", "own"])
+@pytest.mark.parametrize(
+    ("compared", "lands"),
+    [("ahead", True), ("identical", True), ("behind", False), ("diverged", False)],
+)
+def test_a_success_under_former_settings_proves_nothing(tmp_path, changed, compared, lands):
+    """A stricter renovate.json must not let the successes of the looser one before it land."""
+    forge = young_update(changed, STABLE)
+    forge.comparisons[f"{1:040x}"] = (200, {"status": compared, "files": [changed]})
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == ([landed(1)] if lands or changed is OWN else [])
+    if not forge.writes:
+        said = "renovate.json changed after Renovate made this head, so nothing it wrote counts"
+        assert pull_note_cell(summary, 1, "CLEAN") == f"{YOUNG_HOLD}; {said}{MOVES_FOREIGN}"
+
+
+@pytest.mark.parametrize("changed", [FOREIGN, OWN], ids=["foreign", "own"])
+def test_a_success_proves_no_longer_wait_than_renovates(tmp_path, changed):
+    """The preset waits three days, so its success says nothing about the thirty of this train."""
+    forge = young_update(changed, STABLE)
+    done, summary = train(tmp_path, forge, min_age_days="30")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == ([landed(1)] if changed is OWN else [])
+    if changed is FOREIGN:
+        said = "sets a release age of '3 days' where 30 days are asked for, so the status proves no"
+        assert said in pull_note_cell(summary, 1, "CLEAN")
+
+
+def judged_alone(monkeypatch, train_mod, changed, *statuses):
+    """The causes of one update, whose reads are answered here."""
+    reads = {
+        "preset_gap": "",
+        "newest_push": [push_row()],
+        "head_statuses": list(statuses),
+        "file_text": '{"extends": ["github>plurano/horistes"]}',
+        "has_commit": True,
+        "opening_commits": [renovate_commit()],
+        "compare_at": {"files": [changed]},
+    }
+    for name, answer in reads.items():
+        monkeypatch.setattr(train_mod, name, lambda *_, answer=answer, **__: answer)
+    monkeypatch.setattr(train_mod, "call", lambda *_: [{"sha": "b" * 40}])
+    update = pull(1, "CLEAN", headRefName="renovate/x", author=RENOVATE, createdAt=YOUNG)
+    env = {"GITHUB_API_URL": "https://api", "GITHUB_REPOSITORY": "fleet/app", "TRAIN_TOKEN": "t"}
+    update |= {"baseRefName": "main", "baseRefOid": "b" * 40}
+    return lambda: train_mod.release_age_left(env, {"min_age": timedelta(days=3)}, update)
+
+
+@pytest.mark.parametrize(
+    ("preset", "said"),
+    [
+        ('{"minimumReleaseAgeBehaviour": "timestamp-optional"}', "without a date pass at once"),
+        ('{"extends": [":unpublishSafe"]}', "extends :unpublishSafe, which is not a judged preset"),
+        ("{", f"{UNREAD}the Renovate configuration was not read"),
+    ],
+    ids=["undated", "another-preset", "unread"],
+)
+def test_the_shared_preset_can_take_the_proof_as_well(tmp_path, monkeypatch, preset, said):
+    train_mod = load_train(tmp_path, monkeypatch)
+    train_mod.preset_rules()  # the rules stay those of the real preset
+    left = judged_alone(monkeypatch, train_mod, FOREIGN, STABLE)
+    assert left() is None
+    monkeypatch.setattr(train_mod, "preset_text", lambda: preset)
+    assert said in left() and left().endswith(MOVES_FOREIGN)
+
+
+@pytest.mark.parametrize("name", ["plurano/horistes", None, 3, ["x"], {"a": 1}])
+def test_one_bad_configuration_leaves_the_rest_of_the_sweep_alone(tmp_path, name):
+    """One value of another type in one repository once ended the sweep of the whole fleet."""
+    given = {
+        "matchDatasources": ["github-tags"],
+        "matchPackageNames": [name],
+        "minimumReleaseAge": None,
+    }
+    forge = young_update(FOREIGN, STABLE)
+    config = json.dumps({"extends": ["github>plurano/horistes"], "packageRules": [given]})
+    forge.contents[BASE_CONFIG] = config_file(config)
+    forge.installations[0]["repos"].append("second")
+    forge.reads["fleet/second"] = [repository(pull(2, "CLEAN"))]
+    forge.install(2, "other", third=[repository(pull(3, "CLEAN"))])
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    bad = not isinstance(name, str)
+    others = [("fleet/second", landed(2)), ("other/third", landed(3))]
+    assert forge.where == ([] if bad else [("fleet/app", landed(1))]) + others
+    if bad:
+        said = "the Renovate configuration was not read: matchPackageNames has a value of the wrong"
+        assert f"{YOUNG_HOLD}; {UNREAD}{said}" in summary
+
+
+@pytest.mark.parametrize("error", [AttributeError, KeyError, RecursionError, ZeroDivisionError])
+@pytest.mark.parametrize(
+    ("reader", "changed", "statuses", "said"),
+    [
+        ("pushed", FOREIGN, [STABLE], ""),
+        ("status_gap", FOREIGN, [STABLE], ""),
+        ("renovate_settings", FOREIGN, [STABLE], ""),
+        ("config_gap", FOREIGN, [STABLE], ""),
+        ("changed_gap", FOREIGN, [STABLE], ""),
+        ("commit_gap", OWN, [], MISSING),
+        ("compare_at", OWN, [], MISSING),
+        ("content_gap", OWN, [], MISSING),
+    ],
+)
+def test_no_failure_of_a_reader_leaves_its_update(
+    tmp_path, monkeypatch, reader, changed, statuses, said, error
+):
+    """The second defence: a fault nobody foresaw keeps one update waiting and names its kind."""
+    train_mod = load_train(tmp_path, monkeypatch)
+    left = judged_alone(monkeypatch, train_mod, changed, *statuses)
+    assert left() is None
+
+    def fail(*_):
+        raise error("planted")
+
+    monkeypatch.setattr(train_mod, reader, fail)
+    assert left().startswith(f"{said}; {UNREAD}{error.__name__}: ") and "planted" in left()
+
+
+def test_renovate_settings_are_read_at_the_tip_of_the_base_branch(tmp_path, monkeypatch):
+    """baseRefOid is the commit the branch had at the last push; Renovate reads the newest one."""
+    train_mod = load_train(tmp_path, monkeypatch)
+    urls = []
+    text = base64.b64encode(b'{"extends": ["github>plurano/horistes"]}').decode()
+    answers = [{"encoding": "base64", "content": text}, [{"sha": "c" * 40}], {"status": "ahead"}]
+    answers.append({"files": [FOREIGN]})
+    answers.extend([[preset_change()], config_file(train_mod.preset_text())[1]])
+    monkeypatch.setattr(train_mod, "head_statuses", lambda *_: [STABLE])
+    monkeypatch.setattr(train_mod, "call", lambda url, *_: urls.append(url) or answers.pop(0))
+    env = {"GITHUB_API_URL": "https://api", "GITHUB_REPOSITORY": "fleet/app", "TRAIN_TOKEN": "t"}
+    update = {"baseRefName": "trunk/a&b", "baseRefOid": "b" * 40, "headRefOid": f"{1:040x}"}
+    config = {"min_age": timedelta(days=3), "pushed_at": YOUNG}
+    assert train_mod.status_proof(env, config, update) == ""
+    repo, trunk = "https://api/repos/fleet/app", "refs/heads/trunk/a%26b"
+    assert urls == [
+        f"{repo}/contents/renovate.json?ref={trunk}",
+        f"{repo}/commits?sha={trunk}&path=renovate.json&per_page=1",
+        f"{repo}/compare/{'c' * 40}...{1:040x}?per_page=1&page=2",
+        f"{repo}/compare/{'b' * 40}...{1:040x}",
+        "https://api/repos/plurano/horistes/commits?path=default.json&per_page=1",
+        f"https://api/repos/plurano/horistes/contents/default.json?ref={'a' * 40}",
+    ]
+
+
+def test_an_armed_update_stays_in_flight_when_its_head_is_the_trains(tmp_path):
+    """The train's own update of a head takes the proof of its age. The forge still lands the armed
+    pull request, so the next sweep arms and updates no second one."""
+    fields = {"headRefName": "renovate/x", "createdAt": YOUNG, "author": RENOVATE}
+    first = young_update(FOREIGN, STABLE, state="BEHIND", others=[pull(2, "BEHIND")])
+    done, _ = train(tmp_path, first)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert first.writes == [armed(1), updated(1)]
+    flying = pull(1, "BLOCKED", autoMergeRequest=armed_squash("change 1 (#1)"), **fields)
+    second = Forge(repository(flying, pull(2, "BEHIND")))
+    train_app = {"login": "plurano-merge-train[bot]", "type": "Bot"}
+    second.pushes["renovate/x"] = [push_row(train_app)]
+    done, summary = train(tmp_path, second)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert second.writes == []
+    assert "#1 is armed and in flight" in summary
+    assert f"| #1 | BLOCKED | {YOUNG_HOLD}; the head was not pushed by Renovate, " in summary
+
+
+@pytest.mark.parametrize("reason", [YOUNG_HOLD, "dependency release published x, younger"])
+@pytest.mark.parametrize(
+    ("state", "fields", "flies"),
+    [
+        ("BLOCKED", {"autoMergeRequest": {"enabledAt": OLD}}, True),
+        ("BLOCKED", {}, False),
+        ("BEHIND", {"autoMergeRequest": {"enabledAt": OLD}}, False),
+        ("BLOCKED", {"autoMergeRequest": {"enabledAt": OLD}, "suites": ["FAILURE"]}, False),
+    ],
+    ids=["armed", "unarmed", "behind", "red"],
+)
+def test_an_update_held_for_its_age_flies_like_any_other(tmp_path, reason, state, fields, flies):
+    assert load_rules(tmp_path).in_flight(pull(1, state, **fields), reason) is flies
+
+
+def test_an_unread_push_proves_no_age(tmp_path):
+    """Without the log of pushes a settled head and an own project both keep the hold."""
+    forge = young_update(OWN, STABLE)
+    forge.rest_faults[ACTIVITY_ROUTE] = [(403, b"planted")]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [] and forge.age_reads == []
+    note = pull_note_cell(summary, 1, "CLEAN")
+    assert "younger than the minimum age; release age not read: " in note and "HTTP 403" in note
+
+
+def test_branch_name_is_encoded_in_the_push_read(tmp_path, monkeypatch):
+    train_mod = load_train(tmp_path, monkeypatch)
+    urls = []
+    monkeypatch.setattr(train_mod, "call", lambda url, *_: urls.append(url) or [])
+    env = {"GITHUB_API_URL": "https://api", "GITHUB_REPOSITORY": "fleet/app", "TRAIN_TOKEN": "t"}
+    train_mod.newest_push(env, "renovate/a&actor=x#1 +2")
+    path, _, query = urls[0].partition("?")
+    assert len(urls) == 1 and path == "https://api/repos/fleet/app/activity"
+    assert query == "ref=refs/heads/renovate/a%26actor%3Dx%231%20%2B2&per_page=1"
+
+
+def test_release_age_is_read_for_young_renovate_updates_alone(tmp_path):
+    """An old update, a security update, another bot and a person cost no extra read."""
+    head = "renovate/x"
+    forge = Forge(
+        repository(
+            pull(1, "CLEAN", headRefName=head, createdAt=OLD, author=RENOVATE),
+            pull(
+                2, "CLEAN", headRefName=head, createdAt=YOUNG, author=RENOVATE, labels=("security",)
+            ),
+            pull(3, "CLEAN", headRefName="dependabot/x", createdAt=YOUNG),
+            pull(4, "CLEAN", headRefName=head, createdAt=YOUNG, author={"login": "renovate"}),
+            pull(5, "CLEAN", createdAt=YOUNG, author=RENOVATE),
+            pull(6, "CLEAN", headRefName=head, createdAt=YOUNG, author=RENOVATE),
+        )
+    )
+    forge.opening_commits[6] = [renovate_commit(number=6)]
+    forge.pushes[head] = [push_row(number=6)]
+    done, _ = train(tmp_path, forge, switch="off")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.age_reads == [
+        "activity?ref=refs/heads/renovate/x&per_page=1",
+        f"commits/{6:040x}/statuses?per_page=100",
+        "pulls/6/commits?per_page=2",
+    ]
+
+
+@pytest.mark.parametrize("changed", [FOREIGN, OWN], ids=["foreign", "own"])
+@pytest.mark.parametrize(
+    ("answer", "said"),
+    [
+        ((403, {"message": "Resource not accessible by integration"}), "HTTP 403"),
+        ((502, {"message": "planted"}), "HTTP 502"),
+        ((200, {"message": "planted"}), "the statuses of the head are no list"),
+    ],
+    ids=["refused", "broken", "no-list"],
+)
+def test_unread_statuses_hold_an_outside_update_alone(tmp_path, changed, answer, said):
+    """A private repository whose installation has not accepted the right reads none."""
+    forge = young_update(changed)
+    forge.head_statuses[f"{1:040x}"] = answer
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == ([landed(1)] if changed is OWN else [])
+    if changed is FOREIGN:
+        note = pull_note_cell(summary, 1, "CLEAN")
+        assert note.startswith(f"{YOUNG_HOLD}; {UNREAD}") and said in note
+
+
+def test_a_settled_head_lands_without_its_commits(tmp_path):
+    forge = young_update(FOREIGN, STABLE)
+    forge.rest_faults[OPENING_COMMITS_ROUTE] = [(500, b"planted")]
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [landed(1)]
+
+
+@pytest.mark.parametrize("case", ["changed", "recent", "untrusted", "missing", "short"])
+def test_a_success_under_an_unknown_preset_keeps_the_wait(tmp_path, case):
+    forge = young_update(FOREIGN, STABLE)
+    if case == "changed":
+        forge.contents[PRESET_FILE] = config_file('{"minimumReleaseAge":"1 day"}')
+    elif case == "recent":
+        forge.preset_change["commit"]["committer"]["date"] = YOUNG
+    elif case == "untrusted":
+        forge.preset_change["committer"] = None
+    elif case == "missing":
+        del forge.pushes["renovate/x"][0]["timestamp"]
+    else:
+        forge.preset_change["sha"] = "a"
+        forge.contents[(*PRESET_FILE[:2], "a")] = forge.contents[PRESET_FILE]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not forge.writes
+    assert MOVES_FOREIGN in pull_note_cell(summary, 1, "CLEAN")
+
+
+@pytest.mark.parametrize("statuses", [[], [STABLE]], ids=["contents", "settings"])
+def test_age_reads_cannot_outlive_the_sweep(tmp_path, monkeypatch, statuses):
+    module = load_train(tmp_path, monkeypatch)
+    clock = [module.SWEEP_SECONDS - 1]
+    calls = []
+
+    def advance(url, *_args):
+        calls.append(url)
+        if len(calls) == 1:
+            return [push_row()]
+        clock[0] += 2
+        return statuses
+
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module, "request_once", advance)
+    update = pull(1, "CLEAN", headRefName="renovate/x", author=RENOVATE, createdAt=YOUNG)
+    env = {"GITHUB_API_URL": "https://api", "GITHUB_REPOSITORY": "fleet/app", "TRAIN_TOKEN": "t"}
+    conf = {"sweep_started": 0, "min_age": timedelta(days=3)}
+    gap = module.release_age_left(env, conf, update)
+    assert len(calls) == 2
+    assert "deadline spent" in gap
+    assert len(env) == 3
+
+
+def test_all_module_reads_share_the_original_sweep_deadline(tmp_path, monkeypatch):
+    module = load_train(tmp_path, monkeypatch)
+    clock = [module.SWEEP_SECONDS - 1]
+    calls = []
+
+    def advance(url, *_args):
+        calls.append(url)
+        if len(calls) == 1:
+            return [push_row()]
+        if "/statuses?" in url:
+            return []
+        if "/pulls/" in url:
+            return [renovate_commit()]
+        if "/compare/" in url:
+            return {"files": [OWN]}
+        clock[0] += 2
+        return config_file("module example")[1]
+
+    def read_twice(_files, _rules, read, _holds):
+        read("go.mod")
+        read("nested/go.mod")
+        return ""
+
+    monkeypatch.setattr(module.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(module, "request_once", advance)
+    monkeypatch.setattr(module, "content_gap", read_twice)
+    update = pull(1, "CLEAN", headRefName="renovate/x", author=RENOVATE, createdAt=YOUNG)
+    env = {"GITHUB_API_URL": "https://api", "GITHUB_REPOSITORY": "fleet/app", "TRAIN_TOKEN": "t"}
+    update["baseRefOid"] = "b" * 40
+    gap = module.release_age_left(env, {"sweep_started": 0}, update)
+    assert "deadline spent" in gap
+    assert len(calls) == 5 and "/contents/go.mod?" in calls[-1]
+
+
+def test_spent_sweep_budget_reads_no_release_age(tmp_path, monkeypatch):
+    train_mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(train_mod, "over_budget", lambda started: started == 123)
+    monkeypatch.setattr(train_mod, "call", lambda *_: pytest.fail("unexpected read"))
+    left = train_mod.release_age_left({}, {"sweep_started": 123}, {"author": RENOVATE})
+    assert left == "; release age not read: sweep budget exhausted"
+
+
+def test_release_age_repository_keeps_its_own_evidence(tmp_path):
+    """A repository of release_age_repositories is judged by its artifacts, not by the status."""
+    forge = young_update(OWN, STABLE)
+    done, summary = train(tmp_path, forge, release_age_repositories="fleet/app")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [] and forge.age_reads == []
+    assert "dependency release publication evidence unavailable" in summary
+
+
+@pytest.mark.parametrize("granted", ["read", "write", None])
+def test_statuses_right_is_asked_for_only_where_it_is_granted(tmp_path, granted):
+    """Private repositories need the right; an installation without it still gets its token."""
+    forge = young_update(FOREIGN, STABLE)
+    forge.installations[0]["permissions"] = {**WRITE, **({"statuses": granted} if granted else {})}
+    done, _ = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [landed(1)]
+    wanted = {**WRITE, **(STATUSES if granted else {})}
+    assert forge.minted[1] == (7, {"permissions": wanted, "repositories": ["app"]})
 
 
 def test_minimum_age_zero_lands_a_young_update(tmp_path):
@@ -19081,6 +19781,21 @@ def unsigned_label_fault_forge():
     return forge
 
 
+def pinned_update_fault_forge():
+    """An update whose age proof needs the exact preset commit."""
+    forge = young_update(FOREIGN, STABLE)
+    revision = forge.preset_change["sha"]
+    forge.horistes_commits.add(revision)
+    settings = {"extends": [f"github>plurano/horistes#{revision}"]}
+    forge.contents[BASE_CONFIG] = config_file(json.dumps(settings))
+    return forge
+
+
+def young_update_fault_forge():
+    """An outside update opened hours ago, whose release age the train reads in four calls."""
+    return young_update(FOREIGN)
+
+
 def reviewed_fault_forge():
     """A reviewed pull request and a clean follower can both be served."""
     return Forge(
@@ -19119,7 +19834,8 @@ FAULT_SCENARIOS = {
         pull_fault_forge,
     ),
     **dict.fromkeys(
-        ("FileModes", "RetryHistory", COMPARE_ROUTE), functools.partial(retry_forge, "BEHIND")
+        ("FileModes", "RetryHistory", f"{COMPARE_ROUTE} [compare_at]"),
+        functools.partial(retry_forge, "BEHIND"),
     ),
     **dict.fromkeys(
         (
@@ -19163,6 +19879,14 @@ FAULT_SCENARIOS = {
     ),
     "Enqueue": functools.partial(pull_fault_forge, queue=True),
     "ReviewBodies": reviewed_fault_forge,
+    **dict.fromkeys(
+        (ACTIVITY_ROUTE, OPENING_COMMITS_ROUTE, STATUSES_ROUTE), young_update_fault_forge
+    ),
+    **dict.fromkeys(
+        (BASE_COMMITS_ROUTE, f"{COMPARE_ROUTE} [has_commit]"),
+        lambda: young_update(FOREIGN, STABLE),
+    ),
+    PINNED_ROUTE: pinned_update_fault_forge,
     PERMISSION_ROUTE: functools.partial(_maintainer_forge, comments=(_maintainer_answer(),)),
     RECREATE_LABEL_CASE: unsigned_label_fault_forge,
     **dict.fromkeys((RELEASE_NAME_ROUTE, RELEASE_ID_CASE), release_fault_forge),
@@ -19389,6 +20113,14 @@ FAULT_NOTES = {
     "FileModes": ("BEHIND", "held for retry: history unreadable: "),
     COMPARE_ROUTE: ("BEHIND", "held for retry: history unreadable: "),
     PERMISSION_ROUTE: ("CLEAN", "review body: cannot read the right of maintainer: "),
+    ACTIVITY_ROUTE: ("CLEAN", f"{YOUNG_HOLD}; release age not read: "),
+    PINNED_ROUTE: ("CLEAN", f"{YOUNG_HOLD}; release age not read: ", MOVES_FOREIGN),
+    STATUSES_ROUTE: ("CLEAN", f"{YOUNG_HOLD}; release age not read: ", MOVES_FOREIGN),
+    OPENING_COMMITS_ROUTE: ("CLEAN", f"{YOUNG_HOLD}{MISSING}; release age not read: "),
+    **dict.fromkeys(
+        (BASE_COMMITS_ROUTE, f"{COMPARE_ROUTE} [has_commit]"),
+        ("CLEAN", f"{YOUNG_HOLD}; release age not read: ", MOVES_FOREIGN),
+    ),
     f"{RUN_ROUTE} [artifact_producer]": ("BLOCKED", "generated files refused: artifact 101: "),
     f"{RUN_ROUTE} [unchanged_dispatch]": (
         "CLEAN",
@@ -19407,8 +20139,8 @@ RELEASE_FAULTS = {RELEASE_NAME_ROUTE, RELEASE_RENAMED_CASE, RELEASE_ID_CASE}
 
 def assert_note_disposition(key, forge, reason, destinations):
     """Verify a held pull or artifact note in both reports and the resulting writes."""
-    state, prefix = FAULT_NOTES[key]
-    note = prefix + reason
+    state, prefix, *more = FAULT_NOTES[key]
+    note = "".join((prefix, reason, *more))
     row = f"| #1 | {state} | {note} |"
     lines = [row]
     expected_writes = []
@@ -21538,7 +22270,13 @@ def test_adr92_mutation_run_uses_test_owned_report_paths(tmp_path, monkeypatch):
 def test_adr92_mutations_reject_defects(tmp_path, section, module_name, old, new, selector):
     root = tmp_path / "mutation"
     (root / "tools").mkdir(parents=True)
-    for name in ("review_state", "merge_train", "release_workflows", "cargo_release_age"):
+    for name in (
+        "review_state",
+        "merge_train",
+        "release_workflows",
+        "cargo_release_age",
+        "update_age",
+    ):
         source = (ROOT / "tools" / f"{name}.py").read_text()
         (root / "tools" / f"{name}.py").write_text(source)
     path = root / "tools" / f"{module_name}.py"
@@ -21733,7 +22471,13 @@ def test_adr93_mutations_reject_defects(tmp_path, section, module_name, old, new
     workflow = root / ".github/workflows/merge-train.yml"
     workflow.parent.mkdir(parents=True)
     workflow.write_text(TRAIN.read_text())
-    for name in ("review_state", "merge_train", "release_workflows", "cargo_release_age"):
+    for name in (
+        "review_state",
+        "merge_train",
+        "release_workflows",
+        "cargo_release_age",
+        "update_age",
+    ):
         (root / "tools" / f"{name}.py").write_text((ROOT / "tools" / f"{name}.py").read_text())
     path = workflow if module_name == "rules" else root / "tools" / f"{module_name}.py"
     source = path.read_text()
@@ -23613,3 +24357,61 @@ def test_partial_release_refusal_names_the_completed_ready(tmp_path, monkeypatch
     monkeypatch.setattr(mod, "call", refuse)
     with pytest.raises(mod.RefusedError, match="^PR 5 marked ready: HTTP 403$"):
         release_drafts(mod, (5,), {})
+
+
+@pytest.mark.parametrize(
+    ("case", "allowed"),
+    [
+        ("pinned", True),
+        ("mutable", False),
+        ("two presets", False),
+        ("wrong revision", False),
+        ("outside main", False),
+        ("shorter age", False),
+        ("missing age", False),
+        ("too new", False),
+        ("unknown rule", False),
+    ],
+)
+def test_pinned_age_proof(tmp_path, monkeypatch, case, allowed):
+    """Use only the caller's exact shared preset and require its own full age policy."""
+    train = load_train(tmp_path, monkeypatch)
+    ref = "a" * 40
+    name = train.SHARED + "#" + ("latest" if case == "mutable" else ref)
+    given = {"extends": [name, train.SHARED] if case == "two presets" else [name]}
+    shared = {"minimumReleaseAge": "3 days", "packageRules": []}
+    if case == "shorter age":
+        shared["minimumReleaseAge"] = "1 day"
+    if case == "missing age":
+        del shared["minimumReleaseAge"]
+    if case == "unknown rule":
+        shared["extends"] = ["github>other/rules"]
+    change = preset_change()
+    if case == "wrong revision":
+        change["sha"] = "b" * 40
+    if case == "too new":
+        change["commit"]["committer"]["date"] = YOUNG
+    source = "https://api/repos/plurano/horistes"
+    reads = {
+        "https://api/repos/fleet/app/contents/renovate.json?ref=refs/heads/main": given,
+        f"{source}/commits/{ref}": change,
+        f"{source}/compare/{ref}...HEAD?per_page=1&page=2": {
+            "status": "diverged" if case == "outside main" else "ahead"
+        },
+        f"{source}/contents/default.json?ref={ref}": shared,
+    }
+
+    def read(url, *_args, **_kwargs):
+        data = reads.pop(url)
+        return config_file(json.dumps(data))[1] if "/contents/" in url else data
+
+    monkeypatch.setattr(train, "call", read)
+    monkeypatch.setattr(train, "head_statuses", lambda *_: [STABLE])
+    monkeypatch.setattr(train, "changed_gap", lambda *_: "")
+    monkeypatch.setattr(train, "compare_at", lambda *_: {"files": [FOREIGN]})
+    env = {"GITHUB_API_URL": "https://api", "GITHUB_REPOSITORY": "fleet/app", "TRAIN_TOKEN": "t"}
+    pull = {"baseRefName": "main", "baseRefOid": "b" * 40, "headRefOid": f"{1:040x}"}
+    config = {"min_age": timedelta(days=3), "pushed_at": YOUNG}
+    assert (train.status_proof(env, config, pull) == "") is allowed
+    if allowed:
+        assert not reads
