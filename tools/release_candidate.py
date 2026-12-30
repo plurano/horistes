@@ -4,8 +4,9 @@
 
 from datetime import datetime, timedelta
 
-# release-please reads merged pull request bodies before it writes the release commit, so an
-# edit up to this long before the commit may be missing from it.
+# release-please reads commits and pull request bodies before it pushes. A merge or body
+# edit during that window can be missing even when the new tip is the release commit's parent.
+# Allow the full 15-minute release job timeout in merge-train-release.yml.
 READ_MARGIN = timedelta(minutes=15)
 PENDING_LABEL = "autorelease: pending"
 # Only the fields the release checks read: the REST pull list carries two full repository
@@ -27,7 +28,7 @@ query($owner: String!, $name: String!) {
     }
     updated: pullRequests(
       states: [MERGED], first: 100, orderBy: {field: UPDATED_AT, direction: DESC}
-    ) { nodes { updatedAt lastEditedAt } }
+    ) { nodes { updatedAt lastEditedAt mergedAt mergeCommit { oid } } }
     closed: pullRequests(
       states: [MERGED], labels: ["autorelease: pending"], first: 100
     ) { nodes { ...release } }
@@ -64,11 +65,29 @@ def current_train_head(candidate, base, slug):
     )
 
 
-def merged_bodies_unedited(found, committed):
-    """No merged body changed since the release commit read it; unreadable dates prove nothing."""
+def tip_merged_before(nodes, base, since):
+    """Require every pull that merged the tip to predate the earliest possible read."""
+    found_tip = False
+    for node in nodes[:100]:
+        oid = node["mergeCommit"]["oid"]
+        if not isinstance(oid, str) or not oid:
+            return False
+        # The merge queue can create the commit well before it lands on the branch.
+        merged = datetime.fromisoformat(node["mergedAt"])
+        if oid == base:
+            if merged >= since:
+                return False
+            found_tip = True
+    return found_tip
+
+
+def release_inputs_current(found, base, committed):
+    """Check the tip merge and body edits against the same release read window."""
     nodes = (found.get("updated") or {}).get("nodes")
     try:
         since = datetime.fromisoformat(committed) - READ_MARGIN
+        if not tip_merged_before(nodes, base, since):
+            return False
         edits = [node["lastEditedAt"] for node in nodes[:100]]
         if any(edit and datetime.fromisoformat(edit) >= since for edit in edits):
             return False
@@ -93,9 +112,8 @@ def current_release(found, opened, config, slug, release_tag):
     candidate = candidates[0]
     if not component or not current_train_head(candidate, base, slug):
         return None
-    if not merged_bodies_unedited(
-        found, candidate["commits"]["nodes"][0]["commit"].get("committedDate")
-    ):
+    committed = candidate["commits"]["nodes"][0]["commit"].get("committedDate")
+    if not release_inputs_current(found, base, committed):
         return None
     branch = tip.get("name")
     for pull in opened[:100]:

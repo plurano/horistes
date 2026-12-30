@@ -23,6 +23,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Iterator
+from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import cast
@@ -34,6 +35,7 @@ from conftest import ROOT, assert_action_pin, uses_lines
 
 sys.path.insert(0, str(ROOT / "tools"))
 import ciwf
+from release_candidate import READ_MARGIN
 from release_workflows import jobs_sections
 
 TRAIN = ROOT / ".github/workflows/merge-train-release.yml"
@@ -101,6 +103,12 @@ def check_release_checkout(path: Path) -> None:
 
 def test_release_module_checkout():
     check_release_checkout(TRAIN)
+
+
+def test_read_margin_covers_release_job_timeout():
+    """The release job can spend its entire time limit between reading and pushing."""
+    minutes = ciwf.load(TRAIN)["jobs"]["release"]["timeout-minutes"]
+    assert timedelta(minutes=minutes) <= READ_MARGIN
 
 
 @pytest.mark.parametrize(
@@ -233,6 +241,24 @@ class Forge:
     def release(self, tag: str) -> tuple[int, object]:
         return (200, {"tag_name": tag}) if tag in self.releases else (404, {"message": "Not Found"})
 
+    def candidate_proof(self, query: str) -> dict:
+        """Return only the updated pull fields selected by the candidate query."""
+        proof = copy.deepcopy(getattr(self, "proof", {}))
+        selection = re.search(
+            r"updated: pullRequests\([^)]*\) { nodes { ((?:[^{}]|{[^{}]*})*) } }",
+            " ".join(query.split()),
+        )
+        if not selection:
+            proof.pop("updated", None)
+            return proof
+        fields = set(re.findall(r"\w+(?: { [^{}]+ })?", selection.group(1)))
+        if "mergeCommit { oid }" in fields:
+            fields.add("mergeCommit")
+        for node in ((proof.get("updated") or {}).get("nodes") or [])[:100]:
+            for key in node.keys() - fields:
+                del node[key]
+        return proof
+
     def graphql(self, request: dict) -> tuple[int, object]:
         """The pull request read: the closed and open lists, in the shape GraphQL answers."""
         assert request["variables"] == {"owner": "fleet", "name": "app"}, request["variables"]
@@ -264,7 +290,7 @@ class Forge:
         closed = [node(p) for p in closed_pulls[:first]]
         repo = {"closed": {"nodes": closed}, "open": {"nodes": opened}}
         if "candidate: pullRequests" in request["query"]:
-            repo.update(getattr(self, "proof", {}))
+            repo.update(self.candidate_proof(request["query"]))
         body = json.dumps({"data": {"repository": repo}}).encode()
         return 200, body[: self.cut.pop(0)] if self.cut else body
 
@@ -2518,8 +2544,14 @@ def test_plan_identified_empty_list_is_valid(tmp_path, forge):
 
 CURRENT_BRANCH = "release-please--branches--main--components--app"
 UPDATED = "updated.nodes"
-OLD_UPDATE = {"updatedAt": "2026-12-01T11:44:59Z", "lastEditedAt": None}
-RECENT_UPDATE = {"updatedAt": "2026-12-01T11:45:00Z", "lastEditedAt": None}
+OLD_UPDATE = {
+    "updatedAt": "2026-12-01T11:44:59Z",
+    "lastEditedAt": None,
+    "mergedAt": "2026-12-01T08:00:00Z",
+    "mergeCommit": {"oid": "c" * 40},
+}
+RECENT_UPDATE = OLD_UPDATE | {"updatedAt": "2026-12-01T11:45:00Z"}
+TIP_UPDATE = OLD_UPDATE | {"updatedAt": "2026-12-01T12:30:00Z", "mergeCommit": {"oid": COMMIT_A}}
 WAITING_RELEASE = open_release_pull(10, (PENDING,), CURRENT_BRANCH) | {
     "state": "closed",
     "merged_at": "2026-11-30T12:00:00Z",
@@ -2547,6 +2579,21 @@ CURRENT_RELEASE_CHANGES = {
     "edited-before": (f"{UPDATED}.1.lastEditedAt", "set", "2026-12-01T11:44:59Z"),
     "edited-at-margin": (f"{UPDATED}.1.lastEditedAt", "set", "2026-12-01T11:45:00Z"),
     "edited-after": (f"{UPDATED}.1.lastEditedAt", "set", "2026-12-01T12:20:00Z"),
+    "merged-before": (f"{UPDATED}.0.mergedAt", "set", "2026-12-01T11:44:59Z"),
+    "merged-at-margin": (f"{UPDATED}.0.mergedAt", "set", "2026-12-01T11:45:00Z"),
+    "merged-during-read": (f"{UPDATED}.0.mergedAt", "set", "2026-12-01T11:59:59Z"),
+    "merged-after": (f"{UPDATED}.0.mergedAt", "set", "2026-12-01T12:00:01Z"),
+    "tip-not-listed": (f"{UPDATED}.0.mergeCommit.oid", "set", "d" * 40),
+    "no-merged-at": (f"{UPDATED}.0.mergedAt", "drop", None),
+    "null-merged-at": (f"{UPDATED}.0.mergedAt", "set", None),
+    "bad-merged-at": (f"{UPDATED}.0.mergedAt", "set", "soon"),
+    "no-merge-commit": (f"{UPDATED}.0.mergeCommit", "set", None),
+    "no-merge-commit-field": (f"{UPDATED}.0.mergeCommit", "drop", None),
+    "bad-merge-commit": (f"{UPDATED}.0.mergeCommit", "set", "unknown"),
+    "no-merge-oid": (f"{UPDATED}.0.mergeCommit.oid", "drop", None),
+    "null-other-oid": (f"{UPDATED}.1.mergeCommit.oid", "set", None),
+    "bad-other-date": (f"{UPDATED}.1.mergedAt", "set", "soon"),
+    "duplicate-tip-recent": (f"{UPDATED}.1.mergeCommit.oid", "set", COMMIT_A),
     "full-page-old": (UPDATED, "add", [OLD_UPDATE] * 98),
     "full-page-recent": (UPDATED, "add", [RECENT_UPDATE] * 98),
     "no-commit-date": ("commit.committedDate", "drop", None),
@@ -2559,7 +2606,7 @@ CURRENT_RELEASE_CHANGES = {
 
 def current_release_state(forge) -> dict:
     """Serve one verified release pull on the default branch tip and return its parts."""
-    base, head = "a" * 40, "b" * 40
+    base, head = COMMIT_A, COMMIT_B
     commit = {
         "oid": head,
         "committedDate": "2026-12-01T12:00:00Z",
@@ -2574,10 +2621,13 @@ def current_release_state(forge) -> dict:
         "isCrossRepository": False,
         "commits": {"nodes": [{"commit": commit}]},
     }
-    merged = [
-        {"updatedAt": "2026-12-01T12:30:00Z", "lastEditedAt": None},
-        {"updatedAt": "2026-12-01T12:20:00Z", "lastEditedAt": "2026-12-01T09:00:00Z"},
-    ]
+    other = {
+        "updatedAt": "2026-12-01T12:20:00Z",
+        "lastEditedAt": "2026-12-01T09:00:00Z",
+        "mergedAt": "2026-12-01T11:55:00Z",
+        "mergeCommit": {"oid": "c" * 40},
+    }
+    merged = [copy.deepcopy(TIP_UPDATE), other]
     tip, nodes, updated = {"name": "main", "target": {"oid": base}}, [candidate], {"nodes": merged}
     forge.config = {"packages": {".": {"package-name": "app"}}}
     forge.pulls = [open_release_pull(11, (PENDING,), CURRENT_BRANCH)]
@@ -2610,7 +2660,7 @@ def test_current_release_reuses_only_verified_single_package(tmp_path, forge, ch
         state["nodes"][1] = state["candidate"]
     done, outputs = settings(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
-    reuse = change in {"current", "edited-before", "full-page-old"}
+    reuse = change in {"current", "edited-before", "merged-before", "full-page-old"}
     if change == "merged-pending":
         assert "frozen=false" in outputs and '"tag":"' in outputs
     else:
