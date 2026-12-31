@@ -76,6 +76,70 @@ def uses_lines(path: Path, job_id: str) -> dict[int, str]:
     }
 
 
+# Import a tool only after the child has its address-space bound.
+LIMITED_START = """\
+import importlib
+import resource
+import sys
+
+limit = int(sys.argv[1])
+resource.setrlimit(resource.RLIMIT_AS, (limit, limit))
+sys.path.insert(0, sys.argv[2])
+module = importlib.import_module(sys.argv[3])
+sys.exit(module.main(sys.argv[4:]))
+"""
+
+
+REVIEW_GENERATED = "<!-- coderabbit-ai-generated:v1 -->"
+REVIEW_SUMMARIZE = "<!-- This is an auto-generated comment: summarize by coderabbit.ai -->"
+REVIEW_COUNT_ZERO = "**Actionable comments posted: 0**"
+REVIEW_STATUS = "\n".join(
+    [
+        "<!-- recent_review_status_start -->",
+        "",
+        "No actionable comments were generated in the recent review.",
+        "",
+        "<!-- recent_review_status_end -->",
+    ]
+)
+
+
+def review_range_block(head):
+    return "\n".join(
+        [
+            "<details>",
+            "<summary><picture>x</picture> Commits</summary>",
+            "<dl>",
+            "<dd>",
+            "<br>",
+            "",
+            (
+                "Reviewing files that changed from the base of the PR and between "
+                f"{'a' * 40} and {head}."
+            ),
+            "",
+            "</dd>",
+            "</dl>",
+            "</details>",
+        ]
+    )
+
+
+def review_body(statement):
+    """Put a review count or the summary marker on line three."""
+    header = REVIEW_GENERATED + "\n\n"
+    first = statement.partition("\n")[0]
+    if re.fullmatch(r"\*\*Actionable comments posted: [0-9]{1,9}\*\*", first):
+        return header + statement
+    return header + REVIEW_SUMMARIZE + "\n" + statement
+
+
+def completed_head_summary(head="b" * 40, statement=REVIEW_COUNT_ZERO):
+    """Build a CodeRabbit body with a Commits block."""
+    content = statement + "\n\n" if statement is not None else ""
+    return review_body(content + review_range_block(head))
+
+
 # The consumer path each template's header names.
 CALLER_TEMPLATES: dict[str, str] = {
     "templates/callers/hook-copy.yml.tmpl": ".github/workflows/hook-copy.yml",
@@ -360,7 +424,12 @@ class Tree:
         return self
 
     def tool(
-        self, name: str, *args: str, env: dict[str, str] | None = None
+        self,
+        name: str,
+        *args: str,
+        env: dict[str, str] | None = None,
+        timeout: float | None = None,
+        memory_limit: int | None = None,
     ) -> subprocess.CompletedProcess:
         command = [
             sys.executable,
@@ -370,8 +439,26 @@ class Tree:
             "--root",
             str(self.root),
         ]
+        if memory_limit is not None:
+            command = [
+                sys.executable,
+                "-B",
+                "-c",
+                LIMITED_START,
+                str(memory_limit),
+                str(ROOT / "tools"),
+                Path(name).stem,
+                *args,
+                "--root",
+                str(self.root),
+            ]
         return subprocess.run(
-            command, capture_output=True, text=True, check=False, env={**os.environ, **(env or {})}
+            command,
+            capture_output=True,
+            text=True,
+            check=False,
+            env={**os.environ, **(env or {})},
+            timeout=timeout,
         )
 
     def forge(self, answers: dict[str, object]) -> dict[str, str]:
