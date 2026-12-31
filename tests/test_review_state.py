@@ -705,6 +705,135 @@ ADR92_NOTICE = "2026-11-16T16:40:51Z"
 ADR92_TABLE = "Pre-merge checks\n| c | ![Passed](x) | ok |"
 
 
+@pytest.mark.parametrize(
+    ("other", "safe"),
+    [
+        ("0 remain after this review", True),
+        ("## Review limit reached", True),
+        ("## Reviews paused", False),
+        ("## Review in progress", False),
+        ("## Reviews paused\n0 remain after this review", False),
+        ("## Review limit reached\n" + "x" * 65536, False),
+        ("## Review limit reached\n<!-- broken summary -->", False),
+    ],
+)
+def test_queue_notice_checks_every_body(other, safe):
+    """The newest reason stays public even when an older body blocks the exception."""
+    reader = adr92_reader()
+    newest = adr92_comment(reader.COPILOT_QUOTA + ".", login="copilot-pull-request-reviewer")
+    pr = adr92_pull(newest, adr92_comment(other, when=ADR92_COMMIT))
+    assert reader.review_incomplete(pr) == reader.review_incomplete(adr92_pull(newest))
+    assert reader.queue_notice(pr).limit_only is safe
+
+
+PROGRESS = "## Review in progress"
+
+
+@pytest.mark.parametrize(
+    ("body", "login", "fields", "safe"),
+    [
+        (PROGRESS, "coderabbitai", {}, False),
+        (PROGRESS, "alice", {}, False),
+        (PROGRESS, "author", {}, True),
+        (f"Example:\n```\n{PROGRESS}\n```", "coderabbitai", {}, True),
+        (f"```\nexample\n```\n{PROGRESS}", "coderabbitai", {}, False),
+        (f"```mermaid\n{PROGRESS}\n```", "coderabbitai", {}, True),
+        (f"~~~\n{PROGRESS}\n~~~", "coderabbitai", {}, False),
+        (f"```text\n{PROGRESS}\n```", "coderabbitai", {}, False),
+        (f"<!--\n```\n-->\n{PROGRESS}\n<!--\n```\n-->", "coderabbitai", {}, False),
+        (f"> > {PROGRESS}", "coderabbitai", {}, False),
+        (f"```\n{PROGRESS}", "coderabbitai", {}, False),
+        ("", "author", {"state": "PENDING"}, False),
+    ],
+)
+def test_queue_notice_takes_only_live_progress_text(body, login, fields, safe):
+    """The author's text and a fenced example start no review. Any doubt keeps the hold."""
+    reader = adr92_reader()
+    pr = adr92_pull(adr92_comment(LIMIT_BLOCK), adr92_comment(body, login=login, **fields))
+    pr["author"] = {"login": "author"}
+    assert reader.queue_notice(pr).limit_only is safe
+
+
+def test_queue_notice_rejects_unmatched_summary():
+    """A limit inside an unreadable summary is not a standalone notice."""
+    reader = adr92_reader()
+    body = completed_head_summary() + "\n## Review limit reached\n```"
+    pr = adr92_pull(adr92_comment(body))
+    assert "summary shape unmatched" in reader.review_incomplete(pr)
+    assert not reader.queue_notice(pr).limit_only
+
+
+LIMIT_BLOCK = (FIXTURES / "summary-limit-block.md").read_text(encoding="utf-8")
+LIMIT_START = "<!-- This is an auto-generated comment: rate limited by coderabbit.ai -->\n"
+LIMIT_END = "<!-- end of auto-generated comment: rate limited by coderabbit.ai -->\n"
+BROKEN_RANGE = (
+    f"Reviewing files that changed from the base of the PR and between x and {'b' * 40}.\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "safe"),
+    [
+        ("", "", True),
+        (LIMIT_END, "", False),
+        (LIMIT_START, LIMIT_START + LIMIT_START, False),
+        (LIMIT_END, LIMIT_END + LIMIT_END, False),
+        ("> <dl>\n", "<dl>\n", False),
+        (LIMIT_END, LIMIT_END + BROKEN_RANGE, False),
+        (LIMIT_START, "<pre>\n" + LIMIT_START, False),
+        (LIMIT_START, "```\n" + LIMIT_START, False),
+        (LIMIT_END, LIMIT_END + "## Reviews paused\n", False),
+    ],
+)
+def test_queue_notice_reads_past_the_quoted_limit_block(old, new, safe):
+    """The commit range in the block belongs to a review that did not happen."""
+    reader = adr92_reader()
+    assert old in LIMIT_BLOCK
+    body = LIMIT_BLOCK.replace(old, new, 1) if old else LIMIT_BLOCK
+    pr = adr92_pull(adr92_comment(body))
+    assert reader.queue_notice(pr).limit_only is safe
+    assert "summary shape unmatched" in reader.review_incomplete(pr)
+
+
+def test_queue_notice_keeps_a_fenced_limit_block():
+    """A block somebody only quotes in a fence is text, not a notice of the bot."""
+    reader = adr92_reader()
+    body = LIMIT_BLOCK.replace(LIMIT_START, "```\n" + LIMIT_START)
+    body = body.replace(LIMIT_END, LIMIT_END + "```\n")
+    assert not reader.queue_notice(adr92_pull(adr92_comment(body))).limit_only
+
+
+def test_the_range_in_a_limit_block_proves_no_review():
+    """The block names the head, but nobody reviewed it."""
+    reader = adr92_reader()
+    assert ADR92_HEAD in LIMIT_BLOCK
+    for body in (LIMIT_BLOCK, reader._without_limit_block(LIMIT_BLOCK)):
+        assert not reader._allowance_head_reviewed(body, ADR92_HEAD)
+        assert not reader._completed_summary_reviewers(adr92_pull(adr92_comment(body)), ADR92_HEAD)
+
+
+@pytest.mark.parametrize(
+    ("state", "tail", "safe"),
+    [
+        ("COMMENTED", "", True),
+        ("CHANGES_REQUESTED", "", True),
+        ("PENDING", "", False),
+        ("DISMISSED", "", False),
+        ("COMMENTED", "\n## Reviews paused", False),
+        ("COMMENTED", "\n## Review limit reached", False),
+        ("COMMENTED", "\n## Review in progress", False),
+    ],
+)
+def test_queue_notice_reads_the_allowance_of_a_finished_review(state, tail, safe):
+    """A formal review has no summary layout. Only a finished one is a plain limit."""
+    reader = adr92_reader()
+    line = "**Included review availability:** Up to 1 review per hour; 0 remain after this review."
+    review = adr92_comment(f"## Review comments\n\n{line}{tail}", state=state)
+    review["submittedAt"] = review.pop("createdAt")
+    pr = adr92_pull(adr92_comment(LIMIT_BLOCK), reviews=[review])
+    assert reader.queue_notice(pr).limit_only is safe
+
+
 def adr92_comment(body, when=ADR92_NOTICE, login="coderabbitai", **fields):
     return {"author": {"login": login}, "createdAt": when, "body": body, **fields}
 

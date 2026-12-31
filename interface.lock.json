@@ -333,6 +333,11 @@
           "required": false,
           "type": "string"
         },
+        "review_labels": {
+          "default": "ai-review-open,ai-review-pending",
+          "required": false,
+          "type": "string"
+        },
         "runner": {
           "default": null,
           "required": true,
