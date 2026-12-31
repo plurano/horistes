@@ -205,6 +205,32 @@
       "automerge": true
     },
     {
+      "description": "Track FFmpeg releases with or without a patch number on mwader/static-ffmpeg.",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "mwader/static-ffmpeg",
+        "docker.io/mwader/static-ffmpeg"
+      ],
+      "matchCurrentValue": "/^[0-9]+\\.[0-9]+(?:\\.[0-9]+)?$/",
+      "versioning": "regex:^(?<major>\\d+)\\.(?<minor>\\d+)(?:\\.(?<patch>\\d+))?$"
+    },
+    {
+      "description": "Track FFmpeg releases with or without a patch number on linuxserver/ffmpeg CLI builds.",
+      "matchDatasources": [
+        "docker"
+      ],
+      "matchPackageNames": [
+        "linuxserver/ffmpeg",
+        "docker.io/linuxserver/ffmpeg",
+        "lscr.io/linuxserver/ffmpeg",
+        "ghcr.io/linuxserver/ffmpeg"
+      ],
+      "matchCurrentValue": "/^[0-9]+\\.[0-9]+(?:\\.[0-9]+)?-cli-ls[0-9]+$/",
+      "versioning": "regex:^(?<major>\\d+)\\.(?<minor>\\d+)(?:\\.(?<patch>\\d+))?-cli-ls(?<build>\\d+)$"
+    },
+    {
       "description": "Forks of outside projects keep the release age, so the bot does not merge their undated digest and pin updates.",
       "matchUpdateTypes": [
         "digest",

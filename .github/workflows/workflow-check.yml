@@ -11,6 +11,11 @@ name: Workflow check
 on:
   workflow_call:
     inputs:
+      queue-aware:
+        description: Use the Go 1.26+ source build for concurrency.queue syntax.
+        type: boolean
+        required: false
+        default: false
       runner:
         description: Label of the runner the job runs on.
         type: string
@@ -65,6 +70,8 @@ jobs:
             tools/ciwf.py
             tools/forge.py
             tools/results.py
+            tools/actionlint.sum
+            tools/install-actionlint.sh
             requirements/tools.txt
           sparse-checkout-cone-mode: false
 
@@ -77,6 +84,7 @@ jobs:
       # pins.py needs zizmor and PyYAML; both come from the hashed entries of
       # requirements/tools.txt, nothing else of that file is installed.
       - name: Install the pinned zizmor and PyYAML
+        id: pin_tools
         if: github.event.pull_request.draft != true
         run: |
           mkdir -p "$RUNNER_TEMP/bin"
@@ -99,11 +107,29 @@ jobs:
             --require-hashes -r "$RUNNER_TEMP/check-requirements.txt"
           ln -s "$RUNNER_TEMP/venv/bin/zizmor" "$RUNNER_TEMP/bin/zizmor"
 
-      - name: Install the pinned actionlint
+      - name: Check action pins and comments
+        # Collect pin diagnostics before the optional Go build can consume the job budget.
         if: github.event.pull_request.draft != true
         env:
           GH_TOKEN: ${{ github.token }}
+          ZIZMOR: ${{ runner.temp }}/bin/zizmor
         run: |
+          "$RUNNER_TEMP/venv/bin/python" -I workflow-check-source/tools/pins.py check --root .
+
+      - name: Install the pinned actionlint
+        id: lint_install
+        # A failed pin check still leaves both lint steps eligible.
+        if: ${{ !cancelled() && github.event.pull_request.draft != true && steps.pin_tools.outcome == 'success' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          QUEUE_AWARE: ${{ inputs.queue-aware }}
+        run: |
+          if [ "$QUEUE_AWARE" = true ]; then
+            unset GH_TOKEN
+            bash workflow-check-source/tools/install-actionlint.sh "$RUNNER_TEMP/bin" \
+              https://proxy.golang.org https://sum.golang.org
+            exit 0
+          fi
           archive="$RUNNER_TEMP/actionlint.tar.gz"
           asset="actionlint_${ACTIONLINT_VERSION#v}_linux_amd64.tar.gz"
           # shellcheck source=actions/verified-download/verified-download.sh
@@ -114,14 +140,6 @@ jobs:
           tar -xzf "$archive" -C "$RUNNER_TEMP/bin" actionlint
 
       - name: Run actionlint on caller workflows
-        if: github.event.pull_request.draft != true
+        if: ${{ !cancelled() && github.event.pull_request.draft != true && steps.lint_install.outcome == 'success' }}
         run: |
           "$RUNNER_TEMP/bin/actionlint"
-
-      - name: Check action pins and comments
-        if: github.event.pull_request.draft != true
-        env:
-          GH_TOKEN: ${{ github.token }}
-          ZIZMOR: ${{ runner.temp }}/bin/zizmor
-        run: |
-          "$RUNNER_TEMP/venv/bin/python" -I workflow-check-source/tools/pins.py check --root .

@@ -221,6 +221,15 @@ def outside_the_preset(preset: dict) -> list[str]:
     for number, rule in enumerate(preset.get("packageRules", [])):
         # A file name belongs to one repository, except for the files the engine writes in each.
         shared = RULE | {"matchFileNames"} if rule.get("matchFileNames") == ENGINE_FILES else RULE
+        # Version parsers must never change scheduling, release age or grouping.
+        if "versioning" in rule or "matchCurrentValue" in rule:
+            shared = {
+                "description",
+                "matchDatasources",
+                "matchPackageNames",
+                "matchCurrentValue",
+                "versioning",
+            }
         out += [f"packageRules[{number}].{key}" for key in sorted(set(rule) - shared)]
     managers = preset.get("customManagers", [])
     assert len(managers) <= MAX_RULES
@@ -991,6 +1000,18 @@ def workflows() -> list[str]:
 
 def test_only_the_three_managers_run():
     assert CONFIG["enabledManagers"] == ["github-actions", "pip-compile", "custom.regex"]
+
+
+def test_actionlint_source_pin_is_tracked():
+    path = "tools/actionlint.sum"
+    text = (ROOT / path).read_text(encoding="utf-8")
+    matches = manager_matches(CONFIG["customManagers"], path, text)
+    assert len(matches) == 1
+    manager, match = matches[0]
+    assert manager["datasourceTemplate"] == "go"
+    assert manager["depNameTemplate"] == "github.com/astral-sh/actionlint"
+    assert match["currentValue"] == text.splitlines()[0].split()[1]
+    assert not manager_matches([manager], "unrelated.sum", text)
 
 
 def test_lock_maintenance_syncs_the_age_without_exempting_any_manager():
@@ -3210,3 +3231,44 @@ def test_planted_list_without_the_a54cadd_key_names_it_and_its_consumers():
     text = preset_key_failure(unlisted)
     assert "lusoris/SnatchArr tools/ci/renovate_presets_judge.py" in text
     assert "plurano/golusoris scripts/ci/renovate-policy-test.py" in text
+
+
+@pytest.mark.parametrize(
+    ("image", "suffix", "other"),
+    [
+        ("mwader/static-ffmpeg", "", "9.1-alpine"),
+        ("linuxserver/ffmpeg", "-cli-ls96", "9.1-vaapi-ls96"),
+    ],
+)
+def test_ffmpeg_patch_number_is_optional(image, suffix, other):
+    """Docker normally rejects a minor release after a three-part patch tag."""
+    (rule,) = [r for r in PRESET["packageRules"] if image in r.get("matchPackageNames", [])]
+    assert rule["matchDatasources"] == ["docker"]
+    assert f"docker.io/{image}" in rule["matchPackageNames"]
+    if suffix:
+        assert f"lscr.io/{image}" in rule["matchPackageNames"]
+    current = re.compile(rule["matchCurrentValue"][1:-1])
+    parser = python_pattern(rule["versioning"].removeprefix("regex:"))
+    for version in ("9.0.2", "9.1", "9.1.1", "10.0"):
+        tag = version + suffix
+        assert current.fullmatch(tag)
+        match = parser.fullmatch(tag)
+        assert match
+        assert match["major"] == version.split(".")[0]
+        assert match["minor"] == version.split(".")[1]
+        assert match["patch"] == (version.split(".") + [None])[2]
+        if suffix:
+            assert match["build"] == "96"
+    for tag in (other, "latest", "9.1-rc1" + suffix, "9.1" + suffix + "-extra"):
+        assert not current.search(tag)
+        assert not parser.search(tag)
+
+
+def test_ffmpeg_version_rule_cannot_waive_the_release_age():
+    planted = copy.deepcopy(PRESET)
+    for index, rule in enumerate(planted["packageRules"]):
+        if "versioning" in rule:
+            rule["minimumReleaseAge"] = None
+            assert outside_the_preset(planted) == [f"packageRules[{index}].minimumReleaseAge"]
+            return
+    pytest.fail("No versioning rule to exercise")
