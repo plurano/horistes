@@ -530,6 +530,9 @@ GRAPHQL_STATUS_SELECTION = dict.fromkeys(
         "PullPage",
         "RetryHistory",
         "ReviewBodies",
+        "QueueEntry",
+        "QueueThreads",
+        "QueueComments",
     ),
     False,
 ) | {"PullPageWithStatus": True}
@@ -637,6 +640,10 @@ class Forge:
         self.review_details: dict[int, dict | list[dict | None] | None] = {}
         self.review_refusals: dict[int, str | dict] = {}
         self.review_body_calls: list[int] = []
+        self.queue_heads = {}
+        self.queue_comments = {}
+        self.queue_threads = {}
+        self.queue_thread_heads = {}
         self.rights: dict[str, str] = {}
         self.right_refusals: dict[str, int] = {}
         self.right_calls: list[str] = []
@@ -870,7 +877,29 @@ class Forge:
             return self._handle_commit_mutation(full, variables)
         return self._read_graphql(full, operation, query, variables)
 
+    def queue_read(self, full, operation, ident):
+        """One queue read by pull request id. False means absent, None means unbuilt."""
+        listed = next(p for p in self._open_nodes(full) if p["id"] == ident)
+        number = listed["number"]
+        empty = {"totalCount": 0, "nodes": []}
+        if operation == "QueueThreads":
+            node = {
+                "headRefOid": self.queue_thread_heads.get(number, listed["headRefOid"]),
+                "reviewThreads": self.queue_threads.get(number, empty),
+            }
+        elif operation == "QueueComments":
+            node = {"comments": self.queue_comments.get(number, empty)}
+        else:
+            heads = self.queue_heads.setdefault(number, [None])
+            sha = heads.pop(0) if heads else False
+            commit = {"oid": sha} if sha else None
+            entry = {"id": f"MQ_{ident}", "headCommit": commit} if sha is not False else None
+            node = {"isInMergeQueue": entry is not None, "mergeQueueEntry": entry}
+        return {"data": {"node": node}}
+
     def _read_graphql(self, full: str, operation: str, query: str, variables: dict) -> dict:
+        if operation in ("QueueEntry", "QueueThreads", "QueueComments"):
+            return self.queue_read(full, operation, variables["id"])
         if operation == "LanderLease":
             self.lease_calls += 1
             default = {
@@ -1292,7 +1321,10 @@ class Forge:
 
     def issue_write(self, header: str, full: str, write: tuple) -> tuple[int, dict]:
         token_repo, rights = self.repo_of(header)
-        assert (token_repo, rights) == (full, ISSUES), (token_repo, rights, full)
+        if write[0] == "comment" and write[1] in {p["number"] for p in self._open_nodes(full)}:
+            assert token_repo == full and rights["pull_requests"] == "write"
+        else:
+            assert (token_repo, rights) == (full, ISSUES), (token_repo, rights, full)
         self.write(full, write)
         return 200, {}
 
@@ -2000,7 +2032,8 @@ class ForgeServer(ThreadingHTTPServer):
 
 def serve(forge: Forge) -> ForgeServer:
     server = ForgeServer(forge)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
+    # Each sweep shuts down its own server. Avoid half a second of idle polling per sweep.
+    threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True).start()
     return server
 
 
@@ -4559,6 +4592,7 @@ def test_queued_dependency_evaluates_release_evidence_before_queue_verdict(
     assert decision == (reason or "in the merge queue")
     writes = []
     monkeypatch.setattr(train_mod, "graphql", lambda *args: writes.append(args))
+    monkeypatch.setattr(train_mod, "queue_entry", lambda *_: (None, None))
     train_mod.disarm_red_scanning({}, [(update, decision)], train_mod.Notes(), conf)
     assert writes == ([({}, train_mod.DEQUEUE, {"id": update["id"]})] if reason else [])
 
@@ -15096,6 +15130,9 @@ def _read_phase(merge_train, monkeypatch, *, clock=None, refuse=(), held=(1, 2, 
             raise merge_train.RefusedError(f"refused {number}")
 
     monkeypatch.setattr(merge_train, "read_review_hold", read)
+    monkeypatch.setattr(merge_train, "queue_entry", lambda *_: ("MQE_1", "a" * 40))
+    monkeypatch.setattr(merge_train, "cancel_group_runs", lambda *_: None)
+    monkeypatch.setattr(merge_train, "comment_removal", lambda *_: None)
     monkeypatch.setattr(merge_train, "graphql", confirms(merge_train, write))
     if clock:
         monkeypatch.setattr(merge_train, "over_budget", lambda _started: next(clock))
@@ -15200,7 +15237,9 @@ def test_the_row_read_last_decides_what_a_review_hold_writes(tmp_path, older, ne
     forge.review_details[1] = a_review_finding()
     done, summary = train(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
-    assert forge.writes == [(write, "PR_1") for write in writes], forge.writes
+    assert [w[:2] for w in forge.writes] == [(write, "PR_1") for write in writes] + [
+        ("comment", 1) for write in writes if write == "dequeue"
+    ]
     assert summary.count("| #1 |") == 1, summary
     # Neither armed nor queued now, a blocked pull request needs no read.
     assert ("coderabbitai review 1701 has findings" in summary) is bool(writes), summary
@@ -17547,7 +17586,8 @@ def test_merge_queue_held_by_required_status(tmp_path):
     forge1 = Forge(repository(p1, queue=True))
     done1, summary1 = train(tmp_path, forge1, required_status="lanes/booked")
     assert done1.returncode == 0, done1.stdout + done1.stderr
-    assert forge1.writes == [dequeued(1)]
+    assert [w[:2] for w in forge1.writes] == [dequeued(1), ("comment", 1)]
+    assert "status lanes/booked absent" in forge1.writes[-1][2]
     assert "dequeued: status lanes/booked absent: held" in summary1
 
     # status SUCCESS -> none
@@ -19142,7 +19182,14 @@ FAULT_SCENARIOS = {
         ),
         stopped_forge,
     ),
-    **dict.fromkeys((ISSUE_COMMENT_ROUTE, ISSUE_CLOSE_ROUTE), issue_fault_forge),
+    **dict.fromkeys(
+        (f"{ISSUE_COMMENT_ROUTE} [close_issues]", ISSUE_CLOSE_ROUTE), issue_fault_forge
+    ),
+    "QueueThreads": lambda: quota_forge(),
+    **dict.fromkeys(
+        ("QueueEntry", "QueueComments", f"{ISSUE_COMMENT_ROUTE} [comment_removal]"),
+        functools.partial(pull_fault_forge, queue=True, isInMergeQueue=True),
+    ),
     **dict.fromkeys(
         ("Arm", "PUT /repos/{owner}/{repo}/pulls/{id}/update-branch"),
         functools.partial(pull_fault_forge, "BEHIND"),
@@ -19170,7 +19217,15 @@ FAULT_SCENARIOS = {
 }
 FAULT_SETTINGS = {
     **dict.fromkeys(
-        ("Dequeue", "Disarm", "PullPageWithStatus"), {"required_status": "lanes/booked"}
+        (
+            "Dequeue",
+            "Disarm",
+            "PullPageWithStatus",
+            "QueueEntry",
+            "QueueComments",
+            f"{ISSUE_COMMENT_ROUTE} [comment_removal]",
+        ),
+        {"required_status": "lanes/booked"},
     ),
     **dict.fromkeys(
         (RELEASE_NAME_ROUTE, RELEASE_RENAMED_CASE, RELEASE_ID_CASE), {"release_off": "former/app"}
@@ -19382,7 +19437,14 @@ def fault_reason(key, forge, origin):
     return f"graphql {key}: {reason}" if path == "/graphql" else reason
 
 
+QUEUE_FAULTS = {
+    "QueueEntry": "queue read refused: ",
+    "QueueThreads": "dequeued: review body: cannot read review threads: ",
+    "QueueComments": "queue comment skipped: ",
+    f"{ISSUE_COMMENT_ROUTE} [comment_removal]": "queue comment skipped: ",
+}
 FAULT_NOTES = {
+    **{key: ("CLEAN", prefix) for key, prefix in QUEUE_FAULTS.items()},
     "LanderLease": ("CLEAN", "lander lease unreadable: UnreadError: "),
     "ReviewBodies": ("CLEAN", "review body: cannot read: "),
     "RetryHistory": ("BEHIND", "held for retry: history unreadable: "),
@@ -19412,7 +19474,20 @@ def assert_note_disposition(key, forge, reason, destinations):
     row = f"| #1 | {state} | {note} |"
     lines = [row]
     expected_writes = []
-    if key == "LanderLease":
+    if key in QUEUE_FAULTS:
+        held = "dequeued: status lanes/booked absent: held"
+        skipped = "group commit unknown, no runs cancelled"
+        parts = [held, skipped, note]
+        if key == "QueueEntry":
+            parts = ["in the merge queue", note, held, skipped]
+        if key == "QueueThreads":
+            parts = [note, skipped]
+        lines = [f"| #1 | CLEAN | {'; '.join(parts)} |"]
+        expected_writes = [dequeued(1)]
+        if key in ("QueueEntry", "QueueThreads"):
+            assert forge.writes[-1][:2] == ("comment", 1)
+            expected_writes.append(forge.writes[-1])
+    elif key == "LanderLease":
         lines.insert(0, f"### fleet/app: {note}")
     elif key == "ReviewBodies":
         expected_writes = [landed(2)]
@@ -20820,6 +20895,417 @@ def _incomplete_review_pull(*, armed=False):
         autoMergeRequest={"enabledAt": OLD} if armed else None,
     )
     return p, detail
+
+
+def group_run(ident, **fields):
+    """An active merge group run has no pull_requests association."""
+    return {
+        "id": ident,
+        "head_sha": "a" * 40,
+        "head_branch": "gh-readonly-queue/main/pr-1-" + "b" * 40,
+        "event": "merge_group",
+        "status": "queued",
+        "pull_requests": [],
+        **fields,
+    }
+
+
+def person_review(login, state, minute):
+    """A submitted review by a person, with a body but no thread."""
+    return {
+        "databaseId": 7000 + minute,
+        "state": state,
+        "body": "Please split this change.",
+        "submittedAt": f"2026-12-30T01:{minute}:00Z",
+        "author": {"login": login, "__typename": "User"},
+    }
+
+
+def quota_forge(*, sourcery=False, queued=True, **fields):
+    """A limit comment and a quota review on the same head."""
+    from test_review_state import COPILOT_QUOTA
+
+    listed = pull(1, "CLEAN", isInMergeQueue=queued, **fields)
+    forge = Forge(repository(listed, queue=True))
+    review = _bot_review(42, "copilot-pull-request-reviewer", COPILOT_QUOTA)
+    review["submittedAt"] = "2026-12-30T01:44:29Z"
+    comments = [
+        {
+            "author": {"login": "coderabbitai", "__typename": "Bot"},
+            "createdAt": "2026-12-30T01:44:30Z",
+            "body": (REVIEW_STATE_FIXTURES / "summary-limit-block.md").read_text(encoding="utf-8"),
+        }
+    ]
+    if sourcery:
+        comments.append(
+            {
+                "author": {"login": "sourcery-ai", "__typename": "Bot"},
+                "createdAt": "2026-12-30T01:44:31Z",
+                "body": "Sourcery didn't review this pull request. You've used all 10,000 "
+                "of your free open source reviewed lines for this month.",
+            }
+        )
+    detail = _detail([review], comments, ["change"])
+    detail["commits"]["nodes"][0]["commit"]["committedDate"] = "2026-12-30T01:40:00Z"
+    detail["headRefOid"] = listed["headRefOid"]
+    forge.review_details[1] = detail
+    return forge
+
+
+@pytest.mark.parametrize("sourcery", [False, True])
+def test_quota_only_leaves_green_entry_queued(tmp_path, sourcery):
+    """A deliberate queue entry survives the notices without any write."""
+    forge = quota_forge(sourcery=sourcery)
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [], summary
+    assert "left in the queue: review incomplete: coderabbitai limit reached at" in summary
+    assert "summary shape unmatched" not in summary
+    assert not forge.runs_calls
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "finding",
+        "open",
+        "cut",
+        "red",
+        "pending",
+        "paused",
+        "large",
+        "required",
+        "unread",
+        "mixed",
+        "person",
+        "moved",
+    ],
+)
+def test_queue_limit_never_hides_another_hold(tmp_path, case):
+    """The same green entry comes out when any part of the proof fails."""
+    suites = {"red": ["FAILURE"], "pending": [None]}.get(case, ["SUCCESS"])
+    forge = quota_forge(suites=suites)
+    detail = forge.review_details[1]
+    if case == "finding":
+        detail["reviews"]["nodes"].extend(_finding(1701)["reviews"]["nodes"])
+        detail["reviews"]["totalCount"] += 1
+    if case == "mixed":
+        detail["reviews"]["nodes"][0]["body"] += "\nFix this bug."
+    if case == "person":
+        detail["reviews"]["nodes"].append(person_review("alice", "CHANGES_REQUESTED", 45))
+        detail["reviews"]["totalCount"] += 1
+    if case in ("open", "cut"):
+        threads = [{"isResolved": False}] if case == "open" else []
+        forge.queue_threads[1] = {"totalCount": 1, "nodes": threads}
+    if case in ("paused", "large"):
+        body = "## Reviews paused" if case == "paused" else "x" * 65537
+        detail["comments"]["nodes"].append(
+            {
+                "author": {"login": "coderabbitai", "__typename": "Bot"},
+                "createdAt": "2026-12-30T01:44:28Z",
+                "body": body,
+            }
+        )
+        detail["comments"]["totalCount"] += 1
+    if case == "unread":
+        forge.review_refusals[1] = "cannot read"
+    if case == "moved":
+        forge.queue_thread_heads[1] = "d" * 40
+    done, summary = train(tmp_path, forge, review_bots="required" if case == "required" else "")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [w[:2] for w in forge.writes] == [dequeued(1), ("comment", 1)], summary
+    if case == "finding":
+        assert "1701" in forge.writes[-1][2]
+    if case == "person":
+        assert "change request by alice stands" in forge.writes[-1][2]
+    if case == "moved":
+        assert "head changed while reading review threads" in forge.writes[-1][2]
+
+
+@pytest.mark.parametrize(
+    "conclusion,armed,stays",
+    [("SUCCESS", False, True), ("SUCCESS", True, True), ("FAILURE", False, False)],
+)
+def test_queue_limit_defers_when_time_ends_the_thread_read(tmp_path, conclusion, armed, stays):
+    """Threads not reached in time are no reason to remove. A red head still is one."""
+    armament = {"enabledAt": OLD} if armed else None
+    forge = quota_forge(suites=[conclusion], autoMergeRequest=armament)
+    source = plant_statement(
+        script(),
+        "read_graphql",
+        'if query is QUEUE_THREADS:\n    raise ReadTimeOverError("read deadline reached")',
+    )
+    done, summary = train(tmp_path, forge, source)
+    assert done.returncode == 0, done.stdout + done.stderr
+    if stays:
+        assert forge.writes == ([disarmed(1)] if armed else []), summary
+        assert "review incomplete: coderabbitai limit reached at" in summary
+        assert "review threads not read in time" in summary
+    else:
+        assert [w[:2] for w in forge.writes] == [dequeued(1), ("comment", 1)], summary
+
+
+@pytest.mark.parametrize("count,stays", [(29, True), (30, False)])
+def test_queue_limit_needs_a_page_with_room(tmp_path, count, stays):
+    """A full page of suites may hide a running one, even when no suite has a workflow run."""
+    suites = [suite(n, "SUCCESS", 10, None, f"app-{n}") for n in range(count)]
+    forge = quota_forge(suites=suites)
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    writes = [] if stays else [dequeued(1), ("comment", 1)]
+    assert [w[:2] for w in forge.writes] == writes, summary
+
+
+@pytest.mark.parametrize(
+    "login,state,minute,stays",
+    [
+        ("alice", "APPROVED", 50, True),
+        ("alice", "APPROVED", 40, False),
+        ("bob", "APPROVED", 50, False),
+        ("alice", "COMMENTED", 50, False),
+    ],
+)
+def test_queue_limit_change_request_ends_with_own_approval(tmp_path, login, state, minute, stays):
+    """Only a later approval by the same person lets the notice keep the entry."""
+    forge = quota_forge()
+    reviews = forge.review_details[1]["reviews"]
+    reviews["nodes"] += [
+        person_review("alice", "CHANGES_REQUESTED", 45),
+        person_review(login, state, minute),
+    ]
+    reviews["totalCount"] += 2
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert ([w[:2] for w in forge.writes] == []) is stays, summary
+
+
+def test_queue_limit_ignores_a_dismissed_change_request(tmp_path):
+    """A dismissal ends a change request without an approval."""
+    forge = quota_forge()
+    reviews = forge.review_details[1]["reviews"]
+    reviews["nodes"].append(person_review("alice", "DISMISSED", 45))
+    reviews["totalCount"] += 1
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [], summary
+
+
+@pytest.mark.parametrize("queued,armed", [(False, False), (False, True), (True, True)])
+def test_quota_notice_never_arms_lands_or_enqueues(tmp_path, queued, armed):
+    """Auto-merge is independent of the existing entry."""
+    forge = quota_forge(queued=queued, autoMergeRequest={"enabledAt": OLD} if armed else None)
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == ([disarmed(1)] if armed else [])
+    assert "review incomplete:" in summary
+    assert ("left in the queue" in summary) == queued
+
+
+@pytest.mark.parametrize("status", [False, True])
+def test_queue_group_cancels_only_its_active_runs(tmp_path, status):
+    """Even a listing that ignores its filters cannot broaden the cancellation."""
+    forge = quota_forge()
+    forge.queue_heads[1] = ["a" * 40]
+    forge.review_details[1] = _finding(1701)
+    forge.runs = [
+        group_run(1),
+        group_run(2, status="in_progress"),
+        group_run(3, head_sha="c" * 40),
+        group_run(4, event="pull_request"),
+        group_run(5, status="completed"),
+        group_run(6, head_branch="gh-readonly-queue/main/pr-11-" + "b" * 40),
+    ]
+    listing = {"total_count": len(forge.runs), "workflow_runs": forge.runs}
+    forge.rest_faults[RUNS_ROUTE] = [(200, json.dumps(listing).encode())]
+    done, summary = train(tmp_path, forge, required_status="lanes/booked" if status else "")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.cancels == [1, 2], summary
+    assert forge.run_reads == [1, 2]
+    assert forge.writes[0] == dequeued(1)
+    assert forge.writes[-1][:2] == ("comment", 1)
+
+
+@pytest.mark.parametrize(
+    ("heads", "right", "cancelled"),
+    [
+        ([None], True, []),
+        (["a" * 40], False, []),
+        (["a" * 40, "a" * 40], True, []),
+        (["a" * 40, False, "a" * 40], True, [1]),
+        (["a" * 40, None], True, []),
+        (["a" * 40, "c" * 40, "c" * 40], True, [1, 2]),
+    ],
+)
+def test_queue_group_checks_live_entry_before_each_cancel(tmp_path, heads, right, cancelled):
+    """Keep runs of a group restored before either cancel."""
+    forge = quota_forge()
+    forge.queue_heads[1] = heads.copy()
+    if not right:
+        forge.installations[0]["permissions"] = dict(WRITE_READ_ACTIONS)
+    forge.runs = [group_run(1), group_run(2)]
+    done, summary = train(tmp_path, forge, required_status="lanes/booked")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.cancels == cancelled, summary
+    assert forge.writes[0] == dequeued(1)
+    if heads == [None]:
+        assert "group commit unknown" in summary
+    if not right:
+        assert "actions: write" in summary
+
+
+@pytest.mark.parametrize("entry,cancelled", [("MQ_PR_1", [1]), ("MQ_other", [])])
+def test_queue_group_needs_the_removed_entry(tmp_path, entry, cancelled):
+    """An answer that names another entry proves nothing about the group read before."""
+    forge = quota_forge()
+    forge.queue_heads[1] = ["a" * 40]
+    forge.runs = [group_run(1)]
+    answer = {"data": {"dequeuePullRequest": {"mergeQueueEntry": {"id": entry}}}}
+    forge.rest_faults["Dequeue"] = [(200, json.dumps(answer).encode())]
+    done, summary = train(tmp_path, forge, required_status="lanes/booked")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.cancels == cancelled, summary
+    assert ("group commit unknown" in summary) is (not cancelled)
+
+
+def test_queue_group_one_page_and_live_run_guard(tmp_path):
+    """The second page, a repeated id and a run that ended after listing stay untouched."""
+    forge = quota_forge()
+    forge.queue_heads[1] = ["a" * 40]
+    forge.runs = [group_run(1), group_run(1), group_run(2)]
+    forge.runs.extend(group_run(n, status="completed") for n in range(3, 100))
+    forge.runs.append(group_run(100))
+    forge.run_starts[2] = "completed"
+    done, summary = train(tmp_path, forge, required_status="lanes/booked")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.cancels == [1] and forge.run_reads == [1, 2]
+    assert forge.runs_calls == [("fleet/app", "", "a" * 40, 1)]
+    assert "first page" in summary
+
+
+def test_queue_group_stops_at_budget(tmp_path):
+    """A spent budget leaves the group alone after a confirmed removal."""
+    forge = quota_forge()
+    forge.queue_heads[1] = ["a" * 40]
+    forge.runs = [group_run(1)]
+    source = plant_statement(
+        script(),
+        "cancel_group_runs",
+        'conf["sweep_started"] = time.monotonic() - SWEEP_SECONDS - 1',
+    )
+    done, summary = train(tmp_path, forge, source, required_status="lanes/booked")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not forge.cancels and "run cancels stopped" in summary
+
+
+def test_queue_comment_once_per_head_reason_and_author(tmp_path):
+    """Only this app can suppress another explanation on the same head."""
+
+    def remove(head, reviewer, prior=None, review_id=1):
+        forge = quota_forge(headRefOid=head)
+        forge.review_details[1] = _finding(review_id)
+        if prior:
+            nodes = [{"author": {"login": reviewer, "__typename": "Bot"}, "body": prior}]
+            forge.queue_comments[1] = {"totalCount": 1, "nodes": nodes}
+        done, summary = train(tmp_path, forge)
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert forge.writes[0] == dequeued(1), summary
+        return [w[2] for w in forge.writes if w[0] == "comment"]
+
+    head = "b" * 40
+    (first,) = remove(head, BOT)
+    assert head in first and "review ID 1 has findings" in first
+    assert remove(head, BOT, first) == []
+    assert remove(head, "other", first) == [first]
+    assert len(remove("c" * 40, BOT, first)) == 1
+    assert len(remove(head, BOT, first, 2)) == 1
+
+
+QUEUE_NOTE = {"author": {"login": "alice", "__typename": "User"}, "body": "Thanks."}
+
+
+@pytest.mark.parametrize(
+    "comments",
+    [
+        None,
+        {"nodes": []},
+        {"totalCount": 1, "nodes": []},
+        {"totalCount": 1, "nodes": [{}]},
+        {"totalCount": 101, "nodes": [QUEUE_NOTE] * 100},
+    ],
+)
+def test_queue_comment_needs_complete_read(tmp_path, comments):
+    """A missing page or unreadable author could conceal a previous comment."""
+    forge = quota_forge()
+    forge.queue_comments[1] = comments
+    done, summary = train(tmp_path, forge, required_status="lanes/booked")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [dequeued(1)]
+    assert "queue comment skipped" in summary
+
+
+def test_queue_comment_reads_a_full_page(tmp_path):
+    """Exactly 100 readable comments prove that no earlier explanation exists."""
+    forge = quota_forge()
+    forge.queue_comments[1] = {"totalCount": 100, "nodes": [QUEUE_NOTE] * 100}
+    done, summary = train(tmp_path, forge, required_status="lanes/booked")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [write[0] for write in forge.writes].count("comment") == 1, summary
+
+
+def test_queue_comment_hostile_text_is_inert(tmp_path, monkeypatch):
+    """A train explanation cannot trigger a new review hold or a forge action."""
+    mod = load_train(tmp_path, monkeypatch)
+    reason = (
+        "Review limit reached\n## Reviews paused\r@team Closes #1 fixes <b>HTML</b> " + "x" * 500
+    )
+    marker, body = mod.queue_comment(reason, "a" * 40, BOT)
+    line, hidden = body.splitlines()
+    assert hidden == marker and len(line) < 320
+    assert not re.search(r"[@#<>]|closes|fixes|limit reached", line, re.I)
+    comment = {"body": body, "author": {"login": BOT, "__typename": "Bot"}}
+    assert not mod.review_incomplete(_detail(comments=[comment]))
+
+
+def test_queue_comment_cannot_answer_or_clear_a_formal_review(tmp_path, monkeypatch):
+    """The train can be the author. Its own comment must not answer the finding it reports."""
+    mod = load_train(tmp_path, monkeypatch)
+    listed = pull(1, "CLEAN", author={"login": BOT, "__typename": "Bot"})
+    detail = _finding(1701)
+    reason = mod.review_body_hold(listed, detail)
+    _, body = mod.queue_comment(reason, listed["headRefOid"], BOT)
+    comment = {"body": body, "author": listed["author"]}
+    detail["comments"] = {"nodes": [comment], "totalCount": 1}
+    assert mod.review_body_hold(listed, detail) == reason
+    copied = _bot_review(42, BOT, body)
+    assert mod.review_body_hold(listed, _detail([copied]))
+
+
+@pytest.mark.parametrize("route", ["QueueComments", ISSUE_COMMENT_ROUTE, CANCEL_ROUTE])
+def test_refused_cleanup_does_not_stop_next_hold(tmp_path, route):
+    """The next held entry comes out even after a refused read, comment or cancel."""
+    entries = [pull(n, "CLEAN", isInMergeQueue=True) for n in (1, 2)]
+    forge = Forge(repository(*entries, queue=True))
+    forge.queue_heads[1] = ["a" * 40]
+    forge.runs = [group_run(301)]
+    forge.rest_faults[route] = [403]
+    done, summary = train(tmp_path, forge, required_status="lanes/booked")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [w for w in forge.writes if w[0] == "dequeue"] == [dequeued(1), dequeued(2)]
+    assert forge.writes[-1][:2] == ("comment", 2)
+    assert "HTTP 403" in summary
+    assert not forge.rest_faults[route]
+
+
+def test_unconfirmed_dequeue_never_cancels_or_comments(tmp_path):
+    """An entry id is required before either follow-up write."""
+    forge = quota_forge()
+    forge.queue_heads[1] = ["a" * 40]
+    forge.runs = [group_run(301)]
+    forge.rest_faults["Dequeue"] = [(200, b'{"data":{"dequeuePullRequest":null}}')]
+    done, summary = train(tmp_path, forge, required_status="lanes/booked")
+    assert done.returncode == 1, summary
+    assert "did not report its queue entry removed" in summary
+    assert not forge.writes and not forge.runs_calls
 
 
 def _completed_review_summary(when):

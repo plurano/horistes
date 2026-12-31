@@ -302,7 +302,7 @@ person's `COMMENTED` review with an empty body whose comments are all fetched
 thread replies, is a response; any other review can hold
 ([ADR-0081](adr/0081-a-person-review-answers-an-app-pull-request.md)).
 Every such review counts, including a bot follow-up that only replies inside a
-thread the author already resolved and raises nothing new. The train query
+thread the author already resolved and raises nothing new. The review settling rule
 reads no thread state, and the forge's GraphQL API gives no time at which a
 thread was resolved, so the train cannot tell such a follow-up from a new
 finding. The sweep summary then shows `review settle: review at <time> on head,
@@ -329,6 +329,24 @@ Release settings and label handling live in `tools/release_labels.py`, checked
 out from the workflow's own commit to keep the release step below the same cap
 ([ADR-0096](adr/0096-the-release-labels-module-leaves-the-release-step.md)).
 
+### Review holds in the merge queue
+
+The train never lands, arms or queues a pull request with an incomplete
+review and turns off its auto-merge. Bot dependency updates stay outside this
+rule ([ADR-0090](adr/0090-the-train-holds-on-an-incomplete-review.md)).
+If someone already queued the pull request, the train
+leaves it there when only review limits, allowances or quotas remain.
+The head must still pass the landing checks and any required reviewer
+check. All review bodies and threads must be readable, with no unanswered
+bot finding, standing change request by a person or open thread. A thread
+read that only the time limit ends leaves the entry for the next pass. A pause
+or a review in progress prevents this exception. The summary names the notice beside `left in the queue`.
+
+After the forge confirms a removal, the train tries to explain why on the
+pull request, once per head and reason. With Actions write and time left it
+cancels queued and running workflows among the first 100 of that merge group.
+The report names a failed comment and the first refused cancel. See [ADR-0157](adr/0157-a-limit-notice-leaves-a-queue-entry-alone.md).
+
 ### Session activity
 
 When `session_authors` lists comma-separated logins, non-security dependency
@@ -337,7 +355,7 @@ session pull request is ready to land, BEHIND, or BLOCKED while a workflow run
 on its head is pending. A session that still needs a review, or is superseded
 the way the train's verdict reads it, does not wait; neither does one in an
 accepted merge state whose configured `required_status` is missing or failing,
-while a BEHIND or pending session still waits. The train does not read thread
+while a BEHIND or pending session still waits. The session rule does not read thread
 state, so a session blocked by an unresolved conversation still waits while a
 run is pending, within the bound below. The hold is off by default. It releases when
 no session waits or the update's first hold reaches `session_hold_hours`
