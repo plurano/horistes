@@ -120,14 +120,13 @@ def test_behind_minor_declares_removed_input(behind):
     assert "1 break(s) against main " in done.stdout
 
 
-def test_stale_lock_names_the_merge_base(behind):
-    """A stale record must still identify the comparison that failed."""
-    fork = behind.git("rev-parse", "HEAD^")
+def test_stale_lock_names_no_base(behind):
+    """A stale record is a fault of the tree alone, whatever the base is."""
     behind.write({WORKFLOW: REUSABLE.replace("      path:", "      directory:")})
     done = behind.tool("interface.py", "check", "--base-ref", "main")
     assert done.returncode == 1, done.stdout
     assert "does not describe the tree" in done.stderr
-    assert f"against main (merge base {fork[:12]})" in done.stderr
+    assert "against" not in done.stderr
 
 
 def test_merged_main_input_is_protected(behind):

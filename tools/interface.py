@@ -263,9 +263,8 @@ def _check(current: dict, lock: dict, base: dict | None, label: str) -> int:
     """Report lock drift before checking whether the version declares all breaks."""
     counts = f"{len(current['workflows'])} reusable workflows, {len(current['actions'])} actions"
     if {k: lock.get(k) for k in ("workflows", "actions")} != current:
-        comparison = f" against {label}" if label else ""
         ciwf.complain(
-            f"FAIL: {LOCK} does not describe the tree ({counts}){comparison}; "
+            f"FAIL: {LOCK} does not describe the tree ({counts}); "
             "run `make interface-snapshot` and review the diff"
         )
         return 1
