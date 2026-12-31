@@ -193,7 +193,8 @@ while a pre-existing release is verified
 ([ADR-0031](adr/0031-the-merge-train-app-runs-release-please.md),
 [ADR-0040](adr/0040-the-merge-train-leaves-a-release-to-its-writer.md)).
 
-release-please does not run again while the release pull request is current.
+While the release pull request is current, the train skips the release-please step
+that updates it. The step that creates a release still runs.
 Its only commit must come from the app and carry the forge's signature. Its parent
 must be the tip of the default branch. The tip must have merged more than 15 minutes
 before the release commit because release-please may have read the commit list
@@ -201,7 +202,8 @@ before the merge.
 No merged pull request body may have changed since that cutoff. This preserves
 edits to the release pull request itself while it stays current.
 
-The train runs release-please as before if it cannot verify the tip or the edit times,
+A release pull request with a hold label is not updated. Otherwise the train runs
+release-please as before if it cannot verify the tip or the edit times,
 if the repository has multiple packages or if a merged release still awaits its tag.
 It also runs release-please if the root package has neither `component` nor
 `package-name`, or if the release check cannot read the title. A query error or a

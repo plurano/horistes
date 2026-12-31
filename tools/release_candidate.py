@@ -11,7 +11,7 @@ READ_MARGIN = timedelta(minutes=15)
 PENDING_LABEL = "autorelease: pending"
 # Only the fields the release checks read: the REST pull list carries two full repository
 # objects per pull, about 480 kB for 20 pulls, and the forge cut that body short in 3 of 10
-# reads. The order is that of the REST list: newest created first.
+# reads. "open" keeps the order of the REST list: newest created first.
 PULLS_QUERY = """
 query($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
