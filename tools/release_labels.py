@@ -12,6 +12,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from functools import partial
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -132,6 +133,20 @@ def read_config(api_url, repo, token):
         return json.loads(decoded)
     except ValueError as err:
         raise CallError(f"parse release-please-config.json: {err}") from err
+
+
+def read_release_file(api_url, repo, token, path, ref):
+    """One text file of the release commit, or None with a notice when it cannot be read."""
+    where = f"{urllib.parse.quote(path)}?ref={urllib.parse.quote(ref, safe='')}"
+    try:
+        _, data = call(f"{api_url}/repos/{repo}/contents/{where}", token, method="GET")
+        return base64.b64decode(data["content"]).decode("utf-8")
+    except (CallError, KeyError, TypeError, ValueError) as err:
+        sys.stdout.write(
+            f"::notice::{path} of the release commit is not readable, "
+            f"release-please runs: {type(err).__name__}\n"
+        )
+        return None
 
 
 def read_default_branch(api_url, repo, token):
@@ -343,11 +358,11 @@ def cmd_settings(env):
     frozen = read_frozen(opened, hold)
     for item in frozen:
         sys.stdout.write(f"::notice::release pull request {item} is frozen; not updated\n")
-    current = (
-        None
-        if frozen or closed
-        else current_release(found, opened, config, env.get("APP_SLUG"), release_tag)
-    )
+    current = None
+    if not frozen and not closed:
+        read_text = partial(read_release_file, api_url, repo, token)
+        slug = env.get("APP_SLUG")
+        current = current_release(found, opened, config, slug, release_tag, read_text)
     if current:
         sys.stdout.write(
             f"::notice::release pull request #{current} already current; not updated\n"

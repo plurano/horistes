@@ -172,6 +172,7 @@ class Forge:
         self.workflows: dict[str, str] | None = None
         self.default_branch: object = "main"
         self.repo_error = False
+        self.files: dict[str, object] = {}
         self.repo_reads = 0
         self.pulls: list[dict] = []
         self.tags: dict[str, tuple[str, str]] = {}
@@ -222,6 +223,15 @@ class Forge:
         content = base64.b64encode(self.workflows[rest].encode("utf-8")).decode("utf-8")
         return 200, {"type": "file", "encoding": "base64", "content": content}
 
+    def release_file(self, path: str) -> tuple[int, object]:
+        """A file of the release commit; the request must name that commit."""
+        if path not in self.files or not self.requests[-1].endswith(f"?ref={COMMIT_B}"):
+            return 404, {"message": "Not Found"}
+        text = self.files[path]
+        if not isinstance(text, str):
+            return 200, text
+        return 200, {"content": base64.encodebytes(text.encode()).decode()}
+
     def pull(self, rest: str) -> tuple[int, object]:
         found = [p for p in self.pulls if str(p["number"]) == rest]
         return (200, found[0]) if found else (404, {"message": "Not Found"})
@@ -251,6 +261,10 @@ class Forge:
         if not selection:
             proof.pop("updated", None)
             return proof
+        candidate = re.search(r"candidate: .*? nodes { ([^{}]*)", " ".join(query.split()))
+        for node in (proof.get("candidate") or {}).get("nodes") or []:
+            if node and "body" not in candidate.group(1).split():
+                node.pop("body", None)
         fields = set(re.findall(r"\w+(?: { [^{}]+ })?", selection.group(1)))
         if "mergeCommit { oid }" in fields:
             fields.add("mergeCommit")
@@ -309,6 +323,7 @@ class Forge:
         routes = (
             ("contents/release-please-config.json", self.contents),
             ("contents/.github/workflows", self.workflow_contents),
+            ("contents/", self.release_file),
             ("pulls/", self.pull),
             ("git/matching-refs/tags/", self.matching_refs),
             ("git/tags/", self.tag_object),
@@ -2548,6 +2563,7 @@ OLD_UPDATE = {
     "updatedAt": "2026-12-01T11:44:59Z",
     "lastEditedAt": None,
     "mergedAt": "2026-12-01T08:00:00Z",
+    "baseRefName": "main",
     "mergeCommit": {"oid": "c" * 40},
 }
 RECENT_UPDATE = OLD_UPDATE | {"updatedAt": "2026-12-01T11:45:00Z"}
@@ -2557,6 +2573,9 @@ WAITING_RELEASE = open_release_pull(10, (PENDING,), CURRENT_BRANCH) | {
     "merged_at": "2026-11-30T12:00:00Z",
     "merge_commit_sha": "d" * 40,
 }
+NEW_NOTES = "## [1.0.0](https://example.test/compare) (2026-12-01)\n\n\n### Features\n\n* new"
+OLD_NOTES = "## 0.9.0 (2026-11-01)\n\n\n### Bug Fixes\n\n* old"
+RELEASE_BODY = "Opened by a bot\n---\n\n\n{}\n\n---\nA line of a reviewer"
 # One planted difference per case: the place in the forge state, what happens to it, and the value.
 CURRENT_RELEASE_CHANGES = {
     "current": None,
@@ -2601,6 +2620,25 @@ CURRENT_RELEASE_CHANGES = {
     "bad-edit-date": (f"{UPDATED}.1.lastEditedAt", "set", "soon"),
     "no-edit-field": (f"{UPDATED}.1.lastEditedAt", "drop", None),
     "no-updated-list": (UPDATED, "set", None),
+    "empty-edit-date": (f"{UPDATED}.1.lastEditedAt", "set", ""),
+    "tip-on-other-branch": (f"{UPDATED}.0.baseRefName", "set", "release/1"),
+    "no-tip-branch": (f"{UPDATED}.0.baseRefName", "drop", None),
+    "old-body": ("candidate.body", "set", RELEASE_BODY.format(OLD_NOTES)),
+    "part-of-body": ("candidate.body", "set", RELEASE_BODY.format(NEW_NOTES[: -len("* new")])),
+    "longer-body": ("candidate.body", "set", RELEASE_BODY.format(f"{NEW_NOTES}\n* dropped")),
+    "text-before-notes": ("candidate.body", "set", RELEASE_BODY.format(f"Hello\n\n{NEW_NOTES}")),
+    "notes-after-end": ("candidate.body", "set", f"{RELEASE_BODY.format(OLD_NOTES)}\n{NEW_NOTES}"),
+    "no-end-line": ("candidate.body", "set", f"Opened by a bot\n---\n\n{NEW_NOTES}\n"),
+    "more-lines-after": ("candidate.body", "set", f"{RELEASE_BODY.format(NEW_NOTES)}\n---\nmore"),
+    "null-body": ("candidate.body", "set", None),
+    "old-title": ("pulls.0.title", "set", "chore(main): release 0.9.0"),
+    "longer-title": ("pulls.0.title", "set", "chore(main): release 11.0.0"),
+    "first-release": ("files.CHANGELOG%md", "set", f"# Changelog\n\n{NEW_NOTES}\n"),
+    "no-changelog": ("files.CHANGELOG%md", "drop", None),
+    "no-version": ("files.CHANGELOG%md", "set", "# Changelog\n"),
+    "large-changelog": ("files.CHANGELOG%md", "set", {"content": "", "encoding": "none"}),
+    "changelog-list": ("files.CHANGELOG%md", "set", []),
+    "other-changelog": ("config.packages.%.changelog-path", "set", "docs/NEWS.md"),
 }
 
 
@@ -2616,6 +2654,7 @@ def current_release_state(forge) -> dict:
     }
     candidate = {
         "number": 11,
+        "body": RELEASE_BODY.format(NEW_NOTES).replace("\n", "\r\n"),
         "headRefOid": head,
         "baseRefOid": base,
         "isCrossRepository": False,
@@ -2625,20 +2664,23 @@ def current_release_state(forge) -> dict:
         "updatedAt": "2026-12-01T12:20:00Z",
         "lastEditedAt": "2026-12-01T09:00:00Z",
         "mergedAt": "2026-12-01T11:55:00Z",
+        "baseRefName": "main",
         "mergeCommit": {"oid": "c" * 40},
     }
     merged = [copy.deepcopy(TIP_UPDATE), other]
     tip, nodes, updated = {"name": "main", "target": {"oid": base}}, [candidate], {"nodes": merged}
     forge.config = {"packages": {".": {"package-name": "app"}}}
+    forge.files = {"CHANGELOG.md": f"# Changelog\n\n{NEW_NOTES}\n\n{OLD_NOTES}\n"}
     forge.pulls = [open_release_pull(11, (PENDING,), CURRENT_BRANCH)]
     forge.proof = {"defaultBranchRef": tip, "candidate": {"nodes": nodes}, "updated": updated}
     parts = {"tip": tip, "nodes": nodes, "candidate": candidate, "commit": commit}
-    return parts | {"updated": updated, "config": forge.config, "pulls": forge.pulls}
+    parts |= {"updated": updated, "config": forge.config, "pulls": forge.pulls}
+    return parts | {"files": forge.files}
 
 
 def plant_change(state: dict, place: str, action: str, value) -> None:
     """Set, extend or drop one value of the served state."""
-    *path, last = place.split(".")
+    *path, last = (name.replace("%", ".") for name in place.split("."))
     target = state
     for name in path:
         target = target[int(name) if isinstance(target, list) else name]
@@ -2660,9 +2702,18 @@ def test_current_release_reuses_only_verified_single_package(tmp_path, forge, ch
         state["nodes"][1] = state["candidate"]
     done, outputs = settings(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
-    reuse = change in {"current", "edited-before", "merged-before", "full-page-old"}
+    reuse = change in {
+        "current",
+        "edited-before",
+        "merged-before",
+        "full-page-old",
+        "first-release",
+        "more-lines-after",
+    }
     if change == "merged-pending":
         assert "frozen=false" in outputs and '"tag":"' in outputs
     else:
         assert outputs == f"skip=false\npending=[]\nfrozen={str(reuse).lower()}\n"
     assert ("already current" in done.stdout) == reuse
+    unreadable = change in {"no-changelog", "changelog-list", "other-changelog"}
+    assert ("is not readable" in done.stdout) == unreadable

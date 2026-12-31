@@ -199,11 +199,15 @@ Its only commit must come from the app and carry the forge's signature. Its pare
 must be the tip of the default branch. The tip must have merged more than 15 minutes
 before the release commit because release-please may have read the commit list
 before the merge.
-No merged pull request body may have changed since that cutoff. This preserves
-edits to the release pull request itself while it stays current.
+No merged pull request body may have changed since that cutoff. The text between the
+first two `---` lines of the release body must be the newest changelog section of the
+release commit, and the title must name its version: release-please pushes the commit
+first and writes both in a second call, which can fail. Edits after the second `---` line
+are kept while the release pull request stays current; an edit between the two lines
+brings release-please back.
 
 A release pull request with a hold label is not updated. Otherwise the train runs
-release-please as before if it cannot verify the tip or the edit times,
+release-please as before if it cannot verify the tip, the edit times or the changelog,
 if the repository has multiple packages or if a merged release still awaits its tag.
 It also runs release-please if the root package has neither `component` nor
 `package-name`, or if the release check cannot read the title. A query error or a
@@ -271,8 +275,8 @@ equal to what the train asks the forge for.
 
 release-please writes the whole body of its pull request. When the body on the
 forge differs from the text it generates, it pushes the branch again and
-replaces the body. Text added by hand is lost, and the push starts every check
-again. Text that must stay belongs in `release-please-config.json`:
+replaces the body. Text added by hand is lost the next time release-please runs,
+and the push starts every check again. Text that must stay belongs in `release-please-config.json`:
 
 ```json
 {
