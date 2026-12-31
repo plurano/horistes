@@ -2304,6 +2304,7 @@ TRAIN_DEFAULTS = {
     "TRAIN_ACCEPT_STATES": "",
     "TRAIN_MIN_AGE_DAYS": "3",
     "TRAIN_HOLD_LABELS": "hold,do-not-merge,planted",
+    "TRAIN_REVIEW_LABELS": "ai-review-open,ai-review-pending",
     "TRAIN_DEPENDENCY_BRANCHES": "renovate/ dependabot/",
     "TRAIN_REGENERATE_LABEL": "rebase",
     "TRAIN_REGENERATE_WORKFLOWS": (
@@ -12022,6 +12023,129 @@ def test_a_behind_head_is_not_regenerated(tmp_path):
     assert "| #1 | BEHIND | generated files" not in summary
     assert "| #2 | BLOCKED | generated files committed |" in summary
     assert "### fleet/app: committed generated files to #2" in summary
+
+
+REVIEW_LABELS = TRAIN_DEFAULTS["TRAIN_REVIEW_LABELS"]
+REVIEW_HOLDS = f"hold,{REVIEW_LABELS}"
+
+
+def review_label_sweep(tmp_path, update, *others, current=False, missing=False, **settings):
+    """Run a sweep with a valid artifact and return every write to the forge."""
+    forge = Forge(repository(update, *others))
+    regenerable(forge, update)
+    if current:
+        forge.set_head_content("fleet/app", "notices.txt", update["headRefOid"], b"licenses")
+    forge.label_missing = missing
+    settings.setdefault("hold_labels", REVIEW_HOLDS)
+    done, _ = train(tmp_path, forge, **settings)
+    assert done.returncode == 0, done.stdout + done.stderr
+    return forge.writes
+
+
+def assert_review_commit(tmp_path, update, **settings):
+    """The only write is the generated file on this update's exact head."""
+    writes = review_label_sweep(tmp_path, update, **settings)
+    assert len(writes) == 1, writes
+    assert writes[0][:4] == ("commit", update["headRefName"], update["headRefOid"], ["notices.txt"])
+
+
+@pytest.mark.parametrize(
+    "labels", [("ai-review-open",), ("ai-review-pending",), ("ai-review-open", "ai-review-pending")]
+)
+def test_review_labels_regenerate_without_landing(tmp_path, labels):
+    """A red update gets one commit. With current files even a clean head waits."""
+    update = pull(1, "BLOCKED", headRefName="renovate/demo", labels=labels, suites=["FAILURE"])
+    assert_review_commit(tmp_path, update)
+    clean = pull(1, "CLEAN", headRefName="renovate/demo", labels=labels)
+    assert review_label_sweep(tmp_path, clean, current=True) == []
+
+
+@pytest.mark.parametrize("label", ["hold", SESSION, HOLD])
+def test_regeneration_checks_every_hold_label(tmp_path, label):
+    """A second hold wins even when the report names only the review label."""
+    settings = {}
+    if label in (SESSION, HOLD):
+        settings = {
+            "hold_labels": f"{REVIEW_HOLDS},{label}",
+            "review_labels": f"{REVIEW_LABELS},{label}",
+        }
+    for labels in [(label,), ("ai-review-open", label)]:
+        update = pull(1, "BLOCKED", headRefName="renovate/demo", labels=labels)
+        # A managed label can be gone by the release call. The listed hold still applies.
+        assert review_label_sweep(tmp_path, update, missing=True, **settings) == []
+        if label in (SESSION, HOLD):
+            assert review_label_sweep(tmp_path, update, **settings) == [("unlabel", 1, label)]
+    review = pull(1, "BLOCKED", headRefName="renovate/demo", labels=("ai-review-open",))
+    assert_review_commit(tmp_path, review, **settings)
+
+
+@pytest.mark.parametrize("label", ["ai-review-open", "dependencies"])
+def test_regeneration_needs_complete_review_labels(tmp_path, label):
+    """An unread label could be a hold, whether or not a hold was read."""
+    update = pull(1, "BLOCKED", headRefName="renovate/demo", labels=(label,))
+    update["labels"]["totalCount"] = 2
+    assert review_label_sweep(tmp_path, update) == []
+    update["labels"]["totalCount"] = 1
+    assert_review_commit(tmp_path, update)
+
+
+@pytest.mark.parametrize(
+    ("branch", "extra", "person"),
+    [
+        ("renovate/reserved", (), "renovate/reserved"),
+        ("release-please--main", (), ""),
+        ("renovate/demo", ("autorelease: pending",), ""),
+    ],
+)
+def test_review_label_cannot_hide_a_reserved_branch(tmp_path, branch, extra, person):
+    """Both the release head and the release label count even without a reserved prefix."""
+    settings = {"dependency_branches": "renovate/ release-please--", "person_branches": person}
+    update = pull(1, "BLOCKED", headRefName=branch, labels=("ai-review-open", *extra))
+    assert review_label_sweep(tmp_path, update, **settings) == []
+    ordinary = pull(1, "BLOCKED", headRefName="renovate/demo", labels=("ai-review-open",))
+    assert_review_commit(tmp_path, ordinary, **settings)
+
+
+@pytest.mark.parametrize("label", [SESSION, HOLD])
+def test_new_train_hold_stops_review_label_regeneration(tmp_path, label):
+    """The sweep's own hold is absent from the labels it read."""
+    update = pull(1, "BLOCKED", headRefName="renovate/demo", labels=("ai-review-open",))
+    other = session_pair()[1] if label == SESSION else pull(2, "BLOCKED", labels=("security",))
+    settings = {"session_authors": "lusoris", "review_labels": f"{REVIEW_LABELS},{label}"}
+    assert_review_commit(tmp_path, update, **settings)
+    writes = review_label_sweep(tmp_path, update, other, **settings)
+    assert writes == [("label", 1, label), ("draft", "PR_1")]
+
+
+def test_review_labels_only_relax_configured_holds(tmp_path):
+    """An empty list disables regeneration under review. An unheld label permits landing."""
+    update = pull(1, "CLEAN", headRefName="renovate/demo", labels=("ai-review-open",))
+    assert review_label_sweep(tmp_path, update, review_labels="") == []
+    assert_review_commit(tmp_path, update)
+    assert review_label_sweep(tmp_path, update, current=True, hold_labels="hold") == [landed(1)]
+    custom = pull(1, "BLOCKED", headRefName="renovate/demo", labels=("review",))
+    assert_review_commit(tmp_path, custom, hold_labels="review", review_labels="review")
+
+
+def test_review_labels_input():
+    """The optional list reaches the step with the documented default."""
+    workflow = ciwf.load(TRAIN)
+    spec = ciwf.triggers(workflow)["workflow_call"]["inputs"]["review_labels"]
+    assert spec["type"] == "string" and spec["required"] is False
+    assert spec["default"] == REVIEW_LABELS == "ai-review-open,ai-review-pending"
+    assert _train_env(workflow)["TRAIN_REVIEW_LABELS"] == "${{ inputs.review_labels }}"
+    docs = (ROOT / "docs/workflows.md").read_text(encoding="utf-8")
+    assert "`review_labels`" in docs and f"`{REVIEW_LABELS}`" in docs
+
+
+@pytest.mark.parametrize("raw", ["x\ny", "x\ry", "x" * 4097], ids=["newline", "return", "oversize"])
+def test_review_labels_setting_refused_before_requests(tmp_path, raw):
+    """Both label lists have the same single-line bound."""
+    forge = Forge(repository(pull(1, "CLEAN")))
+    done, _ = train(tmp_path, forge, review_labels=raw)
+    assert done.returncode == 3, done.stdout + done.stderr
+    assert "review_labels must be a single line of at most 4096 characters" in done.stdout
+    assert (forge.minted, forge.writes) == ([], [])
 
 
 def test_a_fresh_train_write_holds_other_landings(tmp_path):
