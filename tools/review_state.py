@@ -968,6 +968,15 @@ def review_incomplete(pr: dict, me: str = "") -> str:
     return next(_review_notices(pr, me), ReviewNotice("", False)).reason
 
 
+def _outside_fences(body: str) -> str:
+    """The body without fenced examples. A fence shape nobody measured keeps every line."""
+    lines = body.splitlines()
+    mask, _fence = _fence_mask(lines)
+    if len(mask) != len(lines):
+        return body
+    return "\n".join(line for line, fenced in zip(lines, mask, strict=True) if not fenced)
+
+
 def queue_notice(pr: dict) -> ReviewNotice:
     """An older pause, cut body or unread summary defeats a newer limit notice."""
     notices = list(_review_notices(pr, "", queued=True))
@@ -976,11 +985,16 @@ def queue_notice(pr: dict) -> ReviewNotice:
     for notice in notices[: MAX_COMMENTS + MAX_REVIEWS]:
         if not notice.limit_only:
             return notice
-    for item in _all_comments(pr)[: MAX_COMMENTS + MAX_REVIEWS]:
+    node = _pr_node(pr)
+    answerers = _answerers(node, "")
+    for item in _all_comments(node)[: MAX_COMMENTS + MAX_REVIEWS]:
         body, cut = _notice_read(item.get("body") or "")
         if cut:
             return ReviewNotice("review incomplete: notice body exceeds the read bound", False)
-        if item.get("state") == "PENDING" or REVIEW_IN_PROGRESS.search(body):
+        reviewer = _login(item).lower().removesuffix("[bot]") not in answerers
+        if item.get("state") == "PENDING" or (
+            reviewer and REVIEW_IN_PROGRESS.search(_outside_fences(body))
+        ):
             return ReviewNotice("review incomplete: review in progress", False)
     return notices[0]
 

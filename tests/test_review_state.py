@@ -726,6 +726,30 @@ def test_queue_notice_checks_every_body(other, safe):
     assert reader.queue_notice(pr).limit_only is safe
 
 
+PROGRESS = "## Review in progress"
+
+
+@pytest.mark.parametrize(
+    ("body", "login", "fields", "safe"),
+    [
+        (PROGRESS, "coderabbitai", {}, False),
+        (PROGRESS, "alice", {}, False),
+        (PROGRESS, "author", {}, True),
+        (f"Example:\n```\n{PROGRESS}\n```", "coderabbitai", {}, True),
+        (f"```\nexample\n```\n{PROGRESS}", "coderabbitai", {}, False),
+        (f"~~~\n{PROGRESS}\n~~~", "coderabbitai", {}, False),
+        (f"```\n{PROGRESS}", "coderabbitai", {}, False),
+        ("", "author", {"state": "PENDING"}, False),
+    ],
+)
+def test_queue_notice_takes_only_live_progress_text(body, login, fields, safe):
+    """The author's text and a fenced example start no review. Any doubt keeps the hold."""
+    reader = adr92_reader()
+    pr = adr92_pull(adr92_comment(LIMIT_BLOCK), adr92_comment(body, login=login, **fields))
+    pr["author"] = {"login": "author"}
+    assert reader.queue_notice(pr).limit_only is safe
+
+
 def test_queue_notice_rejects_unmatched_summary():
     """A limit inside an unreadable summary is not a standalone notice."""
     reader = adr92_reader()

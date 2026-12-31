@@ -28,6 +28,9 @@ following hold.
   CodeRabbit's quoted limit block names the commits of the review it skipped,
   so the reader leaves that block out and never takes it as proof of a review.
   A finished formal review that reports a used allowance counts as a limit.
+  The pull request author's comments and fenced examples never count as a
+  review in progress; `test_queue_notice_takes_only_live_progress_text`
+  checks both.
 - Any required reviewer check passes. No bot review body has an unanswered
   finding, and no person's change request stands. A later approval by the
   same person or a dismissal ends one. The train reads every thread and all
@@ -47,6 +50,9 @@ following hold.
 The train reports why it leaves the entry in place. A failed read cannot
 prove the exception. The time limit for reaching pull requests in
 [ADR-0138](0138-a-review-section-without-a-thread-holds-the-train.md) still applies.
+A thread read that this limit ends counts as not reached, so the entry stays
+queued and auto-merge still goes off, as
+`test_queue_limit_defers_when_time_ends_the_thread_read` checks.
 
 For every removal, including a required status hold, the train reads the
 entry ID and group commit before asking the forge to remove the entry.
@@ -55,7 +61,15 @@ only queued or running merge group runs on this pull request's queue branch.
 It checks each run and reads the entry again before each cancel. An unknown
 commit, a different entry in the removal answer or a return of the same
 group keeps the runs. Cancels need Actions write and time in the sweep.
-`test_queue_group_checks_live_entry_before_each_cancel` covers the races.
+`remove_entry` and `cancel_guard` in the [train](../../tools/merge_train.py)
+do this. The tests, by rule:
+
+- which runs: `test_queue_group_cancels_only_its_active_runs` and
+  `test_queue_group_one_page_and_live_run_guard`
+- unknown commit, returned group, missing right:
+  `test_queue_group_checks_live_entry_before_each_cancel`
+- different entry: `test_queue_group_needs_the_removed_entry`
+- time: `test_queue_group_stops_at_budget`
 
 The train explains the removal in a pull request comment. A hidden marker
 names the head and a digest of the reason. Only the app's own marker counts.
@@ -68,7 +82,7 @@ If the train cannot read all comments within 100, it skips the comment.
 The forge can land the entry someone queued. It can also rebuild a group
 between the final read and a cancel. A refused cancel or comment appears
 in the report. The train continues with the next hold, as
-`test_a_refused_dequeue_of_a_review_hold_does_not_stop_the_others` checks.
+`test_refused_cleanup_does_not_stop_next_hold` checks.
 
 ## Verification
 

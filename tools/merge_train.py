@@ -3728,11 +3728,16 @@ def _queue_check_hold(pull, conf):
 
 
 def _queue_thread_hold(env, pull, started):
-    """A cut or failed thread read cannot prove that all threads are resolved."""
+    """A partial or failed thread read cannot prove that all threads are resolved.
+
+    A read that the deadline ends raises ReadTimeOverError: it is not reached, not failed.
+    """
     try:
         data = read_graphql(
             env, QUEUE_THREADS, {"id": pull["id"]}, deadline=started + SWEEP_SECONDS
         )
+    except ReadTimeOverError:
+        raise
     except RefusedError as err:
         return f"cannot read review threads: {err}"
     threads = written(data, "node", "reviewThreads")
@@ -3746,11 +3751,17 @@ def _queue_thread_hold(env, pull, started):
 
 
 def _apply_review_hold(env, conf, pull, hold, notes, refused, started):
-    """Keep only an existing green queue entry with a proven limit-only hold."""
+    """Keep a queue entry with a limit-only hold unless a check or thread stands against it.
+
+    When the time ends before the threads are read, the entry stays as one not reached.
+    """
     number = pull["number"]
-    keep = False
+    keep, unread = False, ""
     if isinstance(hold, QueueLimit):
-        cause = _queue_check_hold(pull, conf) or _queue_thread_hold(env, pull, started)
+        try:
+            cause = _queue_check_hold(pull, conf) or _queue_thread_hold(env, pull, started)
+        except ReadTimeOverError:
+            cause, unread = None, "; review threads not read in time"
         keep = not cause
         if cause:
             hold = REVIEW_BODY + cause
@@ -3762,7 +3773,7 @@ def _apply_review_hold(env, conf, pull, hold, notes, refused, started):
             disarm(env, pull)
             notes.wrote(number, f"disarmed: {hold}")
     if keep:
-        note = f"left in the queue: {hold.removeprefix(REVIEW_BODY)}"
+        note = f"left in the queue: {hold.removeprefix(REVIEW_BODY)}{unread}"
         if notes.changed(number):
             notes.add(number, note)
         return note

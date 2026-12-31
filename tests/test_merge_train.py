@@ -21022,6 +21022,29 @@ def test_queue_limit_never_hides_another_hold(tmp_path, case):
         assert "head changed while reading review threads" in forge.writes[-1][2]
 
 
+@pytest.mark.parametrize(
+    "conclusion,armed,stays",
+    [("SUCCESS", False, True), ("SUCCESS", True, True), ("FAILURE", False, False)],
+)
+def test_queue_limit_defers_when_time_ends_the_thread_read(tmp_path, conclusion, armed, stays):
+    """Threads not reached in time are no reason to remove. A red head still is one."""
+    armament = {"enabledAt": OLD} if armed else None
+    forge = quota_forge(suites=[conclusion], autoMergeRequest=armament)
+    source = plant_statement(
+        script(),
+        "read_graphql",
+        'if query is QUEUE_THREADS:\n    raise ReadTimeOverError("read deadline reached")',
+    )
+    done, summary = train(tmp_path, forge, source)
+    assert done.returncode == 0, done.stdout + done.stderr
+    if stays:
+        assert forge.writes == ([disarmed(1)] if armed else []), summary
+        assert "review incomplete: coderabbitai limit reached at" in summary
+        assert "review threads not read in time" in summary
+    else:
+        assert [w[:2] for w in forge.writes] == [dequeued(1), ("comment", 1)], summary
+
+
 @pytest.mark.parametrize("count,stays", [(29, True), (30, False)])
 def test_queue_limit_needs_a_page_with_room(tmp_path, count, stays):
     """A full page of suites may hide a running one, even when no suite has a workflow run."""
@@ -21128,6 +21151,20 @@ def test_queue_group_checks_live_entry_before_each_cancel(tmp_path, heads, right
         assert "group commit unknown" in summary
     if not right:
         assert "actions: write" in summary
+
+
+@pytest.mark.parametrize("entry,cancelled", [("MQ_PR_1", [1]), ("MQ_other", [])])
+def test_queue_group_needs_the_removed_entry(tmp_path, entry, cancelled):
+    """An answer that names another entry proves nothing about the group read before."""
+    forge = quota_forge()
+    forge.queue_heads[1] = ["a" * 40]
+    forge.runs = [group_run(1)]
+    answer = {"data": {"dequeuePullRequest": {"mergeQueueEntry": {"id": entry}}}}
+    forge.rest_faults["Dequeue"] = [(200, json.dumps(answer).encode())]
+    done, summary = train(tmp_path, forge, required_status="lanes/booked")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.cancels == cancelled, summary
+    assert ("group commit unknown" in summary) is (not cancelled)
 
 
 def test_queue_group_one_page_and_live_run_guard(tmp_path):
