@@ -24807,6 +24807,49 @@ def test_a_persons_hold_behind_later_label_changes_stays(tmp_path, who):
     assert "hold kept: " in summary
 
 
+def hold_with_one_buried_event(*again, shown="LabeledEvent"):
+    """The train's event of kind shown is on the first page, its other one behind it."""
+    forge = buried_hold(0)
+    buried, first = sorted(forge.older_events[1], key=lambda event: event["__typename"] == shown)
+    later = [managed_event("LabeledEvent", label=f"risk:{i % 3}") for i in range(60)]
+    events = [buried, *later[:15], first, *later[15:]]
+    held = forge.reads["fleet/app"][0]["pullRequests"]["nodes"][0]
+    held["managed"] = {"nodes": events[-50:]}
+    forge.older_events[1] = [*events, *again]
+    return forge
+
+
+@pytest.mark.parametrize(
+    ("kind", "label", "kept"),
+    [
+        pytest.param("LabeledEvent", HOLD, "the train set the label", id="label"),
+        pytest.param("ConvertToDraftEvent", None, "the train made this a draft", id="draft"),
+    ],
+)
+def test_a_hold_a_person_sets_again_is_seen_by_the_older_read(tmp_path, kind, label, kept):
+    """The pull query still shows the train's event; the later read shows the person's."""
+    named = {"label": label} if label else {}
+    again = managed_event(kind, PERSON_ACTOR, at="2030-01-01T00:00:00Z", **named)
+    forge = hold_with_one_buried_event(again, shown=kind)
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.older_calls == [(1, None)]
+    assert forge.writes == [], summary
+    assert f"hold kept: not proven that {kept}" in summary
+
+
+@pytest.mark.parametrize("label", [HOLD, "risk:9"], ids=["train-again", "other-label"])
+def test_the_older_read_still_lifts_a_hold_of_the_train(tmp_path, label):
+    """A newer event that is the train's own, or of another label, does not keep the hold."""
+    actor = TRAIN_ACTOR if label == HOLD else PERSON_ACTOR
+    again = managed_event("LabeledEvent", actor, label=label, at="2030-01-01T00:00:00Z")
+    forge = hold_with_one_buried_event(again)
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.older_calls == [(1, None)]
+    assert forge.writes == RELEASED, summary
+
+
 def test_a_hold_older_than_the_pages_read_stays(tmp_path):
     forge = buried_hold(499)
     done, summary = train(tmp_path, forge)
@@ -24850,11 +24893,7 @@ def test_a_malformed_older_page_keeps_the_hold(tmp_path, answer):
 
 def test_a_failed_read_is_noted_when_only_the_draft_event_is_missing(tmp_path):
     """The label is proven on the first page; the draft event stands behind it, unread."""
-    forge = buried_hold(0)
-    label, drafted = forge.older_events[1]
-    later = [managed_event("LabeledEvent", label=f"risk:{i % 3}") for i in range(60)]
-    held = forge.reads["fleet/app"][0]["pullRequests"]["nodes"][0]
-    held["managed"] = {"nodes": [drafted, *later[:15], label, *later[15:]][-50:]}
+    forge = hold_with_one_buried_event()
     forge.older_answers[1] = None
     done, summary = train(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr

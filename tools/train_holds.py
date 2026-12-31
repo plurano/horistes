@@ -85,6 +85,12 @@ def _managed_nodes(pull):
     return managed.get("nodes") if isinstance(managed, dict) else None
 
 
+def hold_entries(pull):
+    """The events a held update is judged by: each hold label it has, and None for its draft."""
+    held = sorted(label_names(pull) & {SECURITY_HOLD_LABEL, SESSION_HOLD_LABEL})
+    return [*held, None] if held and pull["isDraft"] else held
+
+
 def older_events_wanted(pull, conf):
     """What a full first page of events leaves open on a held update; None is the draft event.
 
@@ -93,11 +99,9 @@ def older_events_wanted(pull, conf):
     nodes = _managed_nodes(pull)
     if not isinstance(nodes, list) or len(nodes) < MANAGED_EVENT_PAGE:
         return []
-    held = sorted(label_names(pull) & {SECURITY_HOLD_LABEL, SESSION_HOLD_LABEL})
-    if not held or not _own_logins(conf) or not own_target(pull, conf):
+    if not _own_logins(conf) or not own_target(pull, conf):
         return []
-    wanted = [*held, None] if pull["isDraft"] else held
-    return [label for label in wanted if newest_event(nodes, label) == (True, None)]
+    return [label for label in hold_entries(pull) if newest_event(nodes, label) == (True, None)]
 
 
 def own_hold(pull, conf, label=None):

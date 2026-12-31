@@ -49,6 +49,7 @@ from review_state import (
 from train_holds import (
     SECURITY_HOLD_LABEL,
     SESSION_HOLD_LABEL,
+    hold_entries,
     label_names,
     newest_event,
     older_events_wanted,
@@ -1811,10 +1812,12 @@ class DependencyHolds(NamedTuple):
     unread: bool
 
 
-def older_events(env, conf, number, wanted):
+def older_events(env, conf, number, wanted, judged):
     """The newest event for each entry of wanted, read backwards over a few pages.
 
     An entry that is not among the events read, or sits behind an unreadable one, is left out.
+    The first page is newer than the pull query, so it gives the newest event of every entry
+    in judged: a person may have set a label again that the query still showed as the train's.
     """
     owner, name = env["GITHUB_REPOSITORY"].split("/", 1)
     variables = {"owner": owner, "name": name, "number": number, "before": None}
@@ -1824,11 +1827,11 @@ def older_events(env, conf, number, wanted):
             raise ReadTimeOverError("the time of the sweep is over")
         data = read_graphql(env, HOLD_EVENTS, dict(variables), started=conf.get("sweep_started"))
         managed = data["repository"]["pullRequest"]["managed"]
-        newest = {label: newest_event(managed["nodes"], label) for label in wanted}
+        newest = {label: newest_event(managed["nodes"], label) for label in judged}
         if not all(readable for readable, _ in newest.values()):
             break
         found += [node for _, node in newest.values() if node]
-        wanted = [label for label in wanted if newest[label][1] is None]
+        wanted = judged = [label for label in wanted if newest[label][1] is None]
         cursor = managed["pageInfo"]["startCursor"]
         more = managed["pageInfo"]["hasPreviousPage"] is True and isinstance(cursor, str)
         if not wanted or not more or cursor == variables["before"]:
@@ -1847,7 +1850,7 @@ def complete_hold_events(env, conf, pulls):
     short = [(pull, older_events_wanted(pull, conf)) for pull in pulls]
     for pull, wanted in [row for row in short if row[1]][:OLDER_EVENT_PULLS]:
         try:
-            found = older_events(env, conf, pull["number"], wanted)
+            found = older_events(env, conf, pull["number"], wanted, hold_entries(pull))
         except (RefusedError, AttributeError, KeyError, TypeError, ValueError) as err:
             pull["olderUnread"] = f"older events unread: {err}"
             continue

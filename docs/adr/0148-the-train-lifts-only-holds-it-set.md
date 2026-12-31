@@ -154,7 +154,10 @@ ones from being read
 - The pull query of [merge-train.yml](../../.github/workflows/merge-train.yml)
   reads the events at the start of the sweep. A label a person sets again
   between that read and the write of the train is not seen in that sweep, unless
-  the train reads older events of that update afterwards.
+  the train reads older events of that update afterwards. The first page of that
+  read holds the 100 newest events, and the train judges every hold label and the
+  draft again by it, not only the entry it was missing
+  (`test_a_hold_a_person_sets_again_is_seen_by_the_older_read`).
 
 ## Verification
 
