@@ -5,7 +5,7 @@ SPDX-License-Identifier: EUPL-1.2
 
 # ADR-0148: The train lifts only holds it set
 
-- **Status**: Accepted (amends [ADR-0062](0062-dependency-updates-wait-while-a-security-update-is-open.md) and [ADR-0079](0079-dependency-updates-wait-while-a-session-pull-request-lands.md))
+- **Status**: Accepted (amends [ADR-0062](0062-dependency-updates-wait-while-a-security-update-is-open.md), [ADR-0079](0079-dependency-updates-wait-while-a-session-pull-request-lands.md) and [ADR-0155](0155-the-session-hold-asks-whether-the-base-demands-freshness.md))
 - **Date**: 2026-12-26
 - **Authors**: Lusoris
 
@@ -100,8 +100,11 @@ full and lacks a needed event, `complete_hold_events` reads up to 500 events
 back, 100 at a time (`test_a_hold_behind_later_label_changes_is_lifted`). It does
 so for at most 20 pull requests of a repository in one sweep.
 An event the train cannot read ends the search, and so does a failed read or a
-spent sweep budget: the hold stays, and a failed read is noted beside it, also
-when only the draft event is missing. The 20 are the first ones in the order the
+spent sweep budget. The train then treats every hold of that update as not
+proven, also the ones the pull query proved: the read may have shown that a
+person set a label again. All of its holds stay in this sweep, and the summary
+notes the failed read
+(`test_a_failed_older_read_drops_the_proof_of_the_pull_query`). The 20 are the first ones in the order the
 forge lists the pull requests, so updates that can never be proven may keep later
 ones from being read
 (`test_older_hold_events_are_read_for_a_bounded_number_of_updates`).
@@ -157,7 +160,11 @@ ones from being read
   the train reads older events of that update afterwards. The first page of that
   read holds the 100 newest events, and the train judges every hold label and the
   draft again by it, not only the entry it was missing
-  (`test_a_hold_a_person_sets_again_is_seen_by_the_older_read`).
+  (`test_a_hold_a_person_sets_again_is_seen_by_the_older_read`). An entry that is
+  not on that page is looked up on the older ones, and an entry not found among
+  the 500 is not proven, whatever the pull query showed
+  (`test_a_label_a_person_sets_again_is_found_on_any_page_read`). If any page of
+  that read fails, the train lifts no hold of that update in that sweep.
 
 ## Verification
 

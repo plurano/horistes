@@ -1887,12 +1887,10 @@ class DependencyHolds(NamedTuple):
     unread: bool
 
 
-def older_events(env, conf, number, wanted, judged):
+def older_events(env, conf, number, wanted):
     """The newest event for each entry of wanted, read backwards over a few pages.
 
-    An entry that is not among the events read, or sits behind an unreadable one, is left out.
-    The first page is newer than the pull query, so it gives the newest event of every entry
-    in judged: a person may have set a label again that the query still showed as the train's.
+    An entry that is not among the events read is left out. An unreadable event is an error.
     """
     owner, name = env["GITHUB_REPOSITORY"].split("/", 1)
     variables = {"owner": owner, "name": name, "number": number, "before": None}
@@ -1902,11 +1900,11 @@ def older_events(env, conf, number, wanted, judged):
             raise ReadTimeOverError("the time of the sweep is over")
         data = read_graphql(env, HOLD_EVENTS, dict(variables), started=conf.get("sweep_started"))
         managed = data["repository"]["pullRequest"]["managed"]
-        newest = {label: newest_event(managed["nodes"], label) for label in judged}
+        newest = {label: newest_event(managed["nodes"], label) for label in wanted}
         if not all(readable for readable, _ in newest.values()):
-            break
+            raise ValueError("an event cannot be read")
         found += [node for _, node in newest.values() if node]
-        wanted = judged = [label for label in wanted if newest[label][1] is None]
+        wanted = [label for label in wanted if newest[label][1] is None]
         cursor = managed["pageInfo"]["startCursor"]
         more = managed["pageInfo"]["hasPreviousPage"] is True and isinstance(cursor, str)
         if not wanted or not more or cursor == variables["before"]:
@@ -1916,23 +1914,22 @@ def older_events(env, conf, number, wanted, judged):
 
 
 def complete_hold_events(env, conf, pulls):
-    """Look further back for who set a hold and report whether any event was added.
+    """Look further back for who set a hold and report whether any pull request was looked up.
 
-    A failed read keeps the hold, like any other missing proof; note_kept_holds reports it
-    for the pull requests the sweep plans holds for.
+    The read is newer than the pull query and replaces its events: a person may have set a label
+    again in between. An entry it does not find is not proven, and after a failed read none is.
+    note_kept_holds reports such a read for the pull requests the sweep plans holds for.
     """
-    added = False
-    short = [(pull, older_events_wanted(pull, conf)) for pull in pulls]
-    for pull, wanted in [row for row in short if row[1]][:OLDER_EVENT_PULLS]:
+    looked = False
+    for pull in [pull for pull in pulls if older_events_wanted(pull, conf)][:OLDER_EVENT_PULLS]:
         try:
-            found = older_events(env, conf, pull["number"], wanted, hold_entries(pull))
+            found = older_events(env, conf, pull["number"], hold_entries(pull))
         except (RefusedError, AttributeError, KeyError, TypeError, ValueError) as err:
             pull["olderUnread"] = f"older events unread: {err}"
-            continue
-        if found:
-            pull["managed"] = {"nodes": pull["managed"]["nodes"] + found}
-            added = True
-    return added
+            found = None
+        pull["managed"] = {"nodes": found}
+        looked = True
+    return looked
 
 
 def dependency_holds(rows, additions, removals, unread=False):
@@ -2612,10 +2609,7 @@ def note_hold_changes(plan, notes):
 
 
 def note_kept_holds(plan, notes, conf):
-    """Note every hold label not proven to be the train's, and every failed read of older events.
-
-    The read can fail for the draft event alone, while the label is proven: it is noted too.
-    """
+    """Note every hold label not proven to be the train's, and every failed read of older events."""
     for pull, _ in plan.rows[:PULL_LIMIT]:
         kept = [
             label

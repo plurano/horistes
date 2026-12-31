@@ -25216,6 +25216,55 @@ def test_an_unreadable_older_event_keeps_the_hold(tmp_path):
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == [], summary
     assert forge.older_calls == [(1, None)]
+    assert "older events unread: an event cannot be read" in summary
+
+
+def relabelled_after_the_query(*later):
+    """A person set the security label again after the pull query; later events follow it."""
+    events = [
+        managed_event("LabeledEvent", label=SESSION),
+        *(managed_event("LabeledEvent", label=f"risk:{i % 3}") for i in range(120)),
+        managed_event("LabeledEvent", label=HOLD),
+        managed_event("ConvertToDraftEvent"),
+    ]
+    held = train_held(pull(1, "BLOCKED", isDraft=True, labels=(HOLD, SESSION)))
+    held["managed"] = {"nodes": events[-50:]}
+    forge = Forge(repository(held))
+    again = managed_event("LabeledEvent", PERSON_ACTOR, label=HOLD, at="2030-01-01T00:00:00Z")
+    forge.older_events[1] = [*events, again, *later]
+    return forge
+
+
+@pytest.mark.parametrize("count", [0, 99, 100, 200, 600])
+def test_a_label_a_person_sets_again_is_found_on_any_page_read(tmp_path, count):
+    """Later label changes push it to an older page; behind the last one nothing is proven."""
+    burst = [managed_event("LabeledEvent", label="risk:1", at="2030-01-01T00:00:01Z")] * count
+    forge = relabelled_after_the_query(*burst)
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == ([("unlabel", 1, SESSION)] if count < 600 else []), summary
+    assert "hold kept: not proven that the train set the label" in summary
+
+
+@pytest.mark.parametrize("fault", [None, "first page", "second page", "event"])
+def test_a_failed_older_read_drops_the_proof_of_the_pull_query(tmp_path, fault):
+    """The failed read may have shown the label a person set again, so every hold stays."""
+    unreadable = {"__typename": "LabeledEvent", "createdAt": None}
+    forge = relabelled_after_the_query(*([unreadable] if fault == "event" else []))
+    pages = {"first page": 0, "second page": 1}
+    read_page = forge.pull_hold_events
+
+    def answer(variables):
+        page = read_page(variables)
+        if len(forge.older_calls) - 1 == pages.get(fault):
+            page["data"]["repository"]["pullRequest"] = None
+        return page
+
+    forge.pull_hold_events = answer
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == ([] if fault else [("unlabel", 1, SESSION)]), summary
+    assert ("older events unread: " in summary) is bool(fault)
 
 
 @pytest.mark.parametrize("answer", [None, {}, {"managed": None}, {"managed": {"nodes": []}}])
@@ -25229,17 +25278,15 @@ def test_a_malformed_older_page_keeps_the_hold(tmp_path, answer):
 
 
 def test_a_failed_read_is_noted_when_only_the_draft_event_is_missing(tmp_path):
-    """The label is proven on the first page; the draft event stands behind it, unread."""
+    """The query proves the label and not the draft; the failed read leaves neither proven."""
     forge = hold_with_one_buried_event()
     forge.older_answers[1] = None
     done, summary = train(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.older_calls == [(1, None)]
     assert forge.writes == [], summary
-    assert (
-        "hold kept: not proven that the train made this a draft; older events unread: " in summary
-    )
-    assert "not proven that the train set the label" not in summary
+    assert "hold kept: not proven that the train set the label" in summary
+    assert "older events unread: " in summary
 
 
 @pytest.mark.parametrize("actor", [TRAIN_ACTOR, PERSON_ACTOR], ids=["train", "person"])
@@ -25260,8 +25307,7 @@ def test_a_refused_write_elsewhere_keeps_the_notes_on_kept_holds(tmp_path, actor
     assert done.returncode == 1, done.stdout + done.stderr
     assert forge.writes == [], summary
     assert summary.count("older events unread: ") == 1
-    kept = "hold kept: not proven that the train set the label"
-    assert summary.count(kept) == (actor is PERSON_ACTOR)
+    assert summary.count("hold kept: not proven that the train set the label") == 1
 
 
 @pytest.mark.parametrize(
@@ -25284,7 +25330,7 @@ def test_older_hold_events_are_not_read_after_the_sweep_time(tmp_path, monkeypat
     conf = {"dependency": ("renovate/",), "bot_login": BOT, "sweep_started": 0.0}
     train_mod.complete_hold_events({"GITHUB_REPOSITORY": "fleet/app"}, conf, [held])
     assert held["olderUnread"] == "older events unread: the time of the sweep is over"
-    assert len(held["managed"]["nodes"]) == 50
+    assert held["managed"] == {"nodes": None}
 
 
 @pytest.mark.parametrize("shape", UNREADABLE_HOLD_EVENTS.values(), ids=UNREADABLE_HOLD_EVENTS)

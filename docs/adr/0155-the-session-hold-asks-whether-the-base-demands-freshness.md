@@ -9,6 +9,7 @@ SPDX-License-Identifier: EUPL-1.2
 - **Date**: 2026-12-29
 - **Authors**: Lusoris
 - **Amends**: [ADR-0079](0079-dependency-updates-wait-while-a-session-pull-request-lands.md)
+- Amended by [ADR-0148](0148-the-train-lifts-only-holds-it-set.md): the train releases only session labels it set itself.
 
 ## Context
 
@@ -19,7 +20,9 @@ that are behind, holding the update saves no test run.
 ## Decision
 
 The [train](../../tools/merge_train.py) skips the session hold and plans the
-release of the session labels it reads when it can verify all three facts. The
+release of the session labels it set itself when it can verify all three facts.
+A session label of a person stays
+(`test_a_non_strict_base_releases_only_the_trains_buried_session_hold`). The
 ready batch (`test_session_branch_read_only_for_wait_or_label`), a switched-off
 train, an invalid lander lease or a refused hold write can leave a label for a
 later run.
@@ -36,12 +39,13 @@ later run.
   `protection.enabled` is `false`.
 
 The train reads the branch once per repository and sweep, only if the first
-two checks pass and a session may wait or a session label remains. The read
+two checks pass and a session may wait or a session label it set itself remains
+(`test_a_non_strict_base_releases_only_the_trains_buried_session_hold`). The read
 shares the [GET retry policy](0080-the-train-outlasts-transient-forge-errors.md)
 and has a deadline. After an unread or late answer the rules of ADR-0079
 apply: the bounded hold stays while a session waits or may wait
 (`test_session_classic_or_unread_protection_holds_and_continues`), and
-otherwise the labels are released
+otherwise the train releases the labels it set
 (`test_session_failed_branch_read_releases_when_no_session_waits`). The summary
 gives the reason when it keeps the hold, and the sweep continues.
 
