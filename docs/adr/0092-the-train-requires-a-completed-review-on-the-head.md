@@ -28,8 +28,12 @@ A. The optional `review_bots` workflow input lists comma-separated logins. The
 train lowercases them and removes a `[bot]` suffix, rejecting malformed logins.
 At least one listed reviewer must supply a completed formal review with
 `commit.oid` equal to the head, or a summary containing exactly one reviewed
-range ending at the full head. Only COMMENTED, APPROVED, and CHANGES_REQUESTED
-formal reviews qualify. The PR author cannot supply its own review evidence.
+range ending at the full head. APPROVED and CHANGES_REQUESTED count even
+without a body. COMMENTED requires text beyond whitespace, even when a review
+counts by time alone. The forge records each thread reply as a COMMENTED review
+with an empty body and the head ID at the time of the reply. The train's detail
+query does not fetch the review's thread comments. The PR author cannot supply
+its own review evidence.
 `test_adr92_head_evidence`, `test_adr92_zero_review`,
 `test_adr92_allowance_head_evidence`, `test_adr92_invalid_review_bots`, and
 `test_adr92_zero_review_train` cover admission and the served train.
@@ -72,7 +76,51 @@ malformed, or naive timestamps are unknown. Any unknown commit time, or no
 commits, makes the latest commit unknown. Unknown ordering holds. A notice at
 the commit instant holds; one second earlier does not, unless it names the
 head. Exhausted allowances require reviewed-head coverage or later same-login
-head evidence. `E-*` cases in `test_adr92_reader_planted` cover these rules.
+head evidence. The check-run completion form is CodeRabbit's successful check
+run on the head, read through the headChecks reader of ADR-0114.
+A body that mixes an allowance notice with another notice holds while either
+part holds under its own rule, checked by `test_read_body_mixed_notices`.
+To clear an allowance with a formal review, the same reviewer must submit a
+qualifying review on the head after the notice and at or after the last commit.
+An edit does not change the submission time. `test_formal_evidence_submission_time`
+and `test_thread_reply_keeps_notice` cover these rules. A summary clears an allowance
+only with zero actions and a range ending at the full head ID. Its age does
+not matter because the bot reviewed that head. A range alone clears no
+allowance, including one paired with a pause.
+
+The first line must be `<!-- coderabbit-ai-generated:v1 -->` and the second
+must be empty. Line 3 must be `**Actionable comments posted: N**` or
+`<!-- This is an auto-generated comment: summarize by coderabbit.ai -->`.
+The reader finds every `<!-- This is an auto-generated` prefix regardless of
+case. It accepts only exact comment markers for `summarize`, `rate limited`,
+`review paused`, `fix attribution related PRs`, `release notes` and
+`all tool run failures` (a linter failed inside a finished review), and the
+`review status` marker when present. End markers do not count.
+The reader accepts the no-action sentence only in its five-line
+status block and the range only in the Commits details block. Fences, open
+HTML comments and unclosed `<pre>` tags hide these blocks; a closing tag inside
+an HTML comment closes nothing. Each phrase used
+as evidence must occur exactly once. Lines end only at LF, CR or CRLF
+(GitHub Flavored Markdown 0.29 section 2.1). Any other layout for a phrase
+proves nothing for that evidence family. As
+`test_notice_after_line_separator` and
+`test_paused_head_separator_proves_nothing` check, limit notices are found
+at every line start Python's `str.splitlines()` reports, a superset of GFM
+line ends, so a notice never hides behind a separator and a body containing
+a non-GFM line separator proves no paused head.
+
+The ADR-0090 hold line ends with `; summary shape unmatched: <names>` when
+the body carrying the limit notice contains an unmatched phrase or marker, or
+does not start as a summary (`summary start`). The name says why the body is no
+evidence; a plain notice of any reviewer gets it too. The hold line of a body
+beyond the read bound names nothing.
+A summary in a separate comment adds no name. The layouts come from the
+`cr1976` and `cr234` summaries and the `pr216-review-6051970050`,
+`pr257-review-6050460861` and `pr264-review-6049769524` review bodies in
+`tests/fixtures/review-state/`. The tests `test_completed_head_summary_shapes`,
+`test_completed_head_summary_live_bodies` and `test_summary_shape_hold_names`
+check these rules.
+`E-*` cases in `test_adr92_reader_planted` cover these rules.
 
 F. Unreadable or truncated connections hold before either review reader runs.
 Non-list `nodes` never raise in the bounded reader. Missing detail head uses

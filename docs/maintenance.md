@@ -33,16 +33,23 @@ SPDX-License-Identifier: EUPL-1.2
 
 ## Gate
 
-`make verify-all` is the one gate, locally and in CI. It needs Python 3.12 or
+`make verify-all` runs locally and in CI. It needs Python 3.12 or
 newer, actionlint 1.7.12, gitleaks 8.30.1 and `praetorctl` on the path; the
 other tools are installed into `.venv` from `requirements/tools.txt` with their
 hashes.
+
+CI also builds the queue-aware linter, compares its actual module checksums
+with the lock and runs the queue examples. The local suite uses simulated Go
+metadata for installer tests. To repeat the extra check before pushing,
+run the two [installation and probe commands](adoption.md#queue-aware-workflow-lint) with Go 1.26 or
+newer and network access.
 
 - `make verify` runs this repository's own checks without the engine: YAML and
   Python lint, actionlint and zizmor, the interface record, the host scan, the
   accepted findings and exceptions, the caller templates, the Scorecard
   service's rules, the runner labels, the relative Markdown links and their
-  heading anchors (`tools/links.py`, no host asked), the tests and the licence
+  heading anchors (`tools/links.py`, no host asked), the decision records
+  changed against `BASE_REF` (`tools/records.py`), the tests and the licence
   headers. The test run measures coverage and fails below the floor
   `fail_under` in `pyproject.toml` (94%), which only goes up;
   `tests/test_coverage_floor.py` holds the floor and the coverage steps of
