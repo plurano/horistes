@@ -69,6 +69,7 @@ from train_rules import (
     newest_suites,
     pull_query,
     refresh,
+    release_or_reserved,
     required_status_hold,
     security_hold,
     serving_order,
@@ -929,6 +930,11 @@ def settings(env):
         raise InvalidSettingError("app_client_id is empty")
     check_app_key(env.get("TRAIN_APP_KEY", ""))
     hold = check_hold_labels(env["TRAIN_HOLD_LABELS"], InvalidSettingError)
+    review = check_hold_labels(
+        env.get("TRAIN_REVIEW_LABELS", "ai-review-open,ai-review-pending"),
+        InvalidSettingError,
+        "review_labels",
+    )
     required_status = check_required_status(
         env.get("TRAIN_REQUIRED_STATUS", ""), InvalidSettingError
     )
@@ -943,6 +949,7 @@ def settings(env):
             env.get("TRAIN_RELEASE_AGE_REPOSITORIES", ""), InvalidSettingError
         ),
         "hold": frozenset(name for name in hold.split(",") if name),
+        "review_labels": frozenset(name for name in review.split(",") if name),
         "dependency": tuple(env["TRAIN_DEPENDENCY_BRANCHES"].split()),
         "person": tuple(env["TRAIN_PERSON_BRANCHES"].split()),
         "release_off": repository_setting(env["TRAIN_RELEASE_OFF"]),
@@ -2927,7 +2934,7 @@ def commit_generated_files(env, conf, pull, art, changed):
         raise RefusedError(f"#{pull['number']}: createCommitOnBranch returned no commit")
 
 
-def is_candidate(pull, reason, default_branch, conf):
+def is_candidate(pull, default_branch, conf):
     """Whether a pull request is a candidate for generated file regeneration."""
     if pull["mergeStateStatus"] == "BEHIND":
         # The update tool rebases a behind head next and drops a commit on it (record 0066).
@@ -2938,14 +2945,17 @@ def is_candidate(pull, reason, default_branch, conf):
         return False
     if pull["baseRefName"] != default_branch:
         return False
-    if reason.startswith("labelled "):
+    labels = label_names(pull)
+    holds = labels & (conf["hold"] | HOLD_LABELS)
+    review = conf["review_labels"] - HOLD_LABELS
+    if not labels_complete(pull) or not holds.issubset(review):
+        # An unread label may be a hold.
         return False
-    # A dependency pull the required status holds stays a candidate: its generated files
-    # commit first, so the status writer judges the head that lands (record 0076).
-    return reason != "release or reserved branch: a person lands it"
+    # The verdict reports only the first hold and can hide a release (record 0158).
+    return not release_or_reserved(pull, labels, conf)
 
 
-def regenerate(env, conf, repo, rows, notes):
+def regenerate(env, conf, repo, rows, notes, held):
     """Commit regenerated files for one candidate dependency update, or None.
 
     Security updates go first, then the head that has waited longest: a head the
@@ -2955,7 +2965,12 @@ def regenerate(env, conf, repo, rows, notes):
         # An empty repository has no default branch and no pull requests.
         return None
     default_branch = repo["defaultBranchRef"]["name"]
-    candidates = [pull for pull, reason in rows if is_candidate(pull, reason, default_branch, conf)]
+    # Holds added this sweep are absent from the listed labels. Keep all rows for the armed wait.
+    candidates = [
+        pull
+        for pull, _ in rows
+        if pull["number"] not in held and is_candidate(pull, default_branch, conf)
+    ]
     candidates.sort(key=head_since)
     candidates = [pull for pull, _ in serving_order([(pull, None) for pull in candidates], conf)]
     if not candidates:
@@ -4302,7 +4317,7 @@ def run(env, conf, repo, now, notes=None):
 
 def serve_cycle(env, conf, repo, served, notes, now, held, lease):
     """Try a write or landing before reading retry history for pending updates."""
-    outcome = regenerate(env, conf, repo, served, notes)
+    outcome = regenerate(env, conf, repo, served, notes, held)
     if outcome:
         return outcome
     verdicts = {num: notes.verdict(num) for num in notes}

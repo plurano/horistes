@@ -180,7 +180,7 @@ branch demands linear history (decision record 0044). A red pull request whose r
 runs failed only at the draft step gets a fresh event instead, a label added
 and removed (a re-run would replay the draft payload). It then closes the open
 issues that its recent merges name as closed, which the forge leaves open when
-the app merges. It leaves alone drafts, forks, other bases, the hold labels,
+the app merges. It skips landing for drafts, forks, other bases, hold labels,
 release branches (`release-please--`, a release is a person's act), dependency
 updates younger than the minimum age and archived repositories. After the
 sweep, the train job starts the separate [release caller](../templates/callers/merge-train-release.yml.tmpl)
@@ -208,6 +208,22 @@ checksum and publication time of each changed crate against crates.io. A mixed
 or unsupported change, yanked crate, unavailable record or fresh release holds
 the update. The train checks the exact head again after it changes. Other
 repositories keep their current age policy.
+
+### Regenerate files during review
+
+Set `hold_labels` to the comma-separated labels that block landing. Include
+the review labels you use, for example
+`hold,do-not-merge,planted,ai-review-open,ai-review-pending`.
+The optional `review_labels` input defaults to `ai-review-open,ai-review-pending`.
+A name outside `hold_labels` has no effect. Each list takes one line of up to
+4096 characters.
+
+The train can commit regenerated files to a dependency update while it waits
+for review. It must have read all labels, and `review_labels` must name every
+hold label on the update. Security and session holds block regeneration even
+when `review_labels` names them. Set `review_labels`
+to an empty string to make every hold block regeneration
+([ADR-0158](adr/0158-a-review-label-does-not-stop-regeneration.md)).
 
 ### Hold whole repositories
 

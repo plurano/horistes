@@ -75,8 +75,12 @@
 #   merge stays open.
 # - An armed pull request with a label in `hold_labels` or a managed security
 #   or session hold label is disarmed (decision record 0122).
+# - When every hold label is in `review_labels` and all labels are known,
+#   the train can commit regenerated files while review blocks landing.
+#   Security and session holds block regeneration even when `review_labels`
+#   names them (decision record 0158).
 #
-# Left alone: drafts, superseded pull requests (label `superseded`, a body
+# Excluded from landing: drafts, superseded pull requests (label `superseded`, a body
 # that says "Superseded by #N", or another open pull request whose body says
 # "Supersedes #N"; decision record 0038), pull requests from forks, a base
 # other than the default branch, the labels in `hold_labels`, heads in
@@ -185,11 +189,20 @@ on:
         default: "3"
       hold_labels:
         description: >-
-          Labels that keep a pull request out of the train, comma-separated;
+          Labels that block landing, comma-separated,
           one line of at most 4096 characters.
         type: string
         required: false
         default: hold,do-not-merge,planted
+      review_labels:
+        description: >-
+          Labels from hold_labels that block landing but, with no other hold,
+          let the train commit regenerated files. Security and session holds
+          stop it all the same. Names outside hold_labels have no effect.
+          Comma-separated on one line of at most 4096 characters.
+        type: string
+        required: false
+        default: ai-review-open,ai-review-pending
       dependency_branches:
         description: Head prefixes of dependency updates, separated by spaces.
         type: string
@@ -544,6 +557,14 @@ jobs:
               return reason
 
 
+          def release_or_reserved(pull, labels, conf):
+              """Whether a person lands it: a release head or label, or a reserved branch."""
+              release = pull["headRefName"].startswith(RELEASE_HEAD)
+              release = release or any(name.startswith(RELEASE_LABEL) for name in labels)
+              person = conf["person"]
+              return release or (bool(person) and pull["headRefName"].startswith(person))
+
+
           def verdict(pull, repo, conf, now, replaced=frozenset()):
               """land, behind, or the reason the train leaves the pull request alone."""
               labels = frozenset(label["name"] for label in pull["labels"]["nodes"])
@@ -565,9 +586,7 @@ jobs:
                   return "from another repository: a person lands it"
               if held:
                   return f"labelled {held[0]}"
-              release = pull["headRefName"].startswith(RELEASE_HEAD)
-              release = release or any(name.startswith(RELEASE_LABEL) for name in labels)
-              if release or (conf["person"] and pull["headRefName"].startswith(conf["person"])):
+              if release_or_reserved(pull, labels, conf):
                   return "release or reserved branch: a person lands it"
               young = too_young(pull, labels, conf, now)
               if young:
@@ -1017,6 +1036,7 @@ jobs:
           TRAIN_RELEASE_AGE_REPOSITORIES: ${{ inputs.release_age_repositories }}
           TRAIN_MIN_AGE_DAYS: ${{ inputs.min_age_days }}
           TRAIN_HOLD_LABELS: ${{ inputs.hold_labels }}
+          TRAIN_REVIEW_LABELS: ${{ inputs.review_labels }}
           TRAIN_DEPENDENCY_BRANCHES: ${{ inputs.dependency_branches }}
           TRAIN_REGENERATE_LABEL: ${{ inputs.regenerate_label }}
           TRAIN_REGENERATE_WORKFLOWS: ${{ inputs.regenerate_workflows }}
