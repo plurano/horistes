@@ -166,7 +166,7 @@ def test_unusable_git_result_is_an_input_error(released, monkeypatch, capsys, co
         """Return a plausible commit even on a failed merge-base invocation."""
         if command in args:
             output = tip if command == "merge-base" and status else ""
-            return subprocess.CompletedProcess(args, status, output, "planted error")
+            return subprocess.CompletedProcess(["git"], status, output, "planted error")
         return run(args, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", planted)
