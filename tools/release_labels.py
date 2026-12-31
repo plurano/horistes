@@ -12,12 +12,13 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from functools import partial
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from release_candidate import PENDING_LABEL, PULLS_QUERY, current_release
 from release_workflows import local_release_workflows, workflow_runs_release
 
-PENDING_LABEL = "autorelease: pending"
 TAGGED_LABEL = "autorelease: tagged"
 RELEASE_HEAD = "release-please--"
 RELEASE_LABEL = "autorelease:"
@@ -25,26 +26,6 @@ TIMEOUT = 30
 MAX_BYTES = 1024 * 1024
 READ_ATTEMPTS = 3
 READ_BACKOFF = 1
-# Only the fields the release checks read: the REST pull list carries two full repository
-# objects per pull, about 480 kB for 20 pulls, and the forge cut that body short in 3 of 10
-# reads. The order is that of the REST list: newest created first.
-PULLS_QUERY = """
-query($owner: String!, $name: String!) {
-  repository(owner: $owner, name: $name) {
-    closed: pullRequests(
-      states: [MERGED], labels: ["autorelease: pending"], first: 100
-    ) { nodes { ...release } }
-    open: pullRequests(
-      states: [OPEN], first: 100, orderBy: {field: CREATED_AT, direction: DESC}
-    ) { nodes { ...release } }
-  }
-}
-fragment release on PullRequest {
-  number state title mergedAt baseRefName headRefName
-  mergeCommit { oid }
-  labels(first: 100) { nodes { name } }
-}
-"""
 
 
 class CallError(Exception):
@@ -152,6 +133,20 @@ def read_config(api_url, repo, token):
         return json.loads(decoded)
     except ValueError as err:
         raise CallError(f"parse release-please-config.json: {err}") from err
+
+
+def read_release_file(api_url, repo, token, path, ref):
+    """One text file of the release commit, or None with a notice when it cannot be read."""
+    where = f"{urllib.parse.quote(path)}?ref={urllib.parse.quote(ref, safe='')}"
+    try:
+        _, data = call(f"{api_url}/repos/{repo}/contents/{where}", token, method="GET")
+        return base64.b64decode(data["content"]).decode("utf-8")
+    except (CallError, KeyError, TypeError, ValueError) as err:
+        sys.stdout.write(
+            f"::notice::{path} of the release commit is not readable, "
+            f"release-please runs: {type(err).__name__}\n"
+        )
+        return None
 
 
 def read_default_branch(api_url, repo, token):
@@ -310,7 +305,7 @@ def read_pulls(graphql_url, repo, token):
         if not isinstance(nodes, list):
             raise CallError(f"POST {graphql_url}: expected list of {key} pulls")
         lists[key] = [as_rest_pull(node) for node in nodes[:limit] if isinstance(node, dict)]
-    return lists["closed"], lists["open"]
+    return lists["closed"], lists["open"], found
 
 
 def read_pending(pulls, config):
@@ -355,17 +350,28 @@ def cmd_settings(env):
             f"::notice::{repo} runs release-please in its own workflow {skip}; "
             "the train creates no release\n"
         )
-    closed, opened = read_pulls(env.get("GITHUB_GRAPHQL_URL", f"{api_url}/graphql"), repo, token)
+    closed, opened, found = read_pulls(
+        env.get("GITHUB_GRAPHQL_URL", f"{api_url}/graphql"), repo, token
+    )
     pending = read_pending(closed, config)
     hold = frozenset(name for name in env.get("HOLD_LABELS", "").split(",") if name)
     frozen = read_frozen(opened, hold)
     for item in frozen:
         sys.stdout.write(f"::notice::release pull request {item} is frozen; not updated\n")
+    current = None
+    if not frozen and not closed:
+        read_text = partial(read_release_file, api_url, repo, token)
+        slug = env.get("APP_SLUG")
+        current = current_release(found, opened, config, slug, release_tag, read_text)
+    if current:
+        sys.stdout.write(
+            f"::notice::release pull request #{current} already current; not updated\n"
+        )
     out_file = env.get("GITHUB_OUTPUT")
     if out_file:
         skip_str = "true" if skip else "false"
         pending_str = json.dumps(pending, separators=(",", ":"))
-        frozen_str = "true" if frozen else "false"
+        frozen_str = "true" if frozen or current else "false"
         with open(out_file, "a", encoding="utf-8") as f:
             f.write(f"skip={skip_str}\npending={pending_str}\nfrozen={frozen_str}\n")
     return 0

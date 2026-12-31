@@ -989,6 +989,7 @@ jobs:
           path: merge-train-source
           persist-credentials: false
           sparse-checkout: |
+            tools/release_candidate.py
             tools/merge_train.py
             tools/cargo_release_age.py
             tools/review_state.py

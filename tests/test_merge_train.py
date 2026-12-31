@@ -2425,6 +2425,7 @@ CHECKOUT = {
     "path": "merge-train-source",
     "persist-credentials": False,
     "sparse-checkout": (
+        "tools/release_candidate.py\n"
         "tools/merge_train.py\ntools/cargo_release_age.py\ntools/review_state.py\ntools/release_workflows.py\n"
         "tools/release_labels.py\ntools/release_plan.py\n"
     ),

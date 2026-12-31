@@ -13,6 +13,7 @@ answers the closed and open pull requests with the fields the checks read.
 from __future__ import annotations
 
 import base64
+import copy
 import importlib.util
 import json
 import os
@@ -22,6 +23,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Iterator
+from datetime import timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import cast
@@ -33,6 +35,7 @@ from conftest import ROOT, assert_action_pin, uses_lines
 
 sys.path.insert(0, str(ROOT / "tools"))
 import ciwf
+from release_candidate import READ_MARGIN
 from release_workflows import jobs_sections
 
 TRAIN = ROOT / ".github/workflows/merge-train-release.yml"
@@ -68,9 +71,13 @@ def check_release_checkout(path: Path) -> None:
         "ref": "${{ job.workflow_sha }}",
         "path": "merge-train-source",
         "persist-credentials": False,
-        "sparse-checkout": "tools/release_labels.py\ntools/release_workflows.py\n",
+        "sparse-checkout": (
+            "tools/release_candidate.py\ntools/release_labels.py\ntools/release_workflows.py\n"
+        ),
         "sparse-checkout-cone-mode": False,
     }
+    settings_step = next(step for step in steps if step.get("id") == "settings")
+    assert settings_step["env"]["APP_SLUG"] == "${{ steps.token.outputs.app-slug }}"
     positions = {}
     release_index = next(index for index, step in enumerate(steps) if step.get("id") == "release")
     for command in ("settings", "after"):
@@ -96,6 +103,12 @@ def check_release_checkout(path: Path) -> None:
 
 def test_release_module_checkout():
     check_release_checkout(TRAIN)
+
+
+def test_read_margin_covers_release_job_timeout():
+    """The release job can spend its entire time limit between reading and pushing."""
+    minutes = ciwf.load(TRAIN)["jobs"]["release"]["timeout-minutes"]
+    assert timedelta(minutes=minutes) <= READ_MARGIN
 
 
 @pytest.mark.parametrize(
@@ -159,6 +172,7 @@ class Forge:
         self.workflows: dict[str, str] | None = None
         self.default_branch: object = "main"
         self.repo_error = False
+        self.files: dict[str, object] = {}
         self.repo_reads = 0
         self.pulls: list[dict] = []
         self.tags: dict[str, tuple[str, str]] = {}
@@ -209,6 +223,15 @@ class Forge:
         content = base64.b64encode(self.workflows[rest].encode("utf-8")).decode("utf-8")
         return 200, {"type": "file", "encoding": "base64", "content": content}
 
+    def release_file(self, path: str) -> tuple[int, object]:
+        """A file of the release commit; the request must name that commit."""
+        if path not in self.files or not self.requests[-1].endswith(f"?ref={COMMIT_B}"):
+            return 404, {"message": "Not Found"}
+        text = self.files[path]
+        if not isinstance(text, str):
+            return 200, text
+        return 200, {"content": base64.encodebytes(text.encode()).decode()}
+
     def pull(self, rest: str) -> tuple[int, object]:
         found = [p for p in self.pulls if str(p["number"]) == rest]
         return (200, found[0]) if found else (404, {"message": "Not Found"})
@@ -227,6 +250,28 @@ class Forge:
 
     def release(self, tag: str) -> tuple[int, object]:
         return (200, {"tag_name": tag}) if tag in self.releases else (404, {"message": "Not Found"})
+
+    def candidate_proof(self, query: str) -> dict:
+        """Return only the updated pull fields selected by the candidate query."""
+        proof = copy.deepcopy(getattr(self, "proof", {}))
+        selection = re.search(
+            r"updated: pullRequests\([^)]*\) { nodes { ((?:[^{}]|{[^{}]*})*) } }",
+            " ".join(query.split()),
+        )
+        if not selection:
+            proof.pop("updated", None)
+            return proof
+        candidate = re.search(r"candidate: .*? nodes { ([^{}]*)", " ".join(query.split()))
+        for node in (proof.get("candidate") or {}).get("nodes") or []:
+            if node and "body" not in candidate.group(1).split():
+                node.pop("body", None)
+        fields = set(re.findall(r"\w+(?: { [^{}]+ })?", selection.group(1)))
+        if "mergeCommit { oid }" in fields:
+            fields.add("mergeCommit")
+        for node in ((proof.get("updated") or {}).get("nodes") or [])[:100]:
+            for key in node.keys() - fields:
+                del node[key]
+        return proof
 
     def graphql(self, request: dict) -> tuple[int, object]:
         """The pull request read: the closed and open lists, in the shape GraphQL answers."""
@@ -258,6 +303,8 @@ class Forge:
             ]
         closed = [node(p) for p in closed_pulls[:first]]
         repo = {"closed": {"nodes": closed}, "open": {"nodes": opened}}
+        if "candidate: pullRequests" in request["query"]:
+            repo.update(self.candidate_proof(request["query"]))
         body = json.dumps({"data": {"repository": repo}}).encode()
         return 200, body[: self.cut.pop(0)] if self.cut else body
 
@@ -276,6 +323,7 @@ class Forge:
         routes = (
             ("contents/release-please-config.json", self.contents),
             ("contents/.github/workflows", self.workflow_contents),
+            ("contents/", self.release_file),
             ("pulls/", self.pull),
             ("git/matching-refs/tags/", self.matching_refs),
             ("git/tags/", self.tag_object),
@@ -372,7 +420,11 @@ def run(
 ) -> subprocess.CompletedProcess[str]:
     """Run the checked-out module, or a temporary file containing planted source."""
     path = ROOT / "tools/release_labels.py"
-    planted = {"release_labels": source, "release_workflows": workflow_source}
+    planted = {
+        "release_candidate": None,
+        "release_labels": source,
+        "release_workflows": workflow_source,
+    }
     if any(text is not None and text != module(name) for name, text in planted.items()):
         for name, text in planted.items():
             target = tmp_path / f"{name}.py"
@@ -407,6 +459,7 @@ def settings(
         "GITHUB_GRAPHQL_URL": f"{forge.url}/graphql",
         "GITHUB_OUTPUT": str(out),
         "HOLD_LABELS": HOLD,
+        "APP_SLUG": "train",
     }
     done = run(tmp_path, "settings", env, source, workflow_source)
     return done, out.read_text(encoding="utf-8")
@@ -427,7 +480,10 @@ def after(
 
 
 def test_module_passes_ruff():
-    paths = [ROOT / "tools" / f"{name}.py" for name in ("release_labels", "release_workflows")]
+    paths = [
+        ROOT / "tools" / f"{name}.py"
+        for name in ("release_candidate", "release_labels", "release_workflows")
+    ]
     ruff = ROOT / ".venv/bin/ruff"
     command = [str(ruff)] if ruff.exists() else [sys.executable, "-m", "ruff"]
     for args in (["check"], ["format", "--check"]):
@@ -442,11 +498,14 @@ def test_module_passes_ruff():
 
 
 def test_release_modules_complexity_bounds():
-    """Both release modules obey McCabe 10, including the extracted parser."""
+    """All release modules obey McCabe 10, including the extracted parser."""
     from conftest import Tree
     from test_lint import ruff
 
-    paths = [ROOT / "tools" / f"{name}.py" for name in ("release_labels", "release_workflows")]
+    paths = [
+        ROOT / "tools" / f"{name}.py"
+        for name in ("release_candidate", "release_labels", "release_workflows")
+    ]
     done = ruff(
         Tree(ROOT / "tools"),
         "check",
@@ -2496,3 +2555,165 @@ def test_plan_identified_empty_list_is_valid(tmp_path, forge):
     env = plan_env(tmp_path, forge, plan_payload([])) | {"ARTIFACT_ID": "1"}
     assert run_plan(env) == 0
     assert plan_output(env)["releases"] == "[]"
+
+
+CURRENT_BRANCH = "release-please--branches--main--components--app"
+UPDATED = "updated.nodes"
+OLD_UPDATE = {
+    "updatedAt": "2026-12-01T11:44:59Z",
+    "lastEditedAt": None,
+    "mergedAt": "2026-12-01T08:00:00Z",
+    "baseRefName": "main",
+    "mergeCommit": {"oid": "c" * 40},
+}
+RECENT_UPDATE = OLD_UPDATE | {"updatedAt": "2026-12-01T11:45:00Z"}
+TIP_UPDATE = OLD_UPDATE | {"updatedAt": "2026-12-01T12:30:00Z", "mergeCommit": {"oid": COMMIT_A}}
+WAITING_RELEASE = open_release_pull(10, (PENDING,), CURRENT_BRANCH) | {
+    "state": "closed",
+    "merged_at": "2026-11-30T12:00:00Z",
+    "merge_commit_sha": "d" * 40,
+}
+NEW_NOTES = "## [1.0.0](https://example.test/compare) (2026-12-01)\n\n\n### Features\n\n* new"
+OLD_NOTES = "## 0.9.0 (2026-11-01)\n\n\n### Bug Fixes\n\n* old"
+RELEASE_BODY = "Opened by a bot\n---\n\n\n{}\n\n---\nA line of a reviewer"
+# One planted difference per case: the place in the forge state, what happens to it, and the value.
+CURRENT_RELEASE_CHANGES = {
+    "current": None,
+    "new-base": ("tip.target.oid", "set", "c" * 40),
+    "fork": ("candidate.isCrossRepository", "set", True),
+    "head": ("candidate.headRefOid", "set", "c" * 40),
+    "parent": ("commit.parents.nodes", "add", [{"oid": "b" * 40}]),
+    "unsigned": ("commit.signature.isValid", "set", False),
+    "author": ("commit.author", "set", None),
+    "signer": ("commit.signature.signer", "set", None),
+    "multiple": ("nodes", "add", [None]),
+    "other-package": ("config.packages.lib", "set", {}),
+    "component": ("pulls.0.head.ref", "set", CURRENT_BRANCH + "-old"),
+    "branch": ("tip.name", "set", "other"),
+    "pending": ("pulls.0.labels", "set", []),
+    "no-parent": ("commit.parents.nodes", "set", []),
+    "second-commit": ("commit.parents.nodes", "set", [{"oid": "c" * 40}]),
+    "merged-pending": ("pulls", "add", [WAITING_RELEASE]),
+    "tag": ("pulls.0.title", "set", "chore: something else"),
+    "edited-before": (f"{UPDATED}.1.lastEditedAt", "set", "2026-12-01T11:44:59Z"),
+    "edited-at-margin": (f"{UPDATED}.1.lastEditedAt", "set", "2026-12-01T11:45:00Z"),
+    "edited-after": (f"{UPDATED}.1.lastEditedAt", "set", "2026-12-01T12:20:00Z"),
+    "merged-before": (f"{UPDATED}.0.mergedAt", "set", "2026-12-01T11:44:59Z"),
+    "merged-at-margin": (f"{UPDATED}.0.mergedAt", "set", "2026-12-01T11:45:00Z"),
+    "merged-during-read": (f"{UPDATED}.0.mergedAt", "set", "2026-12-01T11:59:59Z"),
+    "merged-after": (f"{UPDATED}.0.mergedAt", "set", "2026-12-01T12:00:01Z"),
+    "tip-not-listed": (f"{UPDATED}.0.mergeCommit.oid", "set", "d" * 40),
+    "no-merged-at": (f"{UPDATED}.0.mergedAt", "drop", None),
+    "null-merged-at": (f"{UPDATED}.0.mergedAt", "set", None),
+    "bad-merged-at": (f"{UPDATED}.0.mergedAt", "set", "soon"),
+    "no-merge-commit": (f"{UPDATED}.0.mergeCommit", "set", None),
+    "no-merge-commit-field": (f"{UPDATED}.0.mergeCommit", "drop", None),
+    "bad-merge-commit": (f"{UPDATED}.0.mergeCommit", "set", "unknown"),
+    "no-merge-oid": (f"{UPDATED}.0.mergeCommit.oid", "drop", None),
+    "null-other-oid": (f"{UPDATED}.1.mergeCommit.oid", "set", None),
+    "bad-other-date": (f"{UPDATED}.1.mergedAt", "set", "soon"),
+    "duplicate-tip-recent": (f"{UPDATED}.1.mergeCommit.oid", "set", COMMIT_A),
+    "full-page-old": (UPDATED, "add", [OLD_UPDATE] * 98),
+    "full-page-recent": (UPDATED, "add", [RECENT_UPDATE] * 98),
+    "no-commit-date": ("commit.committedDate", "drop", None),
+    "bad-commit-date": ("commit.committedDate", "set", "soon"),
+    "bad-edit-date": (f"{UPDATED}.1.lastEditedAt", "set", "soon"),
+    "no-edit-field": (f"{UPDATED}.1.lastEditedAt", "drop", None),
+    "no-updated-list": (UPDATED, "set", None),
+    "empty-edit-date": (f"{UPDATED}.1.lastEditedAt", "set", ""),
+    "tip-on-other-branch": (f"{UPDATED}.0.baseRefName", "set", "release/1"),
+    "no-tip-branch": (f"{UPDATED}.0.baseRefName", "drop", None),
+    "old-body": ("candidate.body", "set", RELEASE_BODY.format(OLD_NOTES)),
+    "part-of-body": ("candidate.body", "set", RELEASE_BODY.format(NEW_NOTES[: -len("* new")])),
+    "longer-body": ("candidate.body", "set", RELEASE_BODY.format(f"{NEW_NOTES}\n* dropped")),
+    "text-before-notes": ("candidate.body", "set", RELEASE_BODY.format(f"Hello\n\n{NEW_NOTES}")),
+    "notes-after-end": ("candidate.body", "set", f"{RELEASE_BODY.format(OLD_NOTES)}\n{NEW_NOTES}"),
+    "no-end-line": ("candidate.body", "set", f"Opened by a bot\n---\n\n{NEW_NOTES}\n"),
+    "more-lines-after": ("candidate.body", "set", f"{RELEASE_BODY.format(NEW_NOTES)}\n---\nmore"),
+    "null-body": ("candidate.body", "set", None),
+    "old-title": ("pulls.0.title", "set", "chore(main): release 0.9.0"),
+    "longer-title": ("pulls.0.title", "set", "chore(main): release 11.0.0"),
+    "first-release": ("files.CHANGELOG%md", "set", f"# Changelog\n\n{NEW_NOTES}\n"),
+    "no-changelog": ("files.CHANGELOG%md", "drop", None),
+    "no-version": ("files.CHANGELOG%md", "set", "# Changelog\n"),
+    "large-changelog": ("files.CHANGELOG%md", "set", {"content": "", "encoding": "none"}),
+    "changelog-list": ("files.CHANGELOG%md", "set", []),
+    "other-changelog": ("config.packages.%.changelog-path", "set", "docs/NEWS.md"),
+}
+
+
+def current_release_state(forge) -> dict:
+    """Serve one verified release pull on the default branch tip and return its parts."""
+    base, head = COMMIT_A, COMMIT_B
+    commit = {
+        "oid": head,
+        "committedDate": "2026-12-01T12:00:00Z",
+        "parents": {"nodes": [{"oid": base}]},
+        "author": {"user": {"login": "train[bot]"}},
+        "signature": {"isValid": True, "signer": {"login": "web-flow"}},
+    }
+    candidate = {
+        "number": 11,
+        "body": RELEASE_BODY.format(NEW_NOTES).replace("\n", "\r\n"),
+        "headRefOid": head,
+        "baseRefOid": base,
+        "isCrossRepository": False,
+        "commits": {"nodes": [{"commit": commit}]},
+    }
+    other = {
+        "updatedAt": "2026-12-01T12:20:00Z",
+        "lastEditedAt": "2026-12-01T09:00:00Z",
+        "mergedAt": "2026-12-01T11:55:00Z",
+        "baseRefName": "main",
+        "mergeCommit": {"oid": "c" * 40},
+    }
+    merged = [copy.deepcopy(TIP_UPDATE), other]
+    tip, nodes, updated = {"name": "main", "target": {"oid": base}}, [candidate], {"nodes": merged}
+    forge.config = {"packages": {".": {"package-name": "app"}}}
+    forge.files = {"CHANGELOG.md": f"# Changelog\n\n{NEW_NOTES}\n\n{OLD_NOTES}\n"}
+    forge.pulls = [open_release_pull(11, (PENDING,), CURRENT_BRANCH)]
+    forge.proof = {"defaultBranchRef": tip, "candidate": {"nodes": nodes}, "updated": updated}
+    parts = {"tip": tip, "nodes": nodes, "candidate": candidate, "commit": commit}
+    parts |= {"updated": updated, "config": forge.config, "pulls": forge.pulls}
+    return parts | {"files": forge.files}
+
+
+def plant_change(state: dict, place: str, action: str, value) -> None:
+    """Set, extend or drop one value of the served state."""
+    *path, last = (name.replace("%", ".") for name in place.split("."))
+    target = state
+    for name in path:
+        target = target[int(name) if isinstance(target, list) else name]
+    if action == "add":
+        target[last].extend(copy.deepcopy(value))
+    elif action == "drop":
+        del target[last]
+    else:
+        target[last] = copy.deepcopy(value)
+
+
+@pytest.mark.parametrize("change", CURRENT_RELEASE_CHANGES)
+def test_current_release_reuses_only_verified_single_package(tmp_path, forge, change):
+    """Preserve edits and checks when a train repeats on the same default branch tip."""
+    state = current_release_state(forge)
+    if CURRENT_RELEASE_CHANGES[change]:
+        plant_change(state, *CURRENT_RELEASE_CHANGES[change])
+    if change == "multiple":
+        state["nodes"][1] = state["candidate"]
+    done, outputs = settings(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    reuse = change in {
+        "current",
+        "edited-before",
+        "merged-before",
+        "full-page-old",
+        "first-release",
+        "more-lines-after",
+    }
+    if change == "merged-pending":
+        assert "frozen=false" in outputs and '"tag":"' in outputs
+    else:
+        assert outputs == f"skip=false\npending=[]\nfrozen={str(reuse).lower()}\n"
+    assert ("already current" in done.stdout) == reuse
+    unreadable = change in {"no-changelog", "changelog-list", "other-changelog"}
+    assert ("is not readable" in done.stdout) == unreadable

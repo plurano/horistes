@@ -258,6 +258,7 @@ def check_dispatch_wiring(job, upload):
     )
     checkout = next(s for s in job["steps"] if "sparse-checkout" in s.get("with", {}))
     assert {
+        "tools/release_candidate.py",
         "tools/release_labels.py",
         "tools/release_workflows.py",
         "tools/release_plan.py",
