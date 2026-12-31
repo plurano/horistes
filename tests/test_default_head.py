@@ -5,6 +5,7 @@
 import os
 import subprocess
 from pathlib import Path
+from urllib.parse import quote
 
 import pytest
 import yaml
@@ -13,10 +14,40 @@ from conftest import ROOT, STUB_GH_TOKEN
 SHA = "a" * 40
 
 
+def write_runner(tmp_path: Path) -> None:
+    """Put the GitHub CLI stub and a missing GNU timeout first on PATH."""
+    gh = tmp_path / "gh"
+    gh.write_text(
+        """#!/bin/sh
+echo "$@" >> requests
+case "$2" in
+    repos/owner/project)
+        if [ "$LIVE_BRANCH" = offline ]; then
+            echo main
+            exit 1
+        fi
+        echo "$LIVE_BRANCH" ;;
+    repos/owner/project/git/ref/heads/*)
+        [ "$REPLY" != offline ] || exit 1
+        echo "$REPLY" ;;
+    *) exit 2 ;;
+esac
+"""
+    )
+    gh.chmod(0o755)
+    # A runner without GNU timeout, such as macOS, answers 127.
+    no_timeout = tmp_path / "timeout"
+    no_timeout.write_text("#!/bin/sh\nexit 127\n")
+    no_timeout.chmod(0o755)
+
+
 @pytest.mark.parametrize(
     ("branch", "ref", "reply", "expected"),
     [
         ("release/docs", "heads/release/docs", SHA, "current=true"),
+        ("release#docs", "heads/release#docs", SHA, "current=true"),
+        ("release#docs", "heads/release#docs", "b" * 40, "current=false"),
+        ("50%&später", "heads/50%&später", SHA, "current=true"),
         ("main", "heads/main", "b" * 40, "current=false"),
         ("main", "tags/main", SHA, "current=false"),
         ("main", "heads/fork", SHA, "current=false"),
@@ -37,25 +68,8 @@ def test_default_head(tmp_path: Path, branch: str, ref: str, reply: str, expecte
     (step,) = action["runs"]["steps"]
     assert action["outputs"]["current"]["value"] == "${{ steps.head.outputs.current }}"
     assert step["id"] == "head" and step["shell"] == "bash"
-    gh = tmp_path / "gh"
-    gh.write_text(
-        """#!/bin/sh
-echo "$@" >> requests
-case "$2" in
-    repos/owner/project)
-        if [ "$LIVE_BRANCH" = offline ]; then
-            echo main
-            exit 1
-        fi
-        echo "$LIVE_BRANCH" ;;
-    repos/owner/project/git/ref/heads/*)
-        [ "$REPLY" != offline ] || exit 1
-        echo "$REPLY" ;;
-    *) exit 2 ;;
-esac
-"""
-    )
-    gh.chmod(0o755)
+    write_runner(tmp_path)
+    (tmp_path / "step.sh").write_text(step["run"])
     output = tmp_path / "output"
     output.touch()
     env = {
@@ -68,12 +82,13 @@ esac
         # The event names main even when the live default has changed.
         "DEFAULT_BRANCH": "main",
         "LIVE_BRANCH": branch,
+        "GITHUB_ACTION_PATH": str(ROOT / "actions/default-head"),
         "GITHUB_OUTPUT": str(output),
         "REPLY": reply,
         "GH_TOKEN": STUB_GH_TOKEN,
     }
     run = subprocess.run(
-        ["bash", "-c", step["run"]],
+        ["bash", "step.sh"],
         cwd=tmp_path,
         env=env,
         timeout=5,
@@ -87,6 +102,7 @@ esac
     if branch in {"offline", "", "null"}:
         assert "::error::" in run.stdout
     elif ref == f"heads/{branch}":
-        requests.append(f"api repos/owner/project/git/ref/heads/{branch} --jq .object.sha")
+        path = quote(branch, safe="")
+        requests.append(f"api repos/owner/project/git/ref/heads/{path} --jq .object.sha")
     assert (tmp_path / "requests").read_text().splitlines() == requests
     assert "DEFAULT_BRANCH" not in step["env"]
