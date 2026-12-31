@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: EUPL-1.2
 """Exercise the shipped composite step with a local GitHub CLI stub."""
 
+import json
 import os
 import subprocess
 from pathlib import Path
@@ -22,11 +23,11 @@ def write_runner(tmp_path: Path) -> None:
 echo "$@" >> requests
 case "$2" in
     repos/owner/project)
-        if [ "$LIVE_BRANCH" = offline ]; then
+        if [ "$LIVE_REPOSITORY" = offline ]; then
             echo main
             exit 1
         fi
-        echo "$LIVE_BRANCH" ;;
+        printf '%s' "$LIVE_REPOSITORY" | jq -r "$4" ;;
     repos/owner/project/git/ref/heads/*)
         [ "$REPLY" != offline ] || exit 1
         echo "$REPLY" ;;
@@ -59,10 +60,15 @@ esac
         ("main", "heads/main", "", ""),
         ("offline", "heads/main", SHA, ""),
         ("", "heads/main", SHA, ""),
-        ("null", "heads/main", SHA, ""),
+        ("null", "heads/null", SHA, "current=true"),
+        ("null", "heads/main", SHA, "current=false"),
+        pytest.param(None, "heads/null", SHA, "", id="json-null"),
+        pytest.param(7, "heads/7", SHA, "", id="json-number"),
     ],
 )
-def test_default_head(tmp_path: Path, branch: str, ref: str, reply: str, expected: str) -> None:
+def test_default_head(
+    tmp_path: Path, branch: str | int | None, ref: str, reply: str, expected: str
+) -> None:
     """Only a live match authorizes deployment. Errors never emit an output."""
     action = yaml.safe_load((ROOT / "actions/default-head/action.yml").read_text())
     (step,) = action["runs"]["steps"]
@@ -81,7 +87,9 @@ def test_default_head(tmp_path: Path, branch: str, ref: str, reply: str, expecte
         "GITHUB_SHA": SHA,
         # The event names main even when the live default has changed.
         "DEFAULT_BRANCH": "main",
-        "LIVE_BRANCH": branch,
+        "LIVE_REPOSITORY": (
+            branch if branch == "offline" else json.dumps({"default_branch": branch})
+        ),
         "GITHUB_ACTION_PATH": str(ROOT / "actions/default-head"),
         "GITHUB_OUTPUT": str(output),
         "REPLY": reply,
@@ -98,8 +106,8 @@ def test_default_head(tmp_path: Path, branch: str, ref: str, reply: str, expecte
     )
     assert (run.returncode == 0) == bool(expected)
     assert output.read_text().splitlines() == ([expected] if expected else [])
-    requests = ["api repos/owner/project --jq .default_branch"]
-    if branch in {"offline", "", "null"}:
+    requests = ["api repos/owner/project --jq .default_branch | strings"]
+    if not isinstance(branch, str) or branch in {"offline", ""}:
         assert "::error::" in run.stdout
     elif ref == f"heads/{branch}":
         path = quote(branch, safe="")

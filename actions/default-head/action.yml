@@ -22,8 +22,10 @@ runs:
         # macOS runners have no GNU timeout. The shared deadline helper needs only Bash.
         # shellcheck source=actions/verified-download/verified-download.sh
         . "$GITHUB_ACTION_PATH/../verified-download/verified-download.sh"
-        if ! branch=$(run_with_deadline 60 gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch) ||
-           [[ -z "$branch" || "$branch" == null ]]; then
+        # Only a JSON string names a branch. "null" is a valid name, JSON null is not.
+        filter='.default_branch | strings'
+        if ! branch=$(run_with_deadline 60 gh api "repos/$GITHUB_REPOSITORY" --jq "$filter") ||
+           [[ -z "$branch" ]]; then
           echo "::error::Could not read the default branch name"
           exit 1
         fi
