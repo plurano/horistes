@@ -59,7 +59,9 @@
 #   auto-merge nor the update bot's own merge moves the default branch ahead of
 #   the fix (decision record 0062). While a listed session pull request waits,
 #   dependency updates wait in the same way under "merge-train: session hold"
-#   up to `session_hold_hours` (decision record 0079). The train lifts or
+#   up to `session_hold_hours` (decision record 0079). When the train verifies
+#   that the default branch takes branches that are behind, it skips the
+#   session hold (decision record 0155). The train lifts or
 #   redrafts a hold only when the train itself set that label on a dependency
 #   branch of the same repository, whoever opened it, and marks a draft ready
 #   only when the train itself made it a draft. A person lifts any other hold
@@ -911,7 +913,18 @@ jobs:
           QUERY = """
           query PullPage($owner: String!, $name: String!, $first: Int!, $after: String) {
             repository(owner: $owner, name: $name) {
-              defaultBranchRef { name rules(first: 50) { nodes { type } } }
+              defaultBranchRef {
+                name
+                rules(first: 50) {
+                  pageInfo { hasNextPage }
+                  nodes {
+                    type
+                    parameters {
+                      ... on RequiredStatusChecksParameters { strictRequiredStatusChecksPolicy }
+                    }
+                  }
+                }
+              }
               autoMergeAllowed
               mergeQueue { id }
               landerLease: label(name: "merge-train: lander lease") { description }

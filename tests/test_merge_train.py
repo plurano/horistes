@@ -635,6 +635,8 @@ class Forge:
         self.pending_response: object | None = None
 
     def _init_pull_reads(self) -> None:
+        """Record reads of pull requests and their base branches."""
+        self.branch_calls: list[str] = []
         self.commits: dict[int, list[tuple[str, int]]] = {}
         self.commit_heads: dict[int, str] = {}
         self.merge_states: dict[int, str] = {}
@@ -1418,6 +1420,7 @@ ARTIFACTS_ROUTE = "GET /repos/{owner}/{repo}/actions/artifacts"
 JOBS_ROUTE = "GET /repos/{owner}/{repo}/actions/runs/{id}/jobs"
 RUN_ROUTE = "GET /repos/{owner}/{repo}/actions/runs/{id}"
 PULL_ROUTE = "GET /repos/{owner}/{repo}/pulls/{id}"
+BRANCH_ROUTE = "GET /repos/{owner}/{repo}/branches/{branch}"
 ISSUES_ROUTE = "GET /repos/{owner}/{repo}/issues"
 INSTALLATION_REPOSITORIES_ROUTE = "GET /installation/repositories"
 REVOKE_ROUTE = "DELETE /installation/token"
@@ -1431,6 +1434,8 @@ def ascii_digits(value):
 def repository_route(parts, field, number, *, source):
     """Normalize the repository suffix, preserving fixed source paths."""
     match parts:
+        case ["branches", branch] if field(branch):
+            return ["branches", "{branch}"]
         case ["contents", *tail] if (
             tail and tail != [".github", "generated-files"] and (not source or tail == ["~"])
         ):
@@ -1872,6 +1877,13 @@ class Handler(BaseHTTPRequestHandler):
             return True
         if self.route in {RELEASE_NAME_ROUTE, RELEASE_ID_ROUTE}:
             self._get_repository(path)
+            return True
+        if self.route == BRANCH_ROUTE:
+            forge = self.server.forge
+            full = forge.repo_of(self.headers["Authorization"])[0]
+            assert path.startswith(f"/repos/{full}/branches/")
+            forge.branch_calls.append(path)
+            self.answer(200, {"protected": True, "protection": {"enabled": False}})
             return True
         return False
 
@@ -11126,6 +11138,282 @@ def session_pair(state="BLOCKED", **fields):
     return update, session
 
 
+def checks_rule(strict):
+    """A status check rule on the default branch."""
+    return {
+        "type": "REQUIRED_STATUS_CHECKS",
+        "parameters": {"strictRequiredStatusChecksPolicy": strict},
+    }
+
+
+def session_repository(*pulls):
+    """A complete rules page that permits branches to fall behind."""
+    repo = repository(*pulls)
+    repo["defaultBranchRef"]["rules"] = {
+        "pageInfo": {"hasNextPage": False},
+        "nodes": [{"type": "REQUIRED_LINEAR_HISTORY", "parameters": None}, checks_rule(False)],
+    }
+    return repo
+
+
+def test_session_non_strict_base_lands_clean_update(tmp_path):
+    """A pending session costs no retest when the base accepts a branch that is behind."""
+    forge = Forge(session_repository(*session_pair()))
+    done, _ = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [landed(1)]
+    assert forge.branch_calls == ["/repos/fleet/app/branches/main"]
+
+
+def test_session_non_strict_base_releases_held_update(tmp_path):
+    """A waiting session no longer keeps a labelled update in draft."""
+    update = train_held(
+        pull(1, "BLOCKED", headRefName="renovate/go", isDraft=True, labels=(SESSION,))
+    )
+    forge = Forge(session_repository(update, session_pair()[1]))
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [("ready", "PR_1"), ("unlabel", 1, SESSION)]
+    assert "released from the session hold: the base takes branches that are behind" in summary
+    assert forge.branch_calls == ["/repos/fleet/app/branches/main"]
+
+
+@pytest.mark.parametrize(
+    "rules",
+    [
+        None,
+        {"nodes": []},
+        {"nodes": [], "pageInfo": {"hasNextPage": True}},
+        {"nodes": [], "pageInfo": {"hasNextPage": 0}},
+        *[
+            {"nodes": nodes, "pageInfo": {"hasNextPage": False}}
+            for nodes in (
+                None,
+                {},
+                [None],
+                [{}],
+                [{"type": "", "parameters": None}],
+                [{"type": 1, "parameters": None}],
+                [{"type": "PULL_REQUEST", "parameters": []}],
+                [{"type": "REQUIRED_STATUS_CHECKS"}],
+                [{"type": "REQUIRED_STATUS_CHECKS", "parameters": None}],
+                [{"type": "REQUIRED_STATUS_CHECKS", "parameters": {}}],
+                [checks_rule("false")],
+                [checks_rule(None)],
+                [checks_rule(0)],
+                [checks_rule(True)],
+                [checks_rule(False), checks_rule(True)],
+            )
+        ],
+    ],
+)
+def test_session_strict_or_unread_rules_hold_without_branch_read(tmp_path, rules):
+    """Only a complete page with every strict flag false permits a branch read."""
+    repo = session_repository(*session_pair())
+    repo["defaultBranchRef"]["rules"] = rules
+    forge = Forge(repo)
+    done, _ = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [("label", 1, SESSION), ("draft", "PR_1")]
+    assert not forge.branch_calls
+
+
+@pytest.mark.parametrize(
+    "answer,reason",
+    [
+        (403, "HTTP 403"),
+        (404, "HTTP 404"),
+        (500, "HTTP 500"),
+        ((200, b"broken"), "not valid JSON"),
+        ((200, b"\xff"), "not valid JSON"),
+        ((200, b'{"protected":false}'), "protection.enabled"),
+        ((200, b'{"protection":{"enabled":"false"}}'), "protection.enabled"),
+        ((200, b'{"protection":{"enabled":0}}'), "protection.enabled"),
+        ((200, b'{"protection":{"enabled":true}}'), "classic"),
+    ],
+)
+def test_session_classic_or_unread_protection_holds_and_continues(tmp_path, answer, reason):
+    """Classic protection and failed branch reads leave the next repository eligible."""
+    forge = Forge(session_repository(*session_pair()))
+    forge.rest_faults[BRANCH_ROUTE] = [answer]
+    forge.install(8, "other", app=[repository(pull(3, "CLEAN"))])
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [("label", 1, SESSION), ("draft", "PR_1")]
+    assert ("other/app", landed(3)) in forge.where
+    assert reason in summary
+    assert forge.fault_requests == [("GET", "/repos/fleet/app/branches/main")]
+    assert not forge.branch_calls
+
+
+def test_session_failed_branch_read_releases_when_no_session_waits(tmp_path):
+    """A failed branch read keeps no label once every session pull request is gone."""
+    update = train_held(
+        pull(1, "BLOCKED", headRefName="renovate/go", isDraft=True, labels=(SESSION,))
+    )
+    forge = Forge(session_repository(update))
+    forge.rest_faults[BRANCH_ROUTE] = [(404, "")]
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [("ready", "PR_1"), ("unlabel", 1, SESSION)]
+    assert "the base takes branches that are behind" not in summary
+    assert forge.fault_requests == [("GET", "/repos/fleet/app/branches/main")]
+
+
+@pytest.mark.parametrize("late", [False, True])
+def test_session_branch_timeout_or_late_success_holds(tmp_path, monkeypatch, late):
+    """The branch read has a deadline even when its whole answer arrives at once."""
+    forge = Forge(session_repository(*session_pair()))
+    forge.install(8, "other", app=[repository(pull(3, "CLEAN"))])
+    mod = load_train(tmp_path, monkeypatch)
+    clock = _FakeClock()
+    clock.time = time.time
+    call = mod.call
+
+    def timed_call(url, *args, **kwargs):
+        """Spend the branch budget before the request or as its answer returns."""
+        if "/branches/" not in url:
+            return call(url, *args, **kwargs)
+        deadline = kwargs["deadline"]
+        assert clock.now < deadline <= clock.now + mod.TIMEOUT
+        if late:
+            answer = call(url, *args, **kwargs)
+            clock.now = deadline
+            return answer
+        clock.now = deadline
+        return call(url, *args, **kwargs)
+
+    monkeypatch.setattr(mod, "time", clock)
+    monkeypatch.setattr(mod, "call", timed_call)
+    with train_environment(tmp_path, forge, {"session_authors": "lusoris"}) as env:
+        assert mod.main(env) == 0
+    assert forge.writes == [("label", 1, SESSION), ("draft", "PR_1")]
+    assert ("other/app", landed(3)) in forge.where
+    assert "deadline" in (tmp_path / "summary.md").read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("answers", [False, True])
+def test_security_hold_is_written_before_the_branch_read(tmp_path, monkeypatch, answers):
+    """An armed update cannot merge ahead of a security fix while the branch read waits."""
+    armed = pull(1, "BLOCKED", headRefName="renovate/go", autoMergeRequest={"enabledAt": OLD})
+    fix = pull(3, "BLOCKED", headRefName="renovate/fix", labels=("security",))
+    forge = Forge(session_repository(armed, session_pair()[1], fix))
+    mod = load_train(tmp_path, monkeypatch)
+    clock = _FakeClock()
+    clock.time = time.time
+    call, written = mod.call, []
+
+    def slow_call(url, *args, **kwargs):
+        """Keep the branch read waiting, then answer in time or past its deadline."""
+        if "/branches/" not in url:
+            return call(url, *args, **kwargs)
+        written.append(list(forge.writes))
+        clock.now = kwargs["deadline"] - (1 if answers else 0)
+        return call(url, *args, **kwargs)
+
+    monkeypatch.setattr(mod, "time", clock)
+    monkeypatch.setattr(mod, "call", slow_call)
+    with train_environment(tmp_path, forge, {"session_authors": "lusoris"}) as env:
+        assert mod.main(env) == 0
+    protected = [("label", 1, HOLD), ("draft", "PR_1")]
+    assert written == [protected]
+    assert forge.writes == protected + ([] if answers else [("label", 1, SESSION)])
+
+
+def test_a_failed_session_plan_keeps_the_security_hold_in_the_report(tmp_path, monkeypatch):
+    """What the forge confirmed before the session plan failed stays in the summary."""
+    armed = pull(1, "BLOCKED", headRefName="renovate/go", autoMergeRequest={"enabledAt": OLD})
+    fix = pull(3, "BLOCKED", headRefName="renovate/fix", labels=("security",))
+    forge = Forge(session_repository(armed, session_pair()[1], fix))
+    forge.install(8, "other", app=[repository(pull(3, "CLEAN"))])
+    mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(mod, "default_branch_strict", lambda *_args: {}["missing"])
+    with train_environment(tmp_path, forge, {"session_authors": "lusoris"}) as env:
+        assert mod.main(env) == 1
+    assert forge.writes == [("label", 1, HOLD), ("draft", "PR_1")]
+    assert ("other/app", landed(3)) in forge.where
+    summary = (tmp_path / "summary.md").read_text(encoding="utf-8")
+    assert "held as a draft: security update #3 is open" in summary
+    assert "KeyError" in summary
+
+
+@pytest.mark.parametrize("base", ["main", "next"])
+def test_session_behind_pull_only_proves_its_own_base_strict(tmp_path, base):
+    """A different author's pull can establish strictness even as a draft."""
+    behind = pull(3, "BEHIND", baseRefName=base, isDraft=True)
+    forge = Forge(session_repository(*session_pair(), behind))
+    done, _ = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    if base == "main":
+        assert forge.writes == [("label", 1, SESSION), ("draft", "PR_1")]
+        assert not forge.branch_calls
+    else:
+        assert forge.writes == [landed(1)]
+
+
+def test_session_non_strict_base_skips_unread_page_hold(tmp_path):
+    """A possible session on the next page cannot hold an update on this base."""
+    others = [pull(n, "DIRTY") for n in range(2, 102)]
+    repo = session_repository(session_pair()[0], *others)
+    repo["defaultBranchRef"]["rules"]["nodes"] = []
+    forge = Forge(repo)
+    done, _ = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [landed(1)]
+    assert forge.branch_calls == ["/repos/fleet/app/branches/main"]
+
+
+@pytest.mark.parametrize("labels", [(HOLD, SESSION), (SESSION,)])
+def test_session_non_strict_release_keeps_security_draft(tmp_path, labels):
+    """A continuing or new security hold still keeps the update in draft."""
+    update = train_held(pull(1, "BLOCKED", headRefName="renovate/go", isDraft=True, labels=labels))
+    fix = pull(3, "BLOCKED", headRefName="renovate/fix", labels=("security",))
+    forge = Forge(session_repository(update, session_pair()[1], fix))
+    done, _ = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    expected = [] if HOLD in labels else [("label", 1, HOLD)]
+    assert forge.writes == [*expected, ("unlabel", 1, SESSION)]
+
+
+def test_session_non_strict_release_keeps_author_draft_and_red_checks(tmp_path):
+    """Only train drafts become ready and the next sweep still respects red checks."""
+    draft = pull(3, "CLEAN", headRefName="renovate/mine", isDraft=True)
+    red = pull(1, "BLOCKED", suites=["FAILURE"], headRefName="renovate/go")
+    held = train_held({**red, "isDraft": True, "labels": {"nodes": [{"name": SESSION}]}})
+    session = session_pair()[1]
+    forge = Forge(session_repository(held, session, draft))
+    done, _ = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [("ready", "PR_1"), ("unlabel", 1, SESSION)]
+    forge = Forge(session_repository(red, session, draft))
+    done, _ = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert not forge.writes
+
+
+@pytest.mark.parametrize("batch", [1, 2])
+def test_session_branch_read_only_for_wait_or_label(tmp_path, batch):
+    """No waiting session needs a read unless the train still has labels to release."""
+    forge = Forge(session_repository(session_pair()[0]))
+    held = [
+        train_held(pull(n, "BLOCKED", headRefName=f"renovate/{n}", isDraft=True, labels=(SESSION,)))
+        for n in (3, 4)
+    ]
+    repo = session_repository(*held)
+    repo["defaultBranchRef"]["name"] = "next/base"
+    for update in held:
+        update["baseRefName"] = "next/base"
+    forge.install(8, "other", app=[repo])
+    done, summary = train(tmp_path, forge, session_authors="lusoris", ready_batch=str(batch))
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.branch_calls == ["/repos/other/app/branches/next%2Fbase"]
+    assert summary.count("the base takes branches that are behind") == batch
+    expected = [("ready", "PR_3"), ("unlabel", 3, SESSION)]
+    if batch == 2:
+        expected += [("ready", "PR_4"), ("unlabel", 4, SESSION)]
+    assert [write for repo, write in forge.where if repo == "other/app"] == expected
+
+
 @pytest.mark.parametrize("suites", [[None], ["SUCCESS", None]], ids=["running", "one-running"])
 def test_session_pending_holds_dependency_update_as_a_draft(tmp_path, suites):
     update, session = session_pair(suites=suites)
@@ -11590,9 +11878,14 @@ def test_session_hold_hours_settings_boundaries(tmp_path, hours):
 
 
 def test_session_hold_query_keeps_required_status_selection_replaceable(tmp_path, monkeypatch):
+    """Both query forms read branch rules, and only the configured one asks for a status."""
     rules = load_rules(tmp_path)
     train_mod = load_train(tmp_path, monkeypatch)
     for query in (rules.QUERY, rules.STATUS_QUERY):
+        assert "rules(first: 50) { pageInfo { hasNextPage } nodes { type parameters {" in (
+            " ".join(query.split())
+        )
+        assert "... on RequiredStatusChecksParameters { strictRequiredStatusChecksPolicy }" in query
         assert "statusCheckRollup" not in query
         assert "workflowRun { databaseId workflow { databaseId } }" in query
         # The page sizes the full-page checks compare against are the sizes the query asks.
@@ -19360,12 +19653,12 @@ def held_draft_fault_forge():
 HELD_DRAFT_SCENARIO = held_draft_fault_forge
 
 
-def buried_hold(count, *, labelled=TRAIN_ACTOR, drafted=TRAIN_ACTOR):
+def buried_hold(count, *, labelled=TRAIN_ACTOR, drafted=TRAIN_ACTOR, label=HOLD):
     """A held draft whose hold events are followed by count label changes of its update bot."""
-    held = pull(1, "BLOCKED", headRefName="renovate/go-snaps", isDraft=True, labels=(HOLD,))
+    held = pull(1, "BLOCKED", headRefName="renovate/go-snaps", isDraft=True, labels=(label,))
     held.update(author=RENOVATE_BOT, isCrossRepository=False)
     events = [
-        managed_event("LabeledEvent", labelled, label=HOLD),
+        managed_event("LabeledEvent", labelled, label=label),
         managed_event("ConvertToDraftEvent", drafted),
         *(managed_event("LabeledEvent", label=f"risk:{i % 3}") for i in range(count)),
     ]
@@ -19392,6 +19685,7 @@ def test_a_page_with_the_whole_history_asks_for_no_older_event():
 RECREATE_LABEL_CASE = f"{ADD_LABEL_ROUTE} [_ask_update_bot_recreate]"
 
 FAULT_SCENARIOS = {
+    BRANCH_ROUTE: lambda: Forge(session_repository(*session_pair())),
     **dict.fromkeys(
         (
             "LanderLease",
@@ -19468,6 +19762,7 @@ FAULT_SCENARIOS = {
     RELEASE_RENAMED_CASE: functools.partial(release_fault_forge, "/repos/fleet/app"),
 }
 FAULT_SETTINGS = {
+    BRANCH_ROUTE: {"session_authors": "lusoris"},
     **dict.fromkeys(
         (
             "Dequeue",
@@ -19697,6 +19992,7 @@ QUEUE_FAULTS = {
 }
 FAULT_NOTES = {
     **{key: ("CLEAN", prefix) for key, prefix in QUEUE_FAULTS.items()},
+    BRANCH_ROUTE: ("CLEAN", "note: base freshness unreadable: "),
     "LanderLease": ("CLEAN", "lander lease unreadable: UnreadError: "),
     "ReviewBodies": ("CLEAN", "review body: cannot read: "),
     "HoldEvents": (
@@ -19745,6 +20041,9 @@ def assert_note_disposition(key, forge, reason, destinations):
             expected_writes.append(forge.writes[-1])
     elif key == "LanderLease":
         lines.insert(0, f"### fleet/app: {note}")
+    elif key == BRANCH_ROUTE:
+        lines = [note]
+        expected_writes = [("label", 1, SESSION), ("draft", "PR_1")]
     elif key == "ReviewBodies":
         expected_writes = [landed(2)]
     elif key in {"RetryHistory", "FileModes", COMPARE_ROUTE}:
@@ -24754,6 +25053,44 @@ def test_older_events_prove_a_ready_update_needs_a_redraft(tmp_path):
     assert forge.writes == [("label", 2, HOLD), ("draft", "PR_2"), ("draft", "PR_1")]
     assert 2 not in forge.review_body_calls
     assert summary.count("held as a draft: security update #3 is open") == 2, summary
+
+
+def buried_session_hold(*pulls, **actors):
+    """A session hold behind 60 label changes, on a base whose rules take branches behind it."""
+    forge = buried_hold(60, label=SESSION, **actors)
+    repo = forge.reads["fleet/app"][0]
+    repo["defaultBranchRef"]["rules"] = session_repository()["defaultBranchRef"]["rules"]
+    repo["pullRequests"]["nodes"].extend(pulls)
+    return forge
+
+
+def test_the_plan_after_older_events_reuses_the_branch_answer(tmp_path):
+    """Session drafts of the list come before the older events; both plans share one read."""
+    update = pull(2, "CLEAN", headRefName="renovate/go-cmp")
+    session = pull(3, "BLOCKED", author={"login": "lusoris"}, suites=[None])
+    forge = buried_session_hold(update, session)
+    forge.reads["fleet/app"][0]["pullRequests"]["nodes"][0].update(
+        isDraft=False, mergeStateStatus="CLEAN"
+    )
+    forge.rest_faults[BRANCH_ROUTE] = [(200, b'{"protection":{"enabled":true}}')]
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    steps = (BRANCH_ROUTE, "Draft", "HoldEvents")
+    order = [op for op in forge.request_order if op in steps]
+    assert order == [BRANCH_ROUTE, "Draft", "HoldEvents", "Draft"]
+    assert forge.writes == [("label", 2, SESSION), ("draft", "PR_2"), ("draft", "PR_1")]
+    assert summary.count("base freshness unreadable") == 1, summary
+
+
+@pytest.mark.parametrize("own", [True, False])
+def test_a_non_strict_base_releases_only_the_trains_buried_session_hold(tmp_path, own):
+    """The older events decide whose session label it is before the base lets it go."""
+    forge = buried_session_hold(labelled=TRAIN_ACTOR if own else PERSON_ACTOR)
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == ([("ready", "PR_1"), ("unlabel", 1, SESSION)] if own else []), summary
+    assert forge.branch_calls == (["/repos/fleet/app/branches/main"] if own else [])
+    assert ("hold kept: not proven that the train set the label" in summary) is not own
 
 
 def test_buried_hold_is_released_after_reviews(tmp_path):

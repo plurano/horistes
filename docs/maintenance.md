@@ -67,6 +67,9 @@ newer and network access.
   the second is the pull request head. It uses the first parent as `BASE_REF`
   for the interface and commit checks. This excludes commits already on main
   even when the event records an older base.
+- The interface check compares the tree with the lock at the merge base of
+  `HEAD` and `BASE_REF`, so a branch can lag behind main. Multiple merge bases
+  select the tip of `BASE_REF`, and no common ancestor is an input error.
 - The tests read the message of every commit between the base of the change
   and `HEAD` (`tests/test_commit_messages.py`), on every run of the gate except
   a merge queue or push run, whose commits the `Sign-off` check has judged on the

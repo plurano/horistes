@@ -8,13 +8,14 @@
 The lock (interface.lock.json) records what a caller depends on: inputs,
 secrets, outputs, the names of the jobs (the forge reports a check under
 them) and the scopes a workflow asks to write. `check` fails when the lock
-does not describe the tree, and, with --base-ref, when the tree breaks the
-interface recorded at that ref without a higher `interface_major`. While
+does not describe the tree. With --base-ref, it compares the tree with the
+lock at the merge base of HEAD and REF, or at the tip of REF if there are
+multiple merge bases. A break requires a higher `interface_major`. While
 `interface_major` is 0 the interface is not finished, and a higher
 `interface_minor` declares the break instead (decision record 0026).
 
 Exit codes: 0 pass, 1 the lock is out of date or a break is undeclared,
-3 input error (unreadable file, unknown base ref).
+3 input error (unreadable file, unknown base ref, no merge base).
 """
 
 from __future__ import annotations
@@ -156,36 +157,80 @@ def declared(base: dict, lock: dict) -> bool:
     return major == was == 0 and lock.get("interface_minor", 0) > base.get("interface_minor", 0)
 
 
-def _base_lock(root: Path, ref: str) -> dict:
-    """The lock at ref; a ref that exists but holds no lock has an empty interface."""
-
-    def git(*args: str) -> subprocess.CompletedProcess:
-        return subprocess.run(
-            ["git", "-C", str(root), *args], capture_output=True, text=True, check=False
+def _git(*args: str, root: Path, error: str) -> str:
+    """Keep failed Git reads distinct from successful reads with empty output."""
+    try:
+        done = subprocess.run(
+            ["git", "-C", str(root), *args],
+            capture_output=True,
+            encoding="utf-8",
+            timeout=30,
+            check=False,
         )
+    except (OSError, UnicodeDecodeError, subprocess.TimeoutExpired) as err:
+        raise ciwf.ReadError(f"{error}: {err}") from err
+    if done.returncode != 0:
+        detail = done.stderr.strip() or f"git {args[0]} exited with {done.returncode}"
+        raise ciwf.ReadError(f"{error}: {detail}")
+    return done.stdout.strip()
+
+
+def _comparison(root: Path, ref: str) -> tuple[str, str]:
+    """Resolve the ref once and return the comparison commit and its verdict label."""
+    tip = _git(
+        "rev-parse",
+        "--verify",
+        "--quiet",
+        "--end-of-options",
+        f"{ref}^{{commit}}",
+        root=root,
+        error=f"base ref {ref} is not a commit here",
+    )
+    error = f"cannot find a merge base for HEAD and {ref}"
+    bases = _git("merge-base", "--all", "HEAD", tip, root=root, error=error).splitlines()
+    if not bases:
+        raise ciwf.ReadError(error)
+    if len(bases) > 1:
+        ciwf.say(f"HEAD and {ref} have multiple merge bases. Using the tip of {ref} to be strict.")
+        return tip, ref
+    base = bases[0]
+    return base, ref if base == tip else f"{ref} (merge base {base[:12]})"
+
+
+def _base_lock(root: Path, ref: str) -> tuple[dict, str]:
+    """Read the selected lock or count every entry as new when it is absent."""
+    empty = {"interface_major": -1, "workflows": {}, "actions": {}}
 
     if ref in NULL_IDS:
         ciwf.say(
             f"base {ref} is the null commit (a push that creates the branch):"
             " every entry counts as new"
         )
-        return {"interface_major": -1, "workflows": {}, "actions": {}}
-    if git("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}").returncode != 0:
-        raise ciwf.ReadError(f"base ref {ref} is not a commit here")
-    prefix = git("rev-parse", "--show-prefix").stdout.strip()
-    if git("cat-file", "-e", f"{ref}:{prefix}{LOCK}").returncode != 0:
-        ciwf.say(f"base {ref} holds no {LOCK}: every entry counts as new")
-        return {"interface_major": -1, "workflows": {}, "actions": {}}
-    shown = git("show", f"{ref}:{prefix}{LOCK}")
-    if shown.returncode != 0:
-        raise ciwf.ReadError(f"cannot read {LOCK} at {ref}: {shown.stderr.strip()}")
+        return empty, ref
+    commit, label = _comparison(root, ref)
+    error = f"cannot read {LOCK} for HEAD against {label}"
+    blob = _git(
+        "--literal-pathspecs",
+        "ls-tree",
+        "--object-only",
+        commit,
+        "--",
+        LOCK,
+        root=root,
+        error=error,
+    )
+    if not blob:
+        ciwf.say(f"base {label} holds no {LOCK}: every entry counts as new")
+        return empty, label
+    shown = _git("cat-file", "blob", blob, root=root, error=error)
     try:
-        return json.loads(shown.stdout)
+        return json.loads(shown), label
     except ValueError as err:
-        raise ciwf.ReadError(f"{LOCK} at {ref}: {err}") from err
+        raise ciwf.ReadError(f"{LOCK} at {label}: {err}") from err
 
 
 def main() -> int:
+    """Snapshot the working tree or check it against the requested base."""
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     parser.add_argument("command", choices=("snapshot", "check"))
     parser.add_argument("--root", type=Path, default=Path("."))
@@ -207,10 +252,15 @@ def main() -> int:
             )
             return 0
         lock = _read_lock(args.root)
-        base = _base_lock(args.root, args.base_ref) if args.base_ref else None
+        base, label = _base_lock(args.root, args.base_ref) if args.base_ref else (None, "")
     except ciwf.ReadError as err:
         ciwf.complain(f"ERROR: {err}")
         return 3
+    return _check(current, lock, base, label)
+
+
+def _check(current: dict, lock: dict, base: dict | None, label: str) -> int:
+    """Report lock drift before checking whether the version declares all breaks."""
     counts = f"{len(current['workflows'])} reusable workflows, {len(current['actions'])} actions"
     if {k: lock.get(k) for k in ("workflows", "actions")} != current:
         ciwf.complain(
@@ -230,13 +280,13 @@ def main() -> int:
             ciwf.complain(f"BREAK: {line}")
         raise_what = "interface_minor" if lock["interface_major"] == 0 else "interface_major"
         ciwf.complain(
-            f"FAIL: {len(broken)} break(s) against {args.base_ref} "
+            f"FAIL: {len(broken)} break(s) against {label} "
             f"with the interface still at {version}; raise {raise_what}"
         )
         return 1
     ciwf.say(
         f"PASS: {LOCK} describes the tree ({counts}); {len(broken)} break(s) "
-        f"against {args.base_ref}, interface {version}"
+        f"against {label}, interface {version}"
     )
     return 0
 
