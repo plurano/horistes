@@ -11145,6 +11145,18 @@ def test_session_classic_or_unread_protection_holds_and_continues(tmp_path, answ
     assert not forge.branch_calls
 
 
+def test_session_failed_branch_read_releases_when_no_session_waits(tmp_path):
+    """A failed branch read keeps no label once every session pull request is gone."""
+    update = pull(1, "BLOCKED", headRefName="renovate/go", isDraft=True, labels=(SESSION,))
+    forge = Forge(session_repository(update))
+    forge.rest_faults[BRANCH_ROUTE] = [(404, "")]
+    done, summary = train(tmp_path, forge, session_authors="lusoris")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [("ready", "PR_1"), ("unlabel", 1, SESSION)]
+    assert "the base takes branches that are behind" not in summary
+    assert forge.fault_requests == [("GET", "/repos/fleet/app/branches/main")]
+
+
 @pytest.mark.parametrize("late", [False, True])
 def test_session_branch_timeout_or_late_success_holds(tmp_path, monkeypatch, late):
     """The branch read has a deadline even when its whole answer arrives at once."""

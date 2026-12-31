@@ -1820,8 +1820,8 @@ def dependency_holds(rows, additions, removals, unread=False):
 def plan_dependency_holds(repo, rows, conf, now):
     """Plan the security hold from the list alone; nothing under an invalid lease.
 
-    plan_session_hold adds the session hold after the writes of this plan, as it may have to
-    wait for a read (record 0155).
+    plan_session_hold adds the session hold after the drafts of this plan are written, as it
+    may have to wait for a read (record 0155).
     """
     if repo["defaultBranchRef"] is None or not lease_is_valid(repo, now):
         return dependency_holds([], [], [])

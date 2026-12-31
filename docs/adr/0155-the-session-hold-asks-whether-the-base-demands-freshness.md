@@ -18,8 +18,11 @@ that are behind, holding the update saves no test run.
 
 ## Decision
 
-The [train](../../tools/merge_train.py) skips the session hold and releases
-every session label it sees when it can verify all three facts.
+The [train](../../tools/merge_train.py) skips the session hold and plans the
+release of the session labels it reads when it can verify all three facts. The
+ready batch (`test_session_branch_read_only_for_wait_or_label`), a switched-off
+train, an invalid lander lease or a refused hold write can leave a label for a
+later run.
 
 - The [pull query](../../.github/workflows/merge-train.yml) returns a complete
   page of rules for the default branch. Each required status checks rule
@@ -28,14 +31,19 @@ every session label it sees when it can verify all three facts.
   (`test_session_behind_pull_only_proves_its_own_base_strict`).
 - The branch GET returns `protection.enabled` as `false`. This rules out
   classic branch protection. The top-level `protected` flag also covers
-  rulesets and cannot answer that question
-  (`test_session_classic_or_unread_protection_holds_and_continues`).
+  rulesets and cannot answer that question:
+  `test_session_non_strict_base_lands_clean_update` has it `true` while
+  `protection.enabled` is `false`.
 
 The train reads the branch once per repository and sweep, only if the first
 two checks pass and a session may wait or a session label remains. The read
 shares the [GET retry policy](0080-the-train-outlasts-transient-forge-errors.md)
-and has a deadline. An unread or late answer leaves the bounded hold in
-force. The summary gives the reason and the sweep continues.
+and has a deadline. After an unread or late answer the rules of ADR-0079
+apply: the bounded hold stays while a session waits or may wait
+(`test_session_classic_or_unread_protection_holds_and_continues`), and
+otherwise the labels are released
+(`test_session_failed_branch_read_releases_when_no_session_waits`). The summary
+gives the reason when it keeps the hold, and the sweep continues.
 
 The drafts of the security hold are written before this read. While the read
 waits, the forge could otherwise merge an armed update ahead of the fix
