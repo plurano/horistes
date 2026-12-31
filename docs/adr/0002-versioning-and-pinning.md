@@ -25,9 +25,10 @@ caller runs without a change in the caller.
   before adoption; a security fix is taken at once. Releases of this
   repository are adopted by its consumers without a waiting period.
 - The interface of every reusable workflow and composite action is recorded in
-  `interface.lock.json`. `tools/interface.py check` fails when the record does
-  not describe the tree, and when a change against the base commit breaks a
-  caller while `interface_major` was not raised. A break is: a removed file,
+  `interface.lock.json`. `tools/interface.py check` rejects a stale record.
+  With `--base-ref REF`, it rejects undeclared breaks against the lock at the
+  merge base of `HEAD` and `REF`, using the tip of `REF` if there are multiple
+  merge bases. A break is: a removed file,
   input, secret, output or job; a changed input type or check name; an input or
   secret that becomes or arrives required; a new write scope.
 - A raised `interface_major` is released as a new major version.

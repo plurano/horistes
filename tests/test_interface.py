@@ -8,6 +8,8 @@ A break needs a higher interface_major; while that is 0, a higher interface_mino
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 
 import pytest
 from conftest import ACTION, REUSABLE
@@ -55,9 +57,142 @@ def test_lock_records_what_a_caller_depends_on(released):
 
 
 def test_unchanged_tree_passes(released):
+    """HEAD as the base keeps the original verdict without a redundant commit ID."""
     done = released.tool("interface.py", "check", "--base-ref", "HEAD")
     assert done.returncode == 0, done.stderr
     assert "1 reusable workflows, 1 actions" in done.stdout
+    assert "against HEAD, interface" in done.stdout
+
+
+EXTRA_INPUT = "      queue-aware:\n        type: boolean\n"
+
+
+def advance_main(tree):
+    """Add an input, a job and a workflow that the topic branch has never seen."""
+    workflow = REUSABLE.replace("    secrets:\n", EXTRA_INPUT + "    secrets:\n")
+    workflow += "  extra:\n    runs-on: ubuntu-24.04\n    steps: [{run: 'true'}]\n"
+    tree.write({WORKFLOW: workflow, ".github/workflows/extra.yml": REUSABLE})
+    assert tree.tool("interface.py", "snapshot").returncode == 0
+    tree.git("add", "-A")
+    tree.git("commit", "-q", "-m", "extend the interface")
+
+
+@pytest.fixture
+def behind(released):
+    """Diverge without changing the topic's interface."""
+    released.git("branch", "topic")
+    advance_main(released)
+    released.git("switch", "topic")
+    released.git("commit", "--allow-empty", "-m", "topic")
+    return released
+
+
+def test_behind_ignores_additions_on_main(behind):
+    """Only the interface at the fork is owed to callers on this branch."""
+    fork = behind.git("rev-parse", "HEAD^")
+    done = behind.tool("interface.py", "check", "--base-ref", "main")
+    assert done.returncode == 0, done.stderr
+    assert f"0 break(s) against main (merge base {fork[:12]})" in done.stdout
+
+
+def remove_branch_input(tree):
+    """Commit a break so reading the topic tip instead of the fork would miss it."""
+    change(tree, WORKFLOW, "      path:\n", "      directory:\n")
+    tree.git("commit", "-q", "-am", "rename path to directory")
+
+
+def test_behind_still_rejects_removed_input(behind):
+    """A real break must survive filtering out all three additions on main."""
+    fork = behind.git("rev-parse", "HEAD^")
+    remove_branch_input(behind)
+    done = behind.tool("interface.py", "check", "--base-ref", "main")
+    assert done.returncode == 1, done.stdout
+    assert "input path removed" in done.stderr
+    assert f"FAIL: 1 break(s) against main (merge base {fork[:12]})" in done.stderr
+
+
+def test_behind_minor_declares_removed_input(behind):
+    """A minor bump at major zero declares only the topic's own break."""
+    set_version(behind, 0, 1)
+    remove_branch_input(behind)
+    done = behind.tool("interface.py", "check", "--base-ref", "main")
+    assert done.returncode == 0, done.stderr
+    assert "1 break(s) against main " in done.stdout
+
+
+def test_stale_lock_names_no_base(behind):
+    """A stale record is a fault of the tree alone, whatever the base is."""
+    behind.write({WORKFLOW: REUSABLE.replace("      path:", "      directory:")})
+    done = behind.tool("interface.py", "check", "--base-ref", "main")
+    assert done.returncode == 1, done.stdout
+    assert "does not describe the tree" in done.stderr
+    assert "against" not in done.stderr
+
+
+def test_merged_main_input_is_protected(behind):
+    """Once main is merged, its new input belongs to the branch's interface."""
+    behind.git("merge", "-m", "merge main", "main")
+    change(behind, WORKFLOW, EXTRA_INPUT, "")
+    behind.git("commit", "-q", "-am", "remove queue-aware")
+    done = behind.tool("interface.py", "check", "--base-ref", "main")
+    assert done.returncode == 1, done.stdout
+    assert "input queue-aware removed" in done.stderr
+    assert "FAIL: 1 break(s) against main with" in done.stderr
+
+
+def test_unrelated_history_is_an_input_error(released):
+    """Identical trees with independent roots have no usable comparison point."""
+    other = released.git("commit-tree", "HEAD^{tree}", "-m", "unrelated")
+    released.git("branch", "other", other)
+    done = released.tool("interface.py", "check", "--base-ref", "other")
+    assert done.returncode == 3, done.stdout
+    assert "HEAD" in done.stderr and "other" in done.stderr
+
+
+@pytest.mark.parametrize(
+    ("command", "status"),
+    [("merge-base", 0), ("merge-base", 128), ("ls-tree", 128)],
+    ids=["empty-success", "failed-with-output", "failed-lock-lookup"],
+)
+def test_unusable_git_result_is_an_input_error(released, monkeypatch, capsys, command, status):
+    """Neither empty ancestry nor a failed Git command can establish a safe baseline."""
+    import interface
+
+    run = subprocess.run
+    tip = released.git("rev-parse", "main")
+
+    def planted(args, **kwargs):
+        """Return a plausible commit even on a failed merge-base invocation."""
+        if command in args:
+            output = tip if command == "merge-base" and status else ""
+            return subprocess.CompletedProcess(["git"], status, output, "planted error")
+        return run(args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", planted)
+    argv = ["interface.py", "check", "--root", str(released.root), "--base-ref", "main"]
+    monkeypatch.setattr(sys, "argv", argv)
+    assert interface.main() == 3
+    error = capsys.readouterr().err
+    assert "HEAD" in error and "main" in error
+
+
+def test_two_merge_bases_use_main_tip(released):
+    """Neither common ancestor has the input added after reciprocal merges."""
+    released.git("switch", "-c", "topic")
+    released.git("commit", "--allow-empty", "-m", "left")
+    left = released.git("rev-parse", "HEAD")
+    released.git("switch", "main")
+    released.git("commit", "--allow-empty", "-m", "right")
+    right = released.git("rev-parse", "HEAD")
+    released.git("merge", "-m", "right merges left", left)
+    advance_main(released)
+    released.git("switch", "topic")
+    released.git("merge", "-m", "left merges right", right)
+    assert set(released.git("merge-base", "--all", "HEAD", "main").splitlines()) == {left, right}
+    done = released.tool("interface.py", "check", "--base-ref", "main")
+    assert done.returncode == 1, done.stdout
+    assert "input queue-aware removed" in done.stderr
+    assert "multiple merge bases" in done.stdout and "tip of main" in done.stdout
 
 
 def test_stale_lock_fails(released):
@@ -206,6 +341,7 @@ def test_base_one_digit_short_of_null_is_an_error(released):
 
 
 def test_base_without_lock_counts_every_entry_as_new(tree):
+    """A lock added later on main does not change the empty interface at the fork."""
     tree.write({"README.md": "start\n"})
     tree.git("init", "-q", "-b", "main")
     tree.git("add", "-A")
@@ -213,6 +349,14 @@ def test_base_without_lock_counts_every_entry_as_new(tree):
     tree.write({WORKFLOW: REUSABLE})
     assert tree.tool("interface.py", "snapshot").returncode == 0
     done = tree.tool("interface.py", "check", "--base-ref", "HEAD")
+    assert done.returncode == 0, done.stderr
+    assert "holds no interface.lock.json" in done.stdout
+    tree.git("branch", "topic")
+    advance_main(tree)
+    tree.git("switch", "topic")
+    tree.write({WORKFLOW: REUSABLE})
+    assert tree.tool("interface.py", "snapshot").returncode == 0
+    done = tree.tool("interface.py", "check", "--base-ref", "main")
     assert done.returncode == 0, done.stderr
     assert "holds no interface.lock.json" in done.stdout
 
