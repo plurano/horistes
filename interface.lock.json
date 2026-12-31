@@ -327,6 +327,11 @@
           "required": false,
           "type": "string"
         },
+        "review_labels": {
+          "default": "ai-review-open,ai-review-pending",
+          "required": false,
+          "type": "string"
+        },
         "runner": {
           "default": null,
           "required": true,
@@ -494,6 +499,11 @@
     },
     ".github/workflows/workflow-check.yml": {
       "inputs": {
+        "queue-aware": {
+          "default": false,
+          "required": false,
+          "type": "boolean"
+        },
         "runner": {
           "default": "ubuntu-26.04",
           "required": false,

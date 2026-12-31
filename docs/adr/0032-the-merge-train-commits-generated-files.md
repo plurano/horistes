@@ -9,6 +9,7 @@ SPDX-License-Identifier: EUPL-1.2
 - **Date**: 2026-10-15
 - **Authors**: Lusoris
 - Amended by [ADR-0130](0130-the-train-checks-the-artifact-producer.md): the artifact page size and the producer check.
+- [ADR-0158](0158-a-review-label-does-not-stop-regeneration.md) amends which hold labels block regeneration.
 
 ## Context
 

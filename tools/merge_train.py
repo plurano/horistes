@@ -38,7 +38,14 @@ from typing import NamedTuple
 sys.path.insert(0, os.environ["RUNNER_TEMP"])
 from cargo_release_age import git_blob_id, newest_publication, published
 from release_workflows import MAX_RELEASES, check_hold_labels
-from review_state import is_bot_dependency, review_evidence, review_incomplete
+from review_state import (
+    is_bot_dependency,
+    queue_notice,
+    quota_review_only,
+    review_evidence,
+    review_incomplete,
+    standing_change_request,
+)
 from train_holds import (
     SECURITY_HOLD_LABEL,
     SESSION_HOLD_LABEL,
@@ -67,6 +74,7 @@ from train_rules import (
     newest_suites,
     pull_query,
     refresh,
+    release_or_reserved,
     required_status_hold,
     security_hold,
     serving_order,
@@ -282,6 +290,32 @@ mutation Enqueue($id: ID!, $oid: GitObjectID!) {
   }
 }
 """
+QUEUE_ENTRY = """
+query QueueEntry($id: ID!) {
+  node(id: $id) {
+    ... on PullRequest { isInMergeQueue mergeQueueEntry { id headCommit { oid } } }
+  }
+}
+"""
+QUEUE_THREADS = """
+query QueueThreads($id: ID!) {
+  node(id: $id) {
+    ... on PullRequest {
+      headRefOid
+      reviewThreads(first: 100) { totalCount nodes { isResolved } }
+    }
+  }
+}
+"""
+QUEUE_COMMENTS = """
+query QueueComments($id: ID!) {
+  node(id: $id) {
+    ... on PullRequest {
+      comments(first: 100) { totalCount nodes { body author { login __typename } } }
+    }
+  }
+}
+"""
 # Dequeue a pull request from the merge queue.
 DEQUEUE = """
 mutation Dequeue($id: ID!) {
@@ -364,6 +398,7 @@ FILES_REFUSED = "generated files refused: "
 SKIP_UNSIGNED_BOT = "skipped: bot pull request without Signed-off-by, its producer signs it"
 REGENERATION_REQUESTED_LABEL = "merge-train: regeneration requested"
 REVIEW_BODY = "review body: "
+QUEUE_MESSAGE = "The merge train removed this pull request from the queue. Reason: "
 UNEXPECTED_SHAPE = f"{REVIEW_BODY}cannot read: the answer has an unexpected shape: "
 # Pull requests whose review bodies one run reads in one repository (ADR-0070); more only
 # when auto-merge is on for more of them (ADR-0138).
@@ -858,6 +893,11 @@ def settings(env):
         raise InvalidSettingError("app_client_id is empty")
     check_app_key(env.get("TRAIN_APP_KEY", ""))
     hold = check_hold_labels(env["TRAIN_HOLD_LABELS"], InvalidSettingError)
+    review = check_hold_labels(
+        env.get("TRAIN_REVIEW_LABELS", "ai-review-open,ai-review-pending"),
+        InvalidSettingError,
+        "review_labels",
+    )
     required_status = check_required_status(
         env.get("TRAIN_REQUIRED_STATUS", ""), InvalidSettingError
     )
@@ -872,6 +912,7 @@ def settings(env):
             env.get("TRAIN_RELEASE_AGE_REPOSITORIES", ""), InvalidSettingError
         ),
         "hold": frozenset(name for name in hold.split(",") if name),
+        "review_labels": frozenset(name for name in review.split(",") if name),
         "dependency": tuple(env["TRAIN_DEPENDENCY_BRANCHES"].split()),
         "person": tuple(env["TRAIN_PERSON_BRANCHES"].split()),
         "release_off": repository_setting(env["TRAIN_RELEASE_OFF"]),
@@ -1890,12 +1931,27 @@ def run_read_refused(err):
     return any(code in str(err) for code in RUN_READ_REFUSALS)
 
 
-def cancel_run(env, run_id, started):
-    """Cancel one first-attempt run that has not started: cancelled, skipped or stopped.
+def cancel_guard(env, run_id, run, group, started):
+    """Recheck the live run and, for a queue group, the pull request that owned it."""
+    if group is None:
+        if run.get("status") not in CANCEL_STATUSES or run.get("run_attempt") != 1:
+            return "skipped"
+        return None
+    if not group.matches(run) or run.get("id") != run_id:
+        return "skipped"
+    if budget_spent(started):
+        return "stopped"
+    if not group.removed(env, started):
+        return "kept"
+    return None
+
+
+def cancel_run(env, run_id, started, *, group=None):
+    """Cancel a waiting draft run or an active run of a removed queue group.
 
     The sweep budget is checked before the status read and before the cancel. The status is
-    read again just before the cancel; HTTP 409 means it ended in between. A run re-run since
-    it was listed is a later attempt and is skipped.
+    read again just before the cancel. HTTP 409 means it ended in between. A draft run
+    keeps its later attempts. A group run stays if its group is back in the queue.
     """
     if budget_spent(started):
         return "stopped"
@@ -1909,8 +1965,8 @@ def cancel_run(env, run_id, started):
         return "skipped"
     if not isinstance(run, dict):
         raise RefusedError(f"GET {api}/actions/runs/{run_id}: the answer is not a run")
-    if run.get("status") not in CANCEL_STATUSES or run.get("run_attempt") != 1:
-        return "skipped"
+    if keep := cancel_guard(env, run_id, run, group, started):
+        return keep
     if budget_spent(started):
         return "stopped"
     try:
@@ -2920,7 +2976,7 @@ def commit_generated_files(env, conf, pull, art, changed):
         raise RefusedError(f"#{pull['number']}: createCommitOnBranch returned no commit")
 
 
-def is_candidate(pull, reason, default_branch, conf):
+def is_candidate(pull, default_branch, conf):
     """Whether a pull request is a candidate for generated file regeneration."""
     if pull["mergeStateStatus"] == "BEHIND":
         # The update tool rebases a behind head next and drops a commit on it (record 0066).
@@ -2931,14 +2987,17 @@ def is_candidate(pull, reason, default_branch, conf):
         return False
     if pull["baseRefName"] != default_branch:
         return False
-    if reason.startswith("labelled "):
+    labels = label_names(pull)
+    holds = labels & (conf["hold"] | HOLD_LABELS)
+    review = conf["review_labels"] - HOLD_LABELS
+    if not labels_complete(pull) or not holds.issubset(review):
+        # An unread label may be a hold.
         return False
-    # A dependency pull the required status holds stays a candidate: its generated files
-    # commit first, so the status writer judges the head that lands (record 0076).
-    return reason != "release or reserved branch: a person lands it"
+    # The verdict reports only the first hold and can hide a release (record 0158).
+    return not release_or_reserved(pull, labels, conf)
 
 
-def regenerate(env, conf, repo, rows, notes):
+def regenerate(env, conf, repo, rows, notes, held):
     """Commit regenerated files for one candidate dependency update, or None.
 
     Security updates go first, then the head that has waited longest: a head the
@@ -2948,7 +3007,12 @@ def regenerate(env, conf, repo, rows, notes):
         # An empty repository has no default branch and no pull requests.
         return None
     default_branch = repo["defaultBranchRef"]["name"]
-    candidates = [pull for pull, reason in rows if is_candidate(pull, reason, default_branch, conf)]
+    # Holds added this sweep are absent from the listed labels. Keep all rows for the armed wait.
+    candidates = [
+        pull
+        for pull, _ in rows
+        if pull["number"] not in held and is_candidate(pull, default_branch, conf)
+    ]
     candidates.sort(key=head_since)
     candidates = [pull for pull, _ in serving_order([(pull, None) for pull in candidates], conf)]
     if not candidates:
@@ -3057,9 +3121,143 @@ def dequeue(env, pull):
     Refused unless the answer names the entry that was taken out (record 0138).
     """
     answer = write_state(env, DEQUEUE, pull)
-    if not isinstance(written(answer, "dequeuePullRequest", "mergeQueueEntry", "id"), str):
+    entry = written(answer, "dequeuePullRequest", "mergeQueueEntry", "id")
+    if not isinstance(entry, str) or not entry:
         raise RefusedError(f"#{pull['number']}: the forge did not report its queue entry removed")
     pull["isInMergeQueue"] = False
+    return entry
+
+
+def queue_entry(env, pull_id, started):
+    """Read the entry before removal and again immediately before each cancel."""
+    deadline = started + SWEEP_SECONDS if started is not None else None
+    data = read_graphql(env, QUEUE_ENTRY, {"id": pull_id}, deadline=deadline)
+    queued = written(data, "node", "isInMergeQueue")
+    entry = written(data, "node", "mergeQueueEntry")
+    if queued is False and entry is None:
+        return None, None
+    ident, sha = written(entry, "id"), written(entry, "headCommit", "oid")
+    if queued is not True or not isinstance(ident, str) or not ident:
+        raise RefusedError("cannot read the queue entry")
+    return ident, sha if isinstance(sha, str) and re.fullmatch("[0-9a-f]{40}", sha) else None
+
+
+class QueueGroup(NamedTuple):
+    """The removed entry owns runs only on its queue branch and exact group commit."""
+
+    pull_id: str
+    prefix: str
+    sha: str
+
+    def matches(self, run):
+        """Check both the listing and the live run before cancelling."""
+        return (
+            run.get("event") == "merge_group"
+            and run.get("head_sha") == self.sha
+            and run.get("status") in ("queued", "in_progress")
+            and isinstance(run.get("head_branch"), str)
+            and re.fullmatch(re.escape(self.prefix) + "[0-9a-f]{40}", run["head_branch"])
+            and dispatch_integer(run.get("id"))
+            and run["id"] > 0
+        )
+
+    def removed(self, env, started):
+        """An unbuilt replacement cannot prove that the old commit is unused."""
+        entry, sha = queue_entry(env, self.pull_id, started)
+        return entry is None or (sha is not None and sha != self.sha)
+
+
+def cancel_group_runs(env, conf, group, notes, number):
+    """Cancel active runs from one bounded page. A refusal leaves the removal in place."""
+    if not conf.get("actions_write"):
+        notes.add(number, NO_CANCEL_RIGHT)
+        return
+    started = conf.get("sweep_started")
+    if budget_spent(started):
+        notes.add(number, CANCEL_BUDGET_NOTE)
+        return
+    page = read_runs(env, {"head_sha": group.sha, "event": "merge_group", "page": 1})
+    runs = page["workflow_runs"][:RUN_PAGE]
+    if len(runs) == RUN_PAGE or page.get("total_count", 0) > RUN_PAGE:
+        notes.add(number, "only the first page of queue runs was read")
+    ids = dict.fromkeys(run["id"] for run in runs if group.matches(run))
+    for run_id in ids:
+        outcome = cancel_run(env, run_id, started, group=group)
+        if outcome == "cancelled":
+            notes.add(number, f"cancelled queue run {run_id}")
+        if outcome in ("stopped", "kept"):
+            notes.add(number, CANCEL_BUDGET_NOTE if outcome == "stopped" else "group queued again")
+            break
+
+
+def queue_comment(reason, head, slug):
+    """Keep a reason on one line without markup, mentions, closing words or notice lines."""
+    digest = hashlib.sha256(reason.encode()).hexdigest()[:16]
+    marker = f"<!-- merge-train-dequeue {slug} {head} {digest} -->"
+    plain = re.sub(r"[^a-zA-Z0-9 :.,/-]", " ", reason)
+    plain = re.sub(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\b", " ", plain)
+    text = " ".join(plain.split())
+    text = re.sub(r"(?i)\b(?:pullrequestreview-|review )(?=[0-9])", "review ID ", text)
+    text = re.sub(r"(?i)(?:review )?limit reached", "capacity exhausted", text)[:240]
+    return marker, f"{QUEUE_MESSAGE}{text}\n{marker}"
+
+
+def queue_comment_seen(data, slug, marker):
+    """Only the app's own comment counts. A partial read cannot prove absence."""
+    comments = written(data, "node", "comments")
+    if _connection_hold(comments, "comments") or "totalCount" not in comments:
+        raise RefusedError("cannot read all comments")
+    seen = False
+    for comment in comments["nodes"][:100]:
+        author, body = comment.get("author"), comment.get("body")
+        if not isinstance(body, str) or not isinstance(author, dict):
+            raise RefusedError("cannot read comment or author")
+        login, kind = author.get("login"), author.get("__typename")
+        if not isinstance(login, str) or not isinstance(kind, str):
+            raise RefusedError("cannot read comment author")
+        if kind == "Bot" and login.removesuffix("[bot]") == slug and marker in body:
+            seen = True
+    return seen
+
+
+def comment_removal(env, conf, pull, reason):
+    """Read the pull request comments after removal, then post once per head and reason."""
+    slug = bot_slug(conf)
+    head = pull["headRefOid"]
+    if not re.fullmatch("[0-9a-f]{40}", head) or not re.fullmatch("[a-zA-Z0-9-]+", slug):
+        raise RefusedError("cannot read the pull request head or train login")
+    marker, body = queue_comment(reason, head, slug)
+    data = read_graphql(env, QUEUE_COMMENTS, {"id": pull["id"]})
+    if not queue_comment_seen(data, slug, marker):
+        api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
+        call(f"{api}/issues/{pull['number']}/comments", env["TRAIN_TOKEN"], "POST", {"body": body})
+
+
+def remove_entry(env, conf, pull, reason, notes):
+    """Remove once. Only confirmed removals get a comment and group cleanup."""
+    number = pull["number"]
+    try:
+        entry, sha = queue_entry(env, pull["id"], conf.get("sweep_started"))
+    except RefusedError as err:
+        entry, sha = None, None
+        notes.add(number, f"queue read refused: {refusal_line(err)}")
+    removed = dequeue(env, pull)
+    notes.wrote(number, f"dequeued: {reason}")
+    try:
+        with refuse_unusable(UNUSABLE):
+            if sha and removed == entry:
+                prefix = f"gh-readonly-queue/{pull['baseRefName']}/pr-{number}-"
+                group = QueueGroup(pull["id"], prefix, sha)
+                cancel_group_runs(env, conf, group, notes, number)
+            else:
+                notes.add(number, "group commit unknown, no runs cancelled")
+    except RefusedError as err:
+        notes.add(number, f"queue runs left: {refusal_line(err)}")
+    try:
+        with refuse_unusable(UNUSABLE):
+            comment_removal(env, conf, pull, reason)
+    except RefusedError as err:
+        notes.add(number, f"queue comment skipped: {refusal_line(err)}")
 
 
 @contextlib.contextmanager
@@ -3087,8 +3285,7 @@ def disarm_red_scanning(env, rows, notes, conf):
                 status_hold = reason
             if status_hold:
                 with keep_refusal(refused):
-                    dequeue(env, pull)
-                    notes.wrote(pull["number"], f"dequeued: {status_hold}")
+                    remove_entry(env, conf, pull, status_hold, notes)
         if not pull.get("autoMergeRequest"):
             continue
         cause = has_red_code_scanning(pull) or auto_merge_hold(pull, reason, conf)
@@ -3269,7 +3466,7 @@ def _codacy_finding(body):
 
 
 def _bot_body_has_finding(login, raw_body):
-    """Whether a bot review body carries a finding, for most bots without its comments."""
+    """Whether the body of a formal bot review carries a finding."""
     if login == "coderabbitai":
         return _coderabbit_finding(raw_body or "")
     body = _strip_html_comments(raw_body or "").strip()
@@ -3470,6 +3667,27 @@ def _head_review_hold(detail, review_bots):
     return f"{REVIEW_BODY}review incomplete: no completed review by {names} on head {head}"
 
 
+class QueueLimit(str):
+    """A review hold with only limit notices and no unanswered finding."""
+
+
+def _queued_body_hold(pull, detail, right):
+    """Check findings and people's change requests even when a limit notice ends the review."""
+    notice = queue_notice(detail)
+    if not notice.reason:
+        return _unanswered_body_hold(pull, detail, right)
+    if not notice.limit_only:
+        return REVIEW_BODY + notice.reason
+    reviews = [r for r in detail["reviews"]["nodes"][:100] if not quota_review_only(r)]
+    submitted = [r for r in reviews if r.get("submittedAt")]
+    if request := standing_change_request(submitted):
+        return f"{REVIEW_BODY}change request by {request['author']['login']} stands"
+    findings = {**detail, "reviews": {"nodes": reviews}}
+    if hold := _unanswered_body_hold(pull, findings, right):
+        return hold
+    return QueueLimit(REVIEW_BODY + notice.reason)
+
+
 def review_body_hold(pull, detail, right=None, review_bots=frozenset()):
     """Why a pull request waits for an incomplete review or unanswered body finding, or None."""
     if connection_hold := _review_connection_hold(detail):
@@ -3480,6 +3698,8 @@ def review_body_hold(pull, detail, right=None, review_bots=frozenset()):
     detail_with_author = {**detail, "author": pull.get("author"), "headRefOid": head}
     if head_hold := _head_review_hold(detail_with_author, review_bots):
         return head_hold
+    if pull.get("isInMergeQueue") and detail.get("headRefOid"):
+        return _queued_body_hold(pull, detail_with_author, right)
     incomplete = review_incomplete(detail_with_author)
     if incomplete:
         return f"{REVIEW_BODY}{incomplete}"
@@ -3496,9 +3716,8 @@ def _unanswered_reviews(pr_author, detail):
             continue
         login = (author.get("login") or "").removesuffix("[bot]")
         review_id = review.get("databaseId")
-        if _bot_body_has_finding(login, review.get("body")) and not _is_review_answered(
-            review_id, texts
-        ):
+        finding = _bot_body_has_finding(login, review.get("body"))
+        if finding and not _is_review_answered(review_id, texts):
             unanswered.append((login, review_id))
     return unanswered
 
@@ -3639,11 +3858,76 @@ def review_reads_started(sweep_started, reserve=0):
     return min(share, sweep_started - min(reserve, left / 2))
 
 
+def _queue_check_hold(pull, conf):
+    """Require a landing state, a suite page with room, no red check and no unfinished run."""
+    if pull.get("mergeStateStatus") not in conf.get("accept", ()):
+        return "merge state prevents landing"
+    try:
+        if not pull["latest"]["nodes"] or is_red(pull) or runs_pending(pull):
+            return "head checks are not green"
+    except (AttributeError, LookupError, TypeError):
+        return "cannot read head checks"
+    return None
+
+
+def _queue_thread_hold(env, pull, started):
+    """A partial or failed thread read cannot prove that all threads are resolved.
+
+    A read that the deadline ends raises ReadTimeOverError: it is not reached, not failed.
+    """
+    try:
+        data = read_graphql(
+            env, QUEUE_THREADS, {"id": pull["id"]}, deadline=started + SWEEP_SECONDS
+        )
+    except ReadTimeOverError:
+        raise
+    except RefusedError as err:
+        return f"cannot read review threads: {err}"
+    threads = written(data, "node", "reviewThreads")
+    if written(data, "node", "headRefOid") != pull["headRefOid"]:
+        return "head changed while reading review threads"
+    if _connection_hold(threads, "threads") or "totalCount" not in threads:
+        return "cannot read all review threads"
+    if any(thread.get("isResolved") is not True for thread in threads["nodes"][:100]):
+        return "unresolved review thread"
+    return None
+
+
+def _apply_review_hold(env, conf, pull, hold, notes, refused, started):
+    """Keep a queue entry with a limit-only hold unless a check or thread stands against it.
+
+    When the time ends before the threads are read, the entry stays as one not reached.
+    """
+    number = pull["number"]
+    keep, unread = False, ""
+    if isinstance(hold, QueueLimit):
+        try:
+            cause = _queue_check_hold(pull, conf) or _queue_thread_hold(env, pull, started)
+        except ReadTimeOverError:
+            cause, unread = None, "; review threads not read in time"
+        keep = not cause
+        if cause:
+            hold = REVIEW_BODY + cause
+    if pull.get("isInMergeQueue") and not keep:
+        with keep_refusal(refused):
+            remove_entry(env, conf, pull, hold, notes)
+    if pull.get("autoMergeRequest"):
+        with keep_refusal(refused):
+            disarm(env, pull)
+            notes.wrote(number, f"disarmed: {hold}")
+    if keep:
+        note = f"left in the queue: {hold.removeprefix(REVIEW_BODY)}{unread}"
+        if notes.changed(number):
+            notes.add(number, note)
+        return note
+    return hold
+
+
 def read_review_holds(env, conf, picks, notes, refused, reserve=0):
     """The review-body hold, or None, of each pull request read before the time is up.
 
-    With notes, a hold takes the pull request out of the queue and turns auto-merge off
-    before the next read; a refusal goes into refused. The reads leave the last reserve
+    With notes, turn auto-merge off and remove held queue entries except those covered
+    by ADR-0157 before the next read. The reads leave the last reserve
     seconds of the sweep free, or half of the time left when that is less.
     """
     holds = {}
@@ -3659,14 +3943,7 @@ def read_review_holds(env, conf, picks, notes, refused, reserve=0):
             break
         if not hold or notes is None:
             continue
-        if pull.get("isInMergeQueue"):
-            with keep_refusal(refused):
-                dequeue(env, pull)
-                notes.wrote(number, f"dequeued: {hold}")
-        if pull.get("autoMergeRequest"):
-            with keep_refusal(refused):
-                disarm(env, pull)
-                notes.wrote(number, f"disarmed: {hold}")
+        holds[number] = _apply_review_hold(env, conf, pull, hold, notes, refused, started)
     return holds
 
 
@@ -4081,7 +4358,7 @@ def run(env, conf, repo, now, notes=None):
 
 def serve_cycle(env, conf, repo, served, notes, now, held, lease):
     """Try a write or landing before reading retry history for pending updates."""
-    outcome = regenerate(env, conf, repo, served, notes)
+    outcome = regenerate(env, conf, repo, served, notes, held)
     if outcome:
         return outcome
     verdicts = {num: notes.verdict(num) for num in notes}

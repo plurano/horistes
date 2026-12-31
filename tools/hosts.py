@@ -28,9 +28,10 @@ needs it. A job that is skipped reads as a pass; a job that failed does not.
 Because the guard is never skipped, a job that needs it can refuse a call
 with every input off (decision record 0026).
 
-What the scan reads: URLs and registry paths in every string of the file,
+What the scan reads: URLs, registry paths and literal references to the
+actionlint installer in every string of the file,
 container and service images, and the registries that package commands
-contact without naming them (IMPLIED below). What it cannot see: a host a
+contact without naming them (GO_IN_DIR and IMPLIED below). What it cannot see: a host a
 tool contacts on its own. It is a review aid, not an egress filter.
 
 Exit codes: 0 pass, 1 undeclared or stale host, 3 input error.
@@ -59,6 +60,15 @@ URL = re.compile(r"\b(?:https?|git|ssh|oci|docker)://([^\s/'\"`)<>]*)")
 REGISTRY_PATH = re.compile(r"(?<![\w./@:-])((?:[a-z0-9-]+\.)+(?:io|com|org|dev|net|sh))/[\w$.{-]")
 HOSTNAME = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$")
 
+GO_HOSTS = ("proxy.golang.org", "sum.golang.org")
+# Treat a literal installer reference as a dependency, just like a URL. Text before
+# the name never rules it out: a shell can build a path in ways a pattern cannot
+# follow. Only a character that continues the filename does.
+ACTIONLINT_INSTALLER = re.compile(r"install-actionlint\.sh(?![\w.~+-])")
+
+GO_SUBCOMMAND = r"(?:install|get|mod\s+download|mod\s+verify|build|test|vet|run)\b"
+GO_IN_DIR = re.compile(r"""\bgo\s+-C(?:=|\s+)(?:"[^"]+"|'[^']+'|\S+)\s+""" + GO_SUBCOMMAND)
+
 # Package commands and the registries they contact without naming them. A
 # line that carries --offline is taken at its word.
 IMPLIED = (
@@ -74,10 +84,7 @@ IMPLIED = (
         re.compile(r"\bcargo\s+(?:fetch|install|build|test|check|clippy|update|doc|run|bench)\b"),
         ("crates.io", "index.crates.io", "static.crates.io"),
     ),
-    (
-        re.compile(r"\bgo\s+(?:install|get|mod\s+download|mod\s+verify|build|test|vet|run)\b"),
-        ("proxy.golang.org", "sum.golang.org"),
-    ),
+    (re.compile(r"\bgo\s+" + GO_SUBCOMMAND), GO_HOSTS),
     (re.compile(r"\bapt(?:-get)?\s+(?:install|update)\b"), ("<os-package-archive>",)),
     (re.compile(r"\bdocker\s+(?:pull|run|build|buildx)\b"), ("<container-images>",)),
 )
@@ -118,6 +125,17 @@ def _uses(doc: dict):
                 yield step["uses"]
 
 
+def _go_directory_command(text: str) -> str:
+    """Keep each expression inside the directory word and report the original command."""
+    masked = EXPRESSION.sub(lambda match: "$" * len(match[0]), text)
+    offset = 0
+    for line in masked.splitlines(keepends=True):
+        if "--offline" not in line and (match := GO_IN_DIR.search(line)):
+            return text[offset + match.start() : offset + match.end()]
+        offset += len(line)
+    return ""
+
+
 def _text_hosts(text: str, origin: str, hosts: dict[str, str]) -> None:
     """Add the hosts one text names: URLs, registry paths and package commands."""
     plain = EXPRESSION.sub("", text)
@@ -127,6 +145,13 @@ def _text_hosts(text: str, origin: str, hosts: dict[str, str]) -> None:
         hosts.setdefault(host if known else DYNAMIC, f"{origin}URL")
     for host in REGISTRY_PATH.findall(plain):
         hosts.setdefault(host, f"{origin}registry path")
+    # Keep literal installer paths inside expressions and shell defaults.
+    if ACTIONLINT_INSTALLER.search(text.replace("\\\n", "")):
+        for host in GO_HOSTS:
+            hosts.setdefault(host, f"{origin}installer reference")
+    if "-C" in text and (command := _go_directory_command(text)):
+        for host in GO_HOSTS:
+            hosts.setdefault(host, f"{origin}command `{command}`")
     for line in plain.splitlines():
         if "--offline" in line:
             continue

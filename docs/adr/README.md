@@ -95,6 +95,7 @@ record that supersedes it.
 | [0086](0086-an-exception-for-a-finding-without-a-file-names-no-path.md) | 2026-11-15 | An exception for a finding without a file names no path | Accepted |
 | [0087](0087-the-regenerate-commit-message-fits-commitlint.md) | 2026-11-16 | The regenerate commit message fits commitlint | Accepted |
 | [0088](0088-a-push-trigger-counts-only-for-the-default-branch.md) | 2026-11-16 | A push trigger counts only for the default branch | Accepted |
+| [0089](0089-a-decision-record-change-points-at-its-source.md) | 2026-11-16 | A decision record change points at its source | Accepted |
 | [0090](0090-the-train-holds-on-an-incomplete-review.md) | 2026-11-16 | The train holds on an incomplete review | Accepted |
 | [0093](0093-a-person-commit-ends-the-dependency-exemption.md) | 2026-11-17 | A person commit ends the dependency exemption | Accepted |
 | [0094](0094-the-review-settle-rule-leaves-the-rules-step.md) | 2026-11-17 | The review-settle rule leaves the rules step | Accepted |
@@ -137,3 +138,5 @@ record that supersedes it.
 | [0147](0147-the-documentation-site-is-built-from-docs.md) | 2026-12-26 | The documentation site is built from docs | Accepted |
 | [0148](0148-the-train-lifts-only-holds-it-set.md) | 2026-12-26 | The train lifts only holds it set | Accepted |
 | [0154](0154-a-caller-holds-whole-repositories.md) | 2026-12-29 | A caller holds whole repositories | Accepted |
+| [0157](0157-a-limit-notice-leaves-a-queue-entry-alone.md) | 2026-12-30 | A limit notice leaves a queue entry alone | Accepted |
+| [0158](0158-a-review-label-does-not-stop-regeneration.md) | 2026-12-30 | A review label does not stop regeneration | Accepted |
