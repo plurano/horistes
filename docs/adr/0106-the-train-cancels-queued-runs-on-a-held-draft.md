@@ -8,6 +8,7 @@ SPDX-License-Identifier: EUPL-1.2
 - **Status**: Accepted (amends [ADR-0029](0029-a-forge-app-drives-the-merge-train.md), [ADR-0062](0062-dependency-updates-wait-while-a-security-update-is-open.md) and [ADR-0079](0079-dependency-updates-wait-while-a-session-pull-request-lands.md))
 - **Date**: 2026-11-21
 - **Authors**: Lusoris
+- Amended by [ADR-0138](0138-a-review-section-without-a-thread-holds-the-train.md): the train cancels these runs also after a refused hold.
 
 ## Context
 

@@ -12,8 +12,10 @@ SPDX-License-Identifier: EUPL-1.2
 A consumer's caller is rendered from `templates/callers/<name>.yml.tmpl`:
 
 ```sh
-.venv/bin/python tools/render.py render --template templates/callers/licence.yml.tmpl --context context.toml \
-  > licence-check.yml
+make tools
+.venv/bin/python tools/render.py render \
+  --template templates/callers/licence.yml.tmpl \
+  --context context.toml > licence-check.yml
 ```
 
 Run this from a Horistes checkout after preparing the context below. Copy
@@ -36,13 +38,11 @@ CopyrightText = "2026 Owner <owner@example.org>"
 Identifier = "EUPL-1.2"
 ```
 
-Replace the commit placeholder with the full commit of a
-[release](https://github.com/plurano/horistes/releases) and the version
-placeholder with its tag, such as `v0.1.0`.
+Check out the commit of the [release](https://github.com/plurano/horistes/releases)
+before installing tools or rendering a caller. Use that checkout's full commit ID
+for the commit placeholder and its tag for the version placeholder.
 [Upgrading a pinned caller](#upgrading-a-pinned-caller) shows how to read the
-commit. If no release is listed, use the output of `git rev-parse HEAD` from a
-reviewed checkout of `main`, and `main` as the version. Set the copyright and
-licence fields to match the consumer.
+commit. Set the copyright and licence fields to match the consumer.
 
 The licence caller uses `DefaultBranch` as its literal push branch. Existing contexts that omit it continue to use `main`.
 The other callers that run on a push name `main` in the template. If your
@@ -212,8 +212,10 @@ file, so `--runs` judges them again after the artifacts expired.
 ## Upgrading a pinned caller
 
 A caller names one full commit, with the version as a comment behind it.
-Nothing changes in your repository until you change that commit. There is no
-moving tag such as `v0` to follow.
+The code you call changes only with a commit in your repository that moves
+that pin. There is no moving tag such as `v0` to follow. With the
+[Renovate preset](renovate.md) the bot opens that change for you; it skips a
+pin that has no version comment. By hand:
 
 1. Pick a version on the [releases page](https://github.com/plurano/horistes/releases)
    and read its notes, breaking changes first.

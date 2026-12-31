@@ -7,13 +7,24 @@ SPDX-License-Identifier: EUPL-1.2
 
 [Horistes](../README.md) · [Workflows](../README.md#workflows) · [Actions](../README.md#actions) · [Updates](../README.md#updates)
 
+## Overview
+
+Inputs, outputs and hosts of each action are in the
+[action table of the README](../README.md#actions).
+
+| Action | What it does |
+| :--- | :--- |
+| `verified-download` | downloads a release file over HTTPS and checks its digest ([ADR-0058](adr/0058-shared-installer-actions.md)) |
+| `install-gitleaks` | installs the pinned Gitleaks binary on Linux x86_64 ([ADR-0058](adr/0058-shared-installer-actions.md)) |
+| `rust-mutation` | runs the installed `cargo-mutants` on changed Rust lines |
+| `docker-hub-mirror` | adds a pull-through mirror for Docker Hub to the Docker daemon of the runner |
+| `release-pr-ci` | approves waiting runs on release pull requests ([details](#release-pull-requests)) |
+| `regenerate` | runs generators and hands their changes to the merge train ([details](#regenerating-files)) |
+
 ## Release pull requests
 
-Pin each action to a full commit. Until the first release, pin a commit of
-`main` and leave the version comment out
-([ADR-0024](adr/0024-public-before-the-first-release.md)); afterwards pin
-the release commit and record the tag in the comment.
-After the `release-please` job, run this step in a dependent job with
+Pin each action to the full commit of a release and record the tag in the
+comment. After the `release-please` job, run this step in a dependent job with
 `actions: write`, `pull-requests: read` and the GitHub CLI available.
 
 ```yaml
@@ -91,3 +102,81 @@ The manifest and files must fit the 16 MiB download limit
 with room for ZIP headers, names and compression overhead.
 An unchanged checkout produces no artifact. Set `upload: 'false'` to keep
 the manifest and files on the runner only.
+
+## Lock cutoff
+
+A `pip-compile` lock refresh (`lockFileMaintenance`) carries no release date,
+so the three-day release age of `default.json` keeps it pending forever. A
+repository whose `uv pip compile` command leaves out releases younger than
+three days (`--exclude-newer=P3D` or longer) can waive Renovate's wait on that
+refresh by extending [`lock-cutoff.json`](../lock-cutoff.json) and running this
+step in its required gate after checkout, on a runner with Git and Python 3.12
+or newer ([ADR-0146](adr/0146-the-lock-refresh-waiver-is-a-preset-of-its-own.md)).
+
+```yaml
+- uses: plurano/horistes/actions/lock-cutoff@<sha> # vX.Y.Z
+```
+
+Extend the preset with one entry in the top-level `extends` of `renovate.json`:
+
+```json
+{
+  "extends": [
+    "github>plurano/horistes",
+    "github>plurano/horistes:lock-cutoff"
+  ]
+}
+```
+
+The repository needs exactly one Renovate configuration, a tracked
+`renovate.json`, `.github/renovate.json`, `.renovaterc` or `.renovaterc.json`.
+The step first reads every `extends` in that file. It fails on a value that is
+not a list of strings, on an entry with a `{{` template and on an entry that
+names `lock-cutoff` in any form or place other than the one above. When the
+preset is not extended and nothing of that kind is found, the step prints
+`lock-cutoff.json is not extended; nothing to check` and exits 0. When the file
+extends the preset, the step reads the lock files named by
+`pip-compile.managerFilePatterns` and fails unless:
+
+- each pattern has one of the forms below and matches at least one tracked
+  file with a plain name, and nothing else in the configuration adds lock
+  files: no other key in `pip-compile` than `description`, `enabled` and
+  `managerFilePatterns`, no nested `pip-compile`, and at the top level only
+  options of a list in the script (`CONFIG_KEYS`). `baseBranchPatterns` is not
+  on it, because Renovate then also refreshes lock files of branches that this
+  checkout does not hold;
+- each lock header starts with `uv pip compile`, records
+  `--exclude-newer=P<days>D` once with 3 days or more and sets no
+  `--exclude-newer-package`. The command is plain words with one space between
+  them, without quotes, escapes or the end mark `--`, and holds only options of
+  two lists in the script (`PLAIN_OPTIONS`, `VALUED_OPTIONS`). A value stands
+  behind `=`. `--config-file` is on neither list, because the file it names can
+  lift the cutoff for one package;
+- no tracked `uv.toml` or `pyproject.toml` sets an `exclude-newer*` key, and
+  every such file parses as valid TOML;
+- no `env` block in the Renovate configuration sets a `UV_*` variable, since uv
+  reads its cutoffs and a second configuration file from there as well.
+
+| Pattern form | Example |
+| :--- | :--- |
+| plain path, compared without regard to case | `requirements/tools.txt` |
+| regular expression for the whole path | `/^requirements/[^/]+\.txt$/` |
+| regular expression for a path in any folder | `/(^\|/)requirements-dev\.txt$/` |
+
+A regular expression holds letters, digits, `_`, `-`, `\.` and at most one
+`[^/]+` or `[^/]*` between two slashes. JSON needs every backslash twice.
+The step refuses every other form, because Renovate could read it differently,
+and every entry that ends in `.in`. It takes at most 32 patterns.
+
+The step does not read other presets. Lock files or variables that another
+preset adds stay unseen, whether that preset stands in this repository or
+outside it.
+
+uv applies the cutoff only to packages it reads from a package index. A Git
+or URL dependency and a package from a `--find-links` folder have none, and the
+step does not look for them. A refresh takes the newest commit of a Git branch,
+even one made a minute ago, so name a full commit there.
+
+If a lock file has no cutoff yet, add `--exclude-newer=P3D` to its
+`uv pip compile` command and compile the lock file again so the header records
+the cutoff.
