@@ -19,22 +19,28 @@ on a merge group that the forge can no longer land.
 
 Under ADR-0090 the [train](../../tools/merge_train.py) still never lands,
 arms or queues a pull request with an incomplete review. It turns off
-auto-merge. It leaves an existing queue entry alone only when all of the
-following hold.
+auto-merge. Bot dependency updates stay outside this rule, as ADR-0090 says.
+The train leaves an existing queue entry alone only when all of the following
+hold, or when the time limit ends the thread read as described below.
 
 - The [review reader](../../tools/review_state.py) finds only limits,
   allowances or quotas among the outstanding notices. A pause, a review
   in progress, an unread body or an unrecognised summary rules this out.
   CodeRabbit's quoted limit block names the commits of the review it skipped,
   so the reader leaves that block out and never takes it as proof of a review.
-  A finished formal review that reports a used allowance counts as a limit.
-  The pull request author's comments and fenced examples never count as a
-  review in progress; `test_queue_notice_takes_only_live_progress_text`
-  checks both.
+  A finished formal review counts as a limit when each limit notice in it is a
+  used allowance.
+  "Review in progress" does not count in a comment of the pull request author.
+  It does not count either in a closed fence that opens with plain backticks
+  or `mermaid`. If any fence in that comment is of another kind, stays open or
+  holds an HTML comment mark, the reader counts the text of every fence.
+  `test_queue_notice_takes_only_live_progress_text` checks each case.
 - Any required reviewer check passes. No bot review body has an unanswered
   finding, and no person's change request stands. A later approval by the
   same person or a dismissal ends one. The train reads every thread and all
-  are resolved. `test_queue_limit_never_hides_another_hold` plants each case.
+  are resolved. `test_queue_limit_never_hides_another_hold` plants the holds,
+  `test_queue_limit_change_request_ends_with_own_approval` the approval and
+  `test_queue_limit_ignores_a_dismissed_change_request` the dismissal.
 - The head is unchanged and its merge state permits landing. The newest run
   of each workflow and the newest suite of each other app on it are not red,
   and no newest workflow run is pending. An older red or pending run does not
@@ -56,11 +62,12 @@ queued and auto-merge still goes off, as
 
 For every removal, including a required status hold, the train reads the
 entry ID and group commit before asking the forge to remove the entry.
-After confirmation it checks the first 100 runs for that commit. It cancels
-only queued or running merge group runs on this pull request's queue branch.
-It checks each run and reads the entry again before each cancel. An unknown
-commit, a different entry in the removal answer or a return of the same
-group keeps the runs. Cancels need Actions write and time in the sweep.
+After confirmation, and with Actions write and time left in the sweep, it
+reads the first 100 runs for that commit. It cancels only queued or running
+merge group runs on this pull request's queue branch. It checks each run and
+reads the entry again before each cancel. An unknown commit or a different
+entry in the removal answer keeps the runs. A return of the same group keeps
+those not yet cancelled.
 `remove_entry` and `cancel_guard` in the [train](../../tools/merge_train.py)
 do this. The tests, by rule:
 
@@ -71,17 +78,18 @@ do this. The tests, by rule:
 - different entry: `test_queue_group_needs_the_removed_entry`
 - time: `test_queue_group_stops_at_budget`
 
-The train explains the removal in a pull request comment. A hidden marker
-names the head and a digest of the reason. Only the app's own marker counts.
-If the train cannot read all comments within 100, it skips the comment.
+The train tries to explain the removal in a pull request comment. A hidden
+marker names the head and a digest of the reason. Only the app's own marker
+counts. The train reads up to 100 comments. If there are more, or it cannot
+read them all, it skips the comment.
 `test_queue_comment_once_per_head_reason_and_author` and
 `test_queue_comment_needs_complete_read` check both rules.
 
 ## Consequences
 
 The forge can land the entry someone queued. It can also rebuild a group
-between the final read and a cancel. A refused cancel or comment appears
-in the report. The train continues with the next hold, as
+between the final read and a cancel. The first refused cancel and a failed
+comment appear in the report. The train continues with the next hold, as
 `test_refused_cleanup_does_not_stop_next_hold` checks.
 
 ## Verification

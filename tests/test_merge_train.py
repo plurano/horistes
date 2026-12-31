@@ -21220,9 +21220,18 @@ def test_queue_comment_once_per_head_reason_and_author(tmp_path):
     assert len(remove(head, BOT, first, 2)) == 1
 
 
+QUEUE_NOTE = {"author": {"login": "alice", "__typename": "User"}, "body": "Thanks."}
+
+
 @pytest.mark.parametrize(
     "comments",
-    [None, {"nodes": []}, {"totalCount": 1, "nodes": []}, {"totalCount": 1, "nodes": [{}]}],
+    [
+        None,
+        {"nodes": []},
+        {"totalCount": 1, "nodes": []},
+        {"totalCount": 1, "nodes": [{}]},
+        {"totalCount": 101, "nodes": [QUEUE_NOTE] * 100},
+    ],
 )
 def test_queue_comment_needs_complete_read(tmp_path, comments):
     """A missing page or unreadable author could conceal a previous comment."""
@@ -21232,6 +21241,15 @@ def test_queue_comment_needs_complete_read(tmp_path, comments):
     assert done.returncode == 0, done.stdout + done.stderr
     assert forge.writes == [dequeued(1)]
     assert "queue comment skipped" in summary
+
+
+def test_queue_comment_reads_a_full_page(tmp_path):
+    """Exactly 100 readable comments prove that no earlier explanation exists."""
+    forge = quota_forge()
+    forge.queue_comments[1] = {"totalCount": 100, "nodes": [QUEUE_NOTE] * 100}
+    done, summary = train(tmp_path, forge, required_status="lanes/booked")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [write[0] for write in forge.writes].count("comment") == 1, summary
 
 
 def test_queue_comment_hostile_text_is_inert(tmp_path, monkeypatch):

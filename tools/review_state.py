@@ -96,7 +96,7 @@ LIMIT_NOTICE_RE = re.compile(
     r"(?:\*\*)?(?:[.!:](?:[ \t]|\r?$)|[ \t]*\r?$)"
 )
 REVIEW_IN_PROGRESS = re.compile(
-    r"(?im)^[ \t]*(?:>[ \t]*)?(?:#{1,6}[ \t]+)?(?:\*\*)?reviews? in progress\b"
+    r"(?im)^[ \t]*(?:>[ \t]*)*(?:#{1,6}[ \t]+)?(?:\*\*)?reviews? in progress\b"
     r"|<!-- This is an auto-generated comment: review in progress by coderabbit\.ai -->"
 )
 PAUSED_END = "<!-- end of auto-generated comment: review paused by coderabbit.ai -->"
@@ -865,7 +865,7 @@ def _notice_holds(comment: dict, head: str, last_commit, evidence: tuple, node: 
 
 
 class ReviewNotice(NamedTuple):
-    """The public reason and whether this notice alone permits keeping a queue entry."""
+    """The public reason and whether the notice is only a limit."""
 
     reason: str
     limit_only: bool
@@ -909,7 +909,7 @@ def _without_limit_block(body: str) -> str:
 
 
 def _finished_review_allowance(comment: dict, body: str) -> bool:
-    """Whether a finished formal review only reports its allowance. It has no summary layout."""
+    """Whether each limit notice in a finished formal review is an allowance line."""
     notices = _limit_notices(body)[:MAX_LINES]
     return _completed_review(comment) and all(match.group("allowance") for match in notices)
 
@@ -969,10 +969,14 @@ def review_incomplete(pr: dict, me: str = "") -> str:
 
 
 def _outside_fences(body: str) -> str:
-    """The body without fenced examples. A fence shape nobody measured keeps every line."""
+    """The body without fenced examples. Any doubtful fence keeps every line."""
     lines = body.splitlines()
     mask, _fence = _fence_mask(lines)
     if len(mask) != len(lines):
+        return body
+    fences = "\n".join(line for line, fenced in zip(lines, mask, strict=True) if fenced)
+    # Fence marks inside HTML comments are no fence and would hide the live text between them.
+    if "<!--" in fences or "-->" in fences:
         return body
     return "\n".join(line for line, fenced in zip(lines, mask, strict=True) if not fenced)
 

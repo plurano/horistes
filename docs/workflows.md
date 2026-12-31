@@ -332,17 +332,20 @@ out from the workflow's own commit to keep the release step below the same cap
 ### Review holds in the merge queue
 
 The train never lands, arms or queues a pull request with an incomplete
-review. It turns off auto-merge. If someone already queued it, the train
+review and turns off its auto-merge. Bot dependency updates stay outside this
+rule ([ADR-0090](adr/0090-the-train-holds-on-an-incomplete-review.md)).
+If someone already queued the pull request, the train
 leaves it there when only review limits, allowances or quotas remain.
 The head must still pass the landing checks and any required reviewer
 check. All review bodies and threads must be readable, with no unanswered
-bot finding, standing change request or open thread. A pause or a review in
-progress prevents this exception. The summary names the notice beside `left in the queue`.
+bot finding, standing change request by a person or open thread. A thread
+read that only the time limit ends leaves the entry for the next pass. A pause
+or a review in progress prevents this exception. The summary names the notice beside `left in the queue`.
 
-After the forge confirms a removal, the train explains why on the pull
-request once per head and reason. With Actions write it cancels queued
-and running workflows for that merge group. The report names any skipped
-comment or refused cancel. See [ADR-0157](adr/0157-a-limit-notice-leaves-a-queue-entry-alone.md).
+After the forge confirms a removal, the train tries to explain why on the
+pull request, once per head and reason. With Actions write and time left it
+cancels queued and running workflows among the first 100 of that merge group.
+The report names a failed comment and the first refused cancel. See [ADR-0157](adr/0157-a-limit-notice-leaves-a-queue-entry-alone.md).
 
 ### Session activity
 

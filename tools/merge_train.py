@@ -261,7 +261,6 @@ mutation Enqueue($id: ID!, $oid: GitObjectID!) {
   }
 }
 """
-# Dequeue a pull request from the merge queue.
 QUEUE_ENTRY = """
 query QueueEntry($id: ID!) {
   node(id: $id) {
@@ -288,6 +287,7 @@ query QueueComments($id: ID!) {
   }
 }
 """
+# Dequeue a pull request from the merge queue.
 DEQUEUE = """
 mutation Dequeue($id: ID!) {
   dequeuePullRequest(input: {id: $id}) {
@@ -3716,7 +3716,7 @@ def review_reads_started(sweep_started, reserve=0):
 
 
 def _queue_check_hold(pull, conf):
-    """Require a state accepted for landing and a complete page of finished head checks."""
+    """Require a landing state, a suite page with room, no red check and no unfinished run."""
     if pull.get("mergeStateStatus") not in conf.get("accept", ()):
         return "merge state prevents landing"
     try:
