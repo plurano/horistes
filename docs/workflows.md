@@ -336,6 +336,9 @@ cover both sides.
 
 Review settling and the dependency exemption live in `tools/review_state.py`;
 the generated rules import them to keep the workflow step below its script cap.
+The rules that tell a hold of the train from a hold of a person live in
+`tools/train_holds.py` for the same reason
+([ADR-0148](adr/0148-the-train-lifts-only-holds-it-set.md)).
 Every workflow run step has a conservative 4000-field guard
 ([ADR-0094](adr/0094-the-review-settle-rule-leaves-the-rules-step.md)).
 
@@ -365,7 +368,7 @@ The report names a failed comment and the first refused cancel. See [ADR-0157](a
 
 ### Session activity
 
-The train skips the session hold and releases its labels when the default
+The train skips the session hold and releases the labels it set when the default
 branch accepts heads that are behind. It needs a complete rules page with
 every required status checks rule set to non-strict, no `BEHIND` pull request
 seen against that base, and a branch read that rules out classic protection.
@@ -387,7 +390,17 @@ run is pending, within the bound below. The hold is off by default. It releases 
 no session waits or the update's first hold reaches `session_hold_hours`
 (default 4, whole hours 1–48); an update that reaches the bound is never
 session-held again. A managed hold label keeps an update from landing even when
-a person marks it ready, and the next run drafts it again. Full query pages
+a person marks it ready. If the train set the label, the next run drafts the
+update again while the reason for the hold lasts. The train lifts
+`merge-train: security hold` and `merge-train: session hold`, and redrafts a
+readied update, only when the train itself set that label on a dependency
+branch of the repository. It marks a held draft ready only when the train itself
+converted it to a draft. The account that opened the update does not count,
+because an update bot can run with a personal token. A hold set by a person or
+another bot stays until a person lifts it, and the summary says why the hold was
+kept on the pull requests it plans holds for. The train looks back over the
+newest 500 label and draft events of a held update, for at most 20 updates of a
+repository in one run; a hold set before those stays too ([ADR-0148](adr/0148-the-train-lifts-only-holds-it-set.md)). Full query pages
 fail closed: 30 check suites count as pending, more than 100 open pull requests
 keep the hold within the bound, and 20 label events without the session event
 release the update. The train job runs one at a time per app client. Security
@@ -395,8 +408,9 @@ updates keep landing, and a draft stays a draft until both managed holds are
 gone
 ([ADR-0079](adr/0079-dependency-updates-wait-while-a-session-pull-request-lands.md)).
 To turn the hold off, clear `session_authors` and keep the train enabled until
-a run has removed every `merge-train: session hold` label; a train without the
-hold, such as an older pin, does not release those drafts.
+a run has removed every `merge-train: session hold` label it set itself; a train
+without the hold, such as an older pin, does not release those drafts. Where the
+summary says `hold kept`, a person removes the label and marks the draft ready.
 
 ### Forge failures
 

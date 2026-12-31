@@ -46,12 +46,19 @@ from review_state import (
     review_incomplete,
     standing_change_request,
 )
+from train_holds import (
+    SECURITY_HOLD_LABEL,
+    SESSION_HOLD_LABEL,
+    hold_entries,
+    label_names,
+    newest_event,
+    older_events_wanted,
+    own_hold,
+)
 from train_rules import (
     RED,
     REFRESH_LABEL,
     REGENERATE_HEADLINE,
-    SECURITY_HOLD_LABEL,
-    SESSION_HOLD_LABEL,
     NoSignOffError,
     check_release_off,
     check_required_status,
@@ -63,7 +70,6 @@ from train_rules import (
     is_red,
     is_security,
     issues_to_close,
-    label_names,
     lease_until,
     needs_publication,
     newest_suites,
@@ -103,6 +109,8 @@ RUN_PAGES = 5
 READY_BATCH_LIMIT = 100
 CANCEL_STATUSES = ("queued", "pending", "waiting", "requested")
 HOLD_LABELS = frozenset({SECURITY_HOLD_LABEL, SESSION_HOLD_LABEL})
+KEPT_LABEL_NOTE = "hold kept: not proven that the train set the label"
+KEPT_DRAFT_NOTE = "hold kept: not proven that the train made this a draft"
 NO_CANCEL_RIGHT = "queued runs not cancelled: the installation has not accepted actions: write"
 MORE_RUNS_NOTE = f"more runs than {RUN_PAGES} pages read on a held head"
 CANCEL_BUDGET_NOTE = "run cancels stopped: the sweep budget is spent"
@@ -182,6 +190,27 @@ LANDER_LEASE = """
 query LanderLease($owner: String!, $name: String!) {
   repository(owner: $owner, name: $name) {
     landerLease: label(name: "merge-train: lander lease") { description }
+  }
+}
+"""
+# The app's own label can sit behind the label changes of another tool (record 0148).
+OLDER_EVENT_PAGES = 5
+OLDER_EVENT_PULLS = 20
+HOLD_EVENTS = """
+query HoldEvents($owner: String!, $name: String!, $number: Int!, $before: String) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      managed: timelineItems(
+        itemTypes: [LABELED_EVENT, CONVERT_TO_DRAFT_EVENT], last: 100, before: $before
+      ) {
+        pageInfo { hasPreviousPage startCursor }
+        nodes {
+          __typename
+          ... on LabeledEvent { createdAt actor { __typename login } label { name } }
+          ... on ConvertToDraftEvent { createdAt actor { __typename login } }
+        }
+      }
+    }
   }
 }
 """
@@ -708,11 +737,18 @@ def session_hold(env, repo, rows, conf, now):
     default_branch = repo["defaultBranchRef"]["name"]
     replaced = superseded(repo["pullRequests"]["nodes"])
     sessions = [pull for pull, _ in rows if session_waiting(pull, default_branch, conf, replaced)]
-    marked = [pull for pull, _ in rows if SESSION_HOLD_LABEL in label_names(pull)]
+    marked = [
+        pull
+        for pull, _ in rows
+        if SESSION_HOLD_LABEL in label_names(pull) and own_hold(pull, conf, SESSION_HOLD_LABEL)
+    ]
     unread = repo["pullRequests"]["pageInfo"]["hasNextPage"] and bool(conf["session_authors"])
     if not (sessions or unread or marked):
         return None, [], [], None
-    strict = default_branch_strict(env, repo, conf)
+    # The second plan after the older events uses the answer of the first (record 0155).
+    if "baseStrict" not in repo:
+        repo["baseStrict"] = default_branch_strict(env, repo, conf)
+    strict = repo["baseStrict"]
     if strict is False:
         return None, [], marked, strict
     if sessions:
@@ -1851,6 +1887,51 @@ class DependencyHolds(NamedTuple):
     unread: bool
 
 
+def older_events(env, conf, number, wanted):
+    """The newest event for each entry of wanted, read backwards over a few pages.
+
+    An entry that is not among the events read is left out. An unreadable event is an error.
+    """
+    owner, name = env["GITHUB_REPOSITORY"].split("/", 1)
+    variables = {"owner": owner, "name": name, "number": number, "before": None}
+    found = []
+    for _ in range(OLDER_EVENT_PAGES):
+        if budget_spent(conf.get("sweep_started")):
+            raise ReadTimeOverError("the time of the sweep is over")
+        data = read_graphql(env, HOLD_EVENTS, dict(variables), started=conf.get("sweep_started"))
+        managed = data["repository"]["pullRequest"]["managed"]
+        newest = {label: newest_event(managed["nodes"], label) for label in wanted}
+        if not all(readable for readable, _ in newest.values()):
+            raise ValueError("an event cannot be read")
+        found += [node for _, node in newest.values() if node]
+        wanted = [label for label in wanted if newest[label][1] is None]
+        cursor = managed["pageInfo"]["startCursor"]
+        more = managed["pageInfo"]["hasPreviousPage"] is True and isinstance(cursor, str)
+        if not wanted or not more or cursor == variables["before"]:
+            break
+        variables["before"] = cursor
+    return found
+
+
+def complete_hold_events(env, conf, pulls):
+    """Look further back for who set a hold and report whether any pull request was looked up.
+
+    The read is newer than the pull query and replaces its events: a person may have set a label
+    again in between. An entry it does not find is not proven, and after a failed read none is.
+    note_kept_holds reports such a read for the pull requests the sweep plans holds for.
+    """
+    looked = False
+    for pull in [pull for pull in pulls if older_events_wanted(pull, conf)][:OLDER_EVENT_PULLS]:
+        try:
+            found = older_events(env, conf, pull["number"], hold_entries(pull))
+        except (RefusedError, AttributeError, KeyError, TypeError, ValueError) as err:
+            pull["olderUnread"] = f"older events unread: {err}"
+            found = None
+        pull["managed"] = {"nodes": found}
+        looked = True
+    return looked
+
+
 def dependency_holds(rows, additions, removals, unread=False):
     """The plan of these additions and removals, before its first write."""
     remaining = {pull["number"]: set(label_names(pull)) for pull, _ in rows}
@@ -1875,6 +1956,23 @@ def plan_dependency_holds(repo, rows, conf, now):
     removals = [(pull, SECURITY_HOLD_LABEL, "released from the security hold") for pull in release]
     unread = repo["pullRequests"]["pageInfo"]["hasNextPage"]
     return dependency_holds(rows, additions, removals, unread)
+
+
+def extend_hold_plan(plan, revised):
+    """Keep the first plan's writes and return only the additions the older events justify.
+
+    A refused label leaves no confirmed write, so compare planned holds by number and label.
+    The full plan still determines which updates may land and which holds may be released.
+    """
+    planned = {(pull["number"], label) for pull, label, _ in plan.additions}
+    extra = [
+        (pull, label, note)
+        for pull, label, note in revised.additions
+        if (pull["number"], label) not in planned
+    ]
+    plan.additions.extend(extra)
+    plan.removals[:] = revised.removals
+    return plan._replace(additions=extra)
 
 
 def plan_session_hold(env, repo, conf, now, plan):
@@ -2159,6 +2257,27 @@ def remove_release_label(env, number, label, readied):
         raise
 
 
+def _ensure_release_queue(env, queue, started, notes):
+    """Load the repository's queued-run state on the first draft release that needs it."""
+    if queue is not None:
+        return queue
+    loaded = read_release_queue(env, started)
+    notes.extend(loaded.evidence)
+    loaded.evidence = notes
+    return loaded
+
+
+def _draft_release_wait(env, queue, notes, started, readied, batch):
+    """(queue, wait reason, new stale-run evidence) before one READY write."""
+    reported = len(notes)
+    queue = _ensure_release_queue(env, queue, started, notes)
+    wait = release_wait(env, queue, started, readied, batch)
+    # Checked again before every READY write: the reads or earlier writes may spend it.
+    if not wait and budget_spent(started):
+        wait = RELEASE_BUDGET_NOTE
+    return queue, wait, notes[reported:]
+
+
 def note_step(changes, number, start, *steps):
     """Replace what one hold noted since start with its newest steps the forge confirmed."""
     changes.setdefault(number, [])[start:] = steps
@@ -2171,27 +2290,17 @@ def apply_hold_removals(env, removals, remaining, drafts, changes, conf):
     evidence is in the notes of the pull request, and one() then names it in that refusal.
     """
     conf = conf or {}
-    batch = conf.get("ready_batch", 1)
-    started = conf.get("sweep_started")
-    queue = None
-    notes = conf.get("dispatch_notes", [])
-    readied = 0
-    for pull, label, note in removals:
-        number = pull["number"]
+    batch, started = conf.get("ready_batch", 1), conf.get("sweep_started")
+    queue, notes, readied = None, conf.get("dispatch_notes", []), 0
+    for pull, label, note in removals[: PULL_LIMIT * 2]:
+        number, evidence, uncounted = pull["number"], [], []
         start = len(changes.get(number, ()))
-        evidence, uncounted = [], []
         would_ready = number in drafts and not (remaining[number] - {label}) & HOLD_LABELS
         if would_ready:
-            reported = len(notes)
-            if queue is None:
-                queue = read_release_queue(env, started)
-                notes.extend(queue.evidence)
-                queue.evidence = notes
-            wait = release_wait(env, queue, started, readied, batch)
-            evidence = notes[reported:]
-            # Checked again before every READY write: the reads or earlier writes may spend it.
-            if not wait and budget_spent(started):
-                wait = RELEASE_BUDGET_NOTE
+            if not own_hold(pull, conf):
+                changes.setdefault(number, []).append(KEPT_DRAFT_NOTE)
+                continue
+            queue, wait, evidence = _draft_release_wait(env, queue, notes, started, readied, batch)
             if wait:
                 changes.setdefault(number, []).extend([wait, *evidence])
                 continue
@@ -2463,13 +2572,14 @@ def held_past_window(env, rows, conf):
     return held
 
 
-def apply_hold_additions(env, plan, conf, refused):
+def apply_hold_additions(env, plan, conf, refused, *, started=None):
     """Label and draft each held update; the refusals go into refused.
 
     After one, the others are tried until the time of the holds is over (record 0138).
     """
     api = f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}"
-    started = review_reads_started(conf.get("sweep_started"))
+    if started is None:
+        started = review_reads_started(conf.get("sweep_started"))
     for pull, label, note in plan.additions:
         if refused and over_budget(started):
             break
@@ -2498,6 +2608,23 @@ def note_hold_changes(plan, notes):
         notes.wrote(number, "; ".join(messages))
 
 
+def note_kept_holds(plan, notes, conf):
+    """Note every hold label not proven to be the train's, and every failed read of older events."""
+    for pull, _ in plan.rows[:PULL_LIMIT]:
+        kept = [
+            label
+            for label in sorted(label_names(pull) & HOLD_LABELS)[:2]
+            if not own_hold(pull, conf, label)
+        ]
+        number = pull["number"]
+        if kept and notes.get(number) in (None, "draft"):
+            notes[number] = KEPT_LABEL_NOTE
+        elif kept and KEPT_LABEL_NOTE not in notes[number]:
+            notes.add(number, KEPT_LABEL_NOTE)
+        if pull.get("olderUnread"):
+            notes.add(number, pull["olderUnread"])
+
+
 def apply_dependency_holds(env, plan, notes, conf):
     """Release holds and cancel runs on held drafts, after apply_hold_additions.
 
@@ -2509,6 +2636,7 @@ def apply_dependency_holds(env, plan, notes, conf):
     with keep_refusal(refused):
         apply_hold_removals(env, plan.removals, remaining, drafts, changes, conf)
     note_hold_changes(plan, notes)
+    note_kept_holds(plan, notes, conf)
     with keep_refusal(refused):
         cancel_planned_draft_runs(env, plan, notes, conf)
     if refused:
@@ -3938,25 +4066,45 @@ def hold_review_bodies(env, conf, rows, notes, refused, plan=None):
     ]
 
 
-def apply_holds(env, conf, verdicts, notes, plan, *, live, plan_session=None):
-    """Write every hold: what the list shows and the planned drafts, then the reviews.
+def write_planned_holds(env, conf, verdicts, notes, plan, *, live, replan, plan_session):
+    """Write the holds of the list, then those that wait for a read; return the refusals.
 
     A read can take long enough for the forge to merge an armed update ahead of a security
     fix, so the security drafts go first. plan_session may read the default branch; its
-    drafts come next, and the review reads, which can take minutes, last. Returns the rows
-    with the review holds, and the refusals (ADR-0138). It lands and releases nothing, so it
-    precedes the lease check. Without live nothing is written.
+    drafts come next. The older events come last, and what they add is planned again.
     """
-    refused = []
-    if live:
-        refused = disarm_red_scanning(env, verdicts, notes, conf)
-        apply_hold_additions(env, plan, conf, refused)
-    session = []
-    if plan_session:
+    refused = disarm_red_scanning(env, verdicts, notes, conf) if live else []
+    started = review_reads_started(conf.get("sweep_started")) if live else None
+
+    def hold(additions):
+        if live and additions:
+            planned = plan._replace(additions=additions)
+            apply_hold_additions(env, planned, conf, refused, started=started)
+
+    def session(target):
         with keep_refusal(refused):
-            session = plan_session(plan)
-    if live:
-        apply_hold_additions(env, plan._replace(additions=session), conf, refused)
+            return plan_session(target) if plan_session else []
+        return []
+
+    hold(plan.additions)
+    hold(session(plan))
+    if replan and complete_hold_events(env, conf, [pull for pull, _ in verdicts]):
+        revised = replan()
+        session(revised)
+        hold(extend_hold_plan(plan, revised).additions)
+    return refused
+
+
+def apply_holds(env, conf, verdicts, notes, plan, *, live, replan=None, plan_session=None):
+    """Write every hold: the planned drafts first, then the reviews.
+
+    The review reads can take minutes. Returns the rows with the review holds, and the
+    refusals (ADR-0138). It lands and releases nothing, so it precedes the lease check.
+    Without live nothing is written.
+    """
+    refused = write_planned_holds(
+        env, conf, verdicts, notes, plan, live=live, replan=replan, plan_session=plan_session
+    )
     listed = notes if live else None
     rows = hold_review_bodies(env, conf, verdicts, listed, refused, plan)
     for pull, reason in rows:
@@ -4280,16 +4428,22 @@ def run(env, conf, repo, now, notes=None):
     notes.update({pull["number"]: reason for pull, reason in verdicts})
     live = conf["switch"] != "off"
     # A security update a review body holds is still the fix the others wait for (record 0062).
-    plan = plan_dependency_holds(repo, serving_order(verdicts, conf), conf, now)
+    order = serving_order(verdicts, conf)
+    replan = partial(plan_dependency_holds, repo, order, conf, now)
     session = partial(plan_session_hold, env, repo, conf, now)
-    rows, refused = apply_holds(env, conf, verdicts, notes, plan, live=live, plan_session=session)
+    plan = replan()
+    rows, refused = apply_holds(
+        env, conf, verdicts, notes, plan, live=live, replan=replan, plan_session=session
+    )
     if refused:
         # The other holds were tried while time was left; nothing is released or landed now.
         note_hold_changes(plan, notes)
+        note_kept_holds(plan, notes, conf)
         with keep_refusal(refused):
             cancel_planned_draft_runs(env, plan, notes, conf)
         raise refused[0]
     if not live:
+        note_kept_holds(plan, notes, conf)
         dry_note_unsigned_dependencies(env, conf, repo, rows, notes)
         return rows, notes, "switched off: nothing landed or updated"
     lease = lander_lease(repo, now)
