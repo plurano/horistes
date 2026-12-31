@@ -83,7 +83,14 @@ the up to 100 pull requests the train reads of a repository. A sweep that an
 invalid lander lease stops plans no holds and records none of them.
 
 The page of open pull requests carries the newest 50 label and draft events of
-each. Label changes of another tool can push the train's own events off that
+each. Before looking further back, the train takes pull requests out of the
+queue, turns off auto-merge and drafts updates wherever the list already calls
+for those steps ([ADR-0138](0138-a-review-section-without-a-thread-holds-the-train.md)).
+If older events prove that more updates need a hold, the train applies those
+holds next. It tries each hold only once, even if the forge refuses it. The
+train then reads reviews before releasing any holds.
+
+Label changes of another tool can push the train's own events off that
 page, and the hold would then never be lifted. For a held update whose page is
 full and lacks a needed event, `complete_hold_events` reads up to 500 events
 back, 100 at a time (`test_a_hold_behind_later_label_changes_is_lifted`). It does
@@ -173,6 +180,14 @@ fail-closed handling:
   on a failed read and on kept holds.
 - `test_no_older_event_is_read_for_a_pull_request_the_train_cannot_hold` covers
   the choice of the updates that are looked up.
+- `test_armed_update_is_held_once_before_older_events` and
+  `test_refused_hold_is_not_retried_after_older_events` check when the train
+  sends each hold and how often it tries a refused write.
+- `test_older_events_prove_a_ready_update_needs_a_redraft` and
+  `test_buried_hold_is_released_after_reviews` check when the train acts on
+  proof it finds in older events.
+- `test_dry_run_reads_older_hold_events_without_writing` checks that the train
+  still looks up ownership when switched off.
 - `test_newest_hold_label_event_decides_ownership` covers label removal and
   re-application between a person and the train in both orders.
 - `test_older_hold_events_are_read_for_a_bounded_number_of_updates` covers the

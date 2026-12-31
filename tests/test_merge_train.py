@@ -626,6 +626,7 @@ class Forge:
 
     def _init_admission(self) -> None:
         """Initialize the request serialization and response admission state."""
+        self.request_order: list[str] = []
         self.request_lock, self.response_lock = threading.Lock(), threading.Lock()
         self.response_done = threading.Condition(self.response_lock)
         self.pending_response: object | None = None
@@ -1709,6 +1710,7 @@ class Handler(BaseHTTPRequestHandler):
             path = f"/graphql [{operation}]" if operation else self.route.split(" ", 1)[1]
             key = (self.command, path, stage)
             forge.request_ledger.add(key)
+            forge.request_order.append(operation or self.route)
             if (
                 self.storage_id is not None
                 and (auth := self.headers.get("Authorization")) is not None
@@ -23999,6 +24001,94 @@ UNREADABLE_HOLD_EVENTS = {
 
 
 RELEASED = [("ready", "PR_1"), ("unlabel", 1, HOLD)]
+
+
+def buried_hold_with_fix():
+    """A buried hold, an armed update with failed scanning and an open security fix."""
+    forge = buried_hold(60)
+    update = pull(
+        2,
+        "CLEAN",
+        headRefName="renovate/go-cmp",
+        autoMergeRequest={"enabledAt": OLD},
+        suites=["SUCCESS", suite(1001, "FAILURE", 10, None, "github-code-scanning")],
+    )
+    fix = pull(3, "CLEAN", labels=("security",), author=PERSON_ACTOR)
+    forge.reads["fleet/app"][0]["pullRequests"]["nodes"].extend([update, fix])
+    return forge
+
+
+def test_armed_update_is_held_once_before_older_events(tmp_path):
+    """The forge can merge the armed update while the train looks up another hold."""
+    forge = buried_hold_with_fix()
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    order = forge.request_order
+    assert order.index("Disarm") < order.index(ADD_LABEL_ROUTE) < order.index("Draft")
+    assert order.index("Draft") < order.index("HoldEvents") < order.index("ReviewBodies")
+    assert forge.writes[:3] == [disarmed(2), ("label", 2, HOLD), ("draft", "PR_2")]
+    assert order.count(ADD_LABEL_ROUTE) == order.count("Draft") == 1
+    assert summary.count("held as a draft: security update #3 is open") == 1, summary
+
+
+@pytest.mark.parametrize("refusal", ["Disarm", ADD_LABEL_ROUTE, "Draft"])
+def test_refused_hold_is_not_retried_after_older_events(tmp_path, refusal):
+    """The train still looks up the hold, but neither releases a draft nor lands the fix."""
+    forge = buried_hold_with_fix()
+    nodes = forge.reads["fleet/app"][0]["pullRequests"]["nodes"]
+    if refusal == ADD_LABEL_ROUTE:
+        nodes[1]["autoMergeRequest"] = None
+    nodes.append(train_held(pull(4, "BLOCKED", isDraft=True, labels=(SESSION, "security"))))
+    forge.rest_faults[refusal] = [403]
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 1, done.stdout + done.stderr
+    order = forge.request_order
+    assert order.index(refusal) < order.index("HoldEvents")
+    assert order.count(refusal) == 1
+    assert forge.older_calls == [(1, None)]
+    if refusal == ADD_LABEL_ROUTE:
+        assert "Draft" not in order
+    assert not {"Ready", REMOVE_LABEL_ROUTE, "Merge", "Enqueue"}.intersection(order), summary
+    assert "hold kept: not proven" not in summary
+
+
+def test_older_events_prove_a_ready_update_needs_a_redraft(tmp_path):
+    """Only the older label event shows that the train may draft this update again."""
+    forge = buried_hold_with_fix()
+    nodes = forge.reads["fleet/app"][0]["pullRequests"]["nodes"]
+    nodes[0].update(isDraft=False, mergeStateStatus="CLEAN")
+    nodes[1] = pull(2, "CLEAN", headRefName="renovate/go-cmp")
+    forge.review_details[3] = a_review_finding()
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    order = [op for op in forge.request_order if op in ("Draft", "HoldEvents", "ReviewBodies")]
+    assert order[:4] == ["Draft", "HoldEvents", "Draft", "ReviewBodies"]
+    assert forge.writes == [("label", 2, HOLD), ("draft", "PR_2"), ("draft", "PR_1")]
+    assert 2 not in forge.review_body_calls
+    assert summary.count("held as a draft: security update #3 is open") == 2, summary
+
+
+def test_buried_hold_is_released_after_reviews(tmp_path):
+    """A review read separates the proof of ownership from the release in the same sweep."""
+    forge = buried_hold(60)
+    forge.reads["fleet/app"][0]["pullRequests"]["nodes"].append(pull(2, "CLEAN"))
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    order = forge.request_order
+    assert order.index("HoldEvents") < order.index("ReviewBodies") < order.index("Ready")
+    assert forge.writes[:2] == RELEASED, summary
+
+
+def test_dry_run_reads_older_hold_events_without_writing(tmp_path):
+    """The report uses the older proof even with the train switched off."""
+    forge = buried_hold_with_fix()
+    # The older proof asks for one more draft, which the switched-off train must not write.
+    forge.reads["fleet/app"][0]["pullRequests"]["nodes"][0]["isDraft"] = False
+    done, summary = train(tmp_path, forge, switch="off")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.older_calls == [(1, None)]
+    assert forge.writes == [], summary
+    assert "hold kept: not proven" not in summary
 
 
 @pytest.mark.parametrize(
