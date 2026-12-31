@@ -137,5 +137,6 @@ record that supersedes it.
 | [0146](0146-the-lock-refresh-waiver-is-a-preset-of-its-own.md) | 2026-12-26 | The lock refresh waiver is a preset of its own | Accepted |
 | [0147](0147-the-documentation-site-is-built-from-docs.md) | 2026-12-26 | The documentation site is built from docs | Accepted |
 | [0154](0154-a-caller-holds-whole-repositories.md) | 2026-12-29 | A caller holds whole repositories | Accepted |
+| [0155](0155-the-session-hold-asks-whether-the-base-demands-freshness.md) | 2026-12-29 | The session hold asks whether the base demands freshness | Accepted |
 | [0157](0157-a-limit-notice-leaves-a-queue-entry-alone.md) | 2026-12-30 | A limit notice leaves a queue entry alone | Accepted |
 | [0158](0158-a-review-label-does-not-stop-regeneration.md) | 2026-12-30 | A review label does not stop regeneration | Accepted |

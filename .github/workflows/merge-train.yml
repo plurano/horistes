@@ -58,6 +58,10 @@
 #   Once no such security update is open, the train marks the held pull
 #   requests ready again and removes the label. A held pull request a person
 #   marks ready keeps the label and is not held again (decision record 0062).
+# - Session hold: while a configured session waits, non-security updates
+#   wait as drafts within `session_hold_hours`. When the train verifies that
+#   the default branch takes branches that are behind, it skips this hold
+#   and releases its labels (decision records 0079 and 0155).
 # - `required_status` takes whitespace-separated `owner/repo=context` entries
 #   and at most one bare context as a fallback (decision record 0124).
 #   Where a context resolves, the train holds pull requests without SUCCESS
@@ -899,7 +903,18 @@ jobs:
           QUERY = """
           query PullPage($owner: String!, $name: String!, $first: Int!, $after: String) {
             repository(owner: $owner, name: $name) {
-              defaultBranchRef { name rules(first: 50) { nodes { type } } }
+              defaultBranchRef {
+                name
+                rules(first: 50) {
+                  pageInfo { hasNextPage }
+                  nodes {
+                    type
+                    parameters {
+                      ... on RequiredStatusChecksParameters { strictRequiredStatusChecksPolicy }
+                    }
+                  }
+                }
+              }
               autoMergeAllowed
               mergeQueue { id }
               landerLease: label(name: "merge-train: lander lease") { description }
