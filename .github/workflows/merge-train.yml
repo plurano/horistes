@@ -52,8 +52,10 @@
 #   so an update re-pushed on every default-branch push cannot keep the write
 #   from one never served (decision record 0060).
 # - Security and session holds: while a security update the train serves is
-#   open, every other dependency update to the default branch is turned into a
-#   draft and labelled "merge-train: security hold", so neither the forge's
+#   open, the other dependency updates of the repository's own branches to the
+#   default branch are turned into drafts and labelled "merge-train: security
+#   hold". Left out are drafts not proven to be the train's and updates on
+#   which someone else set that label. So neither the forge's
 #   auto-merge nor the update bot's own merge moves the default branch ahead of
 #   the fix (decision record 0062). While a listed session pull request waits,
 #   dependency updates wait in the same way under "merge-train: session hold"
@@ -417,11 +419,11 @@ jobs:
               labels = label_names(pull)
               other = {SECURITY_HOLD_LABEL, SESSION_HOLD_LABEL} - {label}
               other_own = any(own_hold(pull, conf, name) for name in sorted(labels & other)[:2])
-              # The same rule as for lifting it, so the train sets no hold that it cannot lift.
+              # A draft someone else made would keep the new label: the train never readies it.
               return (
                   own_target(pull, conf)
                   and not is_security(pull, conf)
-                  and (not pull["isDraft"] or other_own)
+                  and (not pull["isDraft"] or (other_own and own_hold(pull, conf)))
                   and pull["baseRefName"] == default_branch
                   and (label not in labels or (not pull["isDraft"] and own_hold(pull, conf, label)))
               )

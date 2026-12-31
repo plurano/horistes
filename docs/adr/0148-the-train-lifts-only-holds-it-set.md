@@ -28,14 +28,16 @@ removed the label, allowing the pull request to merge before the fixes landed.
 
 ## Decision
 
-The train removes a managed label, or makes a labelled update a draft again,
-only when the label is its own. It marks a draft ready only when, beside that,
-it made the draft itself. Both checks read the events of the pull request
+The train removes a managed label, or makes an update a draft again for that
+label, only when the label is its own. The other hold can still draft the
+update. The train marks a draft ready only when, beside that, it made the draft
+itself. Both checks read the events of the pull request
 through one helper, `own_hold` in
 [train_holds.py](../../tools/train_holds.py). An error in that helper can
 therefore affect both.
 
-The module holds every rule that reads these events. It is checked out beside
+The module holds the rules that judge these events;
+[merge_train.py](../../tools/merge_train.py) reads the older ones. It is checked out beside
 the train, because with them the step that writes the train rules would pass the
 limit of fields for one run script
 ([ADR-0094](0094-the-review-settle-rule-leaves-the-rules-step.md)). The rules of
@@ -56,17 +58,19 @@ neither.
   the train without raising. `security_hold` and `session_hold` include only
   train-owned holds in their release lists (including the security-update
   exemption and the session time bound), and `dependency_hold_target` never adds
-  or redrafts a pull request for a label someone else set or takes over a draft
-  kept only by someone else's label. `verdict` continues to report
-  `labelled <name>` on non-draft pull requests carrying either label, and
+  or redrafts a pull request for a label someone else set or adds a label to
+  a draft unless its own other label and its own conversion to a draft are
+  proven (`test_an_open_fix_does_not_take_over_a_draft_a_person_holds`).
+  `verdict` still holds a non-draft pull request with either label and reports
+  `labelled <name>` unless an earlier reason applies, and
   [ADR-0122](0122-the-train-disarms-an-armed-pull-request-a-hold-label-covers.md)
   continues to disarm auto-merge on them.
 - **Draft conversion barrier**: Beside `mark_ready` in `apply_hold_removals`
   ([merge_train.py](../../tools/merge_train.py)), the train marks a draft ready
   only when `own_hold` confirms that the newest `CONVERT_TO_DRAFT_EVENT` on that
   dependency update has the train app as its actor. A pull request
-  opened directly as a draft has no such event and is never marked ready by the
-  train. When this barrier refuses, both the draft state and the hold label
+  that has been a draft since it was opened has no such event, and the train does
+  not mark it ready. When this barrier refuses, both the draft state and the hold label
   remain, and the summary says that the hold is kept because it is not proven
   that the train made this a draft.
 
@@ -121,9 +125,9 @@ ones from being read
 
 ## Consequences
 
-- A security or session hold label that a person set is never removed by the
-  train, never causes the train to draft the pull request, and never causes the
-  train to mark a draft ready; a person lifts a person's label
+- As far as the events read show it, the train does not remove a security or
+  session hold label that a person set, and that label makes it neither draft
+  the pull request nor mark it ready; a person lifts a person's label
   (`test_person_hold_label_on_bot_update_stays_across_every_path`).
 - An update can carry one label set by a person and one set by the train. The
   train then removes only its own label and leaves the draft. The person who
@@ -149,7 +153,8 @@ ones from being read
   (`test_a_hold_older_than_the_pages_read_stays`).
 - The pull query of [merge-train.yml](../../.github/workflows/merge-train.yml)
   reads the events at the start of the sweep. A label a person sets again
-  between that read and the write of the train is not seen in that sweep.
+  between that read and the write of the train is not seen in that sweep, unless
+  the train reads older events of that update afterwards.
 
 ## Verification
 
@@ -188,8 +193,8 @@ fail-closed handling:
   proof it finds in older events.
 - `test_dry_run_reads_older_hold_events_without_writing` checks that the train
   still looks up ownership when switched off.
-- `test_newest_hold_label_event_decides_ownership` covers label removal and
-  re-application between a person and the train in both orders.
+- `test_newest_hold_label_event_decides_ownership` covers label events of a
+  person and of the train that follow each other, in both orders.
 - `test_older_hold_events_are_read_for_a_bounded_number_of_updates` covers the
   limit of 20 updates in one sweep.
 - `test_a_hold_behind_later_label_changes_is_lifted` and

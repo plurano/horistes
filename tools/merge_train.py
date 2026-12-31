@@ -1799,7 +1799,8 @@ def older_events(env, conf, number, wanted):
 def complete_hold_events(env, conf, pulls):
     """Look further back for who set a hold and report whether any event was added.
 
-    A failed read keeps the hold, like any other missing proof; note_kept_holds reports it.
+    A failed read keeps the hold, like any other missing proof; note_kept_holds reports it
+    for the pull requests the sweep plans holds for.
     """
     added = False
     short = [(pull, older_events_wanted(pull, conf)) for pull in pulls]

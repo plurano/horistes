@@ -52,11 +52,12 @@ def _managed_entry(node, label):
     raw = node.get("createdAt") if ok_kind else None
     try:
         dt = datetime.fromisoformat(raw) if isinstance(raw, str) else None
+        # An instant next to the first or last year can leave the range in UTC.
+        when = dt.astimezone(UTC) if dt is not None and dt.tzinfo is not None else None
     except (ValueError, OverflowError):
-        dt = None
-    if dt is None or dt.tzinfo is None:
+        when = None
+    if when is None:
         return False, None
-    when = dt.astimezone(UTC)
     if kind == "ConvertToDraftEvent":
         return True, (when, node.get("actor")) if label is None else None
     tag = node.get("label")

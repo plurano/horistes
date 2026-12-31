@@ -23957,6 +23957,9 @@ UNREADABLE_HOLD_EVENTS = {
     "event-typename-missing": {
         "nodes": [{"createdAt": OLD, "actor": TRAIN_ACTOR, "label": {"name": SESSION}}]
     },
+    "created-out-of-range": {
+        "nodes": [managed_event("LabeledEvent", label=SESSION, at="0001-01-01T00:00:00+01:00")]
+    },
     "null": {"managed": None},
     "nodes-null": {"nodes": None},
     "null-node": {"nodes": [managed_event("LabeledEvent", label=SESSION), None]},
@@ -24356,16 +24359,29 @@ def test_release_of_the_train_label_leaves_the_label_of_a_person_and_the_draft(t
     assert "hold kept: not proven that the train set the label" in summary, summary
 
 
-def test_an_open_fix_does_not_take_over_a_draft_a_person_holds(tmp_path):
-    """Only the train's own other hold lets a second hold mark a draft (ADR-0148)."""
-    events = [managed_event("LabeledEvent", PERSON_ACTOR, label=SESSION)]
+@pytest.mark.parametrize(
+    ("labeller", "drafter", "taken"),
+    [
+        (PERSON_ACTOR, TRAIN_ACTOR, False),
+        (TRAIN_ACTOR, PERSON_ACTOR, False),
+        (TRAIN_ACTOR, TRAIN_ACTOR, True),
+    ],
+)
+def test_an_open_fix_does_not_take_over_a_draft_a_person_holds(tmp_path, labeller, drafter, taken):
+    """A second hold needs the train's own other label and its own draft (ADR-0148)."""
+    events = [
+        managed_event("LabeledEvent", labeller, label=SESSION),
+        managed_event("ConvertToDraftEvent", drafter),
+    ]
     held = mixed_hold(labels=(SESSION,), managed={"nodes": events})
     fix = pull(3, "BEHIND", headRefName="renovate/x-net", labels=("security",))
     forge = Forge(repository(held, fix, rules=LINEAR))
     done, summary = train(tmp_path, forge, session_authors="lusoris")
     assert done.returncode == 0, done.stdout + done.stderr
-    assert not [w for w in forge.writes if w[1] in (1, "PR_1")], forge.writes
-    assert "hold kept: not proven that the train set the label" in summary, summary
+    own = [w for w in forge.writes if w[1] in (1, "PR_1")]
+    assert (("label", 1, HOLD) in own) == taken, forge.writes
+    assert bool(own) == taken, forge.writes
+    assert ("hold kept: not proven that the train" in summary) != taken, summary
 
 
 def test_a_switched_off_run_names_the_hold_of_a_person_too(tmp_path):
