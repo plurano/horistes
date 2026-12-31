@@ -5,7 +5,7 @@ SPDX-License-Identifier: EUPL-1.2
 
 # ADR-0077: Maintainer answers count on bot pull requests
 
-- **Status**: Accepted (amends [ADR-0070](0070-the-train-holds-on-unanswered-review-bodies.md))
+- **Status**: Accepted (amends [ADR-0070](0070-the-train-holds-on-unanswered-review-bodies.md)). Superseded in part by [ADR-0160](0160-maintainer-replies-count-on-contributor-pull-requests.md) for pull requests of outside contributors.
 - **Date**: 2026-11-10
 - **Authors**: Lusoris
 

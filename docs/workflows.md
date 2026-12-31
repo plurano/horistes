@@ -361,6 +361,17 @@ bot finding, standing change request by a person or open thread. A thread
 read that only the time limit ends leaves the entry for the next pass. A pause
 or a review in progress prevents this exception. The summary names the notice beside `left in the queue`.
 
+On a pull request of a person without write access, another person with write
+access can answer a bot's review for them
+([ADR-0160](adr/0160-maintainer-replies-count-on-contributor-pull-requests.md)).
+One comment names the review, as in `pullrequestreview-123`, and the full
+40-digit head commit. Write both at the top, above any HTML or code block, and
+outside paragraphs with quoted text. A new push needs a new reply, and a person's
+change request still holds.
+
+The form `review ID 123` from the train's own comment counts as well, also in a
+reply of the author, when the same reply names the full head commit.
+
 After the forge confirms a removal, the train tries to explain why on the
 pull request, once per head and reason. With Actions write and time left it
 cancels queued and running workflows among the first 100 of that merge group.

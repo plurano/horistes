@@ -3591,8 +3591,61 @@ def _is_review_answered(review_id, texts):
     return any(pattern.search(text) for text in texts)
 
 
-def _answer_candidates(pr_author, detail, review_id):
-    """Human non-author logins and associations whose comments or reviews name this review."""
+def _own_words(body):
+    """The paragraphs of a reply that hold neither a quoted line nor the train's notice.
+
+    The whole paragraph goes: a quotation can run on in the next line without a mark. The
+    notice names a review and a head, and somebody may copy it without a mark. A line with a
+    tab or four blanks before its text can be code, so its paragraph goes too. An HTML tag, a
+    code fence or a strike mark can reach over any number of paragraphs: nothing counts from
+    the first one on. A web address between < and > is no tag.
+    """
+    lines = body.replace("\r\n", "\n").replace("\r", "\n")
+    own = re.split(r"```|~|<(?!https?://)[a-z/!?]", lines, maxsplit=1, flags=re.I)[0]
+    parts = re.split(r"\n[ \t]*\n", own)
+    quoted = re.compile(r"^(?:[ \t*+-]|\d{1,9}[.)])*(?:>|\t| {4})", re.M)
+    return "\n\n".join(
+        part for part in parts if not quoted.search(part) and QUEUE_MESSAGE not in part
+    )
+
+
+def _is_answer(review_id, body, head):
+    """Whether the own words of one reply name the review and the whole head commit.
+
+    Only here "review ID <id>" counts too, the form of the train's notice (ADR-0160).
+    """
+    words = _own_words(body)
+    if not head or not re.search(rf"\b{re.escape(head)}\b", words, re.I):
+        return False
+    number = re.escape(str(review_id))
+    by_id = re.search(rf"\breview\s+ID\s+{number}\b", words, re.I)
+    return bool(by_id) or _is_review_answered(review_id, [words])
+
+
+def _author_answers_by_id(pr_author, detail, review_id):
+    """Whether the author, a person, answers this review in a reply that names the head."""
+    head = detail.get("headRefOid")
+    return any(
+        _is_answer(review_id, node.get("body") or "", head)
+        for kind in ("comments", "reviews")
+        for node in (detail.get(kind) or {}).get("nodes") or []
+        if (author := node.get("author") or {}).get("login") == pr_author
+        and author.get("__typename") == "User"
+    )
+
+
+def _answer_candidates(pr_author, detail, review_id, head=None):
+    """Human non-author logins and associations whose comments or reviews name this review.
+
+    With a head, the same comment or review must name that commit too, outside quotations.
+    """
+
+    def names_review(body):
+        if head is not None:
+            return _is_answer(review_id, body, head)
+        by_id = _is_answer(review_id, body, detail.get("headRefOid"))
+        return by_id or _is_review_answered(review_id, [body])
+
     nodes = [
         node
         for kind in ("comments", "reviews")
@@ -3604,7 +3657,7 @@ def _answer_candidates(pr_author, detail, review_id):
         if (author := node.get("author") or {}).get("login")
         and author.get("__typename") != "Bot"
         and author["login"] != pr_author
-        and _is_review_answered(review_id, [node.get("body") or ""])
+        and names_review(node.get("body") or "")
     ]
 
 
@@ -3636,14 +3689,24 @@ def _certain_findings(candidates, remaining, unread):
     ]
 
 
-def _maintainer_unanswered(pr_author, detail, unanswered, right):
+def _granted(right, login):
+    """Whether this login can write; a refused read names the login."""
+    try:
+        return right(login)
+    except ReadTimeOverError:
+        raise
+    except RefusedError as err:
+        raise RefusedError(f"cannot read the right of {login}: {err}") from err
+
+
+def _maintainer_unanswered(pr_author, detail, unanswered, right, head=None):
     """Remaining findings after at most ANSWER_RIGHTS globally ordered permission reads.
 
     When the time ends, the findings that no further read could clear remain. Without one
     the end of the time raises.
     """
     candidates = [
-        (finding, _answer_candidates(pr_author, detail, finding[1])) for finding in unanswered
+        (finding, _answer_candidates(pr_author, detail, finding[1], head)) for finding in unanswered
     ]
     allowed = _ranked_logins(answers for _, answers in candidates)[:ANSWER_RIGHTS]
     remaining = set(unanswered)
@@ -3652,16 +3715,37 @@ def _maintainer_unanswered(pr_author, detail, unanswered, right):
         if not pending:
             continue
         try:
-            granted = right(candidate)
+            granted = _granted(right, candidate)
         except ReadTimeOverError:
             if certain := _certain_findings(candidates, remaining, set(allowed[position:])):
                 return certain
             raise
-        except RefusedError as err:
-            raise RefusedError(f"cannot read the right of {candidate}: {err}") from err
         if granted:
             remaining.difference_update(pending)
     return [finding for finding in unanswered if finding in remaining]
+
+
+def _contributor_unanswered(pull, pr_author, detail, unanswered, right):
+    """Remaining findings of an outside contributor's pull request after maintainer replies.
+
+    An author who can write answers alone, so the replies of others release nothing there
+    and their rights are not read (ADR-0160). When the time ends at the author's right, the
+    findings without a fitting reply remain. Without one the end of the time raises.
+    """
+    head = pull.get("headRefOid")
+    if not pr_author or not head:
+        return unanswered
+    unnamed = [f for f in unanswered if not _answer_candidates(pr_author, detail, f[1], head)]
+    if unnamed == unanswered:
+        return unanswered
+    try:
+        if _granted(right, pr_author):
+            return unanswered
+    except ReadTimeOverError:
+        if unnamed:
+            return unnamed
+        raise
+    return _maintainer_unanswered(pr_author, detail, unanswered, right, head)
 
 
 def _connection_hold(conn, kind):
@@ -3753,6 +3837,14 @@ def _head_review_hold(detail, review_bots):
     return f"{REVIEW_BODY}review incomplete: no completed review by {names} on head {head}"
 
 
+def _change_request_hold(reviews):
+    """The hold for a person's change request without a later approval of that person."""
+    request = standing_change_request([r for r in reviews if r.get("submittedAt")])
+    if not request:
+        return None
+    return f"{REVIEW_BODY}change request by {request['author']['login']} stands"
+
+
 class QueueLimit(str):
     """A review hold with only limit notices and no unanswered finding."""
 
@@ -3765,9 +3857,8 @@ def _queued_body_hold(pull, detail, right):
     if not notice.limit_only:
         return REVIEW_BODY + notice.reason
     reviews = [r for r in detail["reviews"]["nodes"][:100] if not quota_review_only(r)]
-    submitted = [r for r in reviews if r.get("submittedAt")]
-    if request := standing_change_request(submitted):
-        return f"{REVIEW_BODY}change request by {request['author']['login']} stands"
+    if hold := _change_request_hold(reviews):
+        return hold
     findings = {**detail, "reviews": {"nodes": reviews}}
     if hold := _unanswered_body_hold(pull, findings, right):
         return hold
@@ -3803,7 +3894,8 @@ def _unanswered_reviews(pr_author, detail):
         login = (author.get("login") or "").removesuffix("[bot]")
         review_id = review.get("databaseId")
         finding = _bot_body_has_finding(login, review.get("body"))
-        if finding and not _is_review_answered(review_id, texts):
+        answered = _is_review_answered(review_id, texts)
+        if finding and not (answered or _author_answers_by_id(pr_author, detail, review_id)):
             unanswered.append((login, review_id))
     return unanswered
 
@@ -3813,15 +3905,20 @@ def _unanswered_body_hold(pull, detail, right):
     author_field = pull.get("author")
     pr_author = (author_field.get("login") or "") if isinstance(author_field, dict) else ""
     unanswered = _unanswered_reviews(pr_author, detail)
-    if unanswered and is_bot(pull) and right is not None:
+    if not unanswered:
+        return None
+    if right is not None:
         try:
-            unanswered = _maintainer_unanswered(pr_author, detail, unanswered, right)
+            if is_bot(pull):
+                unanswered = _maintainer_unanswered(pr_author, detail, unanswered, right)
+            else:
+                unanswered = _contributor_unanswered(pull, pr_author, detail, unanswered, right)
         except ReadTimeOverError:
             raise
         except RefusedError as err:
             return f"{REVIEW_BODY}{err}"[:200]
     if not unanswered:
-        return None
+        return None if is_bot(pull) else _change_request_hold(detail["reviews"]["nodes"][:100])
     login, review_id = unanswered[0]
     reason = (
         f"{REVIEW_BODY}{login} review {review_id} has findings "
