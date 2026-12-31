@@ -7,9 +7,14 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
+      - default.json
+      - tools/forge.py
+      - tools/preset_forks.py
       - tools/renovate_defaults.py
+      - tools/results.py
       - .github/workflows/renovate-defaults.yml
       - tests/fixtures/update-bot/renovate-defaults.json
+      - tests/test_preset_forks.py
       - tests/test_renovate_defaults.py
       - tests/test_update_bot.py
   schedule:
@@ -63,3 +68,10 @@ jobs:
           schema="$RUNNER_TEMP/renovate-schema.json"
           tar -xOzf "$RUNNER_TEMP/renovate-$version.tgz" package/renovate-schema.json > "$schema"
           python3 -B tools/renovate_defaults.py check "$FIXTURE" "$schema"
+
+      - name: Compare the forks in the preset with the forge
+        if: ${{ !cancelled() && github.event.pull_request.draft != true }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B tools/preset_forks.py check default.json

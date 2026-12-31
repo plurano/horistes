@@ -8,6 +8,11 @@ SPDX-License-Identifier: EUPL-1.2
 - **Status**: Accepted
 - **Date**: 2026-10-26
 - **Authors**: Lusoris
+- **Note, 2026-12-25**: this record shows the fork list of its date. The current
+  list is in the fork rules of `default.json`. The
+  [weekly workflow](../../.github/workflows/renovate-defaults.yml) runs
+  [`tools/preset_forks.py`](../../tools/preset_forks.py), which fails and names
+  each public fork of an outside project that these rules lack.
 
 ## Context
 

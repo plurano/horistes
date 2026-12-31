@@ -99,7 +99,9 @@ required checks pass.
   that only the train requires is absent
   ([ADR-0076](0076-train-holds-on-a-required-status.md)), or the train has not
   verified the release age of each changed file itself. A draft, the label
-  `stop-updating` or a rule of the forge stops the merge. The train makes other
+  `stop-updating`, a rule of the forge or a package rule of the repository stops
+  the merge; the [guide](../renovate.md#stop-a-merge-by-the-bot) names the
+  exceptions of the label. The train makes other
   updates drafts while it serves a security update
   ([ADR-0062](0062-dependency-updates-wait-while-a-security-update-is-open.md));
   until its run has done so, the bot can still merge one of them.
