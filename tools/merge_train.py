@@ -413,6 +413,9 @@ REVIEW_READ_SECONDS = 300
 ARMING_READS = 3
 # Distinct maintainer logins whose rights one pull request checks (ADR-0077).
 ANSWER_RIGHTS = 5
+# What the forge answers as the permission of an account. It writes maintain as write and
+# triage as read.
+COLLABORATOR_RIGHTS = ("admin", "write", "read", "none")
 # Association only orders the permission reads; it never decides an answer, because an
 # organisation member with private membership can show as CONTRIBUTOR (ADR-0077).
 ANSWER_ASSOCIATION_RANK = {
@@ -3591,6 +3594,19 @@ def _is_review_answered(review_id, texts):
     return any(pattern.search(text) for text in texts)
 
 
+def _mark_start(text):
+    """Where the first HTML tag, code fence or strike mark of a reply starts, or its end.
+
+    A web address between < and > is none, and neither is a mark in code between two single
+    backticks on one line. From the first backtick without such a partner on, every mark
+    counts, because it is not clear what is code there. A table can end code at a |.
+    """
+    plain = r"[^`\\<~]|\\[\\`]?|<https?://[^\s<>]*>|<(?![a-z/!?])|(?<!`)`[^`\n|]+`(?!`)"
+    clear = re.match(rf"(?:{plain})*+", text, re.I).end()
+    mark = re.compile(r"```|~|<(?!https?://)[a-z/!?]", re.I).search(text, clear)
+    return mark.start() if mark else len(text)
+
+
 def _own_words(body):
     """The paragraphs of a reply that hold neither a quoted line nor the train's notice.
 
@@ -3598,14 +3614,14 @@ def _own_words(body):
     notice names a review and a head, and somebody may copy it without a mark. A line with a
     tab or four blanks before its text can be code, so its paragraph goes too. An HTML tag, a
     code fence or a strike mark can reach over any number of paragraphs: nothing counts from
-    the first one on. A web address between < and > is no tag.
+    the first one on (_mark_start).
     """
     lines = body.replace("\r\n", "\n").replace("\r", "\n")
-    own = re.split(r"```|~|<(?!https?://)[a-z/!?]", lines, maxsplit=1, flags=re.I)[0]
-    parts = re.split(r"\n[ \t]*\n", own)
-    quoted = re.compile(r"^(?:[ \t*+-]|\d{1,9}[.)])*(?:>|\t| {4})", re.M)
+    parts = re.split(r"\n[ \t]*\n", lines[: _mark_start(lines)])
+    quoted = re.compile(r"^[ \t]*(?:(?:[*+-]|\d{1,9}[.)])[ \t]+)*(?:>|\t| {4})", re.M)
+    notice = QUEUE_MESSAGE.strip()
     return "\n\n".join(
-        part for part in parts if not quoted.search(part) and QUEUE_MESSAGE not in part
+        part for part in parts if not quoted.search(part) and notice not in " ".join(part.split())
     )
 
 
@@ -3725,17 +3741,20 @@ def _maintainer_unanswered(pr_author, detail, unanswered, right, head=None):
     return [finding for finding in unanswered if finding in remaining]
 
 
-def _contributor_unanswered(pull, pr_author, detail, unanswered, right):
+def _contributor_unanswered(pr_author, detail, unanswered, right):
     """Remaining findings of an outside contributor's pull request after maintainer replies.
 
     An author who can write answers alone, so the replies of others release nothing there
     and their rights are not read (ADR-0160). When the time ends at the author's right, the
-    findings without a fitting reply remain. Without one the end of the time raises.
+    findings that none of the accounts to be read has answered remain. Without one the end of
+    the time raises.
     """
-    head = pull.get("headRefOid")
+    head = detail.get("headRefOid")
     if not pr_author or not head:
         return unanswered
-    unnamed = [f for f in unanswered if not _answer_candidates(pr_author, detail, f[1], head)]
+    candidates = [(f, _answer_candidates(pr_author, detail, f[1], head)) for f in unanswered]
+    allowed = _ranked_logins(answers for _, answers in candidates)[:ANSWER_RIGHTS]
+    unnamed = _certain_findings(candidates, set(unanswered), set(allowed))
     if unnamed == unanswered:
         return unanswered
     try:
@@ -3850,15 +3869,19 @@ class QueueLimit(str):
 
 
 def _queued_body_hold(pull, detail, right):
-    """Check findings and people's change requests even when a limit notice ends the review."""
+    """Check people's change requests and findings, also when a limit notice ends the review.
+
+    The train does not judge the reviews of an entry anywhere else, so a change request holds
+    here without a finding too, and on the pull request of an app (ADR-0160).
+    """
     notice = queue_notice(detail)
+    if notice.reason and not notice.limit_only:
+        return REVIEW_BODY + notice.reason
+    if hold := _change_request_hold(detail["reviews"]["nodes"][:100]):
+        return hold
     if not notice.reason:
         return _unanswered_body_hold(pull, detail, right)
-    if not notice.limit_only:
-        return REVIEW_BODY + notice.reason
     reviews = [r for r in detail["reviews"]["nodes"][:100] if not quota_review_only(r)]
-    if hold := _change_request_hold(reviews):
-        return hold
     findings = {**detail, "reviews": {"nodes": reviews}}
     if hold := _unanswered_body_hold(pull, findings, right):
         return hold
@@ -3880,7 +3903,7 @@ def review_body_hold(pull, detail, right=None, review_bots=frozenset()):
     incomplete = review_incomplete(detail_with_author)
     if incomplete:
         return f"{REVIEW_BODY}{incomplete}"
-    return _unanswered_body_hold(pull, detail, right)
+    return _unanswered_body_hold(pull, detail_with_author, right)
 
 
 def _bot_findings(detail):
@@ -3921,7 +3944,7 @@ def _unanswered_body_hold(pull, detail, right):
             if is_bot(pull):
                 unanswered = _maintainer_unanswered(pr_author, detail, unanswered, right)
             else:
-                unanswered = _contributor_unanswered(pull, pr_author, detail, unanswered, right)
+                unanswered = _contributor_unanswered(pr_author, detail, unanswered, right)
         except ReadTimeOverError:
             raise
         except RefusedError as err:
@@ -3957,7 +3980,10 @@ def pull_review_bodies(env, number, deadline=None):
 
 
 def collaborator_right(env, login, deadline=None):
-    """Whether the collaborator has write or admin permission; a missing user does not."""
+    """Whether the collaborator has write or admin permission; a missing user does not.
+
+    An answer without one of the forge's four values proves no right and no lack of one.
+    """
     user = urllib.parse.quote(login, safe="")
     url = (
         f"{env['GITHUB_API_URL']}/repos/{env['GITHUB_REPOSITORY']}/collaborators/{user}/permission"
@@ -3971,7 +3997,9 @@ def collaborator_right(env, login, deadline=None):
         raise
     if not isinstance(answer, dict):
         raise RefusedError(f"GET {url}: the answer is not a JSON object")
-    return answer.get("permission") in ("admin", "write")
+    if answer.get("permission") not in COLLABORATOR_RIGHTS:
+        raise RefusedError("the answer holds no known permission")
+    return answer["permission"] in ("admin", "write")
 
 
 def read_review_hold(env, pull, review_bots=frozenset(), started=None):

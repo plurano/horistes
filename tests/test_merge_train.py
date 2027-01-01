@@ -651,6 +651,8 @@ class Forge:
         self.queue_threads = {}
         self.queue_thread_heads = {}
         self.rights: dict[str, str] = {}
+        # A whole permission answer by login, or a list with one answer for each read.
+        self.right_bodies: dict[str, dict | list[dict]] = {}
         self.right_refusals: dict[str, int] = {}
         self.right_calls: list[str] = []
         self.retry_histories: dict[int, dict] = {}
@@ -1897,6 +1899,9 @@ class Handler(BaseHTTPRequestHandler):
         token = self.headers["Authorization"].removeprefix("Bearer ")
         if forge.tokens[token][3].get("metadata") != "read":
             self.answer(403, {"message": "Resource not accessible by integration"})
+        elif login in forge.right_bodies:
+            bodies = forge.right_bodies[login]
+            self.answer(200, bodies.pop(0) if isinstance(bodies, list) else bodies)
         elif login in forge.right_refusals:
             self.answer(forge.right_refusals[login], {"message": "Permission read refused"})
         elif login in forge.rights:
@@ -17711,6 +17716,48 @@ def test_own_words_above_a_block_answer(tmp_path, login):
     _contributor_run(tmp_path, _contributor_forge([_id_reply(login, body)]), stays=True)
 
 
+@pytest.mark.parametrize("login", ["maintainer", "outsider"])
+@pytest.mark.parametrize(
+    "lead",
+    [
+        "The literal `<div>` is text here.",
+        "See `~/src` and <https://example.org/~user/a`b>.",
+        "A lone < b, and a \\\\`<q>` after a written backslash.",
+        "-> checked.",
+        "--> checked.",
+        "- checked.\n-\tThe next item.",
+    ],
+)
+def test_marks_that_are_plain_text_do_not_spoil_a_reply(tmp_path, login, lead):
+    """Code between single backticks, an arrow and a list are the writer's own words."""
+    body = f"{lead} {ID_REPLY}"
+    _contributor_run(tmp_path, _contributor_forge([_id_reply(login, body)]), stays=True)
+
+
+@pytest.mark.parametrize("login", ["maintainer", "outsider"])
+@pytest.mark.parametrize(
+    "lead",
+    [
+        "No, see `a` <q>",
+        "No, \\`<q>` ",
+        "No, a lone ` mark\n`<q>` ",
+        "No `a\nb` <q>` ",
+        "No, ``a ` b`` <q>` ",
+        "| ` | <q>` ",
+        "No, <https://example.org/a`b> <q>` ",
+        "No `<q>\n",
+        "No, see `a` ~",
+        "No:\n- > ",
+        "No:\n-  1. > ",
+        "No:\n  > ",
+    ],
+)
+def test_marks_outside_complete_code_still_end_a_reply(tmp_path, login, lead):
+    """A tag or a quotation counts as one when a backtick near it does not make it code."""
+    forge = _contributor_forge([_id_reply(login, f"{lead}{ID_REPLY}")])
+    _contributor_run(tmp_path, forge, stays=False, reason=UNANSWERED_1701)
+
+
 def _id_reply(login, body=ID_REPLY, typename="User"):
     """One comment that names the review in the form of the train's notice."""
     return {**_contributor_reply(login, typename=typename), "body": body}
@@ -17734,7 +17781,8 @@ def test_review_id_answers_on_the_pull_of_an_app(tmp_path):
 
 @pytest.mark.parametrize("login", ["maintainer", "outsider"])
 @pytest.mark.parametrize(
-    "case", ["quote", "notice", "notice text", "old head", "no head", "other review"]
+    "case",
+    ["quote", "notice", "notice text", "wrapped", "old head", "no head", "other review"],
 )
 def test_review_id_holds_outside_a_reply_at_the_head(tmp_path, monkeypatch, login, case):
     """A quotation, a copied notice, an older head or another review does not answer."""
@@ -17745,6 +17793,7 @@ def test_review_id_holds_outside_a_reply_at_the_head(tmp_path, monkeypatch, logi
         "quote": f"> {ID_REPLY}\n\nI do not agree.",
         "notice": f"{notice}\n\nWhy at {HEAD_1}?",
         "notice text": f"{notice.splitlines()[0]} Why at {HEAD_1}?",
+        "wrapped": "\n ".join(f"{notice.splitlines()[0]} Why at {HEAD_1}?".split()),
         "old head": ID_REPLY.replace(HEAD_1, f"{2:040x}"),
         "no head": "sourcery-ai review ID 1701: not a defect.",
         "other review": ID_REPLY.replace("1701", "17010"),
@@ -17796,6 +17845,27 @@ def test_contributor_pull_holds_on_a_change_request(tmp_path, later, stays):
     _contributor_run(tmp_path, forge, stays=stays, reason=reason)
 
 
+@pytest.mark.parametrize("typename", ["User", "Bot"])
+@pytest.mark.parametrize("answered", [True, False])
+@pytest.mark.parametrize(
+    "later,stays", [(None, False), ("APPROVED", True), ("dismissed", True), ("COMMENTED", False)]
+)
+def test_a_change_request_takes_every_entry_out(tmp_path, typename, answered, later, stays):
+    """It holds without a finding too, and on the pull request of an app."""
+    state = "DISMISSED" if later == "dismissed" else "CHANGES_REQUESTED"
+    reviews = [person_review("alice", state, 45)]
+    if later in ("APPROVED", "COMMENTED"):
+        reviews.append(person_review("alice", later, 50))
+    author = {"login": "vmafx-release-bot" if typename == "Bot" else "outsider"}
+    comments = [_id_reply("maintainer")] if answered else []
+    forge = _contributor_forge(comments, reviews, author={**author, "__typename": typename})
+    if not answered:
+        nodes = forge.review_details[1]["reviews"]["nodes"][1:]
+        forge.review_details[1]["reviews"] = {"totalCount": len(nodes), "nodes": nodes}
+    reason = "" if stays else "change request by alice stands"
+    _contributor_run(tmp_path, forge, stays=stays, reason=reason)
+
+
 @pytest.mark.parametrize("right", ["read", "write"])
 @pytest.mark.parametrize("body", [ID_REPLY, "Checked pullrequestreview-1701: not a defect."])
 @pytest.mark.parametrize("approved", [False, True])
@@ -17832,6 +17902,70 @@ def test_contributor_pull_holds_when_a_right_is_unread(tmp_path, login):
     forge.right_refusals = {login: 500}
     reason = f"review body: cannot read the right of {login}:"
     _contributor_run(tmp_path, forge, stays=False, reason=reason)
+
+
+@pytest.mark.parametrize("login", ["maintainer", "outsider"])
+@pytest.mark.parametrize("answer", [{}, {"permission": None}, {"permission": "owner"}])
+def test_contributor_pull_holds_on_a_right_of_unknown_form(tmp_path, login, answer):
+    """An answer without a known permission proves neither a right nor the lack of one."""
+    forge = _contributor_forge([_contributor_reply()])
+    forge.right_bodies = {login: answer}
+    reason = f"review body: cannot read the right of {login}: the answer holds no known permission"
+    _contributor_run(tmp_path, forge, stays=False, reason=reason)
+
+
+def test_contributor_pull_holds_when_the_head_moved_after_the_list(tmp_path):
+    """A reply for the listed head does not count when the reviews show a newer one."""
+    forge = _contributor_forge([_contributor_reply()])
+    forge.review_details[1]["headRefOid"] = f"{2:040x}"
+    _contributor_run(tmp_path, forge, stays=False, reason="head moved while reading reviews")
+
+
+@pytest.mark.parametrize("change", ["deleted", "right lost"])
+def test_contributor_reply_is_read_again_just_before_landing(tmp_path, change):
+    """A reply or right that is gone after the first read does not land the pull request."""
+    author = {"login": "outsider", "__typename": "User"}
+    forge = _maintainer_forge(comments=[_contributor_reply()], author=author)
+    forge.rights = {"maintainer": "write", "outsider": "read"}
+    detail = forge.review_details[1]
+    if change == "deleted":
+        empty = {**detail, "comments": {"totalCount": 0, "nodes": []}}
+        forge.review_details[1] = [detail, empty]
+    else:
+        answers = [{"permission": "write"}, {"permission": "read"}]
+        forge.right_bodies = {"maintainer": answers}
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [], summary
+    assert "review 1701 has findings without a reply naming" in summary
+
+
+@pytest.mark.parametrize("author_replied", [False, True])
+def test_contributor_pull_waits_for_its_author_after_a_review_of_the_head(tmp_path, author_replied):
+    """A maintainer's reply does not settle a review newer than the author's last word."""
+
+    def review(login, minutes, typename):
+        return {
+            "submittedAt": (NOW - timedelta(minutes=minutes)).isoformat(),
+            "state": "COMMENTED",
+            "author": {"login": login, "__typename": typename},
+            "commit": {"oid": HEAD_1},
+        }
+
+    reviews = [review("coderabbitai", 5, "Bot"), review("maintainer", 3, "User")]
+    if author_replied:
+        reviews.append(review("outsider", 2, "User"))
+    author = {"login": "outsider", "__typename": "User"}
+    pushed = (NOW - timedelta(minutes=10)).isoformat()
+    listed = pull(1, "CLEAN", author=author, committedDate=pushed, reviews=reviews)
+    forge = Forge(repository(listed))
+    finding = _bot_review(1701, "coderabbitai", "Nitpick comments: 1")
+    forge.review_details[1] = _detail([finding], [_contributor_reply()])
+    forge.rights = {"maintainer": "write", "outsider": "read"}
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == ([landed(1)] if author_replied else []), summary
+    assert ("review settle: review at" in summary) is not author_replied
 
 
 def test_contributor_pull_ignores_a_bot_reply(tmp_path):
@@ -17881,6 +18015,35 @@ def test_contributor_right_out_of_time_keeps_the_certain_finding(tmp_path, monke
             merge_train.review_body_hold(person, detail, right=right)
     else:
         assert "review 1703" in merge_train.review_body_hold(person, detail, right=right)
+
+
+def test_contributor_right_out_of_time_counts_only_the_accounts_it_would_read(
+    tmp_path, monkeypatch
+):
+    """The sixth account is never read, so the finding that only it answered is certain."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    others = [_bot_review(1710 + n, "sourcery-ai", "Needs a human reviewer") for n in range(5)]
+    replies = [_contributor_reply("reader-0")]
+    replies += [_contributor_reply(f"reader-{n + 1}", 1710 + n) for n in range(5)]
+    detail = _contributor_forge(replies, others).review_details[1]
+
+    def right(login):
+        raise merge_train.ReadTimeOverError("read deadline reached")
+
+    person = pull(1, "CLEAN", author={"login": "outsider", "__typename": "User"})
+    assert "review 1714 has" in merge_train.review_body_hold(person, detail, right=right)
+
+
+@pytest.mark.parametrize("author", ["User", "Bot"])
+@pytest.mark.parametrize("head", [None, ""])
+def test_review_id_counts_when_only_the_list_names_the_head(tmp_path, monkeypatch, author, head):
+    """Without a head in the reviews, the listed head is the one a reply has to name."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    login = "outsider" if author == "User" else "maintainer"
+    detail = _contributor_forge([_id_reply(login)]).review_details[1]
+    detail["headRefOid"] = head
+    listed = pull(1, "CLEAN", author={"login": "outsider", "__typename": author})
+    assert merge_train.review_body_hold(listed, detail, right=lambda _: True) is None
 
 
 def test_a_pull_without_an_author_takes_no_maintainer_reply(tmp_path, monkeypatch):

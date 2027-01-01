@@ -42,7 +42,11 @@ request could not say so either, and `review_body_hold` in
   `test_contributor_pull_takes_a_reply_below_a_quotation`). Nothing is read from
   the first HTML tag, code fence or strike mark (`~`) on, because such a block
   can hold several paragraphs of somebody else (`test_text_in_a_block_does_not_answer`).
-  Words above it count (`test_own_words_above_a_block_answer`).
+  Words above it count (`test_own_words_above_a_block_answer`). A mark in code
+  between two single backticks on one line is plain text
+  (`test_marks_that_are_plain_text_do_not_spoil_a_reply`). From the first backtick
+  without such a partner on, every mark ends the reply, because it is not clear
+  what is code there (`test_marks_outside_complete_code_still_end_a_reply`).
 - `review ID <id>` counts too, because the train writes this form in its notice
   and people copy it (`test_review_id_with_the_head_answers`). It counts for the
   author, for a maintainer and on pull requests of apps, but only in the own words
@@ -56,7 +60,12 @@ request could not say so either, and `review_body_hold` in
 - A reply never lifts the change request of a person. It stands until that person
   approves or the request is dismissed
   (`test_contributor_pull_holds_on_a_change_request`). Open review threads still
-  hold through the merge state, as in ADR-0077.
+  hold through the merge state, as in ADR-0077: whether an open thread stops a
+  merge is a setting of the repository.
+- In the merge queue a change request takes the entry out without a finding too,
+  and on the pull request of an app. The other check for it, `review_settle` in
+  [tools/review_state.py](../../tools/review_state.py), does not run on a queued
+  pull request (`test_a_change_request_takes_every_entry_out`).
 - On the pull request of a person this also holds when the author or a commit
   message answers the finding, in every form. Before, such an answer ended the
   check before the change request was read
@@ -64,9 +73,17 @@ request could not say so either, and `review_body_hold` in
   `test_answer_in_a_commit_message_keeps_a_change_request`).
 - If the right of a replying account or of the author cannot be read, the pull
   request is held and the reason names the account
-  (`test_contributor_pull_holds_when_a_right_is_unread`).
+  (`test_contributor_pull_holds_when_a_right_is_unread`). An answer without one of
+  the forge's four permission values is unread too
+  (`test_contributor_pull_holds_on_a_right_of_unknown_form`).
+- Right before it lands a pull request the train reads the replies and the rights
+  again (`test_contributor_reply_is_read_again_just_before_landing`). The forge
+  takes only the head commit as a condition of the merge, so a reply deleted
+  between that read and the merge is not seen.
 - If the time for reads ends at the right of the author, a finding without a
-  fitting reply still holds. Without one the train has not reached the pull
+  fitting reply still holds, and so does one that only accounts beyond the five
+  answered (`test_contributor_right_out_of_time_counts_only_the_accounts_it_would_read`).
+  Without such a finding the train has not reached the pull
   request in this run, the same as when the time ends at a replying account
   (`test_contributor_right_out_of_time_keeps_the_certain_finding`).
 - An author who has write or admin right still answers alone. A reply of another
@@ -86,7 +103,12 @@ write, but a push after the reply cannot inherit it
 The train still does not queue or land pull requests from forks by itself. A
 person adds them to the queue. A pull request of the same kind from a branch of
 the repository can land
-(`test_contributor_pull_from_the_repository_lands_after_a_reply`).
+(`test_contributor_pull_from_the_repository_lands_after_a_reply`). Outside the
+queue the settle rule of
+[ADR-0067](0067-the-train-settles-reviews-before-landing.md) applies first: after
+a review of the head the author has to push or reply, and the reply of a
+maintainer does not stand in for that
+(`test_contributor_pull_waits_for_its_author_after_a_review_of_the_head`).
 
 Each check of such a pull request with a counted reply costs one more permission
 read than on a pull request of an app
