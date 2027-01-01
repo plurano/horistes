@@ -15,9 +15,9 @@ The train reads the first 30 check suites of each head, `SUITE_PAGE` in
 [merge_train.py](../../tools/merge_train.py), with the list of open pull
 requests. A full page may hide a running or red suite, so it counted as pending.
 Repositories with many workflows reach 30 suites on every head. When a review
-bot reported its usage limit, [ADR-0157](0157-a-limit-notice-leaves-a-queue-entry-alone.md)
-should have left their green queue entries alone. They came out instead, and the
-reason said that the head checks were not green, which was not true.
+bot reports its usage limit, [ADR-0157](0157-a-limit-notice-leaves-a-queue-entry-alone.md)
+leaves a green queue entry alone, but it took out every entry with a full page.
+The reason could then call the head checks not green although all had passed.
 
 ## Decision
 
@@ -41,8 +41,10 @@ suites of an open head that is no draft and whose first page is full, in pages o
   not turn auto-merge on (`test_unread_suite_page_is_not_armed`) or renew it
   after a new title (`test_unread_suite_page_is_not_re_armed`). A head that moved
   during the read counts as unread.
-- The removal from the queue names the unread suites even if the first page holds
-  an old red run: `test_unread_suite_page_is_named_before_an_old_red_run`. The
+- The removal from the queue names a merge state that the train does not accept
+  first. In an accepted one it names the unread suites, even if the first page
+  holds an old red run:
+  `test_unread_suite_page_is_named_before_an_old_red_run`. The
   other three holds name a failed code-scanning check on the first page instead,
   if there is one.
 - The landing step makes this hold and the verdict stays. A security update with
@@ -65,10 +67,8 @@ suites of an open head that is no draft and whose first page is full, in pages o
 A head with 30 or more suites that is read costs at least one more request per
 sweep. A head with a full page that was landed on the merge state alone now
 waits when its further suites cannot be read. A head with more than 500 suites
-counts as pending as long as it stays the head. An armed pull request whose merge
-state is BLOCKED and whose suites are unread counts as running, so the train
-updates no other one meanwhile. The retry history of a pull request
-keeps its own page of 30 suites, which `completed_attempt` in
+counts as pending as long as it stays the head. The retry history of a pull
+request keeps its own page of 30 suites, which `completed_attempt` in
 [merge_train.py](../../tools/merge_train.py) refuses when full.
 
 ## Verification
