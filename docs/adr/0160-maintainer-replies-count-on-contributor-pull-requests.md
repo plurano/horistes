@@ -57,6 +57,11 @@ request could not say so either, and `review_body_hold` in
   approves or the request is dismissed
   (`test_contributor_pull_holds_on_a_change_request`). Open review threads still
   hold through the merge state, as in ADR-0077.
+- On the pull request of a person this also holds when the author or a commit
+  message answers the finding, in every form. Before, such an answer ended the
+  check before the change request was read
+  (`test_reply_of_the_author_keeps_a_change_request`,
+  `test_answer_in_a_commit_message_keeps_a_change_request`).
 - If the right of a replying account or of the author cannot be read, the pull
   request is held and the reason names the account
   (`test_contributor_pull_holds_when_a_right_is_unread`).

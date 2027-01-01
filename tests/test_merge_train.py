@@ -17796,6 +17796,27 @@ def test_contributor_pull_holds_on_a_change_request(tmp_path, later, stays):
     _contributor_run(tmp_path, forge, stays=stays, reason=reason)
 
 
+@pytest.mark.parametrize("right", ["read", "write"])
+@pytest.mark.parametrize("body", [ID_REPLY, "Checked pullrequestreview-1701: not a defect."])
+@pytest.mark.parametrize("approved", [False, True])
+def test_reply_of_the_author_keeps_a_change_request(tmp_path, right, body, approved):
+    """The author's own reply answers the bot, never the person who asked for a change."""
+    reviews = [person_review("alice", "CHANGES_REQUESTED", 45)]
+    if approved:
+        reviews.append(person_review("alice", "APPROVED", 50))
+    forge = _contributor_forge([_id_reply("outsider", body)], reviews, {"outsider": right})
+    reason = "" if approved else "change request by alice stands"
+    _contributor_run(tmp_path, forge, stays=approved, reason=reason)
+
+
+def test_answer_in_a_commit_message_keeps_a_change_request(tmp_path):
+    """A commit message that answers the bot does not end a person's change request either."""
+    forge = _contributor_forge([], [person_review("alice", "CHANGES_REQUESTED", 45)])
+    commit = {"commit": {"message": "fix: answer pullrequestreview-1701"}}
+    forge.review_details[1]["commits"] = {"totalCount": 1, "nodes": [commit]}
+    _contributor_run(tmp_path, forge, stays=False, reason="change request by alice stands")
+
+
 @pytest.mark.parametrize("right", ["write", "admin"])
 def test_a_writer_answers_findings_on_the_own_pull(tmp_path, right):
     """An author who can write is no outside contributor; a second account does not answer."""

@@ -3883,31 +3883,40 @@ def review_body_hold(pull, detail, right=None, review_bots=frozenset()):
     return _unanswered_body_hold(pull, detail, right)
 
 
-def _unanswered_reviews(pr_author, detail):
-    """Collect bot findings whose review ids have no answer in this pull request."""
-    texts = _answer_texts(pr_author, detail)
-    unanswered = []
+def _bot_findings(detail):
+    """The login and review id of every bot review whose body holds a finding."""
+    findings = []
     for review in detail["reviews"]["nodes"][:100]:
         author = review.get("author") or {}
         if author.get("__typename") != "Bot" or review.get("state") not in _BODY_REVIEW_STATES:
             continue
         login = (author.get("login") or "").removesuffix("[bot]")
         review_id = review.get("databaseId")
-        finding = _bot_body_has_finding(login, review.get("body"))
-        answered = _is_review_answered(review_id, texts)
-        if finding and not (answered or _author_answers_by_id(pr_author, detail, review_id)):
-            unanswered.append((login, review_id))
-    return unanswered
+        if _bot_body_has_finding(login, review.get("body")):
+            findings.append((login, review_id))
+    return findings
+
+
+def _without_answer(pr_author, detail, findings):
+    """The findings that neither the author nor a commit message answers."""
+    texts = _answer_texts(pr_author, detail)
+    return [
+        (login, review_id)
+        for login, review_id in findings
+        if not _is_review_answered(review_id, texts)
+        and not _author_answers_by_id(pr_author, detail, review_id)
+    ]
 
 
 def _unanswered_body_hold(pull, detail, right):
-    """Preserve the unanswered finding barrier after review coverage checks."""
+    """The hold for a finding without an answer, or for a change request beside answered ones."""
     author_field = pull.get("author")
     pr_author = (author_field.get("login") or "") if isinstance(author_field, dict) else ""
-    unanswered = _unanswered_reviews(pr_author, detail)
-    if not unanswered:
+    findings = _bot_findings(detail)
+    if not findings:
         return None
-    if right is not None:
+    unanswered = _without_answer(pr_author, detail, findings)
+    if unanswered and right is not None:
         try:
             if is_bot(pull):
                 unanswered = _maintainer_unanswered(pr_author, detail, unanswered, right)
