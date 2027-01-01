@@ -401,9 +401,10 @@ another bot stays until a person lifts it, and the summary says why the hold was
 kept on the pull requests it plans holds for. The train looks back over the
 newest 500 label and draft events of a held update, for at most 20 updates of a
 repository in one run; a hold set before those stays too ([ADR-0148](adr/0148-the-train-lifts-only-holds-it-set.md)). Full query pages
-fail closed: 30 check suites count as pending, more than 100 open pull requests
-keep the hold within the bound, and 20 label events without the session event
-release the update. The train job runs one at a time per app client. Security
+fail closed: 30 check suites count as pending if the train cannot read the rest
+([ADR-0161](adr/0161-the-train-reads-every-check-suite-of-a-head.md)), more than
+100 open pull requests keep the hold within the bound, and 20 label events
+without the session event release the update. The train job runs one at a time per app client. Security
 updates keep landing, and a draft stays a draft until both managed holds are
 gone
 ([ADR-0079](adr/0079-dependency-updates-wait-while-a-session-pull-request-lands.md)).

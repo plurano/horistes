@@ -10,6 +10,7 @@ SPDX-License-Identifier: EUPL-1.2
 - **Authors**: Lusoris
 - **Amended by**: [ADR-0148](0148-the-train-lifts-only-holds-it-set.md) (the train lifts and redrafts only holds it set itself) and
   [ADR-0155](0155-the-session-hold-asks-whether-the-base-demands-freshness.md)
+- Amended by [ADR-0161](0161-the-train-reads-every-check-suite-of-a-head.md): a full page of check suites is read further before it counts as pending.
 
 ## Context
 

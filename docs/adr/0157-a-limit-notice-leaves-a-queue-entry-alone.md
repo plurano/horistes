@@ -8,6 +8,7 @@ SPDX-License-Identifier: EUPL-1.2
 - **Status**: Accepted (amends [ADR-0090](0090-the-train-holds-on-an-incomplete-review.md) and [ADR-0076](0076-train-holds-on-a-required-status.md))
 - **Date**: 2026-12-30
 - **Authors**: Lusoris
+- Amended by [ADR-0161](0161-the-train-reads-every-check-suite-of-a-head.md): a full page of check suites is read further before it counts as pending.
 
 ## Context
 
@@ -47,11 +48,11 @@ hold, or when the time limit ends the thread read as described below.
   count once the same workflow ran again. A suite of another app may stay open
   forever, so an open one counts only through the merge state, as a commit
   status does. A page of 30 suites is full and may hide a running one, so
-  `runs_pending` calls it pending even if none belongs to a workflow run.
-  The entry then comes out whatever the merge state says;
-  `test_queue_limit_needs_a_page_with_room` checks 29 and 30. `is_red` in the
-  [workflow](../../.github/workflows/merge-train.yml) and `runs_pending` in
-  the [train](../../tools/merge_train.py) decide this.
+  the train reads the further pages first. If one stays unread the entry
+  comes out; `test_unread_suite_page_holds_and_is_named` checks it. `is_red`
+  in the [workflow](../../.github/workflows/merge-train.yml), and
+  `suite_page_hold` and `runs_pending` in the
+  [train](../../tools/merge_train.py) decide this.
 
 The train reports why it leaves the entry in place. A failed read cannot
 prove the exception. The time limit for reaching pull requests in
