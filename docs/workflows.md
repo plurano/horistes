@@ -365,15 +365,18 @@ On a pull request of a person without write access, another person with write
 access can answer a bot's review for them
 ([ADR-0160](adr/0160-maintainer-replies-count-on-contributor-pull-requests.md)).
 One comment names the review, as in `pullrequestreview-123`, and the full
-40-digit head commit. A new push needs a new reply, and a person's change
-request still holds.
+40-digit head commit. The reply counts only for a commit it names.
+The train does not judge the meaning of the words, so name only the commit you
+checked. A person's change request still holds.
 
-Write both at the top of the comment. The train stops reading at the first code
-fence, `~` or HTML tag, and at any other `<` with a letter, `/`, `!` or `?` after
-it, apart from a web address in `<` and `>`. Inside code between two single
-backticks these marks are harmless, so write a path as `` `~/src` ``. The train
-also skips each paragraph with a quoted line or with a line that starts with a tab
-or four blanks.
+On every pull request whose reviews the train reads, a person's change request
+holds until that person approves or the request is dismissed. A push does not
+lift it.
+
+Write both at the top of the comment, in plain words and without indentation.
+Put quotations, code, links, tables and HTML in paragraphs below, because the
+train does not read everything after such marks. `_own_words` and `_mark_start`
+in `tools/merge_train.py` hold the exact rule.
 
 The form `review ID 123` from the train's own comment counts as well, also in a
 reply of the author, when the same reply names the full head commit.

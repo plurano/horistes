@@ -11,6 +11,7 @@ tools/review_state.py. The header of the workflow describes what a run does.
 
 import base64
 import contextlib
+import functools
 import hashlib
 import http.client
 import io
@@ -3587,21 +3588,32 @@ def _answer_texts(pr_author, detail):
     return texts
 
 
+@functools.lru_cache(maxsize=512)
+def _named_reviews(text):
+    """The review ids a text names as pullrequestreview-<id> or review <id>.
+
+    Every finding asks every text, so each text is searched once.
+    """
+    named = re.finditer(r"\b(?:pullrequestreview-|review\s+)([0-9]+)\b", text, re.I)
+    return frozenset(match[1] for match in named)
+
+
 def _is_review_answered(review_id, texts):
     """Whether any text names pullrequestreview-<id> or review <id>."""
-    number = re.escape(str(review_id))
-    pattern = re.compile(rf"\b(?:pullrequestreview-{number}|review\s+{number})\b", re.I)
-    return any(pattern.search(text) for text in texts)
+    return any(str(review_id) in _named_reviews(text) for text in texts)
 
 
 def _mark_start(text):
     """Where the first HTML tag, code fence or strike mark of a reply starts, or its end.
 
-    A web address between < and > is none, and neither is a mark in code between two single
-    backticks on one line. From the first backtick without such a partner on, every mark
-    counts, because it is not clear what is code there. A table can end code at a |.
+    A web address between < and > is none, and neither is a mark in plain code: between two
+    single backticks on one line, without a | inside, where the first one starts the line or
+    follows a blank. A link can take a backtick into its address or title, and a table can end
+    code at a |. So every mark counts, in code too, from the first backtick, [ or open web
+    address on that is no part of such code or address and has no backslash before it.
     """
-    plain = r"[^`\\<~]|\\[\\`]?|<https?://[^\s<>]*>|<(?![a-z/!?])|(?<!`)`[^`\n|]+`(?!`)"
+    code = r"(?<![^ \n])`[^`\n|]+`(?!`)"
+    plain = rf"[^`\\<~\[]|\\[\\`\[]?|<https?://[^\s<>]*>|<(?![a-z/!?])|{code}"
     clear = re.match(rf"(?:{plain})*+", text, re.I).end()
     mark = re.compile(r"```|~|<(?!https?://)[a-z/!?]", re.I).search(text, clear)
     return mark.start() if mark else len(text)
@@ -3625,17 +3637,23 @@ def _own_words(body):
     )
 
 
-def _is_answer(review_id, body, head):
-    """Whether the own words of one reply name the review and the whole head commit.
+@functools.lru_cache(maxsize=512)
+def _answered_at_head(body, head):
+    """The review ids that the own words of one reply name beside the whole head commit.
 
-    Only here "review ID <id>" counts too, the form of the train's notice (ADR-0160).
+    Only here "review ID <id>" counts too, the form of the train's notice (ADR-0160). Every
+    finding asks every reply, so each reply is parsed once.
     """
     words = _own_words(body)
     if not head or not re.search(rf"\b{re.escape(head)}\b", words, re.I):
-        return False
-    number = re.escape(str(review_id))
-    by_id = re.search(rf"\breview\s+ID\s+{number}\b", words, re.I)
-    return bool(by_id) or _is_review_answered(review_id, [words])
+        return frozenset()
+    by_id = re.finditer(r"\breview\s+ID\s+([0-9]+)\b", words, re.I)
+    return _named_reviews(words) | {match[1] for match in by_id}
+
+
+def _is_answer(review_id, body, head):
+    """Whether the own words of one reply name the review and the whole head commit."""
+    return str(review_id) in _answered_at_head(body, head)
 
 
 def _author_answers_by_id(pr_author, detail, review_id):
@@ -3869,16 +3887,10 @@ class QueueLimit(str):
 
 
 def _queued_body_hold(pull, detail, right):
-    """Check people's change requests and findings, also when a limit notice ends the review.
-
-    The train does not judge the reviews of an entry anywhere else, so a change request holds
-    here without a finding too, and on the pull request of an app (ADR-0160).
-    """
+    """Check people's change requests and findings, also when a limit notice ends the review."""
     notice = queue_notice(detail)
     if notice.reason and not notice.limit_only:
         return REVIEW_BODY + notice.reason
-    if hold := _change_request_hold(detail["reviews"]["nodes"][:100]):
-        return hold
     if not notice.reason:
         return _unanswered_body_hold(pull, detail, right)
     reviews = [r for r in detail["reviews"]["nodes"][:100] if not quota_review_only(r)]
@@ -3932,9 +3944,11 @@ def _without_answer(pr_author, detail, findings):
 
 
 def _unanswered_body_hold(pull, detail, right):
-    """The hold for a finding without an answer, or for a change request beside answered ones."""
+    """The hold for a person's change request on any head, or for a finding without an answer."""
     author_field = pull.get("author")
     pr_author = (author_field.get("login") or "") if isinstance(author_field, dict) else ""
+    if hold := _change_request_hold(detail["reviews"]["nodes"][:100]):
+        return hold
     findings = _bot_findings(detail)
     if not findings:
         return None
@@ -3950,7 +3964,7 @@ def _unanswered_body_hold(pull, detail, right):
         except RefusedError as err:
             return f"{REVIEW_BODY}{err}"[:200]
     if not unanswered:
-        return None if is_bot(pull) else _change_request_hold(detail["reviews"]["nodes"][:100])
+        return None
     login, review_id = unanswered[0]
     reason = (
         f"{REVIEW_BODY}{login} review {review_id} has findings "

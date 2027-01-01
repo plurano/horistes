@@ -17722,7 +17722,7 @@ def test_own_words_above_a_block_answer(tmp_path, login):
     [
         "The literal `<div>` is text here.",
         "See `~/src` and <https://example.org/~user/a`b>.",
-        "A lone < b, and a \\\\`<q>` after a written backslash.",
+        "A lone < b, and \\[x] `<q>` after a written bracket.",
         "-> checked.",
         "--> checked.",
         "- checked.\n-\tThe next item.",
@@ -17741,8 +17741,14 @@ def test_marks_that_are_plain_text_do_not_spoil_a_reply(tmp_path, login, lead):
         "No, see `a` <q>",
         "No, \\`<q>` ",
         "No, a lone ` mark\n`<q>` ",
+        "No, \\\\`<q>` ",
+        "No, `ls ~ | head` ",
+        'No, [a](/u "`") <q>` ',
+        'No, [a](/u "b\n` ") <q>` ',
+        "No, https://example.org/` <q>` ",
         "No `a\nb` <q>` ",
         "No, ``a ` b`` <q>` ",
+        "No, `<q>`` ",
         "| ` | <q>` ",
         "No, <https://example.org/a`b> <q>` ",
         "No `<q>\n",
@@ -17866,6 +17872,26 @@ def test_a_change_request_takes_every_entry_out(tmp_path, typename, answered, la
     _contributor_run(tmp_path, forge, stays=stays, reason=reason)
 
 
+@pytest.mark.parametrize("author", [APP, {"login": "outsider", "__typename": "User"}])
+@pytest.mark.parametrize("finding", [True, False])
+@pytest.mark.parametrize("approved", [True, False])
+def test_a_change_request_on_an_older_head_holds_outside_the_queue(
+    tmp_path, author, finding, approved
+):
+    """A push does not lift it, on the pull request of an app or of a person."""
+    request = person_review("alice", "CHANGES_REQUESTED", 45)
+    request["commit"] = {"oid": "b" * 40}
+    reviews = [request, *([person_review("alice", "APPROVED", 50)] if approved else [])]
+    if finding:
+        reviews.insert(0, _bot_review(1701, "sourcery-ai", "Needs a human reviewer"))
+    forge = Forge(repository(pull(1, "CLEAN", headRefName="image-pin/kb-mcp", author=author)))
+    forge.review_details[1] = _detail(reviews, [], ["fix: answer pullrequestreview-1701"])
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert ("change request by alice stands" in summary) is not approved
+    assert bool(forge.writes) is approved, forge.writes
+
+
 @pytest.mark.parametrize("right", ["read", "write"])
 @pytest.mark.parametrize("body", [ID_REPLY, "Checked pullrequestreview-1701: not a defect."])
 @pytest.mark.parametrize("approved", [False, True])
@@ -17885,6 +17911,31 @@ def test_answer_in_a_commit_message_keeps_a_change_request(tmp_path):
     commit = {"commit": {"message": "fix: answer pullrequestreview-1701"}}
     forge.review_details[1]["commits"] = {"totalCount": 1, "nodes": [commit]}
     _contributor_run(tmp_path, forge, stays=False, reason="change request by alice stands")
+
+
+@pytest.mark.parametrize("head,stays", [(HEAD_1, True), ("b" * 40, False)])
+def test_a_reply_can_name_the_next_head_before_its_push(tmp_path, head, stays):
+    """Only naming counts, not the meaning: two named commits count at each of them."""
+    body = f"Checked review ID 1701 at {'c' * 40}; {HEAD_1} still needs review."
+    forge = _contributor_forge([_id_reply("maintainer", body)], headRefOid=head)
+    _contributor_run(tmp_path, forge, stays=stays, reason="" if stays else UNANSWERED_1701)
+
+
+def test_each_reply_is_parsed_once_for_all_findings(tmp_path, monkeypatch):
+    """Many findings beside many long replies must not repeat the scan of each reply."""
+    merge_train = load_train(tmp_path, monkeypatch)
+    scanned = []
+    scan = merge_train._mark_start
+    monkeypatch.setattr(merge_train, "_mark_start", lambda text: scanned.append(text) or scan(text))
+    replies = [_id_reply("maintainer", f"{ID_REPLY} Note {number}.") for number in range(3)]
+    detail = _detail([], replies)
+    search = merge_train._named_reviews
+    search.cache_clear()
+    for review_id in range(1701, 1705):
+        found = merge_train._answer_candidates("outsider", detail, review_id, HEAD_1)
+        assert len(found) == (3 if review_id == 1701 else 0)
+    assert len(scanned) == len(replies)
+    assert search.cache_info().misses == len(replies)
 
 
 @pytest.mark.parametrize("right", ["write", "admin"])
