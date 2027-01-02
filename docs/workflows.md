@@ -358,7 +358,10 @@ leaves it there when only review limits, allowances or quotas remain.
 The head must still pass the landing checks and any required reviewer
 check. All review bodies and threads must be readable, with no unanswered
 bot finding, standing change request by a person or open thread. A thread
-read that only the time limit ends leaves the entry for the next pass. A pause
+read that only the time limit ends leaves the entry for the next pass. A merge
+state the forge still computes is read again and, while undecided, leaves the
+entry too ([ADR-0162](adr/0162-an-undecided-merge-state-keeps-a-queue-entry.md)).
+A pause
 or a review in progress prevents this exception. The summary names the notice beside `left in the queue`.
 
 On a pull request of a person without write access, another person with write

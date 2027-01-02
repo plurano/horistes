@@ -143,3 +143,4 @@ record that supersedes it.
 | [0158](0158-a-review-label-does-not-stop-regeneration.md) | 2026-12-30 | A review label does not stop regeneration | Accepted |
 | [0160](0160-maintainer-replies-count-on-contributor-pull-requests.md) | 2026-12-31 | Maintainer replies count on contributor pull requests | Accepted |
 | [0161](0161-the-train-reads-every-check-suite-of-a-head.md) | 2026-12-31 | The train reads every check suite of a head | Accepted |
+| [0162](0162-an-undecided-merge-state-keeps-a-queue-entry.md) | 2026-12-31 | An undecided merge state keeps a queue entry | Accepted |

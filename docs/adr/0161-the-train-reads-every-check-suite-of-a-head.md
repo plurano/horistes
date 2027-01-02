@@ -42,8 +42,9 @@ suites of an open head that is no draft and whose first page is full, in pages o
   after a new title (`test_unread_suite_page_is_not_re_armed`). A head that moved
   during the read counts as unread.
 - The removal from the queue names a merge state that the train does not accept
-  first. In an accepted one it names the unread suites, even if the first page
-  holds an old red run:
+  first. In an accepted one, or while the state is `UNKNOWN`
+  ([ADR-0162](0162-an-undecided-merge-state-keeps-a-queue-entry.md)),
+  it names the unread suites, even if the first page holds an old red run:
   `test_unread_suite_page_is_named_before_an_old_red_run`. The
   other three holds name a failed code-scanning check on the first page instead,
   if there is one.
@@ -61,6 +62,9 @@ suites of an open head that is no draft and whose first page is full, in pages o
   ends is the last one of that repository in the sweep:
   `test_heads_share_one_time_for_suite_reads`. An outage ends the reads too, and
   a draft is not read: `test_suite_reads_stop_after_an_outage_and_skip_drafts`.
+  So does an HTTP error, or an answer that names a rate limit by its type or as
+  a secondary one, because every further head would meet it too:
+  `test_suite_reads_stop_after_a_refusal_of_every_request`.
 
 ## Consequences
 

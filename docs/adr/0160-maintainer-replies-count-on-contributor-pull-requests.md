@@ -56,6 +56,15 @@ request could not say so either, and `review_body_hold` in
   its address or title, and a table can end code at a `|`
   (`test_marks_outside_complete_code_still_end_a_reply`). `_mark_start` holds the
   exact conditions.
+- The address and the title of an inline link, `[text](address "title")`, belong
+  to the own words, so a reply that names the review and the head only there
+  counts. The forge shows a title only on hover, so such an answer is easy to
+  miss. That is accepted: the person whose right is checked typed it. A link
+  definition, `[r]: address "title"`, is not part of the own words
+  (`test_link_title_and_address_answer`). The author answers without this rule
+  when a reply holds `pullrequestreview-<id>` or `review <id>`: the train reads
+  these two forms in the whole text
+  (`test_author_answers_in_a_link_definition`).
 - `review ID <id>` counts too, because the train writes this form in its notice
   and people copy it (`test_review_id_with_the_head_answers`). It counts for the
   author, for a maintainer and on pull requests of apps, but only in the own words
