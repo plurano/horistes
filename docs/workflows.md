@@ -324,7 +324,7 @@ or file name does not. The same holds for attachments and wiki images under the
 address of a repository. Notes that release-please moved into a file, because
 the description was too long, are not judged. The check finds the pull requests
 by the label `autorelease: pending`, so a repository that sets its own `label`
-for release-please is not covered. An address of the forge in a form the check
+for release-please is not covered. A link to the forge in a form the check
 does not know, such as a compare address without a range or with a base in
 another repository, is printed as `not checked` and does not stop the release
 ([ADR-0159](adr/0159-release-notes-are-judged-before-they-are-published.md)).
