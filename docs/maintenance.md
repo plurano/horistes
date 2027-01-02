@@ -124,3 +124,34 @@ newer and network access.
   pin lines it reports, then run `make fix-anchors` again.
 - The floor job runs the read-back and stranger tests on Python 3.12
   ([ADR-0048](adr/0048-the-python-floor-is-tested-in-ci.md)).
+
+## Documentation site
+
+A push to `main` builds the site from `docs/` and publishes it to GitHub Pages
+([`pages.yml`](../.github/workflows/pages.yml),
+[ADR-0147](adr/0147-the-documentation-site-is-built-from-docs.md)). To correct a
+page, land the correction. To take the whole site away, for example because a
+page shows something it must not:
+
+1. Switch the workflow off, or the next push to `main` publishes the site again:
+   `gh workflow disable pages.yml --repo plurano/horistes`.
+2. Look for a run that is still going, and wait for it or cancel it:
+   `gh run list --repo plurano/horistes --workflow pages.yml --limit 5`.
+3. On the settings page of the repository, under **Pages**, open the menu beside
+   the address of the site and choose **Unpublish site**. This removes the
+   current deployment and keeps the settings.
+4. Check that the site is gone; this prints `404`:
+
+   ```sh
+   curl --silent --output /dev/null --write-out '%{http_code}\n' https://plurano.github.io/horistes/
+   ```
+
+   Ask for the page that caused the withdrawal as well. A copy in a browser or a
+   proxy can answer longer.
+
+What was published stays in the history of the repository. A secret that was on a
+page counts as leaked and is replaced.
+
+To publish again, switch the workflow on with
+`gh workflow enable pages.yml --repo plurano/horistes` and re-run all jobs of its
+newest run; the run builds the current `main`.
