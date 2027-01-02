@@ -303,8 +303,8 @@ the notes hold one of these:
 - an address of the forge with a relative step such as `../`, or a repository
   address with more path behind `.git`
 
-It also fails when an answer of the forge cannot be read or the notes hold more
-addresses than one run may look up. To repair a finding, edit the description of
+It also fails when an answer of the forge cannot be read, or when the look-ups of
+one run reach their limit in number or time. To repair a finding, edit the description of
 the merged pull request and run the job again. On an open release pull request
 the same finding is only a warning. The check reads the description as the forge
 renders it, so only what a reader can follow or see counts. Before it calls an

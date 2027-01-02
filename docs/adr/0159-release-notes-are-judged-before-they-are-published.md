@@ -65,7 +65,7 @@ address is read and how the forge is asked is described in
   [release_links.py](../../tools/release_links.py) lists.
 - **Unknown forms are visible.** A link to the forge in a form that the tool
   does not know, or a compare base in another repository, is printed as
-  `not checked` and does not stop the release:
+  `not checked`. Only an unknown or renamed repository in it is a finding:
   `test_address_in_no_known_form_is_printed`.
 - **Merged fails, open warns.** A finding on a merged pull request fails the job.
   On an open one it is a warning, so the bot can still refresh it:
@@ -106,5 +106,6 @@ repeat the rules of the renderer. `Links` in
 
 ## Verification
 
-[The tests](../../tests/test_release_links.py) run the check against a stand-in
-forge with good and planted descriptions.
+The tests of [the verdicts](../../tests/test_release_links.py) and of
+[the reads](../../tests/test_release_link_reads.py) run the check against a
+stand-in forge with good and planted descriptions.

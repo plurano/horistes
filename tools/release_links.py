@@ -115,10 +115,27 @@ HOST_START = re.compile(r"(?:https?:/*|//+)", re.IGNORECASE)
 # Characters a browser drops at both ends of an address: controls and the plain space.
 ENDS = "".join(map(chr, range(0x21)))
 # Every character that the host mapping of browsers (Unicode UTS 46) leaves out.
-DROPPED = re.compile(
-    "[\u00ad\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b\u2060-\u2064\u206a-\u206f\u3164"
-    "\ufe00-\ufe0f\ufeff\uffa0\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0100-\U000e01ef]"
-)
+DROPPED = {
+    code: None
+    for first, last in (
+        (0xAD, 0xAD),
+        (0x34F, 0x34F),
+        (0x115F, 0x1160),
+        (0x17B4, 0x17B5),
+        (0x180B, 0x180F),
+        (0x200B, 0x200B),
+        (0x2060, 0x2064),
+        (0x206A, 0x206F),
+        (0x3164, 0x3164),
+        (0xFE00, 0xFE0F),
+        (0xFEFF, 0xFEFF),
+        (0xFFA0, 0xFFA0),
+        (0x1BCA0, 0x1BCA3),
+        (0x1D173, 0x1D17A),
+        (0xE0100, 0xE01EF),
+    )
+    for code in range(first, last + 1)
+}
 # Half of a character that JSON can carry and no address can: it cannot be written as UTF-8.
 HALF_CHARACTER = re.compile("[\ud800-\udfff]")
 # One picture of a `srcset`: the address runs to white space, its size to the next comma.
@@ -175,7 +192,7 @@ def graphql(url, token, query, variables):
 
 @dataclass
 class Forge:
-    """The forge as this run reads it: each repository, tag and file once, within the bounds."""
+    """The forge as the notes name it: a look-up is kept, asked once, and counts for the bounds."""
 
     api_url: str
     graphql_url: str
@@ -298,7 +315,7 @@ def host_name(host):
     """
     host = urllib.parse.unquote(host).rpartition("@")[2]
     host = unicodedata.normalize("NFKC", re.sub(r":\d*$", "", host)).casefold()
-    host = DROPPED.sub("", host).replace("\u3002", ".")
+    host = host.translate(DROPPED).replace("\u3002", ".")
     return host.rstrip(".").removeprefix("www.")
 
 
@@ -391,12 +408,13 @@ def compare_problem(forge, repo, rest):
         return None
     if not dots:
         return NOT_CHECKED
-    base = base.removeprefix("compare/").removeprefix("refs/tags/")
+    named = base.removeprefix("compare/")
+    base = named.removeprefix("refs/tags/")
     if not base or not head.strip("."):
         return Gone("the compare address names no range")
     if ":" in base:
         return NOT_CHECKED
-    if forge.has_tag(repo, base) or forge.entry_kind(repo, base) in ("Commit", "Tag"):
+    if forge.has_tag(repo, base) or forge.entry_kind(repo, named) in ("Commit", "Tag"):
         return None
     return Gone(f"{repo} has no compare base {base[:SHOWN]}")
 
@@ -415,7 +433,9 @@ def coming_file(forge, repo, target, coming):
     target = target.removeprefix("refs/tags/")
     for tag in sorted(coming) if repo.lower() == forge.repo.lower() else ():
         if f"{target}/".startswith(f"{tag}/") and not forge.has_tag(repo, tag):
-            return forge.entry_kind(repo, f"HEAD:{target.removeprefix(tag).strip('/')}")
+            kind = forge.entry_kind(repo, f"HEAD:{target.removeprefix(tag).strip('/')}")
+            if kind is not None:
+                return kind
     return None
 
 
@@ -499,7 +519,8 @@ def well_formed(pull):
     """Whether a listed pull request holds every field the check needs."""
     return (
         isinstance(pull, dict)
-        and type(pull.get("number")) is int
+        and isinstance(pull.get("number"), int)
+        and not isinstance(pull["number"], bool)
         and pull.get("state") in ("OPEN", "MERGED")
         and all(isinstance(pull.get(key), str) for key in ("baseRefName", "bodyHTML"))
         and not HALF_CHARACTER.search(pull["bodyHTML"])
@@ -548,7 +569,7 @@ def judge(forge, pull, server):
 
 
 def check(env):
-    """Judge all pending release notes; only a merged pull request can fail the job."""
+    """Judge all pending release notes; a finding in the notes of an open one only warns."""
     api_url = (env.get("GITHUB_API_URL") or "https://api.github.com").rstrip("/")
     server = (env.get("GITHUB_SERVER_URL") or "https://github.com").rstrip("/")
     graphql_url = env.get("GITHUB_GRAPHQL_URL") or f"{api_url}/graphql"
