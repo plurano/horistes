@@ -9,6 +9,7 @@ SPDX-License-Identifier: EUPL-1.2
 - **Date**: 2026-12-30
 - **Authors**: Lusoris
 - Amended by [ADR-0161](0161-the-train-reads-every-check-suite-of-a-head.md): a full page of check suites is read further before it counts as pending.
+- Amended by [ADR-0162](0162-an-undecided-merge-state-keeps-a-queue-entry.md): a merge state the forge still computes does not end the exception.
 
 ## Context
 

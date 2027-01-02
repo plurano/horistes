@@ -1590,6 +1590,17 @@ def full_suite_page(pull):
         return None
 
 
+def request_refused(err):
+    """True for an HTTP error or a rate limit: the next head would get the same answer.
+
+    GraphQL reports a rate limit in an answer with status 200: as an error of a type that
+    starts with RATE_LIMIT, or with the words "secondary rate limit" in its message. Any other
+    error in an answer may concern only the head asked for.
+    """
+    limited = '"RATE_LIMIT' in str(err) or "secondary rate limit" in str(err)
+    return limited or isinstance(err.__cause__, urllib.error.HTTPError)
+
+
 def read_full_suites(env, pulls):
     """Replace a full first page of check suites by all suites of that head (record 0161).
 
@@ -1597,6 +1608,7 @@ def read_full_suites(env, pulls):
     pending and not as red, and suite_page_hold gives the reason where the train would land
     or arm it. A failed code-scanning check on the first page still counts as failed.
     After a passing failure no further head is read: an outage must not use up the sweep.
+    The same goes for a refusal that is not about the head, see request_refused.
     Drafts are left out, the train does not judge their checks.
     """
     deadline = time.monotonic() + SUITE_READ_SECONDS
@@ -1615,6 +1627,7 @@ def read_full_suites(env, pulls):
             connection["unread"] = outage = refusal_line(err)
         except RefusedError as err:
             connection["unread"] = refusal_line(err)
+            outage = connection["unread"] if request_refused(err) else ""
 
 
 def suite_page_hold(pull):
@@ -1662,10 +1675,12 @@ def pull_commits(env, number):
     return pull["headRefOid"], messages
 
 
-def pull_merge_state(env, number):
+def pull_merge_state(env, number, deadline=None):
     """The live mergeStateStatus of one pull request."""
     owner, name = env["GITHUB_REPOSITORY"].split("/", 1)
-    data = read_graphql(env, MERGE_STATE, {"owner": owner, "name": name, "number": number})
+    data = read_graphql(
+        env, MERGE_STATE, {"owner": owner, "name": name, "number": number}, deadline=deadline
+    )
     pr = (data.get("repository") or {}).get("pullRequest") or {}
     return pr.get("mergeStateStatus")
 
@@ -4219,9 +4234,13 @@ def review_reads_started(sweep_started, reserve=0):
 
 
 def _queue_check_hold(pull, conf):
-    """Require a landing state, every check suite read, no red check and no unfinished run."""
-    if pull.get("mergeStateStatus") not in conf.get("accept", ()):
-        return "merge state prevents landing"
+    """Require a landing state, every check suite read, no red check and no unfinished run.
+
+    UNKNOWN passes here: the forge still computes that state, so _queue_entry_hold reads it again.
+    """
+    state = pull.get("mergeStateStatus")
+    if state != "UNKNOWN" and state not in conf.get("accept", ()):
+        return f"merge state {state} prevents landing"
     try:
         if unread := suite_page_hold(pull):
             return unread
@@ -4255,18 +4274,46 @@ def _queue_thread_hold(env, pull, started):
     return None
 
 
-def _apply_review_hold(env, conf, pull, hold, notes, refused, started):
-    """Keep a queue entry with a limit-only hold unless a check or thread stands against it.
+def _queue_state_again(env, conf, pull, started):
+    """The cause and the note after a second read of a merge state listed as UNKNOWN.
+
+    Only a settled state outside accept is a cause. No answer leaves the state undecided.
+    """
+    undecided = "; merge state undecided"
+    try:
+        with refuse_unusable(UNUSABLE):
+            state = pull_merge_state(env, pull["number"], deadline=started + SWEEP_SECONDS)
+            if state is not None and not (isinstance(state, str) and state):
+                raise TypeError("the merge state is no name")
+    except ReadTimeOverError:
+        return None, f"{undecided}, not read again in time"
+    except RefusedError as err:
+        return None, f"{undecided}, cannot read it again: {refusal_line(err)}"
+    if state in (None, "UNKNOWN"):
+        return None, undecided
+    return (None if state in conf["accept"] else f"merge state {state} prevents landing"), ""
+
+
+def _queue_entry_hold(env, conf, pull, started):
+    """Why a queue entry with a limit-only hold comes out, or None, and what stayed open.
 
     When the time ends before the threads are read, the entry stays as one not reached.
     """
+    cause, note = _queue_check_hold(pull, conf), ""
+    if not cause and pull["mergeStateStatus"] == "UNKNOWN":
+        cause, note = _queue_state_again(env, conf, pull, started)
+    try:
+        return cause or _queue_thread_hold(env, pull, started), note
+    except ReadTimeOverError:
+        return None, f"{note}; review threads not read in time"
+
+
+def _apply_review_hold(env, conf, pull, hold, notes, refused, started):
+    """Keep a queue entry with a limit-only hold unless a check or thread stands against it."""
     number = pull["number"]
     keep, unread = False, ""
     if isinstance(hold, QueueLimit):
-        try:
-            cause = _queue_check_hold(pull, conf) or _queue_thread_hold(env, pull, started)
-        except ReadTimeOverError:
-            cause, unread = None, "; review threads not read in time"
+        cause, unread = _queue_entry_hold(env, conf, pull, started)
         keep = not cause
         if cause:
             hold = REVIEW_BODY + cause

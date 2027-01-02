@@ -17641,6 +17641,7 @@ def _contributor_run(tmp_path, forge, stays, reason=""):
 
 UNANSWERED_1701 = "sourcery-ai review 1701 has findings without a reply naming"
 ID_REPLY = f"sourcery-ai review ID 1701: not a defect at `{HEAD_1}`."
+ID_ADDRESS = f"https://example.org/pullrequestreview-1701/{HEAD_1}"
 
 
 @pytest.mark.parametrize("right", ["write", "admin"])
@@ -17769,6 +17770,29 @@ def test_marks_that_are_plain_text_do_not_spoil_a_reply(tmp_path, login, lead):
     """Code between single backticks, an arrow and a list are the writer's own words."""
     body = f"{lead} {ID_REPLY}"
     _contributor_run(tmp_path, _contributor_forge([_id_reply(login, body)]), stays=True)
+
+
+@pytest.mark.parametrize("login", ["maintainer", "outsider"])
+@pytest.mark.parametrize(
+    ("form", "stays"),
+    [
+        (f'See [the report](https://example.org "{ID_REPLY}").', True),
+        (f"See [the report]({ID_ADDRESS}).", True),
+        (f'See [the report][r].\n\n[r]: https://example.org "{ID_REPLY}"', False),
+        (f"![{ID_REPLY}](https://example.org/a.png)", False),
+    ],
+    ids=["link title", "link address", "definition title", "image"],
+)
+def test_link_title_and_address_answer(tmp_path, login, form, stays):
+    """A stated limit of ADR-0160: the writer typed the title, though it shows only on hover."""
+    _contributor_run(tmp_path, _contributor_forge([_id_reply(login, form)]), stays=stays)
+
+
+@pytest.mark.parametrize(("login", "stays"), [("maintainer", False), ("outsider", True)])
+def test_author_answers_in_a_link_definition(tmp_path, login, stays):
+    """The address form of the author counts in the whole text, that of others in own words."""
+    reply = _id_reply(login, f"See [the report][r].\n\n[r]: {ID_ADDRESS}")
+    _contributor_run(tmp_path, _contributor_forge([reply]), stays=stays)
 
 
 @pytest.mark.parametrize("login", ["maintainer", "outsider"])
@@ -19283,9 +19307,9 @@ def test_exhausted_moved_state_reads_refuse_the_repository(tmp_path):
 
 def test_without_the_read_wrapper_the_state_read_refuses(tmp_path):
     """Mutation: the moved-state read sent through graphql runs once and the 502 refuses."""
-    old = "data = read_graphql(env, MERGE_STATE, {"
+    old = "data = read_graphql(\n        env, MERGE_STATE, {"
     assert script().count(old) == 1
-    flow = script().replace(old, "data = graphql(env, MERGE_STATE, {")
+    flow = script().replace(old, "data = graphql(\n        env, MERGE_STATE, {")
     forge = Forge(repository(pull(1, "CLEAN")))
     forge.merge_errors = [NOT_MERGEABLE]
     forge.merge_states[1] = "BEHIND"
@@ -22188,6 +22212,110 @@ def test_queue_limit_defers_when_time_ends_the_thread_read(tmp_path, conclusion,
         assert [w[:2] for w in forge.writes] == [dequeued(1), ("comment", 1)], summary
 
 
+@pytest.mark.parametrize(
+    "listed,again,stays",
+    [
+        ("UNKNOWN", "CLEAN", True),
+        ("UNKNOWN", "UNKNOWN", True),
+        ("UNKNOWN", None, True),
+        ("UNKNOWN", "DIRTY", False),
+        ("UNKNOWN", "BLOCKED", False),
+        ("CLEAN", "DIRTY", True),
+        ("DIRTY", "CLEAN", False),
+        ("BLOCKED", "CLEAN", False),
+    ],
+)
+def test_queue_limit_waits_for_an_undecided_merge_state(tmp_path, listed, again, stays):
+    """A state the forge still computes is no reason to remove; a settled one still is.
+
+    UNKNOWN, then CLEAN is pull 3646 of vidiko/vmafx on 2027-01-01: it left the queue with green
+    checks and a green merge group.
+    """
+    forge = quota_forge()
+    forge.reads["fleet/app"][0]["pullRequests"]["nodes"][0]["mergeStateStatus"] = listed
+    forge.merge_states[1] = again
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    writes = [] if stays else [dequeued(1), ("comment", 1)]
+    assert [w[:2] for w in forge.writes] == writes, summary
+    assert ("left in the queue: review incomplete:" in summary) is stays
+    settled = again if listed == "UNKNOWN" else listed
+    assert (f"merge state {settled} prevents landing" in summary) is not stays
+    if not stays:
+        assert f"merge state {settled} prevents landing" in forge.writes[-1][2]
+    assert ("merge state undecided" in summary) is (
+        listed == "UNKNOWN" and again in ("UNKNOWN", None)
+    )
+    again_read = ("POST", "/graphql [MergeState]", "direct") in forge.request_ledger
+    assert again_read is (listed == "UNKNOWN")
+
+
+@pytest.mark.parametrize("case", ["red", "open", "moved"])
+def test_undecided_merge_state_never_hides_another_hold(tmp_path, case):
+    """An undecided state excuses neither a red check, an open thread nor a new head."""
+    forge = quota_forge(suites=["FAILURE" if case == "red" else "SUCCESS"])
+    forge.reads["fleet/app"][0]["pullRequests"]["nodes"][0]["mergeStateStatus"] = "UNKNOWN"
+    if case == "open":
+        forge.queue_threads[1] = {"totalCount": 1, "nodes": [{"isResolved": False}]}
+    if case == "moved":
+        forge.queue_thread_heads[1] = "d" * 40
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [w[:2] for w in forge.writes] == [dequeued(1), ("comment", 1)], summary
+    reason = {
+        "red": "head checks are not green",
+        "open": "unresolved review thread",
+        "moved": "head changed while reading review threads",
+    }[case]
+    assert reason in forge.writes[-1][2]
+
+
+@pytest.mark.parametrize(
+    "error,note",
+    [
+        ("ReadTimeOverError", "merge state undecided, not read again in time"),
+        ("RefusedError", "merge state undecided, cannot read it again: planted"),
+    ],
+)
+def test_unread_merge_state_stays_undecided(tmp_path, error, note):
+    """A second read without an answer proves no settled state, and the note says why.
+
+    The planted refusal also names a read that has no deadline.
+    """
+    forge = quota_forge()
+    forge.reads["fleet/app"][0]["pullRequests"]["nodes"][0]["mergeStateStatus"] = "UNKNOWN"
+    source = plant_statement(
+        script(),
+        "read_graphql",
+        f'if query is MERGE_STATE:\n    raise {error}("planted" if deadline else "no deadline")',
+    )
+    done, summary = train(tmp_path, forge, source)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [], summary
+    assert note in summary
+
+
+@pytest.mark.parametrize(
+    "answer",
+    ["None", "[]"]
+    + [
+        f"{{'repository': {{'pullRequest': {{'mergeStateStatus': {s}}}}}}}"
+        for s in ("{}", "5", "''")
+    ],
+)
+def test_unusable_merge_state_answer_stays_undecided(tmp_path, answer):
+    """An answer without a state name is a failed read: the entry stays, the sweep goes on."""
+    forge = quota_forge()
+    forge.reads["fleet/app"][0]["pullRequests"]["nodes"][0]["mergeStateStatus"] = "UNKNOWN"
+    source = plant_statement(
+        script(), "read_graphql", f"if query is MERGE_STATE:\n    return {answer}"
+    )
+    done, summary = train(tmp_path, forge, source)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [], summary
+    assert "merge state undecided, cannot read it again: an answer the train cannot use" in summary
+
+
 def many_suites(count, *extra):
     """That many green suites of different workflows, then the extra ones."""
     return [suite(n, "SUCCESS", 10, n) for n in range(1, count + 1)] + list(extra)
@@ -22271,11 +22399,13 @@ def test_unread_suite_page_holds_and_is_named(tmp_path, fault):
         assert "not green" not in summary
 
 
+@pytest.mark.parametrize("state", ["CLEAN", "UNKNOWN"])
 @pytest.mark.parametrize("statuses,writes", [([], 0), ([502] * 3, 2)])
-def test_unread_suite_page_is_named_before_an_old_red_run(tmp_path, statuses, writes):
+def test_unread_suite_page_is_named_before_an_old_red_run(tmp_path, statuses, writes, state):
     """A green rerun can sit on the unread page, so the first page does not prove a red check."""
     suites = [suite(900, "FAILURE", 5, 900), *many_suites(40, suite(901, "SUCCESS", 20, 900))]
     forge = quota_forge(suites=suites)
+    forge.reads["fleet/app"][0]["pullRequests"]["nodes"][0]["mergeStateStatus"] = state
     forge.rest_faults["HeadSuites"] = list(statuses)
     done, summary = train(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
@@ -22415,6 +22545,32 @@ def test_suite_reads_stop_after_an_outage_and_skip_drafts(tmp_path):
     assert forge.suite_calls == []
     assert forge.rest_faults["HeadSuites"] == []
     assert summary.count("cannot read check suites past the first 30: ") == 3
+
+
+@pytest.mark.parametrize(
+    "fault", [403, 429, "RATE_LIMITED", "RATE_LIMIT", "SECONDARY", "NOT_FOUND"]
+)
+def test_suite_reads_stop_after_a_refusal_of_every_request(tmp_path, monkeypatch, fault):
+    """A rate limit meets every head, so one request finds it out; a missing head is alone."""
+    train_mod = load_train(tmp_path, monkeypatch)
+    asked = []
+
+    def refuse(url, _token, _method, body, *_args):
+        asked.append(body["variables"]["id"])
+        if fault == "SECONDARY":
+            return {"errors": [{"message": "You have exceeded a secondary rate limit."}]}
+        if isinstance(fault, str):
+            return {"errors": [{"type": fault, "message": "planted"}]}
+        cause = urllib.error.HTTPError(url, fault, "planted", {}, None)
+        cause.close()
+        raise train_mod.RefusedError(f"POST {url}: HTTP {fault}") from cause
+
+    monkeypatch.setattr(train_mod, "request_once", refuse)
+    env = {"GITHUB_GRAPHQL_URL": "http://127.0.0.1/graphql", "TRAIN_TOKEN": "t"}
+    rows = [pull(n, "CLEAN", suites=many_suites(30)) for n in range(1, 6)]
+    train_mod.read_full_suites(env, rows)
+    assert len(asked) == (5 if fault == "NOT_FOUND" else 1)
+    assert all(train_mod.suite_page_hold(row) for row in rows)
 
 
 def test_refused_suite_page_leaves_the_other_heads_readable(tmp_path, monkeypatch):
