@@ -13,13 +13,16 @@
 # A caller whose release app lacks the issues permission passes
 # `issues_permission: ""`, and `prs_created` reports whether a release pull
 # request was opened or updated (decision record 0123).
+#
+# A merged release pull request whose notes hold a dead address stops the job
+# before the release is created (decision record 0159).
 name: Release please
 
 on:
   workflow_call:
     inputs:
       runner:
-        description: Label of the runner the job runs on.
+        description: Label of the runner the job runs on; needs python3.
         type: string
         required: false
         default: ubuntu-26.04
@@ -73,6 +76,28 @@ jobs:
           permission-contents: write
           permission-pull-requests: write
           permission-issues: ${{ inputs.issues_permission }}
+      # The caller grants this job no permission; the shared repository is public.
+      - name: Check out the release notes check
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+          path: release-please-source
+          persist-credentials: false
+          sparse-checkout: |
+            tools/release_labels.py
+            tools/release_links.py
+            tools/release_workflows.py
+          sparse-checkout-cone-mode: false
+
+      # Before the action: it publishes the description of a merged release pull request.
+      - name: Check the addresses in the release notes
+        shell: bash
+        env:
+          TOKEN: ${{ steps.app-token.outputs.token }}
+          REPO: ${{ github.repository }}
+        run: python3 "$GITHUB_WORKSPACE/release-please-source/tools/release_links.py" check
+
       - uses: googleapis/release-please-action@27f1e904f8f8f51ba798e71484ab92895a74d0dc # v5.0.4
         id: release
         with:

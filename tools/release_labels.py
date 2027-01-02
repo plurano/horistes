@@ -86,6 +86,13 @@ class AllowedRedirect(urllib.request.HTTPRedirectHandler):
 
     http_error_301 = http_error_303 = http_error_307 = http_error_308 = http_error_302
 
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        """Follow the redirect, but give the token to no other scheme, host or port."""
+        following = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if following is not None and (following.type, following.host) != (req.type, req.host):
+            following.remove_header("Authorization")
+        return following
+
 
 def _read_once(req, method, url, status_only):
     """Execute one attempt of an HTTP request, decoding JSON or returning raw body."""
@@ -109,8 +116,6 @@ def _read_once(req, method, url, status_only):
             raw = err.read(MAX_BYTES + 1)
         detail = raw.decode("utf-8", errors="replace")[:200]
         raise CallError(f"{method} {url}: HTTP {err.code}: {detail}", err.code) from err
-    except (urllib.error.URLError, TimeoutError) as err:
-        raise CallError(f"{method} {url}: connection error: {err}") from err
 
 
 def call(url, token, method="GET", body=None, status_only=False, read_only=False):
@@ -132,14 +137,14 @@ def call(url, token, method="GET", body=None, status_only=False, read_only=False
             if isinstance(err, http.client.IncompleteRead):
                 whole = len(err.partial) + (err.expected or 0)
                 what, detail = "body cut", f"{len(err.partial)} of {whole} bytes read"
-            if not can_retry:
-                raise CallError(f"{method} {url}: {what}: {detail}") from err
-            if attempt < READ_ATTEMPTS:
+            if can_retry and attempt < READ_ATTEMPTS:
                 time.sleep(READ_BACKOFF * attempt)
                 continue
-            raise CallError(
-                f"{method} {url}: {what} after {READ_ATTEMPTS} attempts: {detail}"
-            ) from err
+            if can_retry:
+                what += f" after {READ_ATTEMPTS} attempts"
+            raise CallError(f"{method} {url}: {what}: {detail}") from err
+        except (OSError, http.client.HTTPException, ValueError, RecursionError) as err:
+            raise CallError(f"{method} {url}: no usable answer: {err!r}") from err
 
 
 def read_config(api_url, repo, token):

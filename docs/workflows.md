@@ -288,6 +288,47 @@ its author with the login of the release app and its branch with
 `release-please--branches--`. Keep the login in one organisation variable, so a
 change of the app is one edit, and let an unset variable exempt nothing.
 
+### Dead addresses in release notes
+
+The description of the merged release pull request becomes the release. Before
+that, `release-please.yml` and `merge-train-release.yml` run
+`tools/release_links.py check`. The job fails, and no release is created, when
+the notes hold one of these:
+
+- a compare range with one end missing, or whose base is no tag, branch or commit
+  of the repository
+- an address of a repository that is gone or has a new name
+- an address of a file or folder in a repository that names neither there, or an
+  image address in a repository that shows no file
+- an address of the forge with a relative step such as `../`, or a repository
+  address with more path behind `.git`
+
+It also fails when an answer of the forge cannot be read, or when the look-ups of
+one run reach their limit in number or time. To repair a finding, edit the description of
+the merged pull request and run the job again. On an open release pull request
+the same finding is only a warning. The check reads the description as the forge
+renders it, so only what a reader can follow or see counts. Before it calls an
+address dead, it opens the page without a token, and an address that opens is
+not dead; an image has to open as a file. Three findings stay although the page
+may open: an old repository name, a relative step and a path behind `.git`.
+Signer identities, addresses on other hosts and links without a leading slash
+are left alone, and so are pages of the forge that belong to no repository. A
+private repository the release app cannot read counts as gone, and so does an
+old branch name in a private repository. A file at the tag of the new release is
+looked up on the default branch when the notes hold the compare address of that
+release.
+
+Of a badge, a file of a release, a commit, an issue or a pull request the check
+judges the repository only: a wrong repository stops the release, a wrong number
+or file name does not. The same holds for attachments and wiki images under the
+address of a repository. Notes that release-please moved into a file, because
+the description was too long, are not judged. The check finds the pull requests
+by the label `autorelease: pending`, so a repository that sets its own `label`
+for release-please is not covered. A link to the forge in a form the check
+does not know, such as a compare address without a range or with a base in
+another repository, is printed as `not checked` and does not stop the release
+([ADR-0159](adr/0159-release-notes-are-judged-before-they-are-published.md)).
+
 ### Review bots and dependency updates
 
 When `review_bots` lists comma-separated reviewer logins, an eligible pull request
