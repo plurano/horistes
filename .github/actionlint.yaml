@@ -26,6 +26,9 @@ paths:
   .github/workflows/osv-scan.yml:
     ignore:
       - 'property "workflow_(repository|sha)" is not defined' # expires 2027-01-20 category D: lacks job.workflow_*
+  .github/workflows/release-please.yml:
+    ignore:
+      - 'property "workflow_(repository|sha)" is not defined' # expires 2027-03-20 category D: lacks job.workflow_*
   .github/workflows/secret-scan.yml:
     ignore:
       - 'property "workflow_(repository|sha)" is not defined' # expires 2027-01-20 category D: lacks job.workflow_*

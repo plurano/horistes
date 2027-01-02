@@ -13,6 +13,7 @@ answers the closed and open pull requests with the fields the checks read.
 from __future__ import annotations
 
 import base64
+import http.client
 import importlib.util
 import json
 import os
@@ -33,6 +34,7 @@ from conftest import ROOT, assert_action_pin, uses_lines
 
 sys.path.insert(0, str(ROOT / "tools"))
 import ciwf
+import release_labels
 from release_workflows import jobs_sections
 
 TRAIN = ROOT / ".github/workflows/merge-train-release.yml"
@@ -68,7 +70,9 @@ def check_release_checkout(path: Path) -> None:
         "ref": "${{ job.workflow_sha }}",
         "path": "merge-train-source",
         "persist-credentials": False,
-        "sparse-checkout": "tools/release_labels.py\ntools/release_workflows.py\n",
+        "sparse-checkout": (
+            "tools/release_labels.py\ntools/release_links.py\ntools/release_workflows.py\n"
+        ),
         "sparse-checkout-cone-mode": False,
     }
     positions = {}
@@ -542,6 +546,40 @@ def test_settings_follows_allowed_redirect(tmp_path, forge, absolute):
     assert forge.requests[:2] == [path, path]
 
 
+@pytest.mark.parametrize(
+    ("host", "tokens"),
+    [("127.0.0.1", ["Bearer stub", "Bearer stub"]), ("localhost", ["Bearer stub", None])],
+    ids=["same host", "other host"],
+)
+def test_redirect_to_another_host_gets_no_token(host, tokens):
+    """The stub answers under both names, so only the host in the address differs."""
+    got = []
+
+    class Target(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            del args
+
+        def do_GET(self):
+            got.append(self.headers.get("Authorization"))
+            self.send_response(302 if self.path == "/from" else 200)
+            self.send_header("Location", f"http://{host}:{self.server.server_port}/to")
+            self.send_header("Content-Length", "2" if self.path == "/to" else "0")
+            self.end_headers()
+            self.wfile.write(b"{}" if self.path == "/to" else b"")
+
+    spec = importlib.util.spec_from_file_location("labels", ROOT / "tools/release_labels.py")
+    assert spec is not None and spec.loader is not None
+    labels = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(labels)
+    with ThreadingHTTPServer(("127.0.0.1", 0), Target) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            assert labels.call(f"http://127.0.0.1:{server.server_port}/from", "stub") == (200, {})
+        finally:
+            server.shutdown()
+    assert got == tokens
+
+
 def test_skipped_release_moves_the_label_and_writes_no_release(tmp_path, forge):
     """The planted repository writes its own release: no release, label moved, tagged first."""
     forge.config = {"skip-github-release": True}
@@ -934,6 +972,54 @@ def test_three_truncated_reads_fail_by_name(tmp_path, forge):
     assert done.returncode == 1
     assert "invalid JSON response after 3 attempts" in done.stdout
     assert forge.cut == [100]
+
+
+def test_cut_answer_to_a_write_is_not_sent_again(monkeypatch):
+    """A write may have worked although its answer was cut: one request, and no word of three."""
+    sent = []
+
+    def cut(req, *_):
+        sent.append(req.get_method())
+        raise http.client.IncompleteRead(b"{", 9)
+
+    monkeypatch.setattr(release_labels, "_read_once", cut)
+    monkeypatch.setattr(release_labels, "READ_BACKOFF", 0)
+    with pytest.raises(release_labels.CallError, match=r"body cut: 1 of 10 bytes read$"):
+        release_labels.call("https://forge.test/x", "", method="POST", body={})
+    assert sent == ["POST"]
+
+
+@pytest.mark.parametrize(
+    ("status", "location", "body"),
+    [
+        (302, "//[x", b""),
+        (200, None, b"[" * 200_000 + b"]" * 200_000),
+        (200, None, b"9" * 5000),
+    ],
+    ids=["broken redirect", "deep nesting", "endless number"],
+)
+def test_answer_python_cannot_hold_is_a_named_error(status, location, body):
+    """Three answers that json and urllib refuse with errors of their own kind."""
+
+    class Broken(BaseHTTPRequestHandler):
+        def log_message(self, *args):
+            del args
+
+        def do_GET(self):
+            self.send_response(status)
+            if location:
+                self.send_header("Location", location)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    with ThreadingHTTPServer(("127.0.0.1", 0), Broken) as server:
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        try:
+            with pytest.raises(release_labels.CallError, match="no usable answer"):
+                release_labels.call(f"http://127.0.0.1:{server.server_port}/x", "stub")
+        finally:
+            server.shutdown()
 
 
 def test_cut_body_is_retried(tmp_path, forge):
