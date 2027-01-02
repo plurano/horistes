@@ -126,10 +126,11 @@ status, such as a lost connection:
 
 ## Consequences
 
-Some dead addresses still pass: a rare spelling that the tool does not know,
-unless the output names it as not checked, which
-`test_address_in_no_known_form_is_printed` shows. When a published description
-shows such a spelling, it is a defect and gets a fix with a test.
+Some dead addresses still pass. An address in no known form passes with a line
+in the output that names it as not checked, which
+`test_address_in_no_known_form_is_printed` shows. Another rare spelling that the
+tool misreads can pass without such a line. When a published description shows
+one, it is a defect and gets a fix with a test.
 
 A dead address stops the release until someone edits the description and runs
 the job again. A private repository that the token of the run cannot read counts

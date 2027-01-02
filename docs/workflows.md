@@ -295,12 +295,13 @@ that, `release-please.yml` and `merge-train-release.yml` run
 `tools/release_links.py check`. The job fails, and no release is created, when
 the notes hold one of these:
 
-- a compare address without two ends, or whose base is no tag, branch or commit
+- a compare range with one end missing, or whose base is no tag, branch or commit
   of the repository
 - an address of a repository that is gone or has a new name
-- a file address, or an image address in a repository, that names no file there
-- an address in a repository with a relative step such as `../`, or with more
-  path behind `.git`
+- an address of a file or folder in a repository that names neither there, or an
+  image address in a repository that shows no file
+- an address of the forge with a relative step such as `../`, or a repository
+  address with more path behind `.git`
 
 To repair it, edit the description of the merged pull request and run the job
 again. On an open release pull request the same finding is only a warning. The
