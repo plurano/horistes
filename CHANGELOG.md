@@ -1,5 +1,31 @@
 # Changelog
 
+## [0.3.0](https://github.com/plurano/horistes/compare/v0.2.0...v0.3.0) (2027-01-02)
+
+
+### Features
+
+* **actions:** check the default branch head before deployment ([#394](https://github.com/plurano/horistes/issues/394)) ([cdd1629](https://github.com/plurano/horistes/commit/cdd1629b3f50015bff775f108eb0ae088e3e92fb))
+* **merge-train:** count maintainer replies on contributor pulls ([#413](https://github.com/plurano/horistes/issues/413)) ([d11c165](https://github.com/plurano/horistes/commit/d11c1658867b113bb0ac0ae1b3d94a864a08a6bc))
+* **merge-train:** let a caller hold whole repositories ([#403](https://github.com/plurano/horistes/issues/403)) ([7abb3b2](https://github.com/plurano/horistes/commit/7abb3b23213890074ad9879265ed5a95f87ffcef))
+* **records:** judge changed decision records against their source ([#203](https://github.com/plurano/horistes/issues/203)) ([b004d6e](https://github.com/plurano/horistes/commit/b004d6e14710df1b2915f09f361bde51d2dc0e74))
+* **workflows:** opt in to actionlint with queue support ([#397](https://github.com/plurano/horistes/issues/397)) ([cdb50fb](https://github.com/plurano/horistes/commit/cdb50fb2dbd42a08c727669ae2b8efadb8031d68))
+
+
+### Bug Fixes
+
+* **ci:** judge a pull request against the base of its merge ([#402](https://github.com/plurano/horistes/issues/402)) ([97a9ee6](https://github.com/plurano/horistes/commit/97a9ee68f5c78b5f24d25e398f98f135a4908009))
+* **ci:** judge a pull request from the main it is merged with ([97a9ee6](https://github.com/plurano/horistes/commit/97a9ee68f5c78b5f24d25e398f98f135a4908009))
+* **interface:** judge a branch from the commit where it left main ([#411](https://github.com/plurano/horistes/issues/411)) ([5bc44da](https://github.com/plurano/horistes/commit/5bc44da2341d3dc01438c1d527238c8326d59de3))
+* **merge-train:** keep a queue entry while its merge state is undecided ([#416](https://github.com/plurano/horistes/issues/416)) ([fa61eb6](https://github.com/plurano/horistes/commit/fa61eb6f423376dc6e30c6b99779aea78912e38c))
+* **merge-train:** lift only the holds the train set itself ([#391](https://github.com/plurano/horistes/issues/391)) ([a70108d](https://github.com/plurano/horistes/commit/a70108d55638dd3c5472afaf3049f3fbc42e9c22))
+* **merge-train:** read every check suite of a head ([#415](https://github.com/plurano/horistes/issues/415)) ([9659b91](https://github.com/plurano/horistes/commit/9659b9132ffe228ea93470502a4df9541add9424))
+* **review-state:** a review the bot finished on the head is complete ([#216](https://github.com/plurano/horistes/issues/216)) ([a9cbdf2](https://github.com/plurano/horistes/commit/a9cbdf20b9dce922260bcfc9adaaa07a22c88ad6))
+* track FFmpeg image tags across patch and minor releases ([#405](https://github.com/plurano/horistes/issues/405)) ([87c3740](https://github.com/plurano/horistes/commit/87c374082a3d1b97c74d5d0d69ec4d8fdc91e0dd))
+* **train:** a limit notice leaves a queued pull request in the queue ([#410](https://github.com/plurano/horistes/issues/410)) ([53754b7](https://github.com/plurano/horistes/commit/53754b7211b9c27423351cb0e09375671fd7383a))
+* **train:** commit generated files while a review is open ([#412](https://github.com/plurano/horistes/issues/412)) ([2528561](https://github.com/plurano/horistes/commit/252856125955fe3f5d35d0199493757321d31c39))
+* **train:** hold for a session only where the base asks for freshness ([#408](https://github.com/plurano/horistes/issues/408)) ([b6c7904](https://github.com/plurano/horistes/commit/b6c79043a9f4cbdccf07fb09261349ef5ab7ff27))
+
 ## [0.2.0](https://github.com/plurano/horistes/compare/v0.1.0...v0.2.0) (2026-12-29)
 
 
