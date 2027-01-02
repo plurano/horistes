@@ -303,22 +303,30 @@ the notes hold one of these:
 - an address of the forge with a relative step such as `../`, or a repository
   address with more path behind `.git`
 
-To repair it, edit the description of the merged pull request and run the job
-again. On an open release pull request the same finding is only a warning. The
-check reads the description as the forge renders it, so only what a reader can
-follow or see counts. Before it calls an address dead, it opens the page without
-a token, and an address that opens is not dead. Three findings stay although the
-page may open: an old repository name, a relative step and a path behind `.git`.
-Signer identities, addresses on
-other hosts and links without a leading slash are left alone. A private
-repository the release app cannot read counts as gone, and so does an old branch
-name in a private repository. A file at the tag of the new release is looked up
-on the default branch. The check does not judge badges, attachments, wiki images
-or files of a release, nor notes that release-please moved into a file because
-the description was too long. It finds the pull requests by the label
-`autorelease: pending`, so a repository that sets its own `label` for
-release-please is not covered. An address of the forge in a form the check does
-not know is printed as `not checked` and does not stop the release
+It also fails when an answer of the forge cannot be read or the notes hold more
+addresses than one run may look up. To repair a finding, edit the description of
+the merged pull request and run the job again. On an open release pull request
+the same finding is only a warning. The check reads the description as the forge
+renders it, so only what a reader can follow or see counts. Before it calls an
+address dead, it opens the page without a token, and an address that opens is
+not dead; an image has to open as a file. Three findings stay although the page
+may open: an old repository name, a relative step and a path behind `.git`.
+Signer identities, addresses on other hosts and links without a leading slash
+are left alone, and so are pages of the forge that belong to no repository. A
+private repository the release app cannot read counts as gone, and so does an
+old branch name in a private repository. A file at the tag of the new release is
+looked up on the default branch when the notes hold the compare address of that
+release.
+
+Of a badge, a file of a release, a commit, an issue or a pull request the check
+judges the repository only: a wrong repository stops the release, a wrong number
+or file name does not. The same holds for attachments and wiki images under the
+address of a repository. Notes that release-please moved into a file, because
+the description was too long, are not judged. The check finds the pull requests
+by the label `autorelease: pending`, so a repository that sets its own `label`
+for release-please is not covered. An address of the forge in a form the check
+does not know, such as a compare address without a range or with a base in
+another repository, is printed as `not checked` and does not stop the release
 ([ADR-0159](adr/0159-release-notes-are-judged-before-they-are-published.md)).
 
 ### Review bots and dependency updates

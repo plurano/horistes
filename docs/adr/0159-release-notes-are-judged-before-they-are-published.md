@@ -44,14 +44,19 @@ it before the step that creates releases, as
   repository name, a relative step or a path behind `.git`.
 - A repository has to exist under the name written, apart from upper and lower
   case: `test_repository_has_to_carry_its_present_name`.
-- An image in a repository and a `raw` address have to name a file. On
+- A `raw` address, and an image in a repository that is none of the pictures
+  named in the next rule, have to name a file. On
   github.com the raw address of a folder passes as a link, because its page
   opens, but not as an image: `test_folder_opens_as_a_link_and_not_as_a_picture`. A `blob`
   address shows a picture only with `raw=` in its query; without it the forge
-  answers with a page. Badges, attachments, release files and images of a wiki
-  are no files of the repository and are not judged. A link to a file page may
-  also name a folder or, as a `tree` page, a branch or tag alone:
-  `test_image_has_to_exist`.
+  answers with a page. A link to a file page may also name a folder or, as a
+  `tree` page, a branch or tag alone: `test_image_has_to_exist`.
+- Badges, attachments, release files and wiki images under the address of a
+  repository are no files in it. Only the repository is judged, so an unknown or
+  old one is a finding: `test_only_the_repository_of_other_files_is_judged`.
+  Attachments under `user-attachments` and wiki images on the host for raw files
+  name no repository in the usual place and are not judged:
+  `test_text_and_other_hosts_are_no_links`.
 - The tag of the release is not made yet. The compare address of the repository
   names it, and a file at that tag is looked up on the default branch:
   `test_file_at_the_tag_of_the_release_is_read_on_the_default_branch`. In notes
@@ -75,8 +80,9 @@ it before the step that creates releases, as
   ones that are not judged. A page that the forge adds later passes when it opens
   without a login. Else it counts as an unknown repository until the list names
   it. An address with one part names a
-  page or an account and is not judged:
-  `test_text_and_other_hosts_are_no_links`.
+  page or an account and is not judged,
+  `test_text_and_other_hosts_are_no_links`, unless it holds a character that no
+  account has; then it is printed as `not checked`.
 - The forge is known by its host as a browser reads it. A port, `www.`, a
   missing scheme, backslashes, wide letters or characters that a
   browser leaves out of a host change nothing:
@@ -88,8 +94,8 @@ it before the step that creates releases, as
   `not checked`, so a limit shows in the output of the job:
   `test_address_in_no_known_form_is_printed`. That holds for a compare address
   without a range and for a `tree` or `blob` page with one name behind it.
-  Of an address of a commit, pull request, issue, discussion, milestone or release
-  only the repository is judged:
+  Of an address of a commit, pull request, issue, discussion, milestone or
+  release, and of a list of these, only the repository is judged:
   `test_address_in_a_known_form_is_not_printed`.
 - Signer identities, text that is no link and other hosts are left alone. So is
   a link without a leading slash, such as `docs/x.md`:
@@ -102,6 +108,8 @@ it before the step that creates releases, as
   that does not name the tag, `test_answer_that_does_not_name_the_tag_is_no_pass`.
   So does an answer that Python cannot hold, such as a broken redirect address:
   `test_answer_python_cannot_hold_is_a_named_error`.
+  The one exception is the page opened without a token: when that fails, the
+  finding stays, as above.
   A `null` answer is not taken for a missing tag:
   `test_null_answer_is_no_missing_tag`.
   A pull request list of another shape fails it as well, whatever the state:
@@ -115,12 +123,16 @@ it before the step that creates releases, as
   on its host for files, never on the host as the notes spell it:
   `test_only_a_dead_address_is_opened_on_its_own_host`.
 
-One run makes at most 100 look-ups and starts none after 240 seconds. Each
+One run makes at most 100 look-ups and starts none after 240 seconds. The two
+requests that read the default branch and the list of pull requests come before
+them and are not counted. Each
 request waits at most 30 seconds for the forge to go on.
 `test_lookups_are_bounded` checks the two limits of the run. An opened page is a
 look-up as well: `test_opened_page_counts_as_a_look_up`. A look-up that
-fails counts too and is not repeated:
-`test_failed_lookup_counts_and_is_not_repeated`. So is one without an HTTP
+fails counts too and is not started again:
+`test_failed_lookup_counts_and_is_not_repeated`. Inside one look-up an answer that
+is cut or is no JSON is read up to `READ_ATTEMPTS` times, as `call` in
+[release_labels.py](../../tools/release_labels.py) does for every read. So is one without an HTTP
 status, such as a lost connection:
 `test_failure_without_a_status_is_not_repeated`.
 

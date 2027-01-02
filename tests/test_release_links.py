@@ -9,7 +9,7 @@ import socket
 import sys
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -462,6 +462,8 @@ def test_only_the_own_compare_address_names_the_tag_of_the_release(forge: Stub):
         link("https://git\u2066hub.com/gone/app"),
         link("\u2003/gone/app"),
         image("https://raw.githubusercontent.com/wiki/fleet/app/a.png"),
+        image("https://raw.githubusercontent.com/wiki/gone/app/a.png"),
+        link(f"{WEB}/user-attachments/files/1/gone.txt"),
         link(f"{WEB}/gone"),
         link(f"{WEB}/copilot/agents"),
         link(f"{WEB}/pricing/gone"),
@@ -493,6 +495,7 @@ def test_text_and_other_hosts_are_no_links(
         f"{WEB}/fleet/app/issues/four",
         f"{WEB}/fleet/app/releases/v1.0.0",
         f"{WEB}/gone%2Fapp",
+        f"{WEB}/fo.o",
         f"{RAW}/fleet",
     ],
 )
@@ -537,6 +540,28 @@ def test_address_in_a_known_form_is_not_printed(
     """The forms that release tools write leave no notice."""
     assert check(forge, pull(link(f"{WEB}{path}"))) == 0
     assert "::" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("make", [link, image])
+@pytest.mark.parametrize(
+    "rest",
+    [
+        "actions/workflows/none.yml/badge.svg",
+        "releases/download/v0.0.1/none.tgz",
+        "assets/1/none",
+        "wiki/none.png",
+    ],
+)
+def test_only_the_repository_of_other_files_is_judged(
+    forge: Stub, capsys: pytest.CaptureFixture[str], make: Callable[[str], str], rest: str
+):
+    """The file behind the address is not looked up; its repository is."""
+    assert check(forge, pull(make(f"{WEB}/fleet/app/{rest}"))) == 0
+    assert "::" not in capsys.readouterr().out
+    assert check(forge, pull(make(f"{WEB}/gone/app/{rest}"))) == 1
+    assert "the forge knows no repository gone/app" in capsys.readouterr().out
+    assert check(forge, pull(make(f"{WEB}/old/app/{rest}"))) == 1
+    assert "old/app is now fleet/app" in capsys.readouterr().out
 
 
 def test_open_pull_only_warns(forge: Stub, capsys: pytest.CaptureFixture[str]):
