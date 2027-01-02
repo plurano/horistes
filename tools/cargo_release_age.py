@@ -3,15 +3,26 @@
 """Read publication evidence for exact, immutable crates.io lockfile updates."""
 
 import base64
+import http.client
 import json
 import re
 import shutil
 import subprocess
+import sys
 import tomllib
 import urllib.request
 from datetime import UTC, datetime
 
 SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
+ALLOWED_REGISTRIES = (
+    "https://crates.io/api/v1/crates/",
+    "https://pypi.org/pypi/",
+    "https://registry.npmjs.org/",
+    "https://proxy.golang.org/",
+    "https://sum.golang.org/lookup/",
+    "https://index.golang.org/index?since=",
+)
+CLI_ERRORS = (ValueError, OSError, http.client.HTTPException, KeyError, TypeError)
 OID = re.compile(r"[0-9a-f]{40}")
 CHECKSUM = re.compile(r"[0-9a-f]{64}")
 NAME = re.compile(r"[A-Za-z0-9_-]{1,64}")
@@ -104,9 +115,9 @@ def published(name, version):
     return registry_json(f"https://crates.io/api/v1/crates/{name}/{version}", 65536)["version"]
 
 
-def registry_json(url, limit):
-    """Fetch bounded public release metadata, without credentials or redirects."""
-    if not url.startswith(("https://crates.io/api/v1/crates/", "https://pypi.org/pypi/")):
+def registry_bytes(url, limit):
+    """Fetch bounded public release metadata bytes, without credentials or redirects."""
+    if not isinstance(url, str) or not url.startswith(ALLOWED_REGISTRIES):
         raise ValueError("unsupported registry")
     # Install only HTTPS transport. Redirect and local-file handlers are absent.
     opener = urllib.request.OpenerDirector()
@@ -121,7 +132,83 @@ def registry_json(url, limit):
         body = response.read(limit + 1)
     if len(body) > limit:
         raise ValueError("registry response exceeds byte limit")
-    return json.loads(body)
+    return body
+
+
+def registry_json(url, limit):
+    """Fetch and decode bounded public JSON release metadata."""
+    body = registry_bytes(url, limit)
+    try:
+        return json.loads(body)
+    except RecursionError as err:
+        raise ValueError("unsupported registry response nesting") from err
+
+
+def _unique_object(pairs):
+    """Reject JSON objects that repeat a key."""
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(f"duplicate JSON key: {key}")
+        obj[key] = value
+    return obj
+
+
+def _reject_constant(token):
+    """Reject non-standard JSON numeric constants such as NaN and Infinity."""
+    raise ValueError(f"unsupported JSON constant: {token}")
+
+
+def strict_json(text):
+    """Parse JSON text while refusing duplicate keys, non-JSON constants and deep nesting."""
+    try:
+        return json.loads(
+            text,
+            object_pairs_hook=_unique_object,
+            parse_constant=_reject_constant,
+        )
+    except RecursionError as err:
+        raise ValueError("unsupported JSON nesting") from err
+
+
+def utc_timestamp(value):
+    """Parse an ISO 8601 timestamp string with a required timezone and return UTC."""
+    if not isinstance(value, str):
+        raise ValueError("publication timestamp must be a string")
+    stamp = datetime.fromisoformat(value)
+    if stamp.tzinfo is None:
+        raise ValueError("publication timestamp lacks a timezone")
+    try:
+        return stamp.astimezone(UTC)
+    except OverflowError as err:
+        raise ValueError("publication timestamp is out of range") from err
+
+
+def check_base64_bytes(encoded, expected_len):
+    """Require canonical standard base64 encoding of expected_len bytes."""
+    if not isinstance(encoded, str) or not encoded.isascii():
+        raise ValueError("invalid base64 digest")
+    raw = base64.b64decode(encoded, validate=True)
+    if len(raw) != expected_len or base64.b64encode(raw).decode("ascii") != encoded:
+        raise ValueError("invalid digest byte length or padding")
+
+
+def read_bounded(path, limit):
+    """Read at most limit + 1 bytes from path and reject oversized inputs."""
+    with path.open("rb") as stream:
+        raw = stream.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError(f"{path} exceeds byte limit")
+    return raw
+
+
+def report_releases(targets, lookup):
+    """Resolve every target timestamp before writing release lines and summary to stdout."""
+    rows = [(item[0], item[1], lookup(item)) for item in targets]
+    newest = max(stamp for _, _, stamp in rows)
+    lines = [f"{name} {version} published={stamp.isoformat()}\n" for name, version, stamp in rows]
+    lines.append(f"packages={len(rows)} newest={newest.isoformat()}\n")
+    sys.stdout.write("".join(lines))
 
 
 def newest_publication(compare, contents, base, head, registry=published):
@@ -143,8 +230,5 @@ def newest_publication(compare, contents, base, head, registry=published):
             "yanked"
         ] is not False:
             raise ValueError("registry identity, checksum or yank status disagrees")
-        stamp = datetime.fromisoformat(row["created_at"])
-        if stamp.tzinfo is None:
-            raise ValueError("publication timestamp lacks a timezone")
-        stamps.append(stamp.astimezone(UTC))
+        stamps.append(utc_timestamp(row["created_at"]))
     return max(stamps)

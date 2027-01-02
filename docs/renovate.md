@@ -106,6 +106,37 @@ required gate runs [`actions/lock-cutoff`](actions.md#lock-cutoff)
 [below](#the-preset-for-a-lock-file-with-its-own-cutoff)). This repository
 extends `lock-cutoff.json` and runs the same check in `tests/test_update_bot.py`.
 
+#### Release age of npm and Go updates
+
+`tools/npm_release_age.py` and `tools/go_release_age.py` verify the publication
+dates of every package changed between a base revision and a proposed update
+([ADR-0163](adr/0163-npm-and-go-updates-prove-their-release-age.md)):
+
+- `python3 tools/npm_release_age.py BEFORE_LOCK AFTER_LOCK` reads two
+  `package-lock.json` version 3 files, checks that every added or updated
+  `node_modules/` entry resolves to its `registry.npmjs.org` tarball with one
+  `sha512` digest, and verifies the package name, version, `dist.integrity`,
+  `dist.tarball` and UTC publication time against `registry.npmjs.org`.
+- `python3 tools/go_release_age.py BEFORE_MOD AFTER_MOD BEFORE_SUM AFTER_SUM`
+  reads `go.mod` and `go.sum` before and after an update, verifies the `h1:`
+  digests of every added `go.sum` entry and every added or changed `require`
+  against `sum.golang.org`, and takes the publication date from `Timestamp` in
+  `index.golang.org` rather than the author-controlled commit `Time` in
+  `proxy.golang.org` `.info`.
+
+Both commands print one `name version published=<iso>` line per verified
+package and finish with `packages=<n> newest=<iso>`. Any unverified form —
+metadata edits outside `packages` or `require`, added or removed workspace
+dependencies, non-plain version ranges, aliases, links, added or changed
+bundled packages,
+foreign tarball addresses, altered digests for an existing version, version
+changes on a `replace` target, more than 64 changed packages, missing or
+timezone-naive timestamps, or a Go module absent from four 2000-line pages of
+`index.golang.org` starting at `.info` `Time` — fails with exit status 1
+(`ValueError` for Python callers), so the update keeps its present waiting
+time. Neither reader checks npm `deprecated` flags or Go `retract` notices, and
+`tools/merge_train.py` in this repository does not call them yet.
+
 #### Vulnerability fixes
 
 A fix of a known vulnerability skips the waiting time
