@@ -526,6 +526,7 @@ GRAPHQL_STATUS_SELECTION = dict.fromkeys(
         *GRAPHQL_MUTATIONS,
         "Commits",
         "FileModes",
+        "HeadSuites",
         "HoldEvents",
         "LanderLease",
         "Merged",
@@ -637,6 +638,8 @@ class Forge:
     def _init_pull_reads(self) -> None:
         """Record reads of pull requests and their base branches."""
         self.branch_calls: list[str] = []
+        self.suite_calls: list[tuple[str, str | None]] = []
+        self.suite_answer: dict = {}
         self.commits: dict[int, list[tuple[str, int]]] = {}
         self.commit_heads: dict[int, str] = {}
         self.merge_states: dict[int, str] = {}
@@ -908,9 +911,25 @@ class Forge:
             node = {"isInMergeQueue": entry is not None, "mergeQueueEntry": entry}
         return {"data": {"node": node}}
 
+    def head_suites(self, full: str, query: str, variables: dict) -> dict:
+        """One page of 100 check suites of the latest commit, with any planted answer."""
+        assert "checkSuites(first: 100, after: $after)" in query
+        self.suite_calls.append((variables["id"], variables["after"]))
+        listed = next(p for p in self._open_nodes(full) if p["id"] == variables["id"])
+        nodes = listed["latest"]["nodes"][-1]["commit"]["checkSuites"]["nodes"]
+        start = int(variables["after"] or 0)
+        page = {
+            "pageInfo": {"hasNextPage": start + 100 < len(nodes), "endCursor": str(start + 100)},
+            "nodes": nodes[start : start + 100],
+        }
+        commit = {"oid": listed["headRefOid"], "checkSuites": page, **self.suite_answer}
+        return {"data": {"node": {"commits": {"nodes": [{"commit": commit}]}}}}
+
     def _read_graphql(self, full: str, operation: str, query: str, variables: dict) -> dict:
         if operation in ("QueueEntry", "QueueThreads", "QueueComments"):
             return self.queue_read(full, operation, variables["id"])
+        if operation == "HeadSuites":
+            return self.head_suites(full, query, variables)
         if operation == "LanderLease":
             self.lease_calls += 1
             default = {
@@ -1095,6 +1114,9 @@ class Forge:
                             )
                         else:
                             commit_copy.pop("status", None)
+                        suites = commit_copy.get("checkSuites")
+                        if isinstance(suites, dict) and isinstance(suites.get("nodes"), list):
+                            commit_copy["checkSuites"] = {"nodes": suites["nodes"][:30]}
                         ln_copy["commit"] = commit_copy
                     latest_nodes.append(ln_copy)
                 p_copy["latest"] = {**p["latest"], "nodes": latest_nodes}
@@ -10445,8 +10467,8 @@ NUCLEUS_207 = [
     suite(105911160081, "SUCCESS", 10, 355116106),
     suite(105911149923, None, 10, None, "renovate"),
 ]
-OLD_RED = 'return any(suite["conclusion"] in RED for suite in suites)'
-NEW_RED = 'return any(suite["conclusion"] in RED for suite in newest_suites(suites).values())'
+OLD_RED = 'else connection["nodes"]'
+NEW_RED = 'else list(newest_suites(connection["nodes"]).values())'
 
 
 def test_superseded_cancelled_runs_leave_the_pull_request_behind(tmp_path):
@@ -11758,10 +11780,13 @@ def test_session_accepted_state_waits_only_when_required_status_passes(tmp_path,
     assert (("label", 1, SESSION) in forge.writes) is held, forge.writes
 
 
-@pytest.mark.parametrize("count,held", [(29, False), (30, True)])
-def test_session_full_suite_page_counts_as_pending(tmp_path, count, held):
+@pytest.mark.parametrize(
+    "count,statuses,held", [(29, [], False), (30, [], False), (30, [502] * 3, True)]
+)
+def test_session_full_suite_page_is_pending_only_unread(tmp_path, count, statuses, held):
     update, session = session_pair(suites=["SUCCESS"] * count)
     forge = Forge(repository(update, session, rules=LINEAR))
+    forge.rest_faults["HeadSuites"] = list(statuses)
     done, _ = train(tmp_path, forge, session_authors="lusoris")
     assert done.returncode == 0, done.stdout + done.stderr
     assert (("label", 1, SESSION) in forge.writes) is held, forge.writes
@@ -20259,6 +20284,7 @@ FAULT_SCENARIOS = {
         (f"{ISSUE_COMMENT_ROUTE} [close_issues]", ISSUE_CLOSE_ROUTE), issue_fault_forge
     ),
     "QueueThreads": lambda: quota_forge(),
+    "HeadSuites": lambda: quota_forge(suites=many_suites(31)),
     **dict.fromkeys(
         ("QueueEntry", "QueueComments", f"{ISSUE_COMMENT_ROUTE} [comment_removal]"),
         functools.partial(pull_fault_forge, queue=True, isInMergeQueue=True),
@@ -20515,6 +20541,7 @@ def fault_reason(key, forge, origin):
 QUEUE_FAULTS = {
     "QueueEntry": "queue read refused: ",
     "QueueThreads": "dequeued: review body: cannot read review threads: ",
+    "HeadSuites": "dequeued: review body: cannot read check suites past the first 30: ",
     "QueueComments": "queue comment skipped: ",
     f"{ISSUE_COMMENT_ROUTE} [comment_removal]": "queue comment skipped: ",
 }
@@ -20560,11 +20587,11 @@ def assert_note_disposition(key, forge, reason, destinations):
         parts = [held, skipped, note]
         if key == "QueueEntry":
             parts = ["in the merge queue", note, held, skipped]
-        if key == "QueueThreads":
+        if key in ("QueueThreads", "HeadSuites"):
             parts = [note, skipped]
         lines = [f"| #1 | CLEAN | {'; '.join(parts)} |"]
         expected_writes = [dequeued(1)]
-        if key in ("QueueEntry", "QueueThreads"):
+        if key in ("QueueEntry", "QueueThreads", "HeadSuites"):
             assert forge.writes[-1][:2] == ("comment", 1)
             expected_writes.append(forge.writes[-1])
     elif key == "LanderLease":
@@ -22128,15 +22155,286 @@ def test_queue_limit_defers_when_time_ends_the_thread_read(tmp_path, conclusion,
         assert [w[:2] for w in forge.writes] == [dequeued(1), ("comment", 1)], summary
 
 
-@pytest.mark.parametrize("count,stays", [(29, True), (30, False)])
-def test_queue_limit_needs_a_page_with_room(tmp_path, count, stays):
-    """A full page of suites may hide a running one, even when no suite has a workflow run."""
-    suites = [suite(n, "SUCCESS", 10, None, f"app-{n}") for n in range(count)]
-    forge = quota_forge(suites=suites)
+def many_suites(count, *extra):
+    """That many green suites of different workflows, then the extra ones."""
+    return [suite(n, "SUCCESS", 10, n) for n in range(1, count + 1)] + list(extra)
+
+
+@pytest.mark.parametrize("count,reads", [(29, 0), (30, 1), (31, 1), (66, 1), (100, 1), (101, 2)])
+def test_queue_limit_reads_every_check_suite(tmp_path, count, reads):
+    """A green head stays queued at each of these counts; only a full page costs a read."""
+    forge = quota_forge(suites=many_suites(count))
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [], summary
+    assert forge.suite_calls == [("PR_1", None), ("PR_1", "100")][:reads]
+
+
+@pytest.mark.parametrize("count", [40, 120])
+@pytest.mark.parametrize(
+    "newest,stays",
+    [
+        ([suite(900, "FAILURE", 20, 900)], False),
+        ([suite(900, None, 20, 900)], False),
+        ([suite(900, "FAILURE", 20, 1)], False),
+        ([suite(900, "FAILURE", 20, 900), suite(901, "SUCCESS", 21, 900)], True),
+        ([suite(900, None, 20, None, "app-idle")], True),
+    ],
+    ids=["red", "running", "red rerun of page one", "red, then green", "idle app"],
+)
+def test_queue_limit_judges_suites_past_the_first_page(tmp_path, count, newest, stays):
+    """The newest run of a workflow counts on every page."""
+    forge = quota_forge(suites=many_suites(count, *newest))
     done, summary = train(tmp_path, forge)
     assert done.returncode == 0, done.stdout + done.stderr
     writes = [] if stays else [dequeued(1), ("comment", 1)]
     assert [w[:2] for w in forge.writes] == writes, summary
+    assert ("head checks are not green" in summary) is not stays
+
+
+SUITE_PAGE_FAULTS = {
+    "HTTP error": ({}, [502] * 3, "HTTP 502"),
+    "head moved": ({"oid": "f" * 40}, [], "#1 check suites: head changed while reading"),
+    "no suites": ({"checkSuites": None}, [], "#1 check suites: TypeError"),
+    "no page info": ({"checkSuites": {"nodes": []}}, [], "#1 check suites: KeyError"),
+    "empty suite": (
+        {
+            "checkSuites": {
+                "nodes": [None],
+                "pageInfo": {"hasNextPage": False, "endCursor": None},
+            }
+        },
+        [],
+        "#1 check suites: AttributeError",
+    ),
+    "same cursor": (
+        {
+            "checkSuites": {
+                "nodes": many_suites(1),
+                "pageInfo": {"hasNextPage": True, "endCursor": "100"},
+            }
+        },
+        [],
+        "#1 check suites.pageInfo.endCursor must be new nonempty text",
+    ),
+}
+
+
+@pytest.mark.parametrize("fault", SUITE_PAGE_FAULTS)
+def test_unread_suite_page_holds_and_is_named(tmp_path, fault):
+    """The removal and the landing hold both name the unread page, not a red check."""
+    answer, statuses, reason = SUITE_PAGE_FAULTS[fault]
+    named = "cannot read check suites past the first 30: "
+    queued = quota_forge(suites=many_suites(31))
+    clean = Forge(repository(pull(1, "CLEAN", suites=many_suites(31))))
+    for forge, writes in ((queued, [dequeued(1), ("comment", 1)]), (clean, [])):
+        forge.suite_answer = answer
+        forge.rest_faults["HeadSuites"] = list(statuses)
+        done, summary = train(tmp_path, forge)
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert [w[:2] for w in forge.writes] == writes, summary
+        rows = [line for line in summary.splitlines() if line.startswith("| #1 |")]
+        assert any(named in row and reason in row for row in rows), rows
+        assert "not green" not in summary
+
+
+@pytest.mark.parametrize("statuses,writes", [([], 0), ([502] * 3, 2)])
+def test_unread_suite_page_is_named_before_an_old_red_run(tmp_path, statuses, writes):
+    """A green rerun can sit on the unread page, so the first page does not prove a red check."""
+    suites = [suite(900, "FAILURE", 5, 900), *many_suites(40, suite(901, "SUCCESS", 20, 900))]
+    forge = quota_forge(suites=suites)
+    forge.rest_faults["HeadSuites"] = list(statuses)
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [w[:2] for w in forge.writes] == [dequeued(1), ("comment", 1)][:writes], summary
+    assert ("cannot read check suites past the first 30: " in summary) is bool(writes)
+    assert "not green" not in summary
+
+
+@pytest.mark.parametrize("old", [[], [suite(901, "FAILURE", 5, 900)]], ids=["green", "old-red"])
+@pytest.mark.parametrize("statuses", [[], [502] * 3], ids=["read", "unread"])
+def test_unread_suite_page_is_not_armed(tmp_path, statuses, old):
+    """Unread suites can hide a red scan, so the next pull request is served instead."""
+    suites = [*old, *many_suites(40, suite(902, "SUCCESS", 20, 900))]
+    forge = Forge(repository(pull(1, "BEHIND", suites=suites), pull(2, "BEHIND")))
+    forge.rest_faults["HeadSuites"] = list(statuses)
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    served = 2 if statuses else 1
+    assert forge.writes == [armed(served), updated(served)], summary
+    named = "| #1 | BEHIND | not armed: cannot read check suites past the first 30: "
+    assert (named in summary) is bool(statuses)
+
+
+@pytest.mark.parametrize("statuses", [[], [502] * 3], ids=["read", "unread"])
+def test_unread_security_update_still_holds_dependency_updates(tmp_path, statuses):
+    """A security update that waits for its suites is still the one the others wait for."""
+    update = pull(1, "CLEAN", headRefName="renovate/go-snaps")
+    fix = pull(2, "CLEAN", headRefName="renovate/x", labels=("security",), suites=many_suites(31))
+    forge = Forge(repository(update, fix))
+    forge.rest_faults["HeadSuites"] = list(statuses)
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    held = [("label", 1, HOLD), ("draft", "PR_1")]
+    assert forge.writes == held + ([] if statuses else [landed(2)]), summary
+    assert ("| #2 | CLEAN | cannot read check suites past the first 30: " in summary) is bool(
+        statuses
+    )
+
+
+@pytest.mark.parametrize("statuses", [[], [502] * 3], ids=["read", "unread"])
+def test_unread_regenerate_commit_still_holds_other_landings(tmp_path, statuses):
+    """A fresh commit of the train keeps the landing order while its suites are unread."""
+    written = pull(
+        1,
+        "CLEAN",
+        headRefName="renovate/demo-dep",
+        messageHeadline=load_rules(tmp_path).REGENERATE_HEADLINE,
+        author=f"123456+{BOT}[bot]@users.noreply.github.com",
+        committedDate=(datetime.now(UTC) - timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        suites=many_suites(31),
+    )
+    forge = Forge(repository(written, pull(2, "CLEAN", headRefName="feat/clean-feature")))
+    forge.rest_faults["HeadSuites"] = list(statuses)
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == ([] if statuses else [landed(1)]), summary
+    assert "| #2 | CLEAN | held for the generated files of #1 until " in summary
+
+
+def test_switched_off_names_the_unread_suites(tmp_path):
+    """The plan of a switched-off train does not promise a landing it would not make."""
+    forge = Forge(repository(pull(1, "CLEAN", suites=many_suites(31))))
+    forge.rest_faults["HeadSuites"] = [502] * 3
+    done, summary = train(tmp_path, forge, switch="off")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "| #1 | CLEAN | cannot read check suites past the first 30: " in summary
+
+
+@pytest.mark.parametrize("state", [{"isInMergeQueue": True}, {"autoMergeRequest": armed_squash()}])
+def test_unread_suite_page_alone_writes_nothing(tmp_path, state):
+    """Without a limit notice a queue entry stays, and auto-merge that is on stays on."""
+    forge = Forge(repository(pull(1, "BLOCKED", suites=many_suites(31), **state)))
+    forge.rest_faults["HeadSuites"] = [502] * 3
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.rest_faults["HeadSuites"] == []
+    assert forge.writes == [], summary
+
+
+def test_unread_suites_are_pending_and_not_red(tmp_path, monkeypatch):
+    """An old red run on the first page proves nothing: a newer one can sit on an unread page."""
+    train_mod, rules = load_train(tmp_path, monkeypatch), load_rules(tmp_path)
+    row = pull(1, "BEHIND", suites=[suite(901, "FAILURE", 5, 900), *many_suites(29)])
+    conf = {"accept": {"CLEAN"}}
+    assert rules.is_red(row) and rules.red_runs(row)
+    assert rules.merge_reason(row, conf) == "red"
+    train_mod.full_suite_page(row)["unread"] = "HTTP 502"
+    assert not rules.is_red(row) and rules.red_runs(row) == []
+    assert rules.merge_reason(row, conf) == "behind"
+    assert train_mod.runs_pending(row)
+
+
+def test_unread_suite_page_is_not_re_armed(tmp_path, monkeypatch):
+    """An armed pull request with a new title keeps its state while suites are unread."""
+    train_mod = load_train(tmp_path, monkeypatch)
+    title = "chore(deps): update tool to v1 (#1)"
+    row = pull(1, "BLOCKED", title="chore(deps): update tool to v2", suites=many_suites(30))
+    row["autoMergeRequest"] = armed_squash(title)
+    train_mod.full_suite_page(row)["unread"] = "HTTP 502"
+    conf = {"hold": set(), "dependency": (), "security": set(), "method": "SQUASH"}
+    monkeypatch.setattr(train_mod, "graphql", lambda *args: pytest.fail(f"write {args[1][:40]}"))
+    notes = train_mod.Notes()
+    assert train_mod.re_arm_drifted({}, conf, [(row, "merge state BLOCKED")], {}, notes) is None
+    assert notes == {1: "not re-armed: cannot read check suites past the first 30: HTTP 502"}
+
+
+def test_more_suites_than_the_read_takes_hold(tmp_path):
+    """The read ends after five pages; a head with more suites is not judged by a part."""
+    for count, writes in ((500, []), (501, [dequeued(1), ("comment", 1)])):
+        forge = quota_forge(suites=many_suites(count))
+        done, summary = train(tmp_path, forge)
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert [w[:2] for w in forge.writes] == writes, summary
+        assert ("more than 500, not all read" in summary) is (count == 501)
+        assert len(forge.suite_calls) == 5
+
+
+def test_landing_sees_red_code_scanning_past_the_first_page(tmp_path):
+    """The landing rules judge the same suites as the queue; a green head still lands."""
+    red = suite(900, "FAILURE", 20, None, "github-advanced-security")
+    for extra, writes in (((), [landed(1)]), ((red,), [])):
+        forge = Forge(repository(pull(1, "CLEAN", suites=many_suites(40, *extra))))
+        done, summary = train(tmp_path, forge)
+        assert done.returncode == 0, done.stdout + done.stderr
+        assert forge.writes == writes, summary
+        assert ("code-scanning check failed" in summary) is bool(extra)
+
+
+def test_suite_reads_stop_after_an_outage_and_skip_drafts(tmp_path):
+    """One passing failure ends the reads of the repository, and a draft costs none."""
+    pulls = [pull(n, "CLEAN", suites=many_suites(31), isDraft=n == 1) for n in range(1, 5)]
+    forge = Forge(repository(*pulls))
+    forge.rest_faults["HeadSuites"] = [502] * 3
+    done, summary = train(tmp_path, forge)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert forge.writes == [], summary
+    assert forge.suite_calls == []
+    assert forge.rest_faults["HeadSuites"] == []
+    assert summary.count("cannot read check suites past the first 30: ") == 3
+
+
+def test_refused_suite_page_leaves_the_other_heads_readable(tmp_path, monkeypatch):
+    """A refusal concerns one head; drafts and rows without suites ask for nothing."""
+    train_mod = load_train(tmp_path, monkeypatch)
+    asked = []
+
+    def read(_env, row, _deadline):
+        asked.append(row["number"])
+        if row["number"] == 2:
+            raise train_mod.RefusedError("head changed while reading")
+        return many_suites(40)
+
+    monkeypatch.setattr(train_mod, "head_suites", read)
+    rows = [pull(n, "CLEAN", suites=many_suites(31), isDraft=n == 1) for n in range(1, 4)]
+    train_mod.read_full_suites({}, [*rows, {**rows[0], "isDraft": False, "latest": None}])
+    assert asked == [2, 3]
+    assert [bool(train_mod.suite_page_hold(row)) for row in rows] == [False, True, False]
+
+
+def test_suite_read_ends_with_its_time(tmp_path, monkeypatch):
+    """No page is asked for once the shared time is spent, and the head says so."""
+    train_mod = load_train(tmp_path, monkeypatch)
+    monkeypatch.setattr(train_mod, "SUITE_READ_SECONDS", -1)
+    asked = []
+    monkeypatch.setattr(train_mod, "request_once", lambda *args: asked.append(args))
+    env = {"GITHUB_GRAPHQL_URL": "http://127.0.0.1/graphql", "TRAIN_TOKEN": "t"}
+    row = pull(1, "CLEAN", suites=many_suites(30))
+    train_mod.read_full_suites(env, [row])
+    assert asked == []
+    assert train_mod.runs_pending(row)
+    assert "read deadline spent" in train_mod.suite_page_hold(row)
+
+
+def test_heads_share_one_time_for_suite_reads(tmp_path, monkeypatch):
+    """Every head gets the same deadline, and the head that meets it is the last one read."""
+    train_mod = load_train(tmp_path, monkeypatch)
+    ticks = iter(range(100, 200))
+    monkeypatch.setattr(train_mod.time, "monotonic", lambda: next(ticks))
+    asked = []
+
+    def read(_env, row, deadline):
+        asked.append((row["number"], deadline))
+        if row["number"] == 2:
+            raise train_mod.ReadTimeOverError("read deadline spent")
+        return many_suites(40)
+
+    monkeypatch.setattr(train_mod, "head_suites", read)
+    rows = [pull(n, "CLEAN", suites=many_suites(30)) for n in (1, 2, 3)]
+    train_mod.read_full_suites({}, rows)
+    end = 100 + train_mod.SUITE_READ_SECONDS
+    assert asked == [(1, end), (2, end)]
+    assert [bool(train_mod.suite_page_hold(row)) for row in rows] == [False, True, True]
 
 
 @pytest.mark.parametrize(

@@ -397,15 +397,20 @@ jobs:
               return newest
 
 
+          def known_newest_suites(pull):
+              """The newest suite of each workflow on the head; none while a suite is unread (record 0161)."""
+              nodes = pull["latest"]["nodes"]
+              connection = nodes[-1]["commit"]["checkSuites"] if nodes else {"nodes": []}
+              return [] if connection.get("unread") else list(newest_suites(connection["nodes"]).values())
+
+
           def is_red(pull):
               """Each workflow judged by its newest run on the head commit.
 
               A run a newer run of the same workflow cancelled is not red; decision
               record 0042.
               """
-              nodes = pull["latest"]["nodes"]
-              suites = nodes[-1]["commit"]["checkSuites"]["nodes"] if nodes else []
-              return any(suite["conclusion"] in RED for suite in newest_suites(suites).values())
+              return any(suite["conclusion"] in RED for suite in known_newest_suites(pull))
 
 
           def is_security(pull, conf):
@@ -660,11 +665,9 @@ jobs:
 
           def red_runs(pull):
               """(run id, creation time) per workflow whose newest run on the head commit is red."""
-              nodes = pull["latest"]["nodes"]
-              suites = nodes[-1]["commit"]["checkSuites"]["nodes"] if nodes else []
               return [
                   ((suite["workflowRun"] or {}).get("databaseId"), suite["createdAt"])
-                  for suite in newest_suites(suites).values()
+                  for suite in known_newest_suites(pull)
                   if suite["conclusion"] in RED
               ]
 

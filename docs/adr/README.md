@@ -142,3 +142,4 @@ record that supersedes it.
 | [0157](0157-a-limit-notice-leaves-a-queue-entry-alone.md) | 2026-12-30 | A limit notice leaves a queue entry alone | Accepted |
 | [0158](0158-a-review-label-does-not-stop-regeneration.md) | 2026-12-30 | A review label does not stop regeneration | Accepted |
 | [0160](0160-maintainer-replies-count-on-contributor-pull-requests.md) | 2026-12-31 | Maintainer replies count on contributor pull requests | Accepted |
+| [0161](0161-the-train-reads-every-check-suite-of-a-head.md) | 2026-12-31 | The train reads every check suite of a head | Accepted |

@@ -99,6 +99,10 @@ PULL_PAGE_MIN = 6
 PULL_LIMIT = 100
 # Page sizes of the pull query's check suites and label events; a full page may hide more.
 SUITE_PAGE = 30
+# Further suites of a head whose first page is full: pages of 100 for one head, and the time
+# all heads of one repository share (record 0161).
+SUITE_READ_PAGES = 5
+SUITE_READ_SECONDS = 120
 RETRY_HOLD_DAYS = 7
 RETRY_READ_LIMIT = 5
 RETRY_DEFERRED = object()
@@ -305,6 +309,28 @@ query QueueThreads($id: ID!) {
     ... on PullRequest {
       headRefOid
       reviewThreads(first: 100) { totalCount nodes { isResolved } }
+    }
+  }
+}
+"""
+HEAD_SUITES = """
+query HeadSuites($id: ID!, $after: String) {
+  node(id: $id) {
+    ... on PullRequest {
+      commits(last: 1) {
+        nodes {
+          commit {
+            oid
+            checkSuites(first: 100, after: $after) {
+              pageInfo { hasNextPage endCursor }
+              nodes {
+                databaseId conclusion createdAt app { slug }
+                workflowRun { databaseId workflow { databaseId } }
+              }
+            }
+          }
+        }
+      }
     }
   }
 }
@@ -631,11 +657,13 @@ def runs_pending(pull):
     """Whether the newest run of a workflow on the head commit has not finished yet.
 
     Only suites of workflow runs count: an app suite that never runs stays open forever.
-    A full page of suites counts as pending: a running suite may sit past it.
+    A full page of suites counts as pending unless read_full_suites read the pages after it:
+    a running suite may sit past it.
     """
     nodes = pull["latest"]["nodes"]
-    suites = nodes[-1]["commit"]["checkSuites"]["nodes"] if nodes else []
-    if len(suites) >= SUITE_PAGE:
+    connection = nodes[-1]["commit"]["checkSuites"] if nodes else {"nodes": []}
+    suites = connection["nodes"]
+    if len(suites) >= SUITE_PAGE and connection.get("complete") is not True:
         return True
     return any(
         suite.get("workflowRun") and suite["conclusion"] is None
@@ -1528,6 +1556,83 @@ def latest_rows(pulls):
     return list({pull["number"]: pull for pull in pulls}.values())
 
 
+def head_suites(env, pull, deadline):
+    """Every check suite of the pull request's head, or a refusal when one page is missing."""
+    where = f"#{pull['number']} check suites"
+    variables = {"id": pull["id"], "after": None}
+    suites, cursors = [], set()
+    for _ in range(SUITE_READ_PAGES):
+        data = read_graphql(env, HEAD_SUITES, variables, deadline=deadline)
+        with refuse_unusable(where):
+            (node,) = data["node"]["commits"]["nodes"]
+            if node["commit"]["oid"] != pull["headRefOid"]:
+                raise RefusedError(f"{where}: head changed while reading")
+            page = node["commit"]["checkSuites"]
+            newest_suites(page["nodes"])
+            suites += page["nodes"]
+            cursor = next_pull_cursor(page["pageInfo"], page["nodes"], cursors, where)
+        if cursor is None:
+            return suites
+        cursors.add(cursor)
+        variables["after"] = cursor
+    raise RefusedError(f"{where}: more than {len(suites)}, not all read")
+
+
+def full_suite_page(pull):
+    """The check suite connection of a head whose first page is full, else None.
+
+    An answer of another shape is left to the code that judges the head.
+    """
+    try:
+        connection = pull["latest"]["nodes"][-1]["commit"]["checkSuites"]
+        return connection if len(connection["nodes"]) >= SUITE_PAGE else None
+    except (AttributeError, LookupError, TypeError):
+        return None
+
+
+def read_full_suites(env, pulls):
+    """Replace a full first page of check suites by all suites of that head (record 0161).
+
+    A head whose pages cannot all be read keeps its first page and the reason. It counts as
+    pending and not as red, and suite_page_hold gives the reason where the train would land
+    or arm it. A failed code-scanning check on the first page still counts as failed.
+    After a passing failure no further head is read: an outage must not use up the sweep.
+    Drafts are left out, the train does not judge their checks.
+    """
+    deadline = time.monotonic() + SUITE_READ_SECONDS
+    outage = ""
+    for pull in pulls:
+        connection = None if pull["isDraft"] else full_suite_page(pull)
+        if connection is None:
+            continue
+        connection["unread"] = outage
+        if outage:
+            continue
+        try:
+            connection["nodes"] = head_suites(env, pull, deadline)
+            connection["complete"] = True
+        except (UnreadError, ReadTimeOverError) as err:
+            connection["unread"] = outage = refusal_line(err)
+        except RefusedError as err:
+            connection["unread"] = refusal_line(err)
+
+
+def suite_page_hold(pull):
+    """Why the train failed to read all check suites of this head, or None.
+
+    A draft gets None: nothing past its first page is asked for.
+    """
+    unread = (full_suite_page(pull) or {}).get("unread")
+    if not unread:
+        return None
+    return f"cannot read check suites past the first {SUITE_PAGE}: {unread}"
+
+
+def arming_hold(pull):
+    """A red code-scanning check or an unread check suite, or None when the head may be armed."""
+    return has_red_code_scanning(pull) or suite_page_hold(pull)
+
+
 def fetch(env, conf, reader):
     """The repository and its open pull requests, re-read while a merge state is UNKNOWN."""
     for attempt in range(SETTLE_ROUNDS):
@@ -1537,6 +1642,7 @@ def fetch(env, conf, reader):
             break
         if attempt + 1 < SETTLE_ROUNDS:
             time.sleep(SETTLE_SECONDS)
+    read_full_suites(env, repo["pullRequests"]["nodes"])
     return repo
 
 
@@ -1653,7 +1759,7 @@ def dry_note_unsigned_dependencies(env, conf, repo, rows, notes):
     for pull, reason in rows:
         if reason != "land":
             continue
-        note = dependency_unsigned_note(env, conf, pull)
+        note = suite_page_hold(pull) or dependency_unsigned_note(env, conf, pull)
         if note:
             notes[pull["number"]] = note
     behind = [
@@ -1821,8 +1927,8 @@ def advance(env, conf, repo, rows, notes, check_retry=None):
     an unread label may be a hold, and a disarm earlier in the sweep clears the armed state.
     """
     for pull, arming in updatable(repo, rows, notes, conf)[:PULL_LIMIT]:
-        if arming and has_red_code_scanning(pull):
-            notes[pull["number"]] = "not armed: code-scanning check failed"
+        if arming and (cause := arming_hold(pull)):
+            notes[pull["number"]] = f"not armed: {cause}"
             continue
         if not labels_complete(pull):
             if not notes.changed(pull["number"]):
@@ -3190,8 +3296,8 @@ def re_arm_drifted(env, conf, served, held, notes):
             continue
         if pull["number"] in held or not drifted(pull, conf):
             continue
-        if has_red_code_scanning(pull):
-            notes[pull["number"]] = "not re-armed: code-scanning check failed"
+        if cause := arming_hold(pull):
+            notes[pull["number"]] = f"not re-armed: {cause}"
             continue
         if conf.get("required_status") or conf.get("review_bots"):
             disarm(env, pull)
@@ -4093,10 +4199,12 @@ def review_reads_started(sweep_started, reserve=0):
 
 
 def _queue_check_hold(pull, conf):
-    """Require a landing state, a suite page with room, no red check and no unfinished run."""
+    """Require a landing state, every check suite read, no red check and no unfinished run."""
     if pull.get("mergeStateStatus") not in conf.get("accept", ()):
         return "merge state prevents landing"
     try:
+        if unread := suite_page_hold(pull):
+            return unread
         if not pull["latest"]["nodes"] or is_red(pull) or runs_pending(pull):
             return "head checks are not green"
     except (AttributeError, LookupError, TypeError):
@@ -4282,9 +4390,15 @@ def late_review_hold(env, conf, pull, notes, *, arming=False):
 
 
 def land_clean(env, conf, repo, served, notes):
-    """Land or enqueue the oldest clean pull request, or None."""
+    """Land or enqueue the oldest clean pull request whose check suites were all read, or None.
+
+    The verdict of an unread head stays "land", so that the security hold and the write hold
+    still count it (decision record 0161).
+    """
     for pull, reason in served:
-        if reason == "land" and not late_review_hold(env, conf, pull, notes):
+        if reason == "land" and (unread := suite_page_hold(pull)):
+            notes[pull["number"]] = unread
+        elif reason == "land" and not late_review_hold(env, conf, pull, notes):
             hold = late_lander_lease(env, conf, repo, pull)
             if hold:
                 notes[pull["number"]] = hold
