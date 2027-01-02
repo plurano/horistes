@@ -17711,6 +17711,12 @@ def test_contributor_pull_holds_on_a_reply_without_write_right(tmp_path, right):
         f"-     pullrequestreview-1701 is done at {HEAD_1}",
         f"The bot wrote:\n\n    pullrequestreview-1701 is done at {HEAD_1}",
         f"The bot wrote:\n\n \tpullrequestreview-1701 is done at {HEAD_1}",
+        f"No.\n\n[pullrequestreview-1701 is done at {HEAD_1}\nb]: /u",
+        f"No.\n\n[a\\]\npullrequestreview-1701 is done at {HEAD_1}]: /u",
+        f"No.\n\n- [x] [pullrequestreview-1701 is done at {HEAD_1}]: /u",
+        f"pullrequestreview-1701 is done at {HEAD_1} | No\n--- | ---\na | b",
+        f"pullrequestreview-1701 is done at {HEAD_1}<br>x | No\n--- | ---\na | b",
+        f"pullrequestreview-1701 is done at {HEAD_1} ~x~ | No\n:-: | ---\na | b",
     ],
 )
 def test_contributor_pull_holds_on_a_reply_that_misses_review_or_head(tmp_path, body):
@@ -17735,9 +17741,10 @@ def test_text_in_a_block_does_not_answer(tmp_path, login, start, end, gap):
 
 
 @pytest.mark.parametrize("login", ["maintainer", "outsider"])
-def test_own_words_above_a_block_answer(tmp_path, login):
-    """Words above a code block count, also after a plain web address."""
-    body = f"See <https://example.org/log>. {ID_REPLY}\n\n```\n1 passed\n```\n"
+@pytest.mark.parametrize("gap", ["\n", "\n\n"])
+def test_own_words_above_a_block_answer(tmp_path, login, gap):
+    """Lines above a code block count, also after a plain web address."""
+    body = f"See <https://example.org/log>. {ID_REPLY}{gap}```\n1 passed\n```\n"
     _contributor_run(tmp_path, _contributor_forge([_id_reply(login, body)]), stays=True)
 
 
@@ -17751,6 +17758,11 @@ def test_own_words_above_a_block_answer(tmp_path, login):
         "-> checked.",
         "--> checked.",
         "- checked.\n-\tThe next item.",
+        "## Result\n1. **Checked.**\n2) - [x] Done, see [the log](https://example.org).",
+        "\nChecked.",
+        "\ufeffChecked.",
+        "- [ ] [The log](https://example.org) is read.\n- [x] ",
+        '(Checked.)\n"Done" @reader\n`make` passes\n\u2705',
     ],
 )
 def test_marks_that_are_plain_text_do_not_spoil_a_reply(tmp_path, login, lead):
@@ -17781,6 +17793,27 @@ def test_marks_that_are_plain_text_do_not_spoil_a_reply(tmp_path, login, lead):
         "No:\n- > ",
         "No:\n-  1. > ",
         "No:\n  > ",
+        "No.[^1]\n\n[^1]: > ",
+        "No.[^1]\n\n[^1]:> ",
+        "No.[^1]\n\n[^1]: - > ",
+        "No.[^1]\n\n- [^a]: > ",
+        "No.[^1]\n\n[^1]: -     ",
+        "No.[^1]\n\n[^1]: The bot wrote: ",
+        "No:\n\n1.\t> ",
+        "No:\n\n*\t> ",
+        "No:\n\n-  \t> ",
+        "No:\n\n-\t\t",
+        "No:\n\n1.     ",
+        "No:\n\n# > ",
+        "No:\n\n&gt; ",
+        "No:\n\n\\> ",
+        "No:\n\n| ",
+        "No:\n\n[x]: /u ",
+        "\ufeff> ",
+        "\ufeff&gt; ",
+        "\ufeff- > ",
+        "\ufeff    ",
+        "\ufeff[^1]: ",
     ],
 )
 def test_marks_outside_complete_code_still_end_a_reply(tmp_path, login, lead):

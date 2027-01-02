@@ -36,14 +36,19 @@ request could not say so either, and `review_body_hold` in
   `pullrequestreview-<id>` or `review <id>`, and all 40 digits of the current head
   commit. The reply counts only while a commit it names is the head
   (`test_contributor_pull_holds_on_a_reply_that_misses_review_or_head`).
-- Only the own words of the reply count. Above the first mark that ends the
-  reply, a paragraph that holds a quoted line or a line indented like code is
-  not read
+- Only the own words of the reply count. Above the line of the first mark
+  that ends the reply, a paragraph is read only if each of its lines starts like plain text, a
+  plain heading or a plain list item. `_PLAIN_LINE` lists what may start a line,
+  so a quotation, a footnote, a table row or a line indented like code takes its
+  paragraph out
   (`test_contributor_pull_holds_on_a_reply_that_misses_review_or_head`,
+  `test_marks_outside_complete_code_still_end_a_reply`,
   `test_contributor_pull_takes_a_reply_below_a_quotation`). Nothing is read from
-  the first HTML tag, code fence or strike mark (`~`) on, because such a block
-  can hold several paragraphs of somebody else (`test_text_in_a_block_does_not_answer`).
-  Words above such a mark count (`test_own_words_above_a_block_answer`). A mark in a web
+  the line of the first HTML tag, code fence or strike mark (`~`) on, because such
+  a block can hold several paragraphs of somebody else
+  (`test_text_in_a_block_does_not_answer`), and such a line can be the head of a
+  table (`test_contributor_pull_holds_on_a_reply_that_misses_review_or_head`).
+  Lines above it count (`test_own_words_above_a_block_answer`). A mark in a web
   address between `<` and `>` or in simple code between two single backticks
   does not end the reply
   (`test_marks_that_are_plain_text_do_not_spoil_a_reply`). Where the text around

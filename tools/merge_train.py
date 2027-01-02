@@ -3716,7 +3716,8 @@ def _mark_start(text):
     single backticks on one line, without a | inside, where the first one starts the line or
     follows a blank. A link can take a backtick into its address or title, and a table can end
     code at a |. So every mark counts, in code too, from the first backtick, [ or open web
-    address on that is no part of such code or address and has no backslash before it.
+    address on that is no part of such code or address. A backtick or [ that a backslash
+    escapes is passed over.
     """
     code = r"(?<![^ \n])`[^`\n|]+`(?!`)"
     plain = rf"[^`\\<~\[]|\\[\\`\[]?|<https?://[^\s<>]*>|<(?![a-z/!?])|{code}"
@@ -3725,21 +3726,40 @@ def _mark_start(text):
     return mark.start() if mark else len(text)
 
 
-def _own_words(body):
-    """The paragraphs of a reply that hold neither a quoted line nor the train's notice.
+# How a line of a reply may start to count as plain text: after a heading, list marks or a task
+# box, a letter, a digit, _, any character outside ASCII or one of the forms listed here. An
+# empty line passes too. No other start does, whatever the forge makes of it.
+_PLAIN_LINE = re.compile(
+    r"""[ ]{0,3}+(?:
+        (?:\#{1,6}[ ]{1,4})?+
+        (?:(?:[*+-]|\d{1,9}[.)])(?:[ ]{1,4}|\t))*+(?:\[[ x]\]\s+)?+
+        (?:\w|[^\x00-\x7f]|[("'@`./]|\\(?!>)|-{1,2}>[ ]|\*{1,3}[^\s*]
+           |<https?://|\[[^\[\]\\\n]*\](?!:))
+        |\Z)""",
+    re.X | re.I,
+)
 
-    The whole paragraph goes: a quotation can run on in the next line without a mark. The
-    notice names a review and a head, and somebody may copy it without a mark. A line with a
-    tab or four blanks before its text can be code, so its paragraph goes too. An HTML tag, a
-    code fence or a strike mark can reach over any number of paragraphs: nothing counts from
+
+def _own_words(body):
+    """The paragraphs of a reply that are plain text and not a copy of the train's notice.
+
+    Every line of such a paragraph starts in a way that _PLAIN_LINE lists. One other line, such
+    as a quotation, a footnote or a line indented like code, and the whole paragraph goes: a
+    quotation can run on in the next line without a mark. The forge skips one byte order mark at
+    the start, so it is skipped here too. The notice names a review and a head, and somebody may
+    copy it without a mark. An HTML tag, a code fence or a strike mark can reach over any number
+    of paragraphs, and its line can be the head of a table: nothing counts from the line of
     the first one on (_mark_start).
     """
-    lines = body.replace("\r\n", "\n").replace("\r", "\n")
-    parts = re.split(r"\n[ \t]*\n", lines[: _mark_start(lines)])
-    quoted = re.compile(r"^[ \t]*(?:(?:[*+-]|\d{1,9}[.)])[ \t]+)*(?:>|\t| {4})", re.M)
+    lines = body.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    mark = _mark_start(lines)
+    end = mark if mark == len(lines) else lines.rfind("\n", 0, mark) + 1
+    parts = re.split(r"\n(?:[ \t]*\n)+", lines[:end])
     notice = QUEUE_MESSAGE.strip()
     return "\n\n".join(
-        part for part in parts if not quoted.search(part) and notice not in " ".join(part.split())
+        part
+        for part in parts
+        if all(map(_PLAIN_LINE.match, part.split("\n"))) and notice not in " ".join(part.split())
     )
 
 

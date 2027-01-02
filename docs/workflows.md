@@ -374,8 +374,8 @@ holds until that person approves or the request is dismissed. A push does not
 lift it.
 
 Write both at the top of the comment, in plain words and without indentation.
-Put quotations, code, links, tables and HTML in paragraphs below, because the
-train does not read everything after such marks. `_own_words` and `_mark_start`
+Put quotations, footnotes, code, links, tables and HTML in paragraphs below,
+because the train does not read everything after such marks. `_own_words` and `_mark_start`
 in `tools/merge_train.py` hold the exact rule.
 
 The form `review ID 123` from the train's own comment counts as well, also in a
