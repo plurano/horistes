@@ -151,14 +151,20 @@ def check_release_please_workflow(root: Path = ROOT) -> None:
     steps = job["steps"]
     raw_lines = uses_lines(workflow_path, "release-please")
     assert_action_pin(steps[0]["uses"], "actions/create-github-app-token", raw_lines[0])
-    assert_action_pin(steps[1]["uses"], "googleapis/release-please-action", raw_lines[1])
+    assert_action_pin(steps[1]["uses"], "actions/checkout", raw_lines[1])
+    assert steps[1]["with"]["ref"] == "${{ job.workflow_sha }}"
+    assert steps[1]["with"]["persist-credentials"] is False
+    # The action publishes a merged pull request, so the check has to stand before it.
+    assert steps[2]["run"].endswith('/tools/release_links.py" check')
+    assert "if" not in steps[2] and "continue-on-error" not in steps[2]
+    assert_action_pin(steps[3]["uses"], "googleapis/release-please-action", raw_lines[3])
 
     call = doc["on"]["workflow_call"]
     issues_permission = call["inputs"]["issues_permission"]
     assert issues_permission["default"] == "write"
     assert issues_permission["required"] is False
     assert steps[0]["with"]["permission-issues"] == "${{ inputs.issues_permission }}"
-    assert steps[1]["id"] == "release"
+    assert steps[3]["id"] == "release"
     assert job["outputs"]["prs_created"] == "${{ steps.release.outputs.prs_created }}"
     assert call["outputs"]["prs_created"]["value"] == (
         "${{ jobs.release-please.outputs.prs_created }}"
@@ -198,6 +204,11 @@ def test_release_please_workflow_structure() -> None:
             "required: false\n        default: write",
             "required: true\n        default: write",
             id="issues-required",
+        ),
+        pytest.param(
+            "name: Check the addresses in the release notes\n",
+            "name: Check the addresses in the release notes\n        continue-on-error: true\n",
+            id="notes-check-ignored",
         ),
     ],
 )

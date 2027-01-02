@@ -288,6 +288,38 @@ its author with the login of the release app and its branch with
 `release-please--branches--`. Keep the login in one organisation variable, so a
 change of the app is one edit, and let an unset variable exempt nothing.
 
+### Dead addresses in release notes
+
+The description of the merged release pull request becomes the release. Before
+that, `release-please.yml` and `merge-train-release.yml` run
+`tools/release_links.py check`. The job fails, and no release is created, when
+the notes hold one of these:
+
+- a compare address without two ends, or whose base is no tag, branch or commit
+  of the repository
+- an address of a repository that is gone or has a new name
+- a file address, or an image address in a repository, that names no file there
+- an address in a repository with a relative step such as `../`, or with more
+  path behind `.git`
+
+To repair it, edit the description of the merged pull request and run the job
+again. On an open release pull request the same finding is only a warning. The
+check reads the description as the forge renders it, so only what a reader can
+follow or see counts. Before it calls an address dead, it opens the page without
+a token, and an address that opens is not dead. Three findings stay although the
+page may open: an old repository name, a relative step and a path behind `.git`.
+Signer identities, addresses on
+other hosts and links without a leading slash are left alone. A private
+repository the release app cannot read counts as gone, and so does an old branch
+name in a private repository. A file at the tag of the new release is looked up
+on the default branch. The check does not judge badges, attachments, wiki images
+or files of a release, nor notes that release-please moved into a file because
+the description was too long. It finds the pull requests by the label
+`autorelease: pending`, so a repository that sets its own `label` for
+release-please is not covered. An address of the forge in a form the check does
+not know is printed as `not checked` and does not stop the release
+([ADR-0159](adr/0159-release-notes-are-judged-before-they-are-published.md)).
+
 ### Review bots and dependency updates
 
 When `review_bots` lists comma-separated reviewer logins, an eligible pull request
